@@ -105,7 +105,9 @@ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   context); `NINFER_VISION=0` before the launcher, or `--no-vision` after the model path, turns it off. The Flash-Next
   downloads are text only: images on Flash-Next need the separate
   [Vision artifact](https://huggingface.co/Feyd89/Qwen3.8-Flash-Next-NVFP4-Vision-capy-flash), which `install.sh` does
-  not fetch, and `--vision`. Inkling 2 Mini is text only: `--vision` is refused at startup.
+  not fetch, and `--vision`. For the 64 GB edition, `python tools/capy_flash/add_vision.py --text <GSQ-RCO dir> --out
+  <dir>` copies that tower into a new artifact beside it (it fetches only the tower's 0.45 GiB). Inkling 2 Mini is
+  text only: `--vision` is refused at startup.
 - **Keep it running.** `ninfer-serve` exits with status 2 when the Engine fails, so run it under a supervisor that
   restarts it: a systemd unit and a llama-swap entry are in [examples/serving](examples/serving).
 - By hand: download a [release](https://github.com/ValerioDolci/capy-flash/releases) tarball
