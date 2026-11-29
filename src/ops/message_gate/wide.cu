@@ -86,10 +86,11 @@ __global__ void __launch_bounds__(kBlock, 2)
             }
             hh[t] = 0.0F;
             mm[t] = 0.0F;
+            // Explicit FMAs: CUDA 13.4 does not contract this unrolled loop.
 #pragma unroll
             for (int k = 0; k < kMaxPerThread; ++k) {
-                hh[t] += hv[k] * hv[k];
-                mm[t] += mv[k] * mv[k];
+                hh[t] = __fmaf_rn(hv[k], hv[k], hh[t]);
+                mm[t] = __fmaf_rn(mv[k], mv[k], mm[t]);
             }
         }
         block_sums<kTokens>(hh, scratch, sum_h);
