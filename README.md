@@ -268,6 +268,11 @@ its projections stored in 8 bits). `--spec auto`, the launcher's default, choose
   the previous conversation's prefix (on the GPUs only), and speculative decoding with either drafter or both.
   Reasoning cannot be switched off: `enable_thinking=false` selects the lowest effort. The chat template is the
   checkpoint's own.
+- **Reasoning effort:** `reasoning_effort` in a Chat Completions request (`reasoning.effort` on Responses,
+  `output_config.effort` on Anthropic Messages) selects it: none 0.0, minimal and low 0.2, medium 0.7, high, xhigh, max
+  and adaptive 0.99; other names are refused. A request without it gets the template's default, 0.9. On the
+  [agentic coding bench](docs/reports/agentic-bench.md), with the pi agent and LoopCD, medium scored 0.44, none 0.39
+  and 0.99 0.31; no difference excludes zero at 95 %.
 - **What it does not do (yet):** images (`--vision` is refused); `--lm-head-draft` (refused);
   more than one request at a time (`--max-concurrency` must be 1; further requests queue); one 16 GB card; structured
   output and grammars; `tool_choice` other than automatic; the RAM and disk tiers of the context cache
@@ -355,7 +360,8 @@ Tested with rootless Podman and the two GPUs passed through (Flash-Next loads it
 without extra limits).
 
 ### Model weights
-Ready to serve on Hugging Face (`install.sh --model` downloads one of these; each has its `SHA256SUMS`):
+Ready to serve on Hugging Face (`install.sh --model` downloads one of these; each has its `SHA256SUMS`; the Qwen ones
+are also grouped in the [capy-flash collection](https://huggingface.co/collections/Feyd89/capy-flash)):
 - [`Feyd89/Qwen3.8-Flash-Next-NVFP4-capy-flash`](https://huggingface.co/Feyd89/Qwen3.8-Flash-Next-NVFP4-capy-flash)
   (126.6 GB, the default; NVIDIA Open Model License together with the Qwen Community License of Qwen3.8-Flash-Next).
   Or convert `nvidia/Qwen3.8-Flash-Next-NVFP4` yourself in one command:
@@ -421,7 +427,7 @@ prefill and long context, memory and start-up, llama.cpp on the same machine, an
 | Flash-Next NVFP4 | 1 | 70.5 → 82.1 (MTP 3) | | |
 | Flash-Next 64 GB | 2 | 136.2 → 197.5 (MTP 3) | 369.1 (no drafter) | 5,915 (22.1 s) |
 | Flash-Next 64 GB | 1 | 85.0 → 112.2 (MTP 3) | | 4,154 (31.5 s) |
-| Inkling 2 Mini | 2 | 205.0 → 205.0 (DSpark 3); 255.1 with DFlash2 or `--spec auto` | one request at a time | |
+| Inkling 2 Mini | 2 | 205.0 → 255.1 (`--spec auto`); 205.0 with DSpark 3 alone, 255.1 with DFlash2 3 alone | one request at a time | |
 
 One request: 8 prose prompts, 256-token answers, temperature 0, total tokens over total decode time. Concurrent
 clients: each sends its next prompt as soon as its answer ends, throughput over a 40 s window; with more clients the

@@ -298,9 +298,10 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   `NINFER_MAX_CONTEXT` is set. With the DSpark drafter alone, 253,952 tokens leave about 30 MiB, so a GPU that also
   drives a display needs a smaller `--max-context` (229,376 leaves about 500 MiB). `--spec auto` was tuned and
   measured with LoopCD off and on. Meant for
-  agentic coding: on a private 9-task coding-agent bench (3 runs per task, ω_max 0.3) the judge's score went from 0.22
-  to 0.38, still being confirmed (the 95 % interval includes no change; more of its patches failed to compile, 6 of
-  21 against 2 of 14). It makes the prediction of existing text worse at every strength, but not the text it writes:
+  agentic coding: on a private 9-task coding-agent bench (3 runs per task, every patch scored blind), with the pi
+  agent, effort none and ω_max 0.5, the score went from 0.26 to 0.39 (the 95 % interval of the paired difference
+  includes no change), and more of its patches failed to compile (3 of 24 against 0 of 15); every run:
+  [agentic coding bench](../reports/agentic-bench.md). It makes the prediction of existing text worse at every strength, but not the text it writes:
   on translation (FLORES-200 Italian↔English, 400 sentences plus 45 hard ones; COMET; ω_max 0.5) quality is unchanged
   within noise. Chat and math were not measured. `--loopcd hidden` and `--loopcd logits` (a fixed strength) exist for
   experiments only: not validated, not recommended ([options](options.md);
@@ -314,7 +315,9 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   of on each GPU, with identical results. Refused per request:
   structured output and grammars, `tool_choice` other than automatic, continuing a final assistant message.
 - The chat template is the checkpoint's own (embedded in the artifact); `--chat-template` replaces it. Reasoning is
-  always on: `enable_thinking=false` selects the lowest reasoning effort. Thinking budgets work. The reasoning EOS
+  always on: `enable_thinking=false` selects the lowest reasoning effort. `reasoning_effort` selects it (none 0.0,
+  minimal and low 0.2, medium 0.7, high, xhigh, max and adaptive 0.99; without it the template's default, 0.9;
+  [README](../../README.md#inkling-2-mini)). Thinking budgets work. The reasoning EOS
   guard is off for this model (the server prints why at startup).
 - Architecture, validation and limits: [Inkling 2 model reference](../maintainer/inkling2-model.md).
 
