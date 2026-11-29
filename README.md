@@ -25,7 +25,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.16.7**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.16.8**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -105,7 +105,9 @@ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   context); `NINFER_VISION=0` before the launcher, or `--no-vision` after the model path, turns it off. The Flash-Next
   downloads are text only: images on Flash-Next need the separate
   [Vision artifact](https://huggingface.co/Feyd89/Qwen3.8-Flash-Next-NVFP4-Vision-capy-flash), which `install.sh` does
-  not fetch, and `--vision`. Inkling 2 Mini is text only: `--vision` is refused at startup.
+  not fetch, and `--vision`. For the 64 GB edition, `python tools/capy_flash/add_vision.py --text <GSQ-RCO dir> --out
+  <dir>` copies that tower into a new artifact beside it (it fetches only the tower's 0.45 GiB). Inkling 2 Mini is
+  text only: `--vision` is refused at startup.
 - **Keep it running.** `ninfer-serve` exits with status 2 when the Engine fails, so run it under a supervisor that
   restarts it: a systemd unit and a llama-swap entry are in [examples/serving](examples/serving).
 - By hand: download a [release](https://github.com/ValerioDolci/capy-flash/releases) tarball
@@ -283,7 +285,7 @@ its projections stored in 8 bits). `--spec auto`, the launcher's default, choose
   implementation with the checkpoint's exact weights, token by token and on greedy generations
   ([validation](docs/maintainer/inkling2-model.md#numerics-and-validation)). With the drafter, the server's text was
   compared with the text without it: identical at temperature 0 and, with sampling, for the same seed, for both
-  drafters and `--spec auto`. Test suite of this release: 287 of 287 tests pass, 35 of them on two GPUs.
+  drafters and `--spec auto`. Test suite of this release: 286 of 286 tests pass, 32 of them at tp 2 on two GPUs.
 
 How the engine implements it: [Inkling 2 model reference](docs/maintainer/inkling2-model.md).
 
@@ -500,6 +502,18 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.16.8** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.16.8)): faster Flash-Next NVFP4
+prefill on long prompts; the message-gate tests pass with CUDA 13.4; the Vision tower for the 64 GB edition
+- Flash-Next NVFP4 prefills in chunks of 32,768 columns instead of 16,384 (#120, Mici81): a slot-major expert pool lets a
+  prompt borrow whole slots. On 2 × RTX 5070 Ti a cold 88k-token prompt prefills 3.8 % faster with the launcher's flags
+  (7.3 % with those of #121); a ~31.6k-token prompt is unchanged (a single chunk waits for its n-gram table rows). On an
+  RTX 5070 Ti + RTX 5080, +30 to +33 %. The text changes (more experts stay resident); GSM8K on a paired 161-question
+  subset: the same score.
+- The message gate's wide route also sums its norm's squares with explicit FMAs (#132, Mici81), so its test passes with
+  CUDA 13.4 too; same machine code with 13.1.
+- `tools/capy_flash/add_vision.py` (#133, Mici81) adds the Q8 Vision tower to the 64 GB edition: it fetches only the
+  tower (0.45 GiB) and writes a new artifact beside the original.
 
 **v0.16.7** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.16.7)): Flash-Next no longer
 stops when several requests reuse their cached prompts at once; faster Flash-Next; `--spec auto` is Inkling 2 Mini's

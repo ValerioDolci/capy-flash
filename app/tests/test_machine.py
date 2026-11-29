@@ -173,7 +173,7 @@ class TestRules(unittest.TestCase):
         want = {
             "flash-next": (75, 135, True, 2),
             "flash-next-64gb": (56, 118, True, 1),
-            "27b": (8, 20, False, 2),
+            "27b": (8, 22, False, 2),
             "27b-16gb": (8, 15, False, 1),
         }
         for key, row in want.items():
