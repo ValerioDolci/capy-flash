@@ -29,6 +29,7 @@ The executable `--help` output is the exact source for command-line option spell
 | Document | Purpose |
 |---|---|
 | [Speed report, v0.16.6](reports/capy-flash-v0.16.6-speed-report.pdf) (PDF) | every speed measurement of v0.16.6 on one workstation (2× RTX 5070 Ti), by engine part: bandwidth ceilings and how close each model gets, drafters at one request and under concurrency, prefill and long context, memory; [interactive guide](https://valeriodolci.github.io/capy-flash/) |
+| [`--spec auto` report, v0.16.6](reports/capy-flash-v0.16.6-inkling-spec-auto-report.pdf) (PDF) | how Inkling 2 Mini chooses at every round among the DSpark drafter, the DFlash2 drafter and no drafter, from live cost measurement: method, tuning, results against each drafter with LoopCD off and on, limits. Measured on v0.16.6, where `--spec auto` was opt-in; since v0.16.7 the launcher uses it by default |
 | [Agentic coding bench](reports/agentic-bench.md) | the private 9-task coding-agent bench, scored blind by Claude Opus 5: method and noise, Claude models as reference points, Flash-Next and the 27B (3 bits against NVFP4, pi against OpenCode), Inkling 2 Mini with LoopCD, adapters and effort, scores per task, limits |
 
 ## Model artifacts

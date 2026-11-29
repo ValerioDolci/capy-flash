@@ -7,6 +7,8 @@ round of the DFlash2 drafter or an ordinary step
 drafter gets accepted against what its round costs, so it moves with anything that changes either:
 the drafters, the kernels of a round or of a step, LoopCD, the board. This page says what adapts by
 itself, what has to be retuned, and how.
+The method and its measurements on v0.16.6 are in the
+[`--spec auto` report](../reports/capy-flash-v0.16.6-inkling-spec-auto-report.pdf) (PDF).
 
 ## What adapts by itself
 
