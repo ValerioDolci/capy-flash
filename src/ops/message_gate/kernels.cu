@@ -2,7 +2,9 @@
 // message_gate: two routes with one arithmetic. Every reduction keeps the same order in both, so
 // they give the same bits: each norm is a fixed 256-thread block sum, each bottleneck row is one
 // warp whose lane l sums the elements i = l mod 32 in increasing i and then a warp tree, and each
-// gate argument sums r = 0..R-1 in order.
+// gate argument sums r = 0..R-1 in order. The sums of two products (a bottleneck term, the output)
+// are written with explicit roundings (__fmaf_rn, __fmul_rn), so their bits do not depend on how
+// the compiler contracts them.
 //   cluster route: a cluster of kCluster CTAs per tile of up to kTile tokens (at most kMaxClusters
 //     clusters while the tiles allow). CTA c stages its R / kCluster rows of `down` in shared
 //     memory with asynchronous copies and prefetches its
@@ -92,7 +94,8 @@ __global__ void __launch_bounds__(kBlock)
         for (int i = lane; i < width; i += 32) {
             const float zh = __bfloat162float(__float2bfloat16_rn(h[i] * inv_h));
             const float zm = __bfloat162float(__float2bfloat16_rn(m[i] * inv_m));
-            dot += __bfloat162float(row[i]) * zh + __bfloat162float(row[width + i]) * zm;
+            dot += __fmaf_rn(__bfloat162float(row[i]), zh,
+                             __fmul_rn(__bfloat162float(row[width + i]), zm));
         }
         dot = warp_sum(dot);
         if (lane == 0) { bottleneck[r] = __bfloat162float(__float2bfloat16_rn(dot)); }
@@ -110,7 +113,7 @@ __global__ void __launch_bounds__(kBlock)
         }
         const float hv = h[i];
         const float mv = m[i];
-        out[base + i]  = (1.0F - tanhf(f)) * hv + tanhf(g) * mv;
+        out[base + i]  = __fmaf_rn(1.0F - tanhf(f), hv, __fmul_rn(tanhf(g), mv));
     }
 }
 
@@ -215,7 +218,8 @@ gate_cluster_tile(const float* hidden, const float* message, const __nv_bfloat16
             for (int i = lane; i < width; i += 32) {
                 const float zh = __bfloat162float(z[i]);
                 const float zm = __bfloat162float(z[width + i]);
-                dot += __bfloat162float(row[i]) * zh + __bfloat162float(row[width + i]) * zm;
+                dot += __fmaf_rn(__bfloat162float(row[i]), zh,
+                                 __fmul_rn(__bfloat162float(row[width + i]), zm));
             }
             dot = warp_sum(dot);
             if (lane == 0) {
@@ -301,7 +305,7 @@ gate_cluster_tile(const float* hidden, const float* message, const __nv_bfloat16
                     const std::int64_t index = static_cast<std::int64_t>(t0 + t) * width + i;
                     const float hv           = hidden[index];
                     const float mv           = message[index];
-                    out[index]               = (1.0F - tanhf(f[t])) * hv + tanhf(g[t]) * mv;
+                    out[index] = __fmaf_rn(1.0F - tanhf(f[t]), hv, __fmul_rn(tanhf(g[t]), mv));
                 }
             }
         }

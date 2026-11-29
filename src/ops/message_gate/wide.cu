@@ -4,9 +4,9 @@
 // increasing k, then a warp tree, then the eight warp totals through a warp tree), each bottleneck
 // value is lane l's sum of the elements i = l mod 32 in increasing i followed by a warp tree, each
 // gate argument sums r = 0..R-1 in order, with the same expressions (the same products and the
-// same contractions). What changes is the work around it: one CTA owns a tile of kTokens tokens
-// and computes all of the tile's bottleneck values and gates, so every weight is read once per
-// tile and every SM runs a tile (no cluster, no per-token barrier).
+// same explicit roundings). What changes is the work around it: one CTA owns a tile of kTokens
+// tokens and computes all of the tile's bottleneck values and gates, so every weight is read once
+// per tile and every SM runs a tile (no cluster, no per-token barrier).
 //   bottleneck: warp w owns the rows r = 8 w .. 8 w + 7 for every token of the tile; z is formed
 //     in registers from hidden, message and the token's inverse norms (the bits of the cluster
 //     route's z in shared memory).
@@ -128,7 +128,8 @@ __global__ void __launch_bounds__(kBlock, 2)
                 const float wh           = __bfloat162float(row[i]);
                 const float wm           = __bfloat162float(row[width + i]);
 #pragma unroll
-                for (int t = 0; t < kTokens; ++t) dot[j][t] += wh * zh[t] + wm * zm[t];
+                for (int t = 0; t < kTokens; ++t)
+                    dot[j][t] += __fmaf_rn(wh, zh[t], __fmul_rn(wm, zm[t]));
             }
         }
 #pragma unroll
@@ -187,7 +188,7 @@ __global__ void __launch_bounds__(kBlock, 2)
                 const std::int64_t index = static_cast<std::int64_t>(t0 + t) * width + i;
                 const float hv           = hidden[index];
                 const float mv           = message[index];
-                out[index]               = (1.0F - tanhf(f[t])) * hv + tanhf(g[t]) * mv;
+                out[index] = __fmaf_rn(1.0F - tanhf(f[t]), hv, __fmul_rn(tanhf(g[t]), mv));
             }
         }
     }

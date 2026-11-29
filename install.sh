@@ -79,7 +79,7 @@ case $model in
     model_id=qwen3.8-27b
     need_ram_gib=8 need_disk_gb=22 need_simd=0 need_gpus=2 ;;
   inkling2-mini)
-    # The artifact holds the text model and the DSpark drafter: the released weights, not requantized.
+    # The artifact holds the text model and both drafters (DSpark, DFlash2): the released weights, not requantized.
     hf_repo=Feyd89/Inkling-2-Mini-NVFP4-capy-flash
     artifact=capy-flash-inkling2-mini-nvfp4.ninfer
     launcher=capy-serve-inkling2-mini.sh
@@ -223,9 +223,9 @@ $( [ "$model" = flash-next-64gb ] && echo "
 $( case "$model" in 27b|27b-16gb) echo "
 (text only, more room for the KV: NINFER_VISION=0 $dir/current/$launcher $dir/models/$model/$artifact)" ;;
   inkling2-mini) echo "
-(the DSpark drafter is on, same text; to turn it off: NINFER_DRAFTER=0 $dir/current/$launcher $dir/models/$model/$artifact)
-(both drafters, opt-in: NINFER_DRAFTER=auto $dir/current/$launcher $dir/models/$model/$artifact)
-(LoopCD, opt-in for agentic coding: NINFER_LOOPCD=1 $dir/current/$launcher $dir/models/$model/$artifact)
+(both drafters are on, same text; the DSpark drafter alone: NINFER_DRAFTER=1 $dir/current/$launcher $dir/models/$model/$artifact)
+(no drafter: NINFER_DRAFTER=0 $dir/current/$launcher $dir/models/$model/$artifact)
+(LoopCD, opt-in for agentic coding, 229,376 tokens of context: NINFER_LOOPCD=1 $dir/current/$launcher $dir/models/$model/$artifact)
 (one 32 GB GPU, not verified: NINFER_DEVICES=0 $dir/current/$launcher $dir/models/$model/$artifact)" ;; esac )
 
 then, from another shell (the first start takes a minute or two):

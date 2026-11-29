@@ -15,28 +15,35 @@ Anthropic-compatible HTTP API, so agent tools such as Claude Code, Codex CLI and
 - **Qwen3.8-27B** is a dense model that runs entirely on the GPUs.
 - **Inkling 2 Mini** is a mixture-of-experts model whose weights fit two GPUs: it runs entirely on them, split over
   two 16 GB cards, with the checkpoint's own weights and nothing requantized, and two drafters for speculative
-  decoding (a fine-tuned DSpark drafter, on in its launcher, and Inco's DFlash2; `--spec auto`, opt-in, picks one at
-  every step). Text only, one request at a time ([what it does and does not do](#inkling-2-mini)).
+  decoding (a fine-tuned DSpark drafter and Inco's DFlash2; its launcher's `--spec auto` picks one, or none, at every
+  step). Text only, one request at a time ([what it does and does not do](#inkling-2-mini)).
 - For agents: a prefix cache across turns, idle conversations moved to RAM (and optionally to disk) instead of being
   recomputed, and the expert cache follows the conversation. For long contexts Flash-Next can also keep the KV cache
   of the conversations being generated in RAM (`--kv-ram-active`), with one request or several at once.
 
-capy-flash **is ninfer-tp2, renamed at v0.5.0**: the two-GPU tensor-parallel fork of
-[Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under the old name); [NOTICE](NOTICE) lists every piece
-of prior work it builds on. Status: **v0.16.6**. Built, tested and measured on one machine ([below](#benchmarks));
-users report other setups. Not affiliated with Qwen, NVIDIA or Thinking Machines.
+capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism to
+[Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
+since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
+that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.16.7**.
+Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
+NVIDIA or Thinking Machines.
 
 ## Pick a model
 
 **16 GB of VRAM per GPU is the minimum.** RAM matters for Flash-Next only.
 
-| what you want to run | GPUs (RTX 50 series, sm_120) | RAM | download / free disk | `install.sh` |
-|---|---|---|---|---|
-| Qwen3.8-27B, 3-bit | **one** with 16 GB of VRAM (the minimum) | nothing special | 12.5 GB / 15 GB | `--model 27b-16gb` |
-| Qwen3.8-27B, NVFP4 | two with 16 GB | nothing special (8 GiB of context cache) | 19.2 GB / 22 GB | `--model 27b` |
-| Flash-Next, 64 GB edition | **one** or two with 16 GB | a **64 GB** machine (~56 GiB free) | 108.9 GB / 118 GB | `--model flash-next-64gb` |
-| Flash-Next, NVIDIA NVFP4 (default) | two with 16 GB | a **96 GB** machine (~75 GiB free) | 126.6 GB / 135 GB | (default) |
-| Inkling 2 Mini, NVFP4 + MXFP8 (the checkpoint's own) | **two** with 16 GB | nothing special | 20.3 GB / 23 GB | `--model inkling2-mini` |
+| what you want to run | GPUs (RTX 50 series, sm_120) | RAM | decode, one request | download / free disk | `install.sh` |
+|---|---|---|---|---|---|
+| Qwen3.8-27B, 3-bit | **one** with 16 GB of VRAM (the minimum) | nothing special | 124.4 tok/s | 12.5 GB / 15 GB | `--model 27b-16gb` |
+| Qwen3.8-27B, NVFP4 | two with 16 GB | nothing special (8 GiB of context cache) | 169.2 tok/s | 19.2 GB / 22 GB | `--model 27b` |
+| Flash-Next, 64 GB edition | **one** or two with 16 GB | a **64 GB** machine (~56 GiB free) | 112.2 tok/s on one, 197.5 on two | 108.9 GB / 118 GB | `--model flash-next-64gb` |
+| Flash-Next, NVIDIA NVFP4 (default) | two with 16 GB | a **96 GB** machine (~75 GiB free) | 158.8 tok/s | 126.6 GB / 135 GB | (default) |
+| Inkling 2 Mini, NVFP4 + MXFP8 (the checkpoint's own) | **two** with 16 GB | nothing special | 255.1 tok/s (205.0 with the DSpark drafter alone) | 20.3 GB / 23 GB | `--model inkling2-mini` |
+
+Decode on RTX 5070 Ti cards, as many as the GPUs column says, measured on v0.16.6 with the launchers' defaults
+(Inkling 2 Mini with `--spec auto`, its launcher's default since v0.16.7): 8 prose prompts, 256-token answers,
+temperature 0 ([benchmarks](#benchmarks)).
 
 - **One GPU, little RAM:** the 3-bit 27B. It costs quality: GSM8K on par with the NVFP4 27B, MMLU-Pro about 0.72
   against 0.78 ([benchmarks](#benchmarks)).
@@ -67,9 +74,17 @@ users report other setups. Not affiliated with Qwen, NVIDIA or Thinking Machines
 
 ## Quick start
 
-Default model (Flash-Next NVFP4, two 16 GB cards); for another row of the table add its `--model`:
+Check the machine, then install a row of the table with its `--model`. Inkling 2 Mini, two 16 GB cards:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/install.sh | bash -s -- --check   # can this machine run it?
+curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/install.sh | bash -s -- --model inkling2-mini
+~/capy-flash/current/capy-serve-inkling2-mini.sh ~/capy-flash/models/inkling2-mini/capy-flash-inkling2-mini-nvfp4.ninfer
+curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"inkling-2-mini","messages":[{"role":"user","content":"What is 17*23?"}],"max_tokens":512}'   # from another shell
+```
+One card: `--model 27b-16gb`. The installer's default, without `--model`, is Flash-Next NVFP4 (126.6 GB, a 96 GB
+machine):
+```bash
 curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/install.sh | bash               # release + model into ~/capy-flash
 ~/capy-flash/current/serve-flash-next.sh ~/capy-flash/models/flash-next/qwen3_8_flash_next_nvfp4_idxgdnq8.ninfer
 curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
@@ -82,8 +97,8 @@ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 - **Launchers.** `serve-flash-next.sh` (Flash-Next; `NINFER_DEVICES=0` for one GPU), `serve-tp2.sh` (27B, two GPUs) and
   `serve-27b-16gb.sh` (27B 3-bit, one GPU) start `ninfer-serve` with the tested profile, the model id (`capy-flash` or
   `qwen3.8-27b`, the `model` name requests must use) and the chat template. `capy-serve-inkling2-mini.sh` (Inkling 2
-  Mini, two GPUs, model id `inkling-2-mini`) passes its flags without a profile or template and turns the DSpark
-  drafter on (`--spec mtp --draft-tokens 3`; `NINFER_DRAFTER=auto` uses both drafters, `NINFER_DRAFTER=0` none;
+  Mini, two GPUs, model id `inkling-2-mini`) passes its flags without a profile or template and uses both
+  drafters (`--spec auto --draft-tokens 3`; `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none;
   `NINFER_LOOPCD=1` turns on [LoopCD](#inkling-2-mini)). `NINFER_PORT=9000` changes the port;
   extra `ninfer-serve` flags go after the model path and win over the profile.
 - **Vision.** The two 27B artifacts include the vision tower and their launchers load it (it takes VRAM from the
@@ -137,9 +152,9 @@ weights keep their BF16 values, and nothing is requantized. The published artifa
 speculative decoding, which leave the generated text unchanged
 ([model card](https://huggingface.co/Feyd89/Inkling-2-Mini-NVFP4-capy-flash)): a fine-tuned version of the
 checkpoint's DSpark drafter (BF16, same architecture; 26 Nov 2026: decode +16 to +23 % on Italian prose and +5 to +18 %
-on Italian coding requests, unchanged within 1.5 % in English), which the launcher turns on, and Inco's DFlash2 drafter
+on Italian coding requests, unchanged within 1.5 % in English), and Inco's DFlash2 drafter
 ([`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2), Apache-2.0, not retrained,
-its projections stored in 8 bits). `--spec auto`, opt-in, chooses between them at every step.
+its projections stored in 8 bits). `--spec auto`, the launcher's default, chooses between them at every step.
 
 - **What you need:** two `sm_120` GPUs with 16 GB, as for the other models; no special RAM or CPU (no expert runs
   on the CPU). Linux; the Windows and MSVC builds of this code are not verified.
@@ -170,12 +185,13 @@ its projections stored in 8 bits). `--spec auto`, opt-in, chooses between them a
   curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
     -d '{"model":"inkling-2-mini","messages":[{"role":"user","content":"What is 17*23?"}],"max_tokens":512}'
   ```
-  The launcher runs `--tp 2 --devices 0,1 --max-context 253952 --prefill-chunk 4096 --embedding-host --spec mtp
+  The launcher runs `--tp 2 --devices 0,1 --max-context 253952 --prefill-chunk 4096 --embedding-host --spec auto
   --draft-tokens 3` (`NINFER_MAX_CONTEXT`, `NINFER_PREFILL_CHUNK`, `NINFER_DEVICES`, `NINFER_PORT`, `NINFER_MODEL_ID`,
   `NINFER_DRAFTER` change them, `NINFER_LOOPCD` and `NINFER_LOOPCD_OMEGA` add LoopCD; extra flags after the artifact win, except that `--embedding-host` has no off switch and changes no result). The context is reserved at startup: 253,952 tokens
-  with 4096-token prefill blocks and the DSpark drafter leave about 580 MiB free per 16 GB card (both drafters about
-  130 MiB), with the token embedding in pinned host memory (`--embedding-host`: one 0.9 GB copy in RAM that both cards
-  read in place, identical results; it also holds the DFlash2 selector's 196 MiB of codebooks).
+  with 4096-token prefill blocks and both drafters leave about 130 MiB free per 16 GB card (the DSpark drafter alone
+  about 570 MiB), with the token embedding in pinned host memory (`--embedding-host`: one 0.9 GB copy in RAM that both
+  cards read in place, identical results; it also holds the DFlash2 selector's 196 MiB of codebooks). A card that also
+  drives a display needs a smaller context (`NINFER_MAX_CONTEXT=229376` leaves about 570 MiB with both drafters).
   Smaller prefill blocks (2048) prefill 6-13 % slower. The block size does not change results on prompts whose last block has
   at least 128 tokens, and can change the rounding of the few tokens of a shorter tail (a mean KL of 1.8e-3 measured
   on a 10-token tail, within the noise between two valid routes); it is not a reduction of precision. `NINFER_DEVICES=0` starts it on one GPU only if that GPU has 32 GB (not
@@ -185,18 +201,18 @@ its projections stored in 8 bits). `--spec auto`, opt-in, chooses between them a
   requests, and the text is the same with either drafter, both or none (at temperature 0, and with sampling for the
   same seed). `NINFER_DRAFTER` picks them in the launcher; `--spec` and `--draft-tokens` after the artifact win over
   it, and `ninfer-serve` (or `capy-serve`) started by hand runs without a drafter unless given `--spec`:
-  - `mtp`, the launcher's default (`--spec mtp --draft-tokens 3`): the DSpark drafter, whose global layer sees the
-    whole context. `--draft-tokens` 1 to 5; 3 was the best measured.
+  - `auto`, the launcher's default (`--spec auto --draft-tokens 3`): both drafters, and at every step the one that
+    proposes, or none (below). It needs an artifact with both (`--components text,mtp,dflash2`, the published one):
+    `ninfer-serve` refuses to start without them, and the launcher passes `--spec mtp` instead and says so when the
+    artifact's own directory declares no `dflash2` component.
+  - `1` or `mtp` (`--spec mtp --draft-tokens 3`): the DSpark drafter alone, whose global layer sees the whole
+    context. `--draft-tokens` 1 to 5; 3 was the best measured.
   - `dflash2` (`--spec dflash2 --draft-tokens 3`): Inco's DFlash2 drafter alone, a block drafter that proposes 7 tokens
     per forward and picks them with a candidate selector; it sees the last 2,048 positions. `--draft-tokens` 1 to 7; 3
     was the best measured (against 2 and 7).
-  - `auto`, **opt-in** (`--spec auto --draft-tokens 3`): both drafters, and at every step the one that proposes, or
-    none (below). It needs an artifact with both (`--components text,mtp,dflash2`, the published one):
-    `ninfer-serve` refuses to start without them, and the launcher keeps `--spec mtp` and says so when the converter
-    report beside the artifact lists no `dflash2`.
   - `0`: no drafter (`--spec off`).
   ```bash
-  NINFER_DRAFTER=auto ~/capy-flash/current/capy-serve-inkling2-mini.sh ~/capy-flash/models/inkling2-mini/capy-flash-inkling2-mini-nvfp4.ninfer
+  NINFER_DRAFTER=1 ~/capy-flash/current/capy-serve-inkling2-mini.sh ~/capy-flash/models/inkling2-mini/capy-flash-inkling2-mini-nvfp4.ninfer
   NINFER_DRAFTER=0 ~/capy-flash/current/capy-serve-inkling2-mini.sh ~/capy-flash/models/inkling2-mini/capy-flash-inkling2-mini-nvfp4.ninfer
   ```
   Steps that run forced tokens (thinking budgets), reach the end of the context or run beyond 245,760 tokens of
@@ -216,8 +232,8 @@ its projections stored in 8 bits). `--spec auto`, opt-in, chooses between them a
   256 tokens leave too few rounds to measure both: there it is −4 to +12 % against DSpark and up to 11 % below the
   better of the two (a summary of a 16k-token document without LoopCD, where it stays on DSpark and DFlash2 is
   faster). On C++ code with 5.5k-70k tokens of context (outside the corpus) it is within −3.5 to +4.7 % of DSpark.
-  Prefill is 0.3-1.1 % slower. That is why the launcher keeps `--spec mtp`. Sampled long free writing still decodes
-  faster without a drafter: `--spec auto` 2 / 7 % below none, DSpark 14 / 18 %.
+  Prefill is 0.3-1.1 % slower. The launcher uses it by default; `NINFER_DRAFTER=1` or `dflash2` keeps one drafter.
+  Sampled long free writing still decodes faster without a drafter: `--spec auto` 2 / 7 % below none, DSpark 14 / 18 %.
 - **Retuning `--spec auto`:** its constants live in one generated file. `tools/inkling2_tune/tune.sh` regenerates it
   in one command from a corpus of requests (texts and both drafters' drafts recorded with LoopCD off and on, a
   simulator that mirrors the engine step by step, a parity check against the engine's choice; 38 minutes on two RTX
@@ -234,12 +250,17 @@ its projections stored in 8 bits). `--spec auto`, opt-in, chooses between them a
   ```bash
   NINFER_LOOPCD=1 ~/capy-flash/current/capy-serve-inkling2-mini.sh ~/capy-flash/models/inkling2-mini/capy-flash-inkling2-mini-nvfp4.ninfer
   ```
-  (`--loopcd adaptive` for `ninfer-serve`). Cost after a 4.5k-token prompt: decode −16.5 % with the drafter, −11.5 %
-  without, prefill −10 %; about 0.5 GiB more per card, which leaves about 30 MiB free at 253,952 tokens (with a display
-  on one card, `NINFER_MAX_CONTEXT=229376`). With both drafters (`NINFER_DRAFTER=auto`) and LoopCD the largest context
-  is 229,376 tokens (`NINFER_MAX_CONTEXT=229376`, about 70 MiB free per card). On our private 9-task coding-agent bench (3 runs per task, ω_max 0.3) the
-  judge's score went from 0.22 to 0.38, still being confirmed (the 95 % interval includes no change, and more of its
-  patches failed to compile). It changes the text, but not its quality on translation (FLORES-200 Italian↔English,
+  (`--loopcd adaptive` for `ninfer-serve`). Cost after a 4.5k-token prompt: decode −16.5 % with the DSpark drafter,
+  −11.5 % without, prefill −10 %; about 0.5 GiB more per card. With both drafters and LoopCD the largest context is
+  229,376 tokens (about 70 MiB free per card), and that is what the launcher reserves with `NINFER_LOOPCD=1` unless
+  `NINFER_MAX_CONTEXT` is set; with the DSpark drafter alone (`NINFER_DRAFTER=1`) 253,952 tokens leave about 30 MiB
+  (with a display on one card, `NINFER_MAX_CONTEXT=229376`). On our private 9-task coding-agent bench (3 runs per task, every patch scored
+  blind by Claude Opus 5), with the pi agent, effort none and ω_max 0.5, the score went from 0.26 to 0.39 (paired +0.13;
+  the 95 % interval, −0.08 to +0.32, includes no change). Runs that end without a patch went from 12 of 27 to 3, and
+  tokens per task halved (50k → 23k); 3 of its 24 patches do not compile, against none of 15. At effort 0.7 the same
+  setup scores 0.44, the highest we measured for Inkling; at 0.99, 0.31. An earlier run with OpenCode (effort 0.9,
+  ω_max 0.3) went from 0.22 to 0.38, with more patches that did not compile (6 of 21 against 2 of 14). All the runs:
+  [agentic coding bench](docs/reports/agentic-bench.md). It changes the text, but not its quality on translation (FLORES-200 Italian↔English,
   COMET, ω_max 0.5: unchanged within noise); chat and math were not measured. Details:
   [serving guide](docs/serving/capy-flash.md#on-inkling-2-mini).
 - **What it does:** chat over the same OpenAI and Anthropic endpoints, streaming, reasoning in its own field, tool
@@ -257,7 +278,7 @@ its projections stored in 8 bits). `--spec auto`, opt-in, chooses between them a
   implementation with the checkpoint's exact weights, token by token and on greedy generations
   ([validation](docs/maintainer/inkling2-model.md#numerics-and-validation)). With the drafter, the server's text was
   compared with the text without it: identical at temperature 0 and, with sampling, for the same seed, for both
-  drafters and `--spec auto`. Test suite of this release: 286 of 286 tests pass, 35 of them on two GPUs.
+  drafters and `--spec auto`. Test suite of this release: 287 of 287 tests pass, 35 of them on two GPUs.
 
 How the engine implements it: [Inkling 2 model reference](docs/maintainer/inkling2-model.md).
 
@@ -430,16 +451,18 @@ few questions. The 3-bit 27B loses MMLU-Pro points mostly because more answers r
 tokens while reasoning; the v0.7 empty-reply guards bring back the ones that stopped inside their reasoning (9 of 9,
 all correct: about +3.6 points, estimated on those questions). Agent tasks (2026-10-14 build): 5 multi-step coding
 tasks of a private task bank, 4 runs each, OpenCode with the model's sampling: 20/20 solved, 42.9k generated tokens per
-run (the GB300 reference: 26.5k), no malformed tool call in 1,124.
+run (the GB300 reference: 26.5k), no malformed tool call in 1,124. The 9-task coding-agent bench (October and November
+2026: Claude models as reference points, Flash-Next, the 27B and Inkling 2 Mini, scored blind by Claude Opus 5):
+[agentic coding bench](docs/reports/agentic-bench.md).
 
 ## Known limits
 - Flash-Next's profiles serve one request at a time (`--max-concurrency 1`) and only the machine above is tested. With
   `--max-concurrency 2` to `8` the decode of the requests is batched (v0.16.6, [speed report](docs/reports/capy-flash-v0.16.6-speed-report.pdf)
   §7 and §12): on short prompts no drafter gives the highest throughput at 8 clients (193.2 tok/s on the NVFP4 edition,
   369.1 on the 64 GB one), and with MTP 3 the NVFP4 edition decodes fewer tokens per second in all at 4 and 8 clients
-  than at one. Four requests of 30-32k tokens with the launcher's flags and `--max-concurrency 4` stop at admission
-  with `std::bad_alloc` (an internal pool, not system RAM); the `flash-next-multi` profile (KV in RAM) ran three such
-  requests without error. RAM is the limit: with Flash-Next loaded about 10 GB of the 96 GB stay free, about 400k tokens
+  than at one. Four requests of 30-32k tokens with the launcher's flags and `--max-concurrency 4`, each reusing its own
+  cached prefix, stopped the engine at admission with `std::bad_alloc` up to v0.16.6; since v0.16.7 they are admitted
+  (fixed by #129). RAM is the limit: with Flash-Next loaded about 10 GB of the 96 GB stay free, about 400k tokens
   of int8 KV in RAM at tp 2. The server accepts up to 8 (`--max-concurrency`); the 27B NVFP4 was measured at 1 to 8.
 - With several requests decoding, an answer that outgrows its KV window when the GPUs are full first moves idle cached
   conversations to RAM (or drops them without a RAM tier); only if that cannot free a page does it end early with
@@ -454,8 +477,9 @@ run (the GB300 reference: 26.5k), no malformed tool call in 1,124.
   window), so a slower CPU or RAM decodes slower.
 - Inkling 2 Mini: text only, one request at a time, no structured output, two 16 GB GPUs (one 32 GB card not
   verified), quality not measured with benchmarks; a drafter can decode slower than none when few of its drafts are
-  accepted; `--spec auto` (opt-in) stays a few per cent below the better of the two drafters on answers about long
-  documents (at worst 11 %); the full list is in [its section](#inkling-2-mini).
+  accepted; `--spec auto`, the launcher's default, stays a few per cent below the better of the two drafters on
+  answers about long documents (at worst 11 %); with LoopCD both drafters fit 229,376 tokens of context, not 253,952;
+  the full list is in [its section](#inkling-2-mini).
 
 ## Tests
 `ctest --test-dir build` runs the unit tests. The Engine integration tests run when their artifacts are set:
@@ -470,6 +494,23 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.16.7** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.16.7)): Flash-Next no longer
+stops when several requests reuse their cached prompts at once; faster Flash-Next; `--spec auto` is Inkling 2 Mini's
+default
+- Several requests that each reuse a cached prompt no longer stop the engine with `std::bad_alloc` at admission when
+  the device state pool is full (#129, Mici81): four 30-32k-token prompts sent again together with
+  `--max-concurrency 4` stopped Flash-Next NVFP4 every time on v0.16.6 and are answered now.
+- Flash-Next NVFP4 prefill reads each expert's gate/up weights once per call in the tp 2 column groups (#125, Mici81):
+  a cold ~30k-token prompt +3.3 %, same bits. The expert cache's half-life is 128 tokens by default (#94, Mici81; was
+  256, `--expert-half-life` sets it): Flash-Next decode −4.9 % ms per round on the NVFP4 edition and −1.0 % on the
+  64 GB one; the experts kept on the GPUs change sooner, so the text changes (GSM8K on a paired 161-question subset:
+  no significant difference).
+- Inkling 2 Mini's launcher uses `--spec auto` (both drafters, chosen at every step); `NINFER_DRAFTER=1` keeps the DSpark
+  drafter alone, `0` none.
+- The message gate gives the same bits with any `nvcc` (#126): its routes write each sum of two products with explicit
+  roundings (its wide-route test failed with CUDA 13.4).
+- [Agentic coding bench](docs/reports/agentic-bench.md): every result published so far on one page.
 
 **v0.16.6** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.16.6)): Inkling 2 Mini gets a
 second drafter, Inco's DFlash2, and `--spec auto`, opt-in; the launcher's default decodes as in v0.16.5

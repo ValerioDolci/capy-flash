@@ -23,7 +23,7 @@ The upstream authority is the Transformers implementation `models/inkling2_loop`
 |---|---|
 | Text generation and CausalScoring through the public Engine (`ninfer-serve`, `ninfer-perplexity`) | Vision (`--vision` is refused at startup) |
 | `--tp 1` and `--tp 2`; the released model's weights need two 16 GB boards, synthetic checkpoints run at either width | `--kv-dtype` other than `bf16` |
-| Speculative decoding with the checkpoint's DSpark drafter (artifact component `mtp`): `--spec mtp --draft-tokens K` (off by default in the server, K = 3 in `capy-serve-inkling2-mini.sh`), or with a DFlash2 drafter (component `dflash2`): `--spec dflash2 --draft-tokens K`, or with both and the one that proposes (or none) chosen every round: `--spec auto --draft-tokens K`; on greedy and sampled rows | `--lm-head-draft`, `--adaptive-draft` |
+| Speculative decoding (off by default in the server; `capy-serve-inkling2-mini.sh` passes `--spec auto --draft-tokens 3`) with the checkpoint's DSpark drafter (artifact component `mtp`): `--spec mtp --draft-tokens K`, or with a DFlash2 drafter (component `dflash2`): `--spec dflash2 --draft-tokens K`, or with both and the one that proposes (or none) chosen every round: `--spec auto --draft-tokens K`; on greedy and sampled rows | `--lm-head-draft`, `--adaptive-draft` |
 | One request at a time (`--max-concurrency 1`); further requests queue | Concurrent requests, decode batches of more than one row |
 | Prefix reuse on the one lane: the finished sequence's endpoint and its prompt-end anchor, device only | Shared prefixes, several catalogued conversations, `Retain` sources, Host and disk tiers (`--disk-cache-dir` is refused) |
 | Greedy decoding and host sampling (temperature, top-k up to 20, top-p, min-p, presence and frequency penalties) | Structured output and grammars |
@@ -655,7 +655,8 @@ bits), otherwise b must lie in [1, num_passes) and `adaptive` needs the Logits m
 refuses the option for every model that is not looped. The server's flags are `--loopcd
 off|hidden|logits|adaptive`, `--loopcd-omega W` and `--loopcd-pass B`; `--loopcd adaptive`
 without `--loopcd-omega` takes `kDefaultAdaptiveLoopContrastStrength` (`include/ninfer/types.h`,
-0.5), `hidden` and `logits` need it. The launcher turns it on with `NINFER_LOOPCD=1`.
+0.5), `hidden` and `logits` need it. The launcher turns it on with `NINFER_LOOPCD=1` (with both
+drafters at 229,376 tokens of context).
 
 - **State of pass b.** Inkling does not iterate one state: every pass restarts from the
   prelude's output with the previous pass's messages, and the coda reads the core's output x and

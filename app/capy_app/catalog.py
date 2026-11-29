@@ -126,8 +126,8 @@ MODELS: List[Dict[str, Any]] = [
     },
     {
         # Text only, one request at a time; verified on two 16 GB GPUs (one 32 GB GPU is not verified, so the app
-        # offers two). The artifact holds the text model and two drafters (DSpark, which the launcher turns on, and
-        # DFlash2; same text as without them): the released weights repackaged without requantizing. Its launcher
+        # offers two). The artifact holds the text model and two drafters (DSpark and DFlash2, which the launcher uses
+        # together; same text as without them): the released weights repackaged without requantizing. Its launcher
         # ships only in the releases that serve Inkling, so a release without it still verifies
         # (Installer._verify_release).
         "key": "inkling2-mini",

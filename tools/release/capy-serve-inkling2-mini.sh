@@ -2,32 +2,36 @@
 # Inkling 2 Mini launcher for the release tarball: capy-serve-inkling2-mini.sh <artifact> [server flags...]
 # Two 16 GB sm_120 boards in tensor parallel (no P2P needed): text only, one request at a time (more
 # requests queue), 253,952-token context. Environment overrides, as in the other launchers:
-#   NINFER_HOST (127.0.0.1)  NINFER_PORT (8080)  NINFER_DEVICES (0,1)  NINFER_MAX_CONTEXT (253952)
+#   NINFER_HOST (127.0.0.1)  NINFER_PORT (8080)  NINFER_DEVICES (0,1)
+#   NINFER_MAX_CONTEXT (253952; 229376 with LoopCD and both drafters, below)
 #   NINFER_PREFILL_CHUNK (4096: prompt tokens per prefill block, a multiple of 128)
 #   NINFER_MODEL_ID (inkling-2-mini: the `model` name requests must use)
-#   NINFER_DRAFTER=0 turns the drafter off (no --spec mtp --draft-tokens 3); NINFER_DRAFTER=auto
-#   uses both of the artifact's drafters with the one that proposes, or none, chosen every round
-#   (--spec auto --draft-tokens 3: an artifact with the dflash2 component; with one whose
-#   converter report beside it lists no dflash2 the launcher keeps --spec mtp and says so),
-#   NINFER_DRAFTER=dflash2 the DFlash2 drafter alone (--spec dflash2 --draft-tokens 3)
+#   NINFER_DRAFTER (auto): auto uses both of the artifact's drafters, with the one that proposes, or
+#   none, chosen every round (--spec auto --draft-tokens 3); 1 or mtp the DSpark drafter alone
+#   (--spec mtp --draft-tokens 3); dflash2 the DFlash2 drafter alone (--spec dflash2 --draft-tokens 3);
+#   0 no drafter
 #   NINFER_LOOPCD=1 turns LoopCD on (--loopcd adaptive: contrastive decoding against the looped
 #   core's first pass, off by default), NINFER_LOOPCD_OMEGA its strength (--loopcd-omega, else
 #   the server's default)
-# The context and the prefill blocks are reserved at startup: 253,952 tokens with 4096-token blocks and the
-# drafter leave about 580 MiB free per 16 GB board, with the token embedding in pinned host memory
-# (--embedding-host: one 0.9 GB copy in RAM that both boards read in place, identical results).
-# Smaller blocks (2048) prefill 6-13 % slower and reserve less.
+# A drafter leaves the text as it is without one and takes VRAM from the context. --spec auto needs an
+# artifact with both drafters (tools.convert --components text,mtp,dflash2, the published one): when the
+# artifact declares no dflash2 component the launcher passes --spec mtp instead and says so, and an
+# artifact without the selected drafter (--components text) starts and decodes without it. `--spec`
+# or `--draft-tokens` after the artifact wins. --spec auto decodes faster than the DSpark drafter
+# alone on prose, code and long writing; on answers about long documents it can stay a few per cent
+# below the better of the two drafters (NINFER_DRAFTER=1 keeps DSpark alone).
+# The context and the prefill blocks are reserved at startup, with the token embedding in pinned host
+# memory (--embedding-host: one 0.9 GB copy in RAM that both boards read in place, identical results):
+# 253,952 tokens with 4096-token blocks leave about 130 MiB free per 16 GB board with both drafters,
+# about 570 MiB with the DSpark drafter alone. A board that also drives a display needs a smaller
+# NINFER_MAX_CONTEXT (229376 leaves about 570 MiB with both drafters). Smaller blocks (2048) prefill
+# 6-13 % slower and reserve less.
+# LoopCD decodes about 16 % slower with the DSpark drafter and takes 0.5 GiB more per board. Both
+# drafters and LoopCD do not fit 253,952 tokens: unless NINFER_MAX_CONTEXT is set, the launcher then
+# reserves 229,376 (about 70 MiB free per board). With the DSpark drafter alone and LoopCD, 253,952
+# tokens leave about 30 MiB (229,376 about 500 MiB).
 # One device in NINFER_DEVICES runs at tp 1, which needs a 32 GB board (the weights are 20 GB): this
 # is not verified, and the launcher refuses a smaller board.
-# LoopCD decodes about 16 % slower with the drafter and takes 0.5 GiB more per board: at 253,952
-# tokens about 30 MiB stay free, so a board that also drives a display needs a smaller
-# NINFER_MAX_CONTEXT (229376 leaves about 500 MiB).
-# Speculative decoding with the checkpoint's DSpark drafter is on (--spec mtp --draft-tokens 3): the
-# text is the same as without it, and it takes VRAM from the context. An artifact without the mtp
-# component (tools.convert --components text) starts and decodes without a drafter. `--spec off`
-# or another `--draft-tokens` after the artifact wins. NINFER_DRAFTER=auto decodes faster than the
-# default on prose, code and long writing and slower on answers about long documents (the release
-# notes' table); at 253,952 tokens both drafters leave about 130 MiB free per board.
 # Extra flags are appended and win over these. Run it under a supervisor that restarts on a
 # non-zero exit: the server exits with status 2 once the Engine fails (docs/serving/endpoints.md).
 set -euo pipefail
@@ -48,27 +52,46 @@ case $devices in
     echo "$0: one GPU ($mib MiB): the one-board run of Inkling 2 Mini is not verified" >&2
     parallel=(--device "$devices") ;;
 esac
-drafter=(--spec mtp --draft-tokens 3)
-case ${NINFER_DRAFTER:-1} in
-  0) drafter=() ;;
-  1 | mtp) ;;
-  dflash2) drafter=(--spec dflash2 --draft-tokens 3) ;;
+# Whether the artifact declares a dflash2 component: 0 yes, 1 no, 2 not a readable NInfer v3 entry file
+# (the server then says what is wrong). The entry file starts with 32 bytes, the magic NINFER\0\3, the
+# length of the JSON directory that follows (u64, little-endian like the host) and the artifact id; a
+# record of the directory's `components` holds config and optionally target, resources and proposal
+# (docs/maintainer/artifact-container.md).
+has_dflash2() {
+  local magic bytes
+  magic=$(od -An -tx1 -N8 "$1" 2>/dev/null | tr -d ' \n') || return 2
+  [ "$magic" = 4e494e4645520003 ] || return 2
+  bytes=$(od -An -tu8 -j8 -N8 "$1" | tr -d ' \n')
+  case $bytes in '' | 0 | *[!0-9]*) return 2 ;; esac
+  LC_ALL=C grep -azqE '"dflash2"[[:space:]]*:[[:space:]]*\{[[:space:]]*"(config|target|resources|proposal)"' \
+    < <(head -c "$((32 + bytes))" "$1")
+}
+case ${NINFER_DRAFTER:-auto} in
   auto)
-    if [ -f "$artifact.conversion.json" ] && ! grep -q '"dflash2"' "$artifact.conversion.json"; then
-      echo "$0: NINFER_DRAFTER=auto needs an artifact with the dflash2 component; using --spec mtp" >&2
+    found=0
+    has_dflash2 "$artifact" || found=$?
+    if [ "$found" = 1 ]; then
+      echo "$0: $artifact has no dflash2 drafter;" \
+        "using --spec mtp (the DSpark drafter) instead of --spec auto" >&2
+      drafter=(--spec mtp --draft-tokens 3)
     else
       drafter=(--spec auto --draft-tokens 3)
     fi
     ;;
-  *) echo "$0: NINFER_DRAFTER takes 0, 1, mtp, dflash2 or auto (got ${NINFER_DRAFTER})" >&2; exit 2 ;;
+  1 | mtp) drafter=(--spec mtp --draft-tokens 3) ;;
+  dflash2) drafter=(--spec dflash2 --draft-tokens 3) ;;
+  0) drafter=() ;;
+  *) echo "$0: NINFER_DRAFTER takes auto, 1, mtp, dflash2 or 0 (got ${NINFER_DRAFTER})" >&2; exit 2 ;;
 esac
+context=${NINFER_MAX_CONTEXT:-253952}
 loopcd=()
 if [ "${NINFER_LOOPCD:-0}" = 1 ]; then
   loopcd=(--loopcd adaptive)
   if [ -n "${NINFER_LOOPCD_OMEGA:-}" ]; then loopcd+=(--loopcd-omega "$NINFER_LOOPCD_OMEGA"); fi
+  if [ "${drafter[1]:-}" = auto ] && [ -z "${NINFER_MAX_CONTEXT:-}" ]; then context=229376; fi
 fi
 export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$here/bin/ninfer-serve" "$artifact" "${parallel[@]}" "${drafter[@]}" "${loopcd[@]}" \
   --host "${NINFER_HOST:-127.0.0.1}" --port "${NINFER_PORT:-8080}" \
-  --max-context "${NINFER_MAX_CONTEXT:-253952}" --prefill-chunk "${NINFER_PREFILL_CHUNK:-4096}" --embedding-host \
+  --max-context "$context" --prefill-chunk "${NINFER_PREFILL_CHUNK:-4096}" --embedding-host \
   --model-id "${NINFER_MODEL_ID:-inkling-2-mini}" "$@"

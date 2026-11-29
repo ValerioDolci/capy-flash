@@ -89,7 +89,8 @@ drafter and 2.7 % below DSpark; the quick check fails on answers about long docu
 LoopCD), where which drafter wins changes inside the answer and a 256-token answer leaves too few
 rounds to measure both. Proposing with the drafter not chosen without verifying it (a shadow, at the
 start of long prompts or every few rounds) did worse on the same traces in every combination tried.
-That is why the launcher keeps `--spec mtp` and `--spec auto` is opt-in.
+The launcher uses `--spec auto` by default all the same; `NINFER_DRAFTER=1` keeps the DSpark drafter
+alone.
 
 ## What to look at
 

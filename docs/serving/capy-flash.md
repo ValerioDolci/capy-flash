@@ -19,16 +19,16 @@ the profile:
 | `flash-next-64gb` | `Feyd89/Qwen3.8-Flash-Next-GSQ-RCO-capy-flash` | `serve-flash-next.sh` (install.sh adds `--host-kv-mib 1024 --host-state-slots 2`); `NINFER_DEVICES=0` for one GPU | `flash-next`; one GPU: `flash-next-1gpu` | 1 or 2 |
 | `27b` | `Feyd89/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer` | `serve-tp2.sh` | `27b` | 2 |
 | `27b-16gb` | `Feyd89/Qwen3.8-27B-GSQ-3bit-capy-flash` | `serve-27b-16gb.sh` | `27b-16gb` | 1 |
-| `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` | `capy-serve-inkling2-mini.sh` (text only, one request at a time; the DSpark drafter on, `NINFER_DRAFTER=auto` both drafters, `NINFER_DRAFTER=0` none; `NINFER_LOOPCD=1` turns LoopCD on; `NINFER_DEVICES=0` = one 32 GB GPU, not verified) | none (flags in the launcher) | 2 |
+| `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` | `capy-serve-inkling2-mini.sh` (text only, one request at a time; both drafters (`--spec auto`), `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none; `NINFER_LOOPCD=1` turns LoopCD on; `NINFER_DEVICES=0` = one 32 GB GPU, not verified) | none (flags in the launcher) | 2 |
 
 RAM, disk and download size of each model: [Pick a model](../../README.md#pick-a-model).
 
 Launcher environment (defaults in brackets): `NINFER_HOST` (`127.0.0.1`), `NINFER_PORT` (`8080`),
-`NINFER_MAX_CONTEXT` (the profile's; `253952` for Inkling, with `NINFER_PREFILL_CHUNK` `4096`), `NINFER_MODEL_ID` (`capy-flash` for Flash-Next, `qwen3.8-27b`
+`NINFER_MAX_CONTEXT` (the profile's; `253952` for Inkling, `229376` there with `NINFER_LOOPCD=1` and both drafters, with `NINFER_PREFILL_CHUNK` `4096`), `NINFER_MODEL_ID` (`capy-flash` for Flash-Next, `qwen3.8-27b`
 for the 27B, `inkling-2-mini` for Inkling),
 `NINFER_DEVICES` (`0,1`; `serve-flash-next.sh` switches to `flash-next-1gpu` when it holds one id),
 `NINFER_DEVICE` (`0`, `serve-27b-16gb.sh`), `NINFER_VISION=0` (the two 27B launchers: `--no-vision`) and
-`NINFER_DRAFTER` (`capy-serve-inkling2-mini.sh`: `mtp` or unset `--spec mtp --draft-tokens 3`, `auto` `--spec auto
+`NINFER_DRAFTER` (`capy-serve-inkling2-mini.sh`: `auto` or unset `--spec auto --draft-tokens 3`, `1` or `mtp` `--spec mtp
 --draft-tokens 3`, `dflash2` `--spec dflash2 --draft-tokens 3`, `0` no drafter), `NINFER_LOOPCD=1` (the same
 launcher: `--loopcd adaptive`) with `NINFER_LOOPCD_OMEGA` (its `--loopcd-omega`).
 
@@ -246,8 +246,9 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   queue. Decode runs from one CUDA Graph (`--no-cuda-graph` keeps it eager).
 - `--max-context` is reserved whole at startup and does not grow: 16 KiB per token per GPU, 18 KiB with the drafter.
   On two 16 GB boards the launcher's 253,952 tokens with 4096-token prefill blocks and the token embedding in pinned
-  host memory (`--embedding-host`, which the launcher passes) leave about 580 MiB free per GPU with the DSpark drafter,
-  about 130 MiB with both drafters (`--spec auto`).
+  host memory (`--embedding-host`, which the launcher passes) leave about 130 MiB free per GPU with both drafters
+  (`--spec auto`, the launcher's), about 570 MiB with the DSpark drafter alone; a GPU that also drives a display needs
+  a smaller context (229,376 tokens leave about 570 MiB with both drafters).
   Without `--embedding-host` each GPU keeps its own 0.9 GB copy of the embedding: then 253,952 tokens fit with
   2048-token blocks (about 300 MiB free) and 4096-token blocks need a context of at most 229,376. Larger blocks
   prefill faster. A `--kv-capacity` that does not match it stops the start.
@@ -257,24 +258,26 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
 
   | `--spec` | launcher | drafter | `--draft-tokens` |
   |---|---|---|---|
-  | `mtp` | the default (`NINFER_DRAFTER` unset, `1` or `mtp`) | DSpark (component `mtp`; the published one is fine-tuned): one global layer that sees the whole context | 1 to 5; 3 was the best measured |
+  | `auto` | the default (`NINFER_DRAFTER` unset or `auto`) | both, and at every step the one that proposes, or none | 1 to 7; tuned at 3 |
+  | `mtp` | `NINFER_DRAFTER=1` or `mtp` | DSpark (component `mtp`; the published one is fine-tuned): one global layer that sees the whole context | 1 to 5; 3 was the best measured |
   | `dflash2` | `NINFER_DRAFTER=dflash2` | DFlash2 by Inco (component `dflash2`): a block drafter that proposes 7 tokens per forward and picks them with a candidate selector; it sees the last 2,048 positions | 1 to 7; 3 was the best measured (against 2 and 7) |
-  | `auto` (opt-in) | `NINFER_DRAFTER=auto` | both, and at every step the one that proposes, or none | 1 to 7; tuned at 3 |
   | `off` (or no `--spec`) | `NINFER_DRAFTER=0` | none | |
 
   `ninfer-serve` started without `--spec` runs without a drafter. An artifact without the selected component starts
   and decodes without a drafter; `--spec auto` needs both (`--components text,mtp,dflash2`,
-  [weight conversion](../weight-conversion.md)) and stops the start otherwise, and the launcher's
-  `NINFER_DRAFTER=auto` falls back to `--spec mtp` when the converter report beside the artifact lists no `dflash2`.
+  [weight conversion](../weight-conversion.md)) and stops the start otherwise; the launcher passes `--spec mtp`
+  instead, and says so, when the artifact's own directory declares no `dflash2` component.
   `--spec auto` weighs how many drafts each drafter gets accepted against what its rounds cost (the engine times them
   while it runs): it keeps DSpark while the answer copies text from far back in the context, tries the other drafter
   on long prompts, and takes ordinary steps while drafting does not pay. Its constants come from `tools/inkling2_tune`
   ([tuning `--spec auto`](../maintainer/inkling2-auto-tuning.md)). Measured against the DSpark drafter on two RTX 5070
   Ti (one request, n = 3, LoopCD off; prompts of the tuning corpus): Italian +24 % at temperature 0, English +14 %,
   code +8 to +18 %, long free writing +20 %; a technical explanation of a 4.5k-token text −1.9 %, agentic turns at
-  107-152k tokens +0.1 % (−2.2 % with LoopCD); on summaries and essays of documents above 2,048 tokens (requests
-  outside that corpus) from −4 % to +12 %, and up to 11 % below the better of the two drafters; prefill 0.3-1.1 %
-  slower. That is why the launcher keeps `--spec mtp`.
+  107-152k tokens +0.1 % (−2.2 % with LoopCD); on summaries and essays of documents above 2,048 tokens (the same
+  documents and instructions as part of that corpus, at other lengths or with another run prefix) from −4 % to +12 %,
+  and up to 11 % below the better of the two drafters; on C++ code with 5.5k-70k tokens of context (outside the
+  corpus) within −3.5 to +4.7 %; prefill 0.3-1.1 % slower. The launcher uses it by default; `NINFER_DRAFTER=1` or
+  `dflash2` keeps one drafter.
   Steps that run forced tokens (thinking budgets), would pass `--max-context` or run beyond 245,760 tokens of context
   are ordinary steps. The DSpark drafter takes about 1.0 GiB more VRAM per GPU at the launcher's 253,952-token
   context (0.7 GiB at 131,072); both drafters about 0.45 GiB more again. When few drafts are accepted a drafter can
@@ -289,11 +292,12 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   confident steps barely change. ω_max is `--loopcd-omega` (default 0.5). Greedy decoding, sampling and the drafter's
   verification all read the guided logits: the text is the same with and without the drafter (verified at
   temperature 0), and CUDA Graphs and prefix reuse work with it. Measured on v0.16.5 after a 4.5k-token prompt:
-  decode −16.5 % with the drafter (8 points fewer drafts accepted), −11.5 % without, prefill −10 %. It takes about
-  0.5 GiB more per GPU (the K/V of one more global layer): at the launcher's 253,952 tokens about 30 MiB stay free,
-  so a GPU that also drives a display needs a smaller `--max-context` (229,376 leaves about 500 MiB). With both
-  drafters (`--spec auto`) the largest context with LoopCD is 229,376 tokens (`NINFER_MAX_CONTEXT=229376`, about 70
-  MiB free). `--spec auto` was tuned and measured with LoopCD off and on. Meant for
+  decode −16.5 % with the DSpark drafter (8 points fewer drafts accepted), −11.5 % without, prefill −10 %. It takes about
+  0.5 GiB more per GPU (the K/V of one more global layer). With both drafters (`--spec auto`) the largest context
+  with LoopCD is 229,376 tokens (about 70 MiB free), which the launcher reserves with `NINFER_LOOPCD=1` unless
+  `NINFER_MAX_CONTEXT` is set. With the DSpark drafter alone, 253,952 tokens leave about 30 MiB, so a GPU that also
+  drives a display needs a smaller `--max-context` (229,376 leaves about 500 MiB). `--spec auto` was tuned and
+  measured with LoopCD off and on. Meant for
   agentic coding: on a private 9-task coding-agent bench (3 runs per task, ω_max 0.3) the judge's score went from 0.22
   to 0.38, still being confirmed (the 95 % interval includes no change; more of its patches failed to compile, 6 of
   21 against 2 of 14). It makes the prediction of existing text worse at every strength, but not the text it writes:
