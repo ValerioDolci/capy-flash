@@ -360,8 +360,8 @@ Tested with rootless Podman and the two GPUs passed through (Flash-Next loads it
 without extra limits).
 
 ### Model weights
-Ready to serve on Hugging Face (`install.sh --model` downloads one of these; each has its `SHA256SUMS`; the Qwen ones
-are also grouped in the [capy-flash collection](https://huggingface.co/collections/Feyd89/capy-flash)):
+Ready to serve on Hugging Face, all in the [capy-flash collection](https://huggingface.co/collections/Feyd89/capy-flash)
+(`install.sh --model` downloads one of these; each has its `SHA256SUMS`):
 - [`Feyd89/Qwen3.8-Flash-Next-NVFP4-capy-flash`](https://huggingface.co/Feyd89/Qwen3.8-Flash-Next-NVFP4-capy-flash)
   (126.6 GB, the default; NVIDIA Open Model License together with the Qwen Community License of Qwen3.8-Flash-Next).
   Or convert `nvidia/Qwen3.8-Flash-Next-NVFP4` yourself in one command:
