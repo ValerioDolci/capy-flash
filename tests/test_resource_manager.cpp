@@ -1764,10 +1764,19 @@ FakeAssessedPressureTarget FakePressurePlanningSession::assess(FakePressureTarge
         };
         const bool endpoint_survives =
             !decision.evicts_continuation && decision.dropped_checkpoints == 0;
+        // A private owner reports its own catalogued endpoint, so owners may differ in length.
+        std::uint32_t frontier = program_->finish_frontier;
+        if (!owners_[index].shared) {
+            const auto summary =
+                program_->catalogued_summaries_.find(owners_[index].private_handle->id);
+            if (summary != program_->catalogued_summaries_.end() && summary->second.endpoint) {
+                frontier = summary->second.endpoint->ref.frontier;
+            }
+        }
         append_checkpoint_outcome(CheckpointRef{.kind     = owners_[index].shared
                                                                 ? CheckpointKind::SharedStablePrefix
                                                                 : CheckpointKind::SessionEndpoint,
-                                                .frontier = program_->finish_frontier,
+                                                .frontier = frontier,
                                                 .ordinal  = 0},
                                   endpoint_survives);
         if (!owners_[index].shared && program_->finish_with_rewrite) {
@@ -2087,6 +2096,38 @@ void test_private_portfolio_loss_keeps_checkpoint_identity_fixed() {
     require(result.baseline_public_value == 0 && result.target_public_value == 0 &&
                 result.private_transition_loss == 2800 && !result.saturated,
             "a surviving endpoint masked loss of an earlier private checkpoint");
+}
+
+void test_private_portfolio_loss_ages_with_greedydual_credit() {
+    using ninfer::runtime::ContextPortfolioCheckpointValue;
+    using ninfer::runtime::ContextPortfolioOwnerPolicy;
+    using ninfer::runtime::ContextPortfolioValue;
+    using ninfer::runtime::PrivateAging;
+
+    const auto loss = [](PrivateAging aging) {
+        const std::array owners{
+            ContextPortfolioOwnerPolicy{.owner                    = PlanningOwnerId{.value = 0},
+                                        .private_retention_weight = 4,
+                                        .private_aging            = aging},
+        };
+        const std::array checkpoints{
+            ContextPortfolioCheckpointValue{
+                .owner                = PlanningOwnerId{.value = 0},
+                .rebuild_ns           = 1000,
+                .baseline_recovery_ns = 100,
+                .target_recovery_ns   = 1000,
+            },
+        };
+        ContextPortfolioValue value;
+        return value.fold(owners, checkpoints).private_transition_loss;
+    };
+    require(loss({}) == 3600, "an owner without aging lost its full private loss");
+    require(loss({.credit_tokens = 300, .cost_tokens = 300}) == 3600,
+            "a freshly published owner was aged");
+    require(loss({.credit_tokens = 100, .cost_tokens = 300}) == 1200,
+            "a third of the credit left did not keep a third of the loss");
+    require(loss({.credit_tokens = 0, .cost_tokens = 300}) == 0,
+            "an owner whose priority the inflation passed kept a private loss");
 }
 
 void test_portfolio_demand_and_owner_aggregation() {
@@ -2879,6 +2920,102 @@ void test_session_publication_order_controls_tied_source() {
                 manager.catalog_state(1) == FakeManager::CatalogState::Catalogued &&
                 manager.catalog_state(2) == FakeManager::CatalogState::Catalogued,
             "session replacement did not retain its old binding as anonymous cache");
+}
+
+// A continuation nobody returns to must not outlive a cheaper one that is used every turn. A
+// planned eviction raises the reclaim inflation, and the planners count an idle owner's private
+// loss in proportion to its GreedyDual credit left above it.
+void test_planned_eviction_ages_abandoned_continuation() {
+    FakeManager manager = make_manager(1, 2);
+    FakeProgram program;
+    const ActiveRequest abandoned = start_active(manager, program, 81, make_base(81), 1);
+    (void)finish_active(manager, program, abandoned, 300);
+    const ActiveRequest first = start_active(manager, program, 82, make_base(82), 2);
+    (void)finish_active(manager, program, first, 250);
+
+    const auto evict_for = [&](std::uint32_t digest, std::uint64_t ordinal) {
+        program.started_action_ids.clear();
+        auto inspection =
+            manager.inspect(program, FakePreparedPrompt{digest}, make_base(digest), ordinal);
+        require(inspection.choice.has_value(), "full catalog did not produce an eviction closure");
+        program.abort_progress = true;
+        require(manager.reserve_materialization(program, std::move(*inspection.choice),
+                                                FakePreparedPrompt{digest}, {}) ==
+                    FakeManager::MaterializationReserveResult::Reserved,
+                "evicting materialization was not reserved");
+        auto progress = manager.progress_context_transaction(program, {});
+        (void)std::get<FakeManager::MaterializationOutcome>(std::move(progress));
+        program.abort_progress = false;
+        return program.started_action_ids.size() == 1 ? program.started_action_ids.front() : 0U;
+    };
+
+    // Both priorities start at inflation 0: the cheaper owner goes, inflation 250.
+    require(evict_for(83, 3) == 2000U + first.sequence.id,
+            "the first eviction did not take the cheaper continuation");
+    // The agent's next turn publishes at inflation 250 (priority 350). The abandoned owner's
+    // priority is 300: 50 of its 300 tokens of credit are left, so it now costs less than the
+    // agent's 100.
+    const ActiveRequest agent = start_active(manager, program, 84, make_base(84), 4);
+    (void)finish_active(manager, program, agent, 100);
+    require(evict_for(85, 5) == 2000U + abandoned.sequence.id,
+            "an abandoned continuation outlived a cheaper one in use");
+}
+
+// A continuation another request reads as a retained source (a historical fork) renews its
+// GreedyDual credit, so it outlives an owner of about the same cost and demand that was last read
+// before the inflation rose.
+void test_retained_source_hit_renews_greedydual_credit() {
+    FakeManager manager = make_manager(1, 4);
+    FakeProgram program;
+    const ActiveRequest renewed =
+        start_active(manager, program, 91, make_base(91, FakeCacheSessionKey{91}), 1);
+    (void)finish_active(manager, program, renewed, 290);
+    const ActiveRequest stale =
+        start_active(manager, program, 92, make_base(92, FakeCacheSessionKey{92}), 2);
+    (void)finish_active(manager, program, stale, 300);
+
+    // A request outside the owner's session reads it as a retained source and is then cancelled,
+    // so it leaves a hit and demand on the source but no continuation of its own.
+    const auto read_as_source = [&](std::uint32_t digest, const ActiveRequest& source,
+                                    std::uint64_t ordinal) {
+        const ActiveRequest fork =
+            start_active(manager, program, digest, make_base(digest), ordinal);
+        require(program.started_source_mode == PrivateSourceMode::Retain &&
+                    program.started_source_id == source.sequence.id,
+                "the fork did not read the session's continuation as a retained source");
+        (void)manager.abort(program, fork.lane, fork.sequence);
+    };
+    const auto evict_for = [&](std::uint32_t digest, std::uint64_t ordinal) {
+        program.started_action_ids.clear();
+        auto inspection =
+            manager.inspect(program, FakePreparedPrompt{digest}, make_base(digest), ordinal);
+        require(inspection.choice.has_value(), "full catalog did not produce an eviction closure");
+        program.abort_progress = true;
+        require(manager.reserve_materialization(program, std::move(*inspection.choice),
+                                                FakePreparedPrompt{digest}, {}) ==
+                    FakeManager::MaterializationReserveResult::Reserved,
+                "evicting materialization was not reserved");
+        auto progress = manager.progress_context_transaction(program, {});
+        (void)std::get<FakeManager::MaterializationOutcome>(std::move(progress));
+        program.abort_progress = false;
+        return program.started_action_ids.size() == 1 ? program.started_action_ids.front() : 0U;
+    };
+
+    read_as_source(92, stale, 3);
+    const ActiveRequest cheap = start_active(manager, program, 93, make_base(93), 4);
+    (void)finish_active(manager, program, cheap, 250);
+    const ActiveRequest large = start_active(manager, program, 94, make_base(94), 5);
+    (void)finish_active(manager, program, large, 1000);
+    // At inflation 0 the cheapest owner goes: inflation 250. The 290-token owner has 40 tokens of
+    // credit left, the 300-token one 50.
+    require(evict_for(95, 6) == 2000U + cheap.sequence.id,
+            "the first eviction did not take the cheapest continuation");
+    // Read now, the 290-token owner gets its full credit back; the other keeps 50.
+    read_as_source(91, renewed, 7);
+    const ActiveRequest fresh = start_active(manager, program, 96, make_base(96), 8);
+    (void)finish_active(manager, program, fresh, 500);
+    require(evict_for(97, 9) == 2000U + stale.sequence.id,
+            "a continuation read as a retained source aged like one last read before");
 }
 
 void test_canonical_pressure_starts_with_disposable_owner() {
@@ -4103,6 +4240,12 @@ int main() {
              test_publication_only_pressure_constructs_adoptable_target);
     run_test("private checkpoint identity loss",
              test_private_portfolio_loss_keeps_checkpoint_identity_fixed);
+    run_test("private loss ages with the GreedyDual credit",
+             test_private_portfolio_loss_ages_with_greedydual_credit);
+    run_test("planned eviction ages an abandoned continuation",
+             test_planned_eviction_ages_abandoned_continuation);
+    run_test("retained source hit renews the GreedyDual credit",
+             test_retained_source_hit_renews_greedydual_credit);
     run_test("portfolio demand and owner aggregation", test_portfolio_demand_and_owner_aggregation);
     run_test("shared capture private transition loss",
              test_shared_capture_subtracts_private_transition_loss);

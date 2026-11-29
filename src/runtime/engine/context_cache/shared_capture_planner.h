@@ -35,6 +35,7 @@ public:
         PlanningOwnerId owner;
         std::uint32_t private_retention_weight = 0;
         bool explicit_shared_credit            = false;
+        PrivateAging private_aging{};
     };
 
     struct CheckpointPolicy {
@@ -308,6 +309,7 @@ private:
                 .owner                    = policy.owner,
                 .private_retention_weight = policy.private_retention_weight,
                 .explicit_shared_credit   = policy.explicit_shared_credit,
+                .private_aging            = policy.private_aging,
             });
         }
         const PlanningOwnerId candidate_owner = next_candidate_owner(input.owner_policies);

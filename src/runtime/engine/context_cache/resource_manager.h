@@ -689,6 +689,7 @@ public:
                 owner_policies.push_back(typename CapturePlanner::OwnerPolicy{
                     .owner                    = owner,
                     .private_retention_weight = private_retention_weight(entry.retention),
+                    .private_aging            = private_aging(entry),
                 });
                 if (entry.summary.endpoint) {
                     append_private_checkpoint(owner, slot, *entry.summary.endpoint);
@@ -2017,6 +2018,19 @@ private:
                    : entry.reclaim_floor + cost;
     }
 
+    // The planners age an idle private owner with the reclaim's GreedyDual inflation; a live
+    // session is not aged, as the capture reclaim never takes one.
+    [[nodiscard]] PrivateAging private_aging(const CatalogEntry& entry) const noexcept {
+        if (entry.retention == RetentionClass::LiveSession) { return {}; }
+        const std::uint64_t cost     = continuation_rebuild_tokens(entry.summary);
+        const std::uint64_t priority = reclaim_priority(entry);
+        return PrivateAging{
+            .credit_tokens =
+                priority > reclaim_inflation_ ? std::min(cost, priority - reclaim_inflation_) : 0,
+            .cost_tokens = cost,
+        };
+    }
+
     [[nodiscard]] static auto reclaim_key(const CatalogEntry& entry) noexcept {
         return std::tuple{private_retention_weight(entry.retention), reclaim_priority(entry),
                           entry.id};
@@ -2266,6 +2280,7 @@ private:
             projected_owners.push_back(ContextPortfolioOwnerPolicy{
                 .owner                    = owner,
                 .private_retention_weight = private_retention_weight(entry.retention),
+                .private_aging            = private_aging(entry),
             });
             if (entry.summary.endpoint) {
                 append_existing(owner, *entry.handle, *entry.summary.endpoint);
@@ -2455,6 +2470,7 @@ private:
                     .selected_hit_count       = selected_hits,
                     .last_hit_epoch           = newest_hit_epoch(entry),
                     .private_retention_weight = private_retention_weight(entry.retention),
+                    .private_aging            = private_aging(entry),
                 });
             }
             for (std::uint32_t slot = 0; slot < shared_catalog_count_; ++slot) {
@@ -3128,6 +3144,9 @@ private:
         const std::uint32_t dropped =
             dropped_checkpoint_count(entry.summary, result.final_summary, result.disposition);
         if (result.disposition == VictimDisposition::Evicted) {
+            // A planned eviction raises the inflation like a reclaim release, so owners left
+            // behind by it age (private_aging).
+            reclaim_inflation_ = std::max(reclaim_inflation_, reclaim_priority(entry));
             erase_session_if_owner(claim.capability.owner.id);
             clear_catalog_entry(entry);
             saturating_increment(context_stats_.pressure_private_owners_evicted);
@@ -3386,6 +3405,9 @@ private:
                 }
                 source.state            = CatalogState::Catalogued;
                 retained_private_source = result.status == ContextTransactionStatus::Published;
+                // A hit renews the source's GreedyDual credit (H = L + cost), as a republication
+                // does, so a continuation used as a source stops aging like an abandoned one.
+                if (retained_private_source) { source.reclaim_floor = reclaim_inflation_; }
             } else if (result.source->mode == PrivateSourceMode::ConsumeToActive) {
                 erase_session_if_owner(source.id);
                 source.handle.reset();
