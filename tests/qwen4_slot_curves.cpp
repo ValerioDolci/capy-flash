@@ -21,9 +21,16 @@
 //
 // Wait model (per layer and decode window, m = experts missing on both GPUs): the GPU waits
 // max(0, a * m - b) us for the CPU partial (a: CPU time per expert, b: the GPU work that hides
-// it). The defaults were measured on a Ryzen 9 / RTX 5080 + RTX 5070 Ti rig with the GSQ edition.
+// it). The defaults were measured on an i9-14900KF / RTX 5080 + RTX 5070 Ti rig with the GSQ
+// edition.
+//
+// The policy parameters (insert cap, admission, half-life, eviction tau) default to the engine's
+// (RoutedExpertOptions), the boost after a prompt to the backend's (Qwen4OffloadOptions), so the
+// curves model what the engine runs unless an option overrides them.
 
 #include "core/expert_cache_policy.h"
+#include "models/qwen3_5/execution/qwen4_experts.h"
+#include "ninfer/types.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -58,16 +65,20 @@ struct Window {
     std::vector<LayerWindow> layers;
 };
 
+// The backend at the engine defaults: the boost after a prompt.
+const ninfer::models::qwen3_5::execution::Qwen4OffloadOptions kBackend{
+    ninfer::RoutedExpertOptions{}};
+
 struct Options {
     std::vector<std::int32_t> grid;
-    std::int32_t layers        = 49;
-    std::int32_t partitions    = 2;
-    std::int32_t insert_cap    = 2;
-    double admit_threshold     = 2.0;
-    double half_life_tokens    = 256.0;
-    double evict_tau_windows   = 4.0;
-    std::int32_t boost_windows = 24;
-    std::int32_t boost_cap     = 8;
+    std::int32_t layers      = 49;
+    std::int32_t partitions  = 2;
+    std::int32_t insert_cap  = static_cast<std::int32_t>(ninfer::RoutedExpertOptions{}.insert_cap);
+    double admit_threshold   = ninfer::RoutedExpertOptions{}.admit_threshold;
+    double half_life_tokens  = ninfer::RoutedExpertOptions{}.half_life_tokens;
+    double evict_tau_windows = ninfer::RoutedExpertOptions{}.evict_tau_windows;
+    std::int32_t boost_windows = kBackend.boost_windows;
+    std::int32_t boost_cap     = kBackend.boost_cap;
     std::string new_prompts    = "all"; // all | first | none
     double wait_per_expert_us  = 36.0;
     double wait_hidden_us      = 43.0;

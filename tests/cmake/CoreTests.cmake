@@ -113,7 +113,8 @@ target_link_libraries(ninfer_expert_cache_replay PRIVATE ninfer_core)
 # tools/qwen4_slot_curves.py (needs routing dumps, so not a CTest).
 add_executable(ninfer_qwen4_slot_curves "${CMAKE_CURRENT_LIST_DIR}/../qwen4_slot_curves.cpp")
 ninfer_test_includes(ninfer_qwen4_slot_curves)
-target_link_libraries(ninfer_qwen4_slot_curves PRIVATE ninfer_core)
+# ninfer_model_runtime: the backend defaults (Qwen4OffloadOptions) the replay follows.
+target_link_libraries(ninfer_qwen4_slot_curves PRIVATE ninfer_core ninfer_model_runtime)
 
 ninfer_add_test(ninfer_host_timing_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_timing.cpp"
