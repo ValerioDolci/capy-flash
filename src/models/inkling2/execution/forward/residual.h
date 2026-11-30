@@ -70,7 +70,7 @@ bool Forward<Arena>::fused_residual(std::uint32_t index) const {
     };
     return kExecute && !split("attn_conv") && !split("ain") && !split("min") &&
            T_ <= ops::kResidualMixMaxTokens && hidden() <= ops::kResidualMixMaxHidden &&
-           (T_ == 1 || records(0, config_.visits[index].slot).has_value());
+           (T_ == B_ || records(0, config_.visits[index].slot).has_value());
 }
 
 template <class Arena>

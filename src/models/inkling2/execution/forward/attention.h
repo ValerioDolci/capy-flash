@@ -147,7 +147,34 @@ void Forward<Arena>::attention_rank(std::uint32_t index, int r,
     prefetch(r, index, Prefetch::Output);
 
     const auto K = static_cast<float>(config_.conv_kernel);
-    if (const auto* conv = std::get_if<StaticKvConvParameters>(&p.kv_conv)) {
+    // Batch rows: each row's columns through its working row's tails (forward.h ForwardColumns).
+    if (B_ > 1) {
+        if constexpr (kExecute) {
+            const auto* fixed = std::get_if<StaticKvConvParameters>(&p.kv_conv);
+            const auto* dyn   = std::get_if<DynamicKvConvParameters>(&p.kv_conv);
+            const float scale = 1.0F / std::sqrt((fixed != nullptr ? K : 2.0F * K) + 1.0F);
+            std::array<ops::ShortConvCall, ops::kShortConvMaxRowCalls> calls;
+            if (2 * B_ > ops::kShortConvMaxRowCalls) {
+                throw std::logic_error("Inkling 2 forward: more batch rows than short_conv_rows");
+            }
+            for (std::int32_t row = 0; row < B_; ++row) {
+                const auto tails = state(r).tails(v.slot, std::uint32_t(row));
+                const auto col   = [&](const Tensor& t) { return t.slice(1, row, 1); };
+                auto& key        = calls[std::size_t(2 * row)];
+                auto& value      = calls[std::size_t(2 * row + 1)];
+                if (fixed != nullptr) {
+                    key   = {col(k), fixed->key, {}, scale, tails.key, tails.key, col(kc)};
+                    value = {col(vv), fixed->value, {}, scale, tails.value, tails.value, col(vc)};
+                } else {
+                    key = {col(k), dyn->key_static, col(dk), scale, tails.key, tails.key, col(kc)};
+                    value = {col(vv),     dyn->value_static, col(dv), scale,
+                             tails.value, tails.value,       col(vc)};
+                }
+            }
+            ops::short_conv_rows(
+                std::span<const ops::ShortConvCall>(calls.data(), std::size_t(2 * B_)), s(r));
+        }
+    } else if (const auto* conv = std::get_if<StaticKvConvParameters>(&p.kv_conv)) {
         if constexpr (kExecute) {
             const auto tails  = state(r).tails(v.slot);
             const float scale = 1.0F / std::sqrt(K + 1.0F);
@@ -192,24 +219,26 @@ void Forward<Arena>::attention_rank(std::uint32_t index, int r,
     params.log_scale_alpha = global ? config_.log_scaling_alpha : 0.0F;
     params.log_scale_floor = static_cast<float>(config_.log_scaling_floor);
     if constexpr (kExecute) {
-        const Tensor q4      = q.view({D, Hq, T, 1});
-        const Tensor k4      = kc.view({D, Hkv, T, 1});
-        const Tensor v4      = vc.view({D, Hkv, T, 1});
-        const Tensor r4      = rel.view({dr, Hq, T, 1});
-        const Tensor s3      = sink.view({Hq, T, 1});
-        const Tensor pos     = r_[at(r)].positions->view({T, 1});
-        Tensor o4            = o.view({D, Hq, T, 1});
-        const Tensor g4      = gate.view({D, Hq, T, 1});
+        const std::int32_t w = T / B_;
+        const Tensor q4      = q.view({D, Hq, w, B_});
+        const Tensor k4      = kc.view({D, Hkv, w, B_});
+        const Tensor v4      = vc.view({D, Hkv, w, B_});
+        const Tensor r4      = rel.view({dr, Hq, w, B_});
+        const Tensor s3      = sink.view({Hq, w, B_});
+        const Tensor pos     = r_[at(r)].positions->view({w, B_});
+        Tensor o4            = o.view({D, Hq, w, B_});
+        const Tensor g4      = gate.view({D, Hq, w, B_});
         const VisitState& st = state(r);
+        const Tensor rows    = B_ == 1 ? st.row() : st.rows(B_);
         if (global) {
-            ops::relative_sink_attention_paged(q4, k4, v4, r4, s3, pos, st.row(), p.query_scale,
+            ops::relative_sink_attention_paged(q4, k4, v4, r4, s3, pos, rows, p.query_scale,
                                                p.relative_scale, p.relative_profile, geometry,
                                                params, st.pages(v.slot), &g4, work(r), o4, s(r));
         } else {
             ops::relative_sink_attention_windowed(
-                q4, k4, v4, r4, s3, pos, st.row(), p.query_scale, p.relative_scale,
-                p.relative_profile, geometry, params, static_cast<std::int32_t>(c.sliding_window),
-                st.ring(v.slot), &g4, work(r), o4, s(r));
+                q4, k4, v4, r4, s3, pos, rows, p.query_scale, p.relative_scale, p.relative_profile,
+                geometry, params, static_cast<std::int32_t>(c.sliding_window), st.ring(v.slot), &g4,
+                work(r), o4, s(r));
         }
     } else {
         reserve(

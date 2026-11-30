@@ -740,13 +740,13 @@ public:
 private:
     const void* owner_         = nullptr;
     std::uint64_t transaction_ = 0;
-    std::array<SequenceHandle, kMaximumConcurrency> rows_{};
+    std::array<SequenceHandle, kMaximumEngineConcurrency> rows_{};
     std::size_t row_count_ = 0;
     std::span<const TokenId> tokens_;
     std::span<const std::int32_t> row_counts_;
     std::uint32_t row_stride_ = 0;
     runtime::ExecutionTiming timing_;
-    std::array<bool, kMaximumConcurrency> constraint_failed_{};
+    std::array<bool, kMaximumEngineConcurrency> constraint_failed_{};
 
     friend struct detail::RuntimeContractAccess;
 };
@@ -852,10 +852,10 @@ struct CommitRowResult {
 };
 
 struct CommitResult {
-    std::array<CommitRowResult, kMaximumConcurrency> rows{};
+    std::array<CommitRowResult, kMaximumEngineConcurrency> rows{};
     // A prompt-frontier capture becomes valid only after the generated Begin token is committed.
     // Keeping the move-only capability row-aligned avoids exposing provisional prompt state.
-    std::array<std::optional<CaptureOffer>, kMaximumConcurrency> captures{};
+    std::array<std::optional<CaptureOffer>, kMaximumEngineConcurrency> captures{};
     std::size_t row_count = 0;
     runtime::ExecutionTiming timing;
 };

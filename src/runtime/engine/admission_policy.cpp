@@ -17,7 +17,7 @@ namespace {
 
 void validate_active_partition(const AdmissionProtection& protection,
                                std::span<const ActiveAdmissionSnapshot> active) {
-    if (active.size() > kMaximumConcurrency) {
+    if (active.size() > kMaximumEngineConcurrency) {
         throw std::invalid_argument("protected admission exceeds startup concurrency");
     }
     for (std::size_t row = 0; row < active.size(); ++row) {
@@ -50,7 +50,7 @@ AdmissionProtection make_admission_protection(std::uint64_t epoch_id, std::uint6
                                               ProgramResourceRevision resource_revision,
                                               std::span<const ActiveAdmissionSnapshot> active) {
     if (epoch_id == 0 || head_request_id == 0 || resource_revision.value == 0 || active.empty() ||
-        active.size() > kMaximumConcurrency) {
+        active.size() > kMaximumEngineConcurrency) {
         throw std::invalid_argument("invalid protected-admission identity");
     }
     AdmissionProtection protection{

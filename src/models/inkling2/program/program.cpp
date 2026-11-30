@@ -572,6 +572,10 @@ std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
     if (plan.impl_ == nullptr) { throw std::logic_error("Inkling 2 sequence plan is empty"); }
     detail::SequencePlanImpl finalized = *plan.impl_;
     plan.impl_.reset();
+    // More than one lane: the plan's page groups are one pool the lanes share, each request
+    // holding the pages of its positions (at least one request at max_context fits by the curve).
+    detail::SequenceLayout& layout = finalized.layout;
+    if (layout.max_concurrency > 1) { layout.pool_pages = finalized.main_page_groups; }
     auto runtime =
         detail::make_program_execution(parameters, peer_parameters, finalized.layout, execution);
     return std::unique_ptr<Program>(

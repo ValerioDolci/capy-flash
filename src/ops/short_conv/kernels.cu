@@ -117,13 +117,18 @@ struct ChannelCall {
     std::int64_t channels, group_width, dyn_rows;
 };
 
-// Up to two calls (short_conv_pair): call blockIdx.y.
-struct ChannelCalls {
-    ChannelCall call[2];
+// Up to kCalls calls (two: short_conv_pair; kShortConvMaxRowCalls: short_conv_rows): call
+// blockIdx.y.
+template <int kCalls>
+struct ChannelCallSet {
+    ChannelCall call[kCalls];
 };
 
-template <bool kDynamic>
-__global__ void short_conv_channel_kernel(ChannelCalls calls, std::int64_t tokens) {
+using ChannelCalls = ChannelCallSet<2>;
+using RowCalls     = ChannelCallSet<kShortConvMaxRowCalls>;
+
+template <bool kDynamic, class Calls = ChannelCalls>
+__global__ void short_conv_channel_kernel(Calls calls, std::int64_t tokens) {
     const ChannelCall& a = calls.call[blockIdx.y];
     const std::int64_t c = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= a.channels) { return; }
@@ -176,17 +181,18 @@ ChannelCall channel_call(const Tensor& x, const Tensor& weight, const Tensor* dy
             rows};
 }
 
-void launch_channel(const ChannelCalls& calls, int count, bool dynamic, std::int64_t tokens,
+template <class Calls>
+void launch_channel(const Calls& calls, int count, bool dynamic, std::int64_t tokens,
                     cudaStream_t stream) {
-    const std::int64_t widest =
-        std::max(calls.call[0].channels, count > 1 ? calls.call[1].channels : std::int64_t{0});
+    std::int64_t widest = 0;
+    for (int i = 0; i < count; ++i) { widest = std::max(widest, calls.call[i].channels); }
     const dim3 grid(static_cast<unsigned>(grid_for(widest)), static_cast<unsigned>(count));
     if (dynamic) {
-        launch_maybe_dependent(true, grid, dim3(kBlock), 0, stream, short_conv_channel_kernel<true>,
-                               calls, tokens);
+        launch_maybe_dependent(true, grid, dim3(kBlock), 0, stream,
+                               short_conv_channel_kernel<true, Calls>, calls, tokens);
     } else {
         launch_maybe_dependent(true, grid, dim3(kBlock), 0, stream,
-                               short_conv_channel_kernel<false>, calls, tokens);
+                               short_conv_channel_kernel<false, Calls>, calls, tokens);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -223,6 +229,17 @@ void short_conv_launch(const Tensor& x, const Tensor& weight, const Tensor* dyn,
     short_conv_state_kernel<<<grid_for(channels), kBlock, 0, stream>>>(
         xp, sp, static_cast<__nv_bfloat16*>(state_out.data), channels, tokens);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void short_conv_rows_launch(std::span<const ShortConvCall> calls, cudaStream_t stream) {
+    RowCalls set{};
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+        const ShortConvCall& c = calls[i];
+        Tensor state = c.state_out, out = c.out;
+        set.call[i] = channel_call(c.x, c.weight, c.dyn.data != nullptr ? &c.dyn : nullptr, c.scale,
+                                   c.state_in, state, out);
+    }
+    launch_channel(set, static_cast<int>(calls.size()), calls[0].dyn.data != nullptr, 1, stream);
 }
 
 bool short_conv_pair_launch(const Tensor& x0, const Tensor& w0, const Tensor* dyn0, float scale0,

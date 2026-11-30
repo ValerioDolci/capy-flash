@@ -40,8 +40,28 @@ class ProgramExecution {
 public:
     virtual ~ProgramExecution() = default;
 
-    // Clears lane `lane`'s visit state (KV, rings, convolution tails) for a new sequence.
+    // Clears lane `lane`'s visit state (KV, rings, convolution tails) for a new sequence. With a
+    // drafter that follows no other lane's sequence, the drafter follows this one (drafts()).
     virtual void reset(std::uint32_t lane) = 0;
+    // The lane's sequence ended: a drafter that followed it is free for the next reset(), and its
+    // pool pages return to the pool.
+    virtual void release(std::uint32_t lane) noexcept = 0;
+    // With a pool (SequenceLayout::pool_pages): the pages no lane holds, and the mapping of pool
+    // pages for positions [0, positions) of lane `lane` (after its reset; false: not enough).
+    [[nodiscard]] virtual std::uint32_t pool_free_pages() const noexcept             = 0;
+    [[nodiscard]] virtual bool map_lane(std::uint32_t lane, std::uint32_t positions) = 0;
+    // Whether the drafter follows lane `lane`'s sequence: only then may speculate() run on it.
+    // With paired drafters a multi-row step (decode_rows) keeps feeding them the lane's states, as
+    // its ordinary step does; with one drafter the lane loses it for the rest of its sequence.
+    [[nodiscard]] virtual bool drafts(std::uint32_t lane) const noexcept = 0;
+    // One ordinary decode step of every row in one forward: row b runs tokens[b] at positions[b]
+    // on lane lanes[b] (distinct lanes, each with its last committed token not yet executed) and
+    // returns the token chosen from its logits with select[b] and the penalty history generated[b].
+    [[nodiscard]] virtual std::vector<TokenId>
+    decode_rows(std::span<const std::uint32_t> lanes, std::span<const TokenId> tokens,
+                std::span<const std::uint32_t> positions,
+                std::span<const ResolvedSamplingParameters* const> select,
+                std::span<const std::span<const TokenId>> generated) = 0;
     // The anchor image of lane `lane`: the state that a position-ordered resume cannot rebuild
     // from the global K/V (the local rings and the convolution tails), copied on every rank.
     // restore_image puts it back; the global K/V stay where they are, since positions at or after

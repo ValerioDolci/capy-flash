@@ -60,8 +60,8 @@ void validate_options(const EngineOptions& options) {
     default:
         throw std::invalid_argument("Engine kv_capacity mode is invalid");
     }
-    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
+    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumEngineConcurrency) {
+        throw std::invalid_argument("Engine max_concurrency must be in [1,16]");
     }
     if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
@@ -149,8 +149,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     default:
         throw std::invalid_argument("Engine purpose is invalid");
     }
-    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
+    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumEngineConcurrency) {
+        throw std::invalid_argument("Engine max_concurrency must be in [1,16]");
     }
 
     if (options.tp != 1 && options.tp != 2) {

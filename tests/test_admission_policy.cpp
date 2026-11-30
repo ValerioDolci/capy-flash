@@ -194,7 +194,7 @@ int main() {
               "prefill/decode alternation changed");
     scheduler.clear_prefill_lane(0);
 
-    std::array<std::shared_ptr<SchedulerRequest>, ninfer::kMaximumConcurrency> slots{};
+    std::array<std::shared_ptr<SchedulerRequest>, ninfer::kMaximumEngineConcurrency> slots{};
     slots[0]                      = std::make_shared<SchedulerRequest>();
     slots[0]->id                  = 21;
     slots[0]->budget              = SchedulerRequest::Budget{.tokens = 11};

@@ -12,10 +12,18 @@
 //                  K and V over the rank's KV channels, post-attention and post-FFN over H
 //
 // The convolution tails and the batch-row index are the only state that must be zero at the
-// start of a sequence (reset()); K/V rows are written before any call reads them. At tp 2 each
-// rank holds its own VisitState: K/V and the K/V tails over its KV heads, the post-attention and
-// post-FFN tails replicated (both ranks update them identically). The layout is planned into a
-// caller-owned backing (LayoutBuilder), like the engine's other fixed state.
+// start of a sequence (reset()); K/V rows are written before any call reads them.
+//
+// With `lanes` > 1 the state holds that many sequences: the rings have one lane each, the global
+// planes hold `pages` pages per lane (lane l's row of the block table maps page p to l * pages +
+// p) or, with a pool of `pool_pages`, the pool's pages, which a lane's table row maps as the
+// caller assigns them (map_pages); the forward's batch row b reads the lane in rows()[b]. The
+// convolution tails a call reads are those of its batch rows ("working rows", one block per row);
+// each lane's tails are parked in a block of its own while another lane uses a working row (park,
+// unpark: one copy of the block). At one lane the layout is the single sequence's, with no parked
+// blocks. At tp 2 each rank holds its own VisitState: K/V and the K/V tails over its KV heads, the
+// post-attention and post-FFN tails replicated (both ranks update them identically). The layout is
+// planned into a caller-owned backing (LayoutBuilder), like the engine's other fixed state.
 
 #include "core/cyclic_kv_cache.h"
 #include "core/layout.h"
@@ -29,6 +37,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace ninfer::models::inkling2 {
@@ -45,26 +54,36 @@ inline constexpr std::uint32_t kVisitStateMaxDrafts = 7;
 
 struct VisitStateLayout {
     std::uint32_t max_context = 0; // positions a sequence may reach
-    std::uint32_t pages       = 0; // per global visit
+    std::uint32_t lanes       = 1; // sequences held
+    std::uint32_t pages       = 0; // per global visit and lane (a lane's table row)
+    std::uint32_t pool_pages  = 0; // > 0: the planes' pages, shared by the lanes
     // Per slot: the local ring layer or the global plane index.
     std::vector<LayerKind> kinds;
     std::vector<std::uint32_t> index;
     CyclicKVCacheLayout ring;
     std::vector<TensorRegion> global_k, global_v; // per global visit
-    TensorRegion table;                           // I32 [pages, 1]: identity
-    // Per slot: key, value, attention, ffn tails; then the I32 [1] batch row (= 0). One
-    // contiguous range [zero_begin, zero_end) that reset() clears.
+    TensorRegion table;                           // I32 [pages, lanes]
+    // Per slot: key, value, attention, ffn tails of working row 0; then the I32 [lanes] batch
+    // rows' lanes (= 0 at one lane). At one lane, one contiguous range [zero_begin, zero_end) that
+    // reset() clears.
     std::vector<std::array<TensorRegion, 4>> tails;
     TensorRegion row;
     std::size_t zero_begin = 0;
     std::size_t zero_end   = 0;
-    std::size_t bytes      = 0;
+    // Lanes > 1: working row r's tails are row 0's moved by r * row_stride; each lane's parked
+    // block starts at parked[lane]; a block is row_bytes long.
+    std::size_t row_stride = 0;
+    std::size_t row_bytes  = 0;
+    std::vector<std::size_t> parked;
+    std::size_t bytes = 0;
 };
 
-// Plans the state of one rank for sequences of up to `max_context` positions. `config` is the
-// rank's geometry (execution/tp.h shard_text_config at tp 2).
+// Plans the state of one rank for `lanes` sequences of up to `max_context` positions each, their
+// global K/V in `pool_pages` shared pages when given (lanes > 1). `config` is the rank's geometry
+// (execution/tp.h shard_text_config at tp 2).
 [[nodiscard]] VisitStateLayout plan_visit_state(LayoutBuilder& builder, const TextConfig& config,
-                                                std::uint32_t max_context);
+                                                std::uint32_t max_context, std::uint32_t lanes = 1,
+                                                std::uint32_t pool_pages = 0);
 
 class VisitState {
 public:
@@ -82,23 +101,44 @@ public:
 
     [[nodiscard]] std::uint32_t max_context() const noexcept { return layout_.max_context; }
 
-    // Starts a new sequence: zeroes every convolution tail (stream ordered on `stream`).
+    [[nodiscard]] std::uint32_t lanes() const noexcept { return layout_.lanes; }
+
+    // Starts a new sequence: zeroes every convolution tail (stream ordered on `stream`). At one
+    // lane only.
     void reset(cudaStream_t stream) const;
 
+    // Lanes > 1, stream ordered: zeroes working row `row`'s tails or lane `lane`'s parked tails;
+    // copies working row `row`'s tails into lane `lane`'s parked block, or back.
+    void reset_row(std::uint32_t row, cudaStream_t stream) const;
+    void reset_parked(std::uint32_t lane, cudaStream_t stream) const;
+    void park(std::uint32_t row, std::uint32_t lane, cudaStream_t stream) const;
+    void unpark(std::uint32_t lane, std::uint32_t row, cudaStream_t stream) const;
+
+    // With a pool: lane `lane`'s table row maps its pages 0.. to `pages` (pool page indices);
+    // synchronous.
+    void map_pages(std::uint32_t lane, std::span<const std::int32_t> pages) const;
+
     [[nodiscard]] bool global(std::uint32_t slot) const;
-    [[nodiscard]] ConvTails tails(std::uint32_t slot) const;
+    // The tails of working row `row` (0: the only one at one lane).
+    [[nodiscard]] ConvTails tails(std::uint32_t slot, std::uint32_t row = 0) const;
+    // The tails of working rows 0..count-1 as one view each, ne = {C, 3, count} with the rows at
+    // stride nb[2] (each row contiguous).
+    [[nodiscard]] ConvTails row_tails(std::uint32_t slot, std::int32_t count) const;
     // The K/V of a local slot (ring) or of a global slot (pages); the other kind throws.
     [[nodiscard]] CyclicKVCacheLayerView ring(std::uint32_t slot) const;
     [[nodiscard]] PagedKVBatchLayerView pages(std::uint32_t slot) const;
 
-    // Device I32 [1] = {0}: the batch row's ring lane and block-table row.
+    // Device I32 [1]: batch row 0's ring lane and block-table row ({0} at one lane).
     [[nodiscard]] const Tensor& row() const noexcept { return row_; }
+
+    // Device I32 [count]: the lanes of batch rows 0..count-1 (the caller writes them).
+    [[nodiscard]] Tensor rows(std::int32_t count) const;
 
 private:
     VisitStateLayout layout_;
     DeviceSpan backing_;
     std::unique_ptr<CyclicKVCache> ring_;
-    Tensor table_, row_;
+    Tensor table_, row_, rows_;
 };
 
 } // namespace ninfer::models::inkling2

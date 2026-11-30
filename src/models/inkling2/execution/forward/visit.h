@@ -61,15 +61,23 @@ void Forward<Arena>::run(const RankTensors& ids, const ForwardColumns& columns,
     if constexpr (kExecute) {
         if (columns.width <= 0 || columns.width > max_tokens_ || columns.first_position < 0 ||
             columns.logit_columns < 0 || columns.logit_columns > columns.width ||
-            columns.logit_columns > max_logit_columns_) {
+            columns.logit_columns > max_logit_columns_ || columns.rows < 1 ||
+            (columns.rows > 1 && columns.width != columns.rows)) {
             throw std::invalid_argument("Inkling 2 forward columns are out of the planned bounds");
         }
         for (int r = 0; r < width_; ++r) {
             const Rank& rank = r_[at(r)];
+            if (columns.rows > 1 &&
+                (rank.state == nullptr || rank.state->lanes() < std::uint32_t(columns.rows) ||
+                 rank.record != nullptr || taps != nullptr)) {
+                throw std::invalid_argument("Inkling 2 forward: batch rows need as many lanes, and "
+                                            "take no record or taps");
+            }
             if (rank.state == nullptr || rank.positions == nullptr ||
                 rank.positions->ne[0] != columns.width ||
-                std::uint64_t(columns.first_position) + std::uint64_t(columns.width) >
-                    rank.state->max_context()) {
+                (columns.rows == 1 &&
+                 std::uint64_t(columns.first_position) + std::uint64_t(columns.width) >
+                     rank.state->max_context())) {
                 throw std::invalid_argument("Inkling 2 forward rank " + std::to_string(r) +
                                             " has no state or positions for the columns");
             }
@@ -91,8 +99,10 @@ void Forward<Arena>::run(const RankTensors& ids, const ForwardColumns& columns,
             }
         }
         T_ = columns.width;
+        B_ = columns.rows;
     } else {
         T_ = max_tokens_;
+        B_ = 1;
     }
     first_position_ = columns.first_position;
     tap_            = taps;
@@ -342,6 +352,9 @@ void Forward<Arena>::visit(std::uint32_t index, Block& b, const RankTensors& x, 
     auto ffn_in      = alloc(DType::FP32, {H, T_, 1});
     auto u           = alloc(DType::BF16, {H, T_});
     bool normed_here = false; // u written with the mix
+    if (B_ > 1 && !fused) {
+        throw std::logic_error("Inkling 2 forward: batch rows take the fused residual");
+    }
     if (fused) {
         each([&](int r) {
             if constexpr (kExecute) {
@@ -352,9 +365,11 @@ void Forward<Arena>::visit(std::uint32_t index, Block& b, const RankTensors& x, 
                 const auto record = records(r, v.slot);
                 const Tensor norm = layer(r, v.layer).ffn_norm;
                 Tensor normed     = u[at(r)];
+                // Batch rows: every column on its own row's tail (ResidualConv::state).
+                const Tensor tail = B_ == 1 ? state(r).tails(v.slot).attention
+                                            : state(r).row_tails(v.slot, B_).attention;
                 ops::residual_conv_mix(
-                    conv(y[at(r)], layer(r, v.layer).post_attention_conv,
-                         state(r).tails(v.slot).attention,
+                    conv(y[at(r)], layer(r, v.layer).post_attention_conv, tail,
                          record ? std::optional<Tensor>(record->attention) : std::nullopt),
                     boundary ? nullptr : &x[at(r)],
                     std::span<const Tensor>(rank_states.data(), b.states.size()),
@@ -439,8 +454,10 @@ void Forward<Arena>::visit(std::uint32_t index, Block& b, const RankTensors& x, 
         if constexpr (kExecute) {
             const auto record = records(r, v.slot);
             if (fused) {
+                const Tensor tail =
+                    B_ == 1 ? state(r).tails(v.slot).ffn : state(r).row_tails(v.slot, B_).ffn;
                 ops::residual_conv_round(
-                    conv(z[at(r)], layer(r, v.layer).post_ffn_conv, state(r).tails(v.slot).ffn,
+                    conv(z[at(r)], layer(r, v.layer).post_ffn_conv, tail,
                          record ? std::optional<Tensor>(record->ffn) : std::nullopt),
                     residual[at(r)], out[at(r)], s(r));
                 return;

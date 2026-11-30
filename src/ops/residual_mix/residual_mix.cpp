@@ -7,6 +7,7 @@
 #include "ops/residual_mix/launch.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -39,12 +40,44 @@ void check_extent(const char* op, const Tensor& x) {
             "T must be 1..kResidualMixMaxTokens");
 }
 
-detail::ResidualConvArgs conv_args(const char* op, const ResidualConv& conv) {
+// Whether the call's columns are sequences of their own (ResidualConv::state ne = {H, 3, T}).
+bool per_column(const ResidualConv& conv) {
+    return conv.x.ne[1] > 1 && conv.state.ne[2] == conv.x.ne[1];
+}
+
+detail::ResidualConvArgs conv_args(const char* op, const ResidualConv& conv,
+                                   std::int64_t* state_stride = nullptr) {
     check_extent(op, conv.x);
     const std::int32_t H = conv.x.ne[0], T = conv.x.ne[1];
     require(is_dense(conv.weight, DType::FP32) && is_matrix(conv.weight, kShortConvTaps, H), op,
             "conv weight must be contiguous FP32 ne={4,H}");
     require(std::isfinite(conv.scale), op, "conv scale must be finite");
+    if (per_column(conv)) {
+        require(state_stride != nullptr, op, "takes no per-column conv states");
+        // One sequence per column: tails ne={H,3,T} at a 16-byte multiple stride.
+        const std::int64_t tail = std::int64_t(H) * (kShortConvTaps - 1) * 2;
+        require(conv.state.dtype == DType::BF16 && conv.state.data != nullptr &&
+                    conv.state.ne[0] == H && conv.state.ne[1] == kShortConvTaps - 1 &&
+                    conv.state.ne[3] == 1 && conv.state.nb[0] == 2 &&
+                    conv.state.nb[1] == std::int64_t(H) * 2 && conv.state.nb[2] >= tail &&
+                    conv.state.nb[2] % 16 == 0 &&
+                    (reinterpret_cast<std::uintptr_t>(conv.state.data) & 15U) == 0,
+                op, "per-column conv states must be BF16 ne={H,3,T}, each contiguous");
+        require(conv.record.data == nullptr, op, "per-column conv states take no record");
+        for (std::int32_t t = 0; t < T; ++t) {
+            require(!detail::overlaps(static_cast<const std::byte*>(conv.state.data) +
+                                          std::size_t(t) * std::size_t(conv.state.nb[2]),
+                                      std::size_t(tail), conv.x.data, conv.x.bytes()),
+                    op, "state must not overlap x");
+        }
+        detail::ResidualConvArgs a;
+        a.x           = static_cast<const __nv_bfloat16*>(conv.x.data);
+        a.weight      = static_cast<const float*>(conv.weight.data);
+        a.scale       = conv.scale;
+        a.state       = static_cast<__nv_bfloat16*>(conv.state.data);
+        *state_stride = conv.state.nb[2] / 2;
+        return a;
+    }
     require(is_dense(conv.state, DType::BF16) && is_matrix(conv.state, H, kShortConvTaps - 1), op,
             "conv state must be contiguous BF16 ne={H,3}");
     const bool record = conv.record.data != nullptr;
@@ -116,7 +149,8 @@ void residual_conv_mix(const ResidualConv& conv, const Tensor* base, std::span<c
                        std::span<const Tensor> norms, float norm_eps, Tensor& residual, Tensor* mix,
                        std::span<Tensor> normed, cudaStream_t stream) {
     constexpr const char* op   = "residual_conv_mix";
-    detail::ResidualConvArgs c = conv_args(op, conv);
+    std::int64_t stride        = 0;
+    detail::ResidualConvArgs c = conv_args(op, conv, &stride);
     const std::int32_t H = conv.x.ne[0], T = conv.x.ne[1];
     detail::MixArgs m =
         mix_args(op, states, query, mix_eps, mix_scale, norms, norm_eps, normed, H, T);
@@ -149,6 +183,11 @@ void residual_conv_mix(const ResidualConv& conv, const Tensor* base, std::span<c
         for (std::size_t j = i + 1; j < outputs.size(); ++j) {
             require(!detail::overlaps(*outputs[i], *outputs[j]), op, "outputs must be disjoint");
         }
+    }
+    if (stride != 0) {
+        detail::residual_conv_mix_rows_launch({c, stride}, m, static_cast<int>(states.size()) + 1,
+                                              H, T, stream);
+        return;
     }
     detail::residual_conv_mix_launch(c, m, static_cast<int>(states.size()) + 1, H, T, stream);
 }
@@ -202,7 +241,8 @@ void depth_attention_rmsnorm(std::span<const Tensor> states, const Tensor& curre
 void residual_conv_round(const ResidualConv& conv, const Tensor& residual, Tensor& out,
                          cudaStream_t stream) {
     constexpr const char* op         = "residual_conv_round";
-    const detail::ResidualConvArgs c = conv_args(op, conv);
+    std::int64_t stride              = 0;
+    const detail::ResidualConvArgs c = conv_args(op, conv, &stride);
     const std::int32_t H = conv.x.ne[0], T = conv.x.ne[1];
     require(is_dense(residual, DType::FP32) && is_matrix(residual, H, T), op,
             "residual must be contiguous FP32 [H,T]");
@@ -213,6 +253,12 @@ void residual_conv_round(const ResidualConv& conv, const Tensor& residual, Tenso
     }
     if (conv.record.data != nullptr) {
         require(!detail::overlaps(out, conv.record), op, "out must not overlap the record");
+    }
+    if (stride != 0) {
+        detail::residual_conv_round_rows_launch(
+            {c, stride}, static_cast<const float*>(residual.data),
+            static_cast<__nv_bfloat16*>(out.data), H, T, stream);
+        return;
     }
     detail::residual_conv_round_launch(c, static_cast<const float*>(residual.data),
                                        static_cast<__nv_bfloat16*>(out.data), H, T, stream);

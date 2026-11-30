@@ -108,7 +108,7 @@ struct ForwardRank {
     cudaStream_t stream          = nullptr;
     int device                   = 0;
     const VisitState* state      = nullptr;
-    const Tensor* positions      = nullptr; // device I32 [T]: first_position + t
+    const Tensor* positions      = nullptr; // device I32 [T]: first_position + t (or row b's)
     const ConvRecord* record     = nullptr;
     const FeatureSink* features  = nullptr;
     const PrefetchLane* prefetch = nullptr;
@@ -123,10 +123,16 @@ struct ForwardCollectives {
 // The tokens of one call: T columns of one sequence starting at absolute position
 // `first_position` (the positions the state already holds). `logit_columns` = the number of last
 // columns whose logits the head computes (0: none, the head is skipped).
+//
+// With `rows` > 1 the T columns are one decode token of each of `rows` sequences: column b is
+// batch row b, at the position in ForwardRank::positions[b], over the lane in VisitState::rows()
+// [b] and the convolution tails of working row b. Such a call has no record or taps; its sinks
+// receive every row's column.
 struct ForwardColumns {
     std::int32_t width          = 0;
     std::int32_t first_position = 0;
     std::int32_t logit_columns  = 0;
+    std::int32_t rows           = 1;
 };
 
 // Rank 0's logits of the last `logit_columns` columns: `logits` BF16 [Vu, n] as the output head
@@ -312,8 +318,9 @@ private:
     std::int32_t max_logit_columns_ = 0;
     // The token embedding table of each rank as the embedding Op's Weight.
     std::array<Weight, 2> embedding_{};
-    // The executing call's columns.
+    // The executing call's columns and batch rows (T_ / B_ columns each).
     std::int32_t T_              = 1;
+    std::int32_t B_              = 1;
     std::int32_t first_position_ = 0;
     ForwardTap* tap_             = nullptr;
     std::array<bool, 2> forked_{};

@@ -27,6 +27,9 @@ struct RetainedHostWeights;
 
 using TokenId = std::int32_t;
 
+// The most requests one Engine decodes together (its scheduler, resource manager and core, and the
+// Inkling 2 Program); the Qwen family's Programs plan up to kMaximumConcurrency of them.
+inline constexpr std::uint32_t kMaximumEngineConcurrency         = 16;
 inline constexpr std::uint32_t kMaximumConcurrency               = 8;
 inline constexpr std::size_t kMaximumContextCacheSessionKeyBytes = 256;
 inline constexpr std::size_t kMaximumExplicitPromptCacheMarkers  = 4;

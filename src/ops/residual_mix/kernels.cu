@@ -20,6 +20,7 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 namespace ninfer::ops::detail {
@@ -169,12 +170,34 @@ __device__ __forceinline__ void conv_residual(const ResidualConvArgs& c,
     }
 }
 
+// Column t of a call whose columns are sequences of their own as the first token of a one-column
+// call: its input, state, base and residual.
+__device__ __forceinline__ ResidualConvArgs column_args(const ResidualConvRows& c, int hidden,
+                                                        int t) {
+    ResidualConvArgs a    = c.conv;
+    const std::int64_t at = static_cast<std::int64_t>(t) * hidden;
+    a.x += at;
+    a.state += static_cast<std::int64_t>(t) * c.state_stride;
+    if (a.base != nullptr) { a.base += at; }
+    if (a.residual != nullptr) { a.residual += at; }
+    return a;
+}
+
+__device__ __forceinline__ const ResidualConvArgs& conv_of(const ResidualConvArgs& c) { return c; }
+
+__device__ __forceinline__ const ResidualConvArgs& conv_of(const ResidualConvRows& c) {
+    return c.conv;
+}
+
 // One CTA per token. kConv: residual_conv_mix (the current source is the residual, computed
-// here); else depth_attention_rmsnorm (BF16 or FP32 current).
-template <int kSources, bool kConv>
+// here); else depth_attention_rmsnorm (BF16 or FP32 current). Conv = ResidualConvRows: every
+// column is a sequence of its own.
+template <int kSources, bool kConv, class Conv = ResidualConvArgs>
 __global__ void __launch_bounds__(kMixThreads)
-    mix_kernel(ResidualConvArgs c, MixArgs m, int hidden, int tokens) {
-    constexpr int kDots = kSources * (1 + kMaxQueries); // squares, then [q][s] dot products
+    mix_kernel(Conv conv, MixArgs m, int hidden, int tokens) {
+    constexpr bool kRows      = std::is_same_v<Conv, ResidualConvRows>;
+    const ResidualConvArgs& c = conv_of(conv);
+    constexpr int kDots       = kSources * (1 + kMaxQueries); // squares, then [q][s] dot products
     __shared__ float partial[kDots][kMixWarps];
     __shared__ float coefficient[kMaxQueries][kMaxSources];
     __shared__ float norm_partial[kMaxQueries][kMixWarps];
@@ -219,7 +242,9 @@ __global__ void __launch_bounds__(kMixThreads)
         for (int s = 0; s < kSources - 1; ++s) {
             raw[s] = *reinterpret_cast<const uint4*>(m.state[s] + row);
         }
-        if constexpr (kConv) {
+        if constexpr (kConv && kRows) {
+            conv_residual(column_args(conv, hidden, t), taps, hidden, 0, h0, v[kSources - 1]);
+        } else if constexpr (kConv) {
             conv_residual(c, taps, hidden, t, h0, v[kSources - 1]);
         } else if (m.current_f32 != nullptr) {
             // An FP32 current (the residual written by the unfused steps): the values the fused
@@ -326,16 +351,26 @@ __global__ void __launch_bounds__(kMixThreads)
     }
 }
 
-// residual_conv_round: one thread per (channel, token).
+// residual_conv_round: one thread per (channel, token). Conv as mix_kernel's.
+template <class Conv = ResidualConvArgs>
 __global__ void __launch_bounds__(kBlock)
-    residual_conv_round_kernel(ResidualConvArgs c, const float* __restrict__ residual,
+    residual_conv_round_kernel(Conv conv, const float* __restrict__ residual,
                                __nv_bfloat16* __restrict__ out, int hidden, int tokens) {
-    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * kBlock + threadIdx.x;
+    const ResidualConvArgs& c = conv_of(conv);
+    const std::int64_t i      = static_cast<std::int64_t>(blockIdx.x) * kBlock + threadIdx.x;
     if (i >= static_cast<std::int64_t>(hidden) * tokens) { return; }
     pdl_enter();
     const int t = static_cast<int>(i / hidden);
     const int h = static_cast<int>(i - static_cast<std::int64_t>(t) * hidden);
     ConvLoads l;
+    if constexpr (std::is_same_v<Conv, ResidualConvRows>) {
+        const ResidualConvArgs a = column_args(conv, hidden, t);
+        conv_load(a, hidden, h, 0, l);
+        const float r = residual[i];
+        out[i]        = __float2bfloat16_rn(__fadd_rn(r, conv_value(a, l)));
+        conv_store(a, hidden, h, 0, l);
+        return;
+    }
     conv_load(c, hidden, h, t, l);
     const float r = residual[i];
     out[i]        = __float2bfloat16_rn(__fadd_rn(r, conv_value(c, l)));
@@ -363,6 +398,15 @@ void residual_conv_mix_launch(const ResidualConvArgs& c, const MixArgs& m, int s
     });
 }
 
+void residual_conv_mix_rows_launch(const ResidualConvRows& c, const MixArgs& m, int sources,
+                                   int hidden, int tokens, cudaStream_t stream) {
+    by_sources(sources, [&]<int kS>() {
+        launch_maybe_dependent(true, dim3(static_cast<unsigned>(tokens)),
+                               dim3(static_cast<unsigned>(mix_threads(hidden))), 0, stream,
+                               mix_kernel<kS, true, ResidualConvRows>, c, m, hidden, tokens);
+    });
+}
+
 void depth_attention_rmsnorm_launch(const MixArgs& m, int sources, int hidden, int tokens,
                                     cudaStream_t stream) {
     by_sources(sources, [&]<int kS>() {
@@ -376,8 +420,17 @@ void residual_conv_round_launch(const ResidualConvArgs& c, const float* residual
                                 __nv_bfloat16* out, int hidden, int tokens, cudaStream_t stream) {
     const std::int64_t n = static_cast<std::int64_t>(hidden) * tokens;
     launch_maybe_dependent(true, dim3(static_cast<unsigned>((n + kBlock - 1) / kBlock)),
-                           dim3(kBlock), 0, stream, residual_conv_round_kernel, c, residual, out,
+                           dim3(kBlock), 0, stream, residual_conv_round_kernel<>, c, residual, out,
                            hidden, tokens);
+}
+
+void residual_conv_round_rows_launch(const ResidualConvRows& c, const float* residual,
+                                     __nv_bfloat16* out, int hidden, int tokens,
+                                     cudaStream_t stream) {
+    const std::int64_t n = static_cast<std::int64_t>(hidden) * tokens;
+    launch_maybe_dependent(true, dim3(static_cast<unsigned>((n + kBlock - 1) / kBlock)),
+                           dim3(kBlock), 0, stream, residual_conv_round_kernel<ResidualConvRows>, c,
+                           residual, out, hidden, tokens);
 }
 
 } // namespace ninfer::ops::detail

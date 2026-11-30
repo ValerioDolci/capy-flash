@@ -28,7 +28,7 @@ struct AdmissionProtection {
     std::uint64_t epoch_id        = 0;
     std::uint64_t head_request_id = 0;
     ProgramResourceRevision resource_revision;
-    std::array<std::uint64_t, kMaximumConcurrency> donor_ids{};
+    std::array<std::uint64_t, kMaximumEngineConcurrency> donor_ids{};
     std::size_t donor_count = 0;
 };
 

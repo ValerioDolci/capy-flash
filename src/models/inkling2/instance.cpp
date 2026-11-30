@@ -19,8 +19,8 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// What this Program implements: one request at a time, text only, speculative decoding with the
-// artifact's drafter only (--spec mtp), a device-only context cache.
+// What this Program implements: up to kMaximumEngineConcurrency requests at a time, text only,
+// speculative decoding with the artifact's drafters, a device-only context cache at one request.
 void validate_options(const EngineOptions& options, const ExecutionContext& execution) {
     if (options.tp != 1 && options.tp != 2) {
         throw std::invalid_argument("Inkling 2 runs on one or two GPUs: pass --tp 1 or --tp 2");
@@ -31,9 +31,17 @@ void validate_options(const EngineOptions& options, const ExecutionContext& exec
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
-    if (options.max_concurrency != 1) {
-        throw std::invalid_argument("Inkling 2 serves one request at a time: pass "
-                                    "--max-concurrency 1");
+    // More than one request: every lane holds max_context positions of its own, decoded together
+    // in one forward per step; the context cache keeps one lane's sequence and needs one lane.
+    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumEngineConcurrency) {
+        throw std::invalid_argument("Inkling 2 serves 1.." +
+                                    std::to_string(kMaximumEngineConcurrency) +
+                                    " requests at a time: pass --max-concurrency 1.." +
+                                    std::to_string(kMaximumEngineConcurrency));
+    }
+    if (options.max_concurrency > 1 && options.context_cache.enabled) {
+        throw std::invalid_argument("Inkling 2 with --max-concurrency above 1 has no context "
+                                    "cache: pass --no-prefix-reuse");
     }
     // The context cache keeps the last sequence of the one lane on the device (endpoint and prompt
     // anchor); it has no Host or disk tier.

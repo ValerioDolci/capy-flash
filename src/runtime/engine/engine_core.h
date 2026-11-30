@@ -85,7 +85,7 @@ public:
                      // conversation loses its turn closures). At tp 1 the checkpoint spills to
                      // the Host as upstream's does.
                      options.tp > 1) {
-        if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
+        if (max_concurrency_ == 0 || max_concurrency_ > kMaximumEngineConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0 ||
             !(decode_share_ >= 0.0F && decode_share_ <= 16.0F)) {
             throw std::invalid_argument("Engine core bounds are invalid");
@@ -320,7 +320,7 @@ private:
     };
 
     struct ActiveExposureSet {
-        std::array<ActiveExposure, kMaximumConcurrency> entries{};
+        std::array<ActiveExposure, kMaximumEngineConcurrency> entries{};
         std::size_t size = 0;
     };
 
@@ -937,8 +937,9 @@ private:
         request_admission_check();
     }
 
-    [[nodiscard]] std::array<bool, kMaximumConcurrency> snapshot_cancellations() const noexcept {
-        std::array<bool, kMaximumConcurrency> cancelled{};
+    [[nodiscard]] std::array<bool, kMaximumEngineConcurrency>
+    snapshot_cancellations() const noexcept {
+        std::array<bool, kMaximumEngineConcurrency> cancelled{};
         // An already-issued active unit may finish while another row owns the global resource
         // transaction.  Its cancellation cannot release topology until that transaction reaches
         // a stable terminal state.
@@ -1012,8 +1013,9 @@ private:
         return changed;
     }
 
-    void cancel_active_requests(const std::array<bool, kMaximumConcurrency>& cancelled_at_boundary,
-                                HostPhaseMeasurement& boundary) {
+    void
+    cancel_active_requests(const std::array<bool, kMaximumEngineConcurrency>& cancelled_at_boundary,
+                           HostPhaseMeasurement& boundary) {
         if (instance_.program->has_context_transaction()) { return; }
         bool changed = false;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
@@ -1086,16 +1088,17 @@ private:
         return have_pending;
     }
 
-    void commit_pending(PendingBatch&& pending, std::span<const std::uint32_t> lane_indices,
-                        bool decode_round,
-                        const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
+    void
+    commit_pending(PendingBatch&& pending, std::span<const std::uint32_t> lane_indices,
+                   bool decode_round,
+                   const std::array<bool, kMaximumEngineConcurrency>& cancelled_at_unit_start) {
         EnginePhaseScope phase(*this, EngineHostPhase::CommitOutput);
         const std::size_t row_count = lane_indices.size();
         if (row_count == 0 || row_count != pending.row_count() || pending.row_stride() == 0 ||
             (!pending.row_counts().empty() && pending.row_counts().size() != row_count) ||
             pending.tokens().size() < static_cast<std::size_t>(pending.row_stride()) * row_count) {
             const auto discarded = instance_.program->abort_pending(std::move(pending));
-            std::array<LaneId, kMaximumConcurrency> invalid_lanes{};
+            std::array<LaneId, kMaximumEngineConcurrency> invalid_lanes{};
             for (std::size_t row = 0; row < row_count; ++row) {
                 invalid_lanes[row] = LaneId{lane_indices[row]};
             }
@@ -1104,19 +1107,19 @@ private:
             throw std::logic_error("pending batch returned an invalid ragged layout");
         }
 
-        std::array<LaneId, kMaximumConcurrency> lanes{};
-        std::array<CommitDecision, kMaximumConcurrency> decisions{};
-        std::array<FinishReason, kMaximumConcurrency> finish_reasons{};
-        std::array<ContinuationAction, kMaximumConcurrency> continuations{};
-        std::array<std::size_t, kMaximumConcurrency> generated_sizes{};
-        std::array<bool, kMaximumConcurrency> cancelled{};
+        std::array<LaneId, kMaximumEngineConcurrency> lanes{};
+        std::array<CommitDecision, kMaximumEngineConcurrency> decisions{};
+        std::array<FinishReason, kMaximumEngineConcurrency> finish_reasons{};
+        std::array<ContinuationAction, kMaximumEngineConcurrency> continuations{};
+        std::array<std::size_t, kMaximumEngineConcurrency> generated_sizes{};
+        std::array<bool, kMaximumEngineConcurrency> cancelled{};
         // Structured output: rows whose constraint failed (dead end reached, or a token the
         // matcher refused). They commit as terminal without publishing and fail at settlement.
-        std::array<bool, kMaximumConcurrency> failed{};
+        std::array<bool, kMaximumEngineConcurrency> failed{};
         bool generated_staged = false;
-        std::array<std::shared_ptr<Request>, kMaximumConcurrency> terminal_requests{};
-        std::array<std::uint32_t, kMaximumConcurrency> terminal_lanes{};
-        std::array<FinishReason, kMaximumConcurrency> terminal_reasons{};
+        std::array<std::shared_ptr<Request>, kMaximumEngineConcurrency> terminal_requests{};
+        std::array<std::uint32_t, kMaximumEngineConcurrency> terminal_lanes{};
+        std::array<FinishReason, kMaximumEngineConcurrency> terminal_reasons{};
         std::size_t terminal_count = 0;
         for (std::size_t row = 0; row < row_count; ++row) {
             lanes[row] = LaneId{lane_indices[row]};
@@ -1411,10 +1414,9 @@ private:
         (void)progress_context_transaction(false);
     }
 
-    void
-    resolve_prefill_progress(const std::shared_ptr<Request>& request,
-                             typename ModelContract::PrefillProgress&& progress,
-                             const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
+    void resolve_prefill_progress(
+        const std::shared_ptr<Request>& request, typename ModelContract::PrefillProgress&& progress,
+        const std::array<bool, kMaximumEngineConcurrency>& cancelled_at_unit_start) {
         EnginePhaseScope phase(*this, EngineHostPhase::CommitOutput);
         ++cumulative_stats_.host_work.prefill_units;
         ++request->host_timing.prefill_units;
@@ -1465,7 +1467,8 @@ private:
         progress.pending.reset();
     }
 
-    void run_prefill_step(const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
+    void
+    run_prefill_step(const std::array<bool, kMaximumEngineConcurrency>& cancelled_at_unit_start) {
         nvtx::ScopedRange prefill_range(nvtx::Name::Prefill, nvtx::Category::Prefill);
         EnginePhaseScope setup(*this, EngineHostPhase::CommitOutput);
         const auto prefill_lane = scheduler_.prefill_lane();
@@ -1861,7 +1864,7 @@ private:
                 throw std::logic_error("blocked FIFO head has no protection epoch");
             }
 
-            std::array<SequenceHandle, kMaximumConcurrency> persistent_borrowers{};
+            std::array<SequenceHandle, kMaximumEngineConcurrency> persistent_borrowers{};
             std::size_t persistent_borrower_count = 0;
             for (const auto& active_request : slots_) {
                 if (active_request == nullptr ||
@@ -1938,8 +1941,9 @@ private:
         }
     }
 
-    void run_decode_round(const RoundMembership& membership,
-                          const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
+    void
+    run_decode_round(const RoundMembership& membership,
+                     const std::array<bool, kMaximumEngineConcurrency>& cancelled_at_unit_start) {
         nvtx::ScopedRange decode_range(nvtx::Name::Decode, nvtx::Category::Decode,
                                        static_cast<std::uint64_t>(membership.size));
         RoundMasks<OutputSession> masks;
@@ -2043,10 +2047,11 @@ private:
         ControlMembership membership;
         membership.row_stride = scheduled.row_stride;
         membership.tokens.reserve(scheduled.tokens.size());
-        std::array<std::uint32_t, kMaximumConcurrency> failed_lanes{};
+        std::array<std::uint32_t, kMaximumEngineConcurrency> failed_lanes{};
         std::size_t failed_count = 0;
-        std::array<std::size_t, kMaximumConcurrency> generated_sizes{};
-        std::array<std::optional<std::uint32_t>, kMaximumConcurrency> prefix_execution_splits{};
+        std::array<std::size_t, kMaximumEngineConcurrency> generated_sizes{};
+        std::array<std::optional<std::uint32_t>, kMaximumEngineConcurrency>
+            prefix_execution_splits{};
         bool generated_staged         = false;
         const auto rollback_generated = [&]() noexcept {
             for (std::size_t row = 0; row < scheduled.size; ++row) {
@@ -2263,7 +2268,7 @@ private:
 
     // The requests that held a lane or a materialization when the Program was cleared.
     struct DetachedRequests {
-        std::array<std::shared_ptr<Request>, kMaximumConcurrency + 1> requests{};
+        std::array<std::shared_ptr<Request>, kMaximumEngineConcurrency + 1> requests{};
         std::uint32_t count = 0;
     };
 
@@ -2492,7 +2497,7 @@ private:
     std::size_t outstanding_              = 0;
     std::uint64_t next_request_id_        = 1;
     std::uint64_t next_publication_order_ = 1;
-    std::array<std::shared_ptr<Request>, kMaximumConcurrency> slots_{};
+    std::array<std::shared_ptr<Request>, kMaximumEngineConcurrency> slots_{};
     std::optional<MaterializingRequest> materializing_;
     // offload_idle_device_kv(): the Program resource revision it last left behind.
     std::uint64_t idle_kv_revision_ = 0;
@@ -2502,7 +2507,7 @@ private:
     std::atomic<bool> admission_check_pending_{false};
     std::uint64_t worker_accounted_elapsed_ns_ = 0;
     HostWorkClass current_host_work_class_     = HostWorkClass::Control;
-    std::array<std::uint32_t, kMaximumConcurrency> current_decode_lanes_{};
+    std::array<std::uint32_t, kMaximumEngineConcurrency> current_decode_lanes_{};
     std::size_t current_decode_lane_count_ = 0;
     RuntimeStats cumulative_stats_;
     RuntimeStats published_stats_;

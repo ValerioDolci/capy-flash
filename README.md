@@ -16,7 +16,7 @@ Anthropic-compatible HTTP API, so agent tools such as Claude Code, Codex CLI and
 - **Inkling 2 Mini** is a mixture-of-experts model whose weights fit two GPUs: it runs entirely on them, split over
   two 16 GB cards, with the checkpoint's own weights and nothing requantized, and two drafters for speculative
   decoding (a fine-tuned DSpark drafter and Inco's DFlash2; its launcher's `--spec auto` picks one, or none, at every
-  step). Text only, one request at a time ([what it does and does not do](#inkling-2-mini)).
+  step). Text only, up to sixteen requests decoded together ([what it does and does not do](#inkling-2-mini)).
 - For agents: a prefix cache across turns, idle conversations moved to RAM (and optionally to disk) instead of being
   recomputed, and the expert cache follows the conversation. For long contexts Flash-Next can also keep the KV cache
   of the conversations being generated in RAM (`--kv-ram-active`), with one request or several at once.
@@ -25,7 +25,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.16.8**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.16.9**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -275,8 +275,16 @@ its projections stored in 8 bits). `--spec auto`, the launcher's default, choose
   and adaptive 0.99; other names are refused. A request without it gets the template's default, 0.9. On the
   [agentic coding bench](docs/reports/agentic-bench.md), with the pi agent and LoopCD, medium scored 0.44, none 0.39
   and 0.99 0.31; no difference excludes zero at 95 %.
+- **More than one request:** `--max-concurrency 2` to `16` (with `--no-prefix-reuse`) decodes the active requests
+  together, one forward per step for all of them; each request's text is the one it gets alone (greedy, and with
+  sampling for the same seed). The requests share one KV pool of `--kv-capacity` tokens (default `--max-context`,
+  `auto` takes what fits): a request holds the positions of its prompt and its output limit from admission to the
+  end, and one that does not fit waits. With `--spec auto` the drafter follows one request and drafts while it is the
+  only one decoding. On two RTX 5070 Ti with LoopCD, 300-token prompts and 512-token answers: 186 tok/s for one
+  request, 270, 373, 473 and 551 tok/s in total for 2, 4, 8 and 16 decoding together. Each request of 16 takes about
+  90 MiB of fixed state per card besides its KV (`--max-context 32768` leaves a pool of 163,840 tokens with LoopCD).
 - **What it does not do (yet):** images (`--vision` is refused); `--lm-head-draft` (refused);
-  more than one request at a time (`--max-concurrency` must be 1; further requests queue); one 16 GB card; structured
+  the context cache with more than one request at a time; more than sixteen; one 16 GB card; structured
   output and grammars; `tool_choice` other than automatic; the RAM and disk tiers of the context cache
   (`--disk-cache-dir` is refused) and shared prefixes between conversations; a
   `--kv-dtype` other than `bf16` (refused); continuing a final assistant message. The empty-reply EOS guard is off
@@ -429,7 +437,7 @@ prefill and long context, memory and start-up, llama.cpp on the same machine, an
 | Flash-Next NVFP4 | 1 | 70.5 → 82.1 (MTP 3) | | |
 | Flash-Next 64 GB | 2 | 136.2 → 197.5 (MTP 3) | 369.1 (no drafter) | 5,915 (22.1 s) |
 | Flash-Next 64 GB | 1 | 85.0 → 112.2 (MTP 3) | | 4,154 (31.5 s) |
-| Inkling 2 Mini | 2 | 205.0 → 255.1 (`--spec auto`); 205.0 with DSpark 3 alone, 255.1 with DFlash2 3 alone | one request at a time | |
+| Inkling 2 Mini | 2 | 205.0 → 255.1 (`--spec auto`); 205.0 with DSpark 3 alone, 255.1 with DFlash2 3 alone | | |
 
 One request: 8 prose prompts, 256-token answers, temperature 0, total tokens over total decode time. Concurrent
 clients: each sends its next prompt as soon as its answer ends, throughput over a 40 s window; with more clients the
@@ -483,7 +491,8 @@ run (the GB300 reference: 26.5k), no malformed tool call in 1,124. The 9-task co
   and long streamed prefills differ in the last bits; quality is measured with that in place.
 - Decode of Flash-Next is bound by host-RAM bandwidth for the experts computed on the CPU (about 270-300 per MTP
   window), so a slower CPU or RAM decodes slower.
-- Inkling 2 Mini: text only, one request at a time, no structured output, two 16 GB GPUs (one 32 GB card not
+- Inkling 2 Mini: text only, up to sixteen requests at a time (no context cache above one), no structured output, two
+  16 GB GPUs (one 32 GB card not
   verified), quality not measured with benchmarks; a drafter can decode slower than none when few of its drafts are
   accepted; `--spec auto`, the launcher's default, stays a few per cent below the better of the two drafters on
   answers about long documents (at worst 11 %); with LoopCD both drafters fit 229,376 tokens of context, not 253,952;
@@ -502,6 +511,15 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.16.9** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.16.9)): Inkling 2 Mini serves up
+to 16 requests at a time
+- `--max-concurrency 2` to `16` with `--no-prefix-reuse`, added after the artifact to the launcher (which still serves
+  one request at a time with the prefix cache), decodes the active requests as one batch; each request's text is the
+  one it gets alone. On 2 × RTX 5070 Ti with `--spec auto` and LoopCD: 180.6 tok/s for one request without the
+  drafter, 270, 373, 473 and 551 tok/s in total for 2, 4, 8 and 16. The drafter proposes only while one request is
+  decoding alone. The requests share one KV pool; each 4,096-token prefill block pauses the others for about 0.57 s.
+- The engine core accepts up to 16 concurrent requests; Qwen3.8-27B and Flash-Next keep their limit of 8.
 
 **v0.16.8** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.16.8)): faster Flash-Next NVFP4
 prefill on long prompts; the message-gate tests pass with CUDA 13.4; the Vision tower for the 64 GB edition
@@ -645,7 +663,7 @@ tokens except the prompts of the 64 GB Flash-Next edition
 changes for the Qwen models
 - **Inkling 2 Mini** on two 16 GB GPUs: chat, streaming, tool calls and thinking budgets over the OpenAI and
   Anthropic endpoints, from the original checkpoint without requantizing: its NVFP4 and MXFP8 experts as published,
-  dense weights in BF16 ([details](#inkling-2-mini)). Text only, one request at a time.
+  dense weights in BF16 ([details](#inkling-2-mini)). Text only, up to sixteen requests decoded together.
 - Speculative decoding for Inkling 2 Mini with the checkpoint's DSpark drafter (`--spec mtp --draft-tokens 3`,
   on in `capy-serve-inkling2-mini.sh`, `NINFER_DRAFTER=0` turns it off; the artifact needs `--components text,mtp`): greedy and sampled requests, the same text as without
   the drafter. Speed at temperature 0: 149.0 tok/s against 127.5 on a short prompt, 166.6 against 112.8 at 12,800

@@ -20,6 +20,13 @@ struct ResidualConvArgs {
     float* residual           = nullptr; // residual_conv_mix: the FP32 sum
 };
 
+// A call whose every column is a sequence of its own (one token each): column t's state is
+// conv.state + t * state_stride elements.
+struct ResidualConvRows {
+    ResidualConvArgs conv;
+    std::int64_t state_stride = 0;
+};
+
 // The depth attention and the RMS norms of its first `norms` queries.
 struct MixArgs {
     const __nv_bfloat16* state[kDepthAttentionMaxStates] = {};
@@ -38,9 +45,14 @@ struct MixArgs {
 
 void residual_conv_mix_launch(const ResidualConvArgs& c, const MixArgs& m, int sources, int hidden,
                               int tokens, cudaStream_t stream);
+void residual_conv_mix_rows_launch(const ResidualConvRows& c, const MixArgs& m, int sources,
+                                   int hidden, int tokens, cudaStream_t stream);
 void depth_attention_rmsnorm_launch(const MixArgs& m, int sources, int hidden, int tokens,
                                     cudaStream_t stream);
 void residual_conv_round_launch(const ResidualConvArgs& c, const float* residual,
                                 __nv_bfloat16* out, int hidden, int tokens, cudaStream_t stream);
+void residual_conv_round_rows_launch(const ResidualConvRows& c, const float* residual,
+                                     __nv_bfloat16* out, int hidden, int tokens,
+                                     cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

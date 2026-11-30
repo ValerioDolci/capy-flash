@@ -258,7 +258,7 @@ public:
           prefix_index_(checked_prefix_index_capacity(private_catalog_capacity,
                                                       shared_catalog_capacity, max_long_anchors)),
           max_long_anchors_(max_long_anchors), cost_model_(std::move(cost_model)) {
-        if (lane_count == 0 || lane_count > kMaximumConcurrency ||
+        if (lane_count == 0 || lane_count > kMaximumEngineConcurrency ||
             private_catalog_capacity < lane_count) {
             throw std::invalid_argument("logical resource-manager bounds are invalid");
         }
@@ -3896,7 +3896,7 @@ private:
     std::uint32_t shared_catalog_count_ = 0;
     bool cache_enabled_                 = true;
     bool reclaim_private_for_capture_   = false;
-    std::array<LogicalLaneState, kMaximumConcurrency> lanes_{};
+    std::array<LogicalLaneState, kMaximumEngineConcurrency> lanes_{};
     std::vector<CatalogEntry> catalog_;
     std::vector<SharedCatalogEntry> shared_catalog_;
     std::vector<SessionIndexEntry> session_index_;
@@ -3904,7 +3904,7 @@ private:
     std::vector<CheckpointObservation> observation_scratch_;
     std::vector<PrefixDemandRecord> demand_window_;
     std::uint32_t max_long_anchors_ = 0;
-    std::array<ActiveEntry, kMaximumConcurrency> active_{};
+    std::array<ActiveEntry, kMaximumEngineConcurrency> active_{};
     using ContextTransaction =
         std::variant<std::monostate, MaterializationRecord, ActiveCaptureRecord>;
     ContextTransaction transaction_;

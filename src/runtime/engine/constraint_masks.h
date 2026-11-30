@@ -94,8 +94,8 @@ public:
     }
 
 private:
-    std::array<OutputSession*, kMaximumConcurrency> outputs_{};
-    std::array<std::size_t, kMaximumConcurrency> committed_{};
+    std::array<OutputSession*, kMaximumEngineConcurrency> outputs_{};
+    std::array<std::size_t, kMaximumEngineConcurrency> committed_{};
     bool any_ = false;
 };
 

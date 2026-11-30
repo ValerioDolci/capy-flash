@@ -20,7 +20,10 @@ inline constexpr std::int32_t kResidualMixMaxHidden = 3072;
  *   weight  FP32 ne = {4, H}
  *   scale   finite
  *   state   BF16 ne = {H, 3}: advanced in place when `record` is empty (then T must be 1),
- *           read only otherwise
+ *           read only otherwise; or, with T > 1 and no record, ne = {H, 3, T}: each column t is
+ *           the one token of a sequence of its own whose state (contiguous ne = {H, 3}) is
+ *           state[:, :, t] at the 16-byte multiple stride nb[2], advanced in place. Each column
+ *           then has the bits of a one-token call on its own state.
  *   record  BF16 ne = {H, T + 3}, or empty (data == nullptr): the call's input history
  *           (short_conv_record.h)
  */

@@ -1287,6 +1287,49 @@ struct DecodeShared {
 template <int HB>
 constexpr int kDecodeThreads = kKeyWarps * HB * kWarp;
 
+// The decode route's shared memory at more than one batch row: the K rows (for the logits) and
+// then the V rows (for the sums) of the block's keys in one buffer, the call's k' and v' beside
+// it, so that two blocks fit an SM; every other member as DecodeShared.
+template <int HB>
+struct DecodeRowsShared {
+    QueryState<HB, 4> state;
+
+    union {
+        __align__(16) __half value[kChunkUnit][kWarp * 4];
+        __align__(16) __nv_bfloat16 keys[kChunkUnit][kWarp * 4 + 8];
+    };
+
+    __align__(16) __nv_bfloat16 own_key[kWarp * 4];
+    __align__(16) __half own_value[kWarp * 4];
+    float warp_m[kKeyWarps][HB];
+    float warp_z[kKeyWarps][HB];
+    float chunk_m[HB];
+    float chunk_z[HB];
+    float all_m[kDecodeBlocks][HB];
+    float all_z[kDecodeBlocks][HB];
+    float partial[kKeyWarps][HB][kWarp * 4];
+    float chunk_out[HB][kWarp * 4];
+};
+
+// stage_rows' copies of one kind (keys: K rows, else V rows), for DecodeRowsShared.
+template <int HB, class Cache>
+__device__ __forceinline__ void stage_kind(const Cache& cache, int row, int g, int first,
+                                           int committed, int D, bool keys,
+                                           DecodeRowsShared<HB>& sh) {
+    const int vectors = D / 8;
+    const int all     = kChunkUnit * vectors;
+    for (int i = threadIdx.x; i < all; i += blockDim.x) {
+        const int key = i / vectors, u = i % vectors;
+        const int s = first + key;
+        if (s >= committed) continue;
+        if (keys)
+            __pipeline_memcpy_async(&sh.keys[key][u * 8], cache.key(row, g, s) + u * 8, 16);
+        else
+            __pipeline_memcpy_async(&sh.value[key][u * 8], cache.value(row, g, s) + u * 8, 16);
+    }
+    __pipeline_commit();
+}
+
 __device__ __forceinline__ void prefetch_line(const void* line) {
     asm volatile("prefetch.global.L2 [%0];" ::"l"(line));
 }
@@ -1321,13 +1364,16 @@ __device__ __forceinline__ PrologueItem decode_item(const RelativeSinkOperands& 
     return prologue_item(op, j == 2 * HB ? 2 : 3, query.g, query.token);
 }
 
-template <int HB, class Cache>
+// kRows (calls of more than one batch row, DecodeRowsShared): the V rows are copied after the
+// logits, into the buffer the K rows held; the arithmetic is the same, so are the bits.
+template <int HB, class Cache, bool kRows = false>
 __global__ void __cluster_dims__(kDecodeBlocks, 1, 1) __launch_bounds__(kDecodeThreads<HB>)
     decode_kernel(RelativeSinkOperands op, Cache cache) {
     namespace cg                    = cooperative_groups;
     const cg::cluster_group cluster = cg::this_cluster();
     extern __shared__ __align__(16) unsigned char decode_shared[];
-    auto& sh        = *reinterpret_cast<DecodeShared<HB>*>(decode_shared);
+    using Shared    = std::conditional_t<kRows, DecodeRowsShared<HB>, DecodeShared<HB>>;
+    auto& sh        = *reinterpret_cast<Shared*>(decode_shared);
     const int lane  = threadIdx.x % kWarp;
     const int warp  = threadIdx.x / kWarp;
     const int group = warp % kKeyWarps;     // the warp's 32 keys
@@ -1361,13 +1407,20 @@ __global__ void __cluster_dims__(kDecodeBlocks, 1, 1) __launch_bounds__(kDecodeT
         }
     }
     pdl_enter();
-    stage_rows<HB>(cache, guess_row, slice, guess_first, guess, D, sh);
+    if constexpr (kRows)
+        stage_kind<HB>(cache, guess_row, slice, guess_first, guess, D, true, sh);
+    else
+        stage_rows<HB>(cache, guess_row, slice, guess_first, guess, D, sh);
 
     const Query query = make_query<HB>(op, cache, token, slice);
     const bool alone  = query.chunks == 1;
     if (query.p != guess || query.row != guess_row) {
         __pipeline_wait_prior(0);
-        stage_rows<HB>(cache, query.row, query.g, query.lo + rank * kChunkUnit, query.L, D, sh);
+        if constexpr (kRows)
+            stage_kind<HB>(cache, query.row, query.g, query.lo + rank * kChunkUnit, query.L, D,
+                           true, sh);
+        else
+            stage_rows<HB>(cache, query.row, query.g, query.lo + rank * kChunkUnit, query.L, D, sh);
     }
     if (alone && rank > 0) {
         __pipeline_wait_prior(0);
@@ -1405,10 +1458,15 @@ __global__ void __cluster_dims__(kDecodeBlocks, 1, 1) __launch_bounds__(kDecodeT
                 sh.state.q[warp][d] = x[i];
             else if (warp < 2 * HB && i == 0)
                 sh.state.rel[warp - HB][d] = x[0];
-            else if (warp == 2 * HB && d < D)
+            else if (warp == 2 * HB && d < D) {
                 sh.keys[query.p - begin][d] = __float2bfloat16_rn(x[i]);
-            else if (warp == 2 * HB + 1 && d < D)
-                sh.value[query.p - begin][d] = __float2half_rn(x[i]);
+                if constexpr (kRows) sh.own_key[d] = __float2bfloat16_rn(x[i]);
+            } else if (warp == 2 * HB + 1 && d < D) {
+                if constexpr (kRows)
+                    sh.own_value[d] = __float2half_rn(x[i]);
+                else
+                    sh.value[query.p - begin][d] = __float2half_rn(x[i]);
+            }
         }
     }
     __pipeline_wait_prior(0);
@@ -1451,6 +1509,13 @@ __global__ void __cluster_dims__(kDecodeBlocks, 1, 1) __launch_bounds__(kDecodeT
         sh.warp_z[group][hh] = z;
     }
     __syncthreads();
+    if constexpr (kRows) {
+        // Every logit is done: the V rows take the K rows' place, the call's v' its row.
+        stage_kind<HB>(cache, query.row, query.g, begin, query.L, D, false, sh);
+        if (owner && static_cast<int>(threadIdx.x) < D / 8)
+            reinterpret_cast<uint4*>(&sh.value[query.p - begin][0])[threadIdx.x] =
+                reinterpret_cast<const uint4*>(sh.own_value)[threadIdx.x];
+    }
     float chunk_m = sh.warp_m[0][hh], chunk_z = sh.warp_z[0][hh];
     for (int w = 1; w < kKeyWarps; ++w)
         merge_stats(chunk_m, chunk_z, sh.warp_m[w][hh], sh.warp_z[w][hh]);
@@ -1469,12 +1534,16 @@ __global__ void __cluster_dims__(kDecodeBlocks, 1, 1) __launch_bounds__(kDecodeT
         // One remote read per thread, then combine_stats from this block's copy.
         if (static_cast<int>(threadIdx.x) < query.chunks * HB) {
             const int c = threadIdx.x / HB, k = threadIdx.x % HB;
-            const DecodeShared<HB>* other = cluster.map_shared_rank(&sh, c);
-            sh.all_m[c][k]                = other->chunk_m[k];
-            sh.all_z[c][k]                = other->chunk_z[k];
+            const Shared* other = cluster.map_shared_rank(&sh, c);
+            sh.all_m[c][k]      = other->chunk_m[k];
+            sh.all_z[c][k]      = other->chunk_z[k];
         }
         __syncthreads();
         combine_stats(sink, &sh.all_m[0][hh], &sh.all_z[0][hh], query.chunks, HB, top, norm);
+    }
+    if constexpr (kRows) {
+        __pipeline_wait_prior(0);
+        __syncthreads();
     }
 
     // sum_s bf16(p_s) v_s over the warp's keys in lane order for the warp's head; lane l takes
@@ -1529,11 +1598,17 @@ __global__ void __cluster_dims__(kDecodeBlocks, 1, 1) __launch_bounds__(kDecodeT
                output % D] = gated_value(sum, op.gate != nullptr, gate);
     // The call's K/V row; the slot it overwrites (position p - capacity) is outside the window.
     if (owner && cache.retains(query.p, query.L + op.tokens)) {
-        const int vectors = D / 8;
-        const int t       = static_cast<int>(threadIdx.x);
+        const int vectors   = D / 8;
+        const int t         = static_cast<int>(threadIdx.x);
+        const auto* own_key = [&] {
+            if constexpr (kRows)
+                return sh.own_key;
+            else
+                return sh.keys[query.p - begin];
+        }();
         if (t < vectors)
             reinterpret_cast<uint4*>(cache.key(query.row, query.g, query.p))[t] =
-                reinterpret_cast<const uint4*>(sh.keys[query.p - begin])[t];
+                reinterpret_cast<const uint4*>(own_key)[t];
         else if (t < 2 * vectors)
             reinterpret_cast<uint4*>(cache.value(query.row, query.g, query.p))[t - vectors] =
                 reinterpret_cast<const uint4*>(&sh.value[query.p - begin][0])[t - vectors];
@@ -2401,6 +2476,22 @@ void launch_routes(const RelativeSinkOperands& op, const Cache& cache, cudaStrea
     const int group        = op.query_heads / op.kv_heads;
     const int slices       = op.kv_heads * ((group + HB - 1) / HB);
     const int tokens       = op.tokens * op.batch;
+    if constexpr (E == 4 && std::is_same_v<Cache, RingAccess>) {
+        // More than one batch row: two blocks per SM (decode_kernel kRows), the same bits.
+        if (group <= HB && decode_route(cache, op.tokens) && op.batch > 1) {
+            constexpr int kBytes = sizeof(DecodeRowsShared<HB>);
+            static FuncAttrPerDevice attribute, carveout;
+            attribute.ensure(decode_kernel<HB, Cache, true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes);
+            carveout.ensure(decode_kernel<HB, Cache, true>,
+                            cudaFuncAttributePreferredSharedMemoryCarveout,
+                            cudaSharedmemCarveoutMaxShared);
+            launch_maybe_dependent(true, dim3(kDecodeBlocks * op.kv_heads, tokens),
+                                   dim3(kDecodeThreads<HB>), kBytes, stream,
+                                   decode_kernel<HB, Cache, true>, op, cache);
+            return;
+        }
+    }
     if constexpr (E == 4) {
         if (group <= HB && decode_route(cache, op.tokens)) {
             constexpr int kBytes = sizeof(DecodeShared<HB>);

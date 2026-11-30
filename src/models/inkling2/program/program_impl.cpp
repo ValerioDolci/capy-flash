@@ -39,7 +39,8 @@ void require_unconstrained(runtime::TokenMaskProvider* masks, std::size_t rows) 
 ProgramImpl::ProgramImpl(SequencePlanImpl plan, std::unique_ptr<ProgramExecution> execution)
     : plan_(plan), execution_(std::move(execution)), lanes_(plan.layout.max_concurrency) {
     if (execution_ == nullptr || plan_.layout.max_concurrency == 0 ||
-        plan_.layout.max_concurrency > kMaximumConcurrency || plan_.layout.prefill_chunk == 0) {
+        plan_.layout.max_concurrency > kMaximumEngineConcurrency ||
+        plan_.layout.prefill_chunk == 0) {
         throw std::logic_error("Inkling 2 Program plan is invalid");
     }
     transport_ = execution_->tp_transport();
@@ -113,7 +114,14 @@ std::vector<float> ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint3
     }
     resident_.reset();
     execution_->reset(0);
-    return execution_->score(tokens, first_target);
+    // With a page pool lane 0 holds the pages of the scored tokens for the call.
+    if (plan_.layout.pool_pages != 0 &&
+        !execution_->map_lane(0, static_cast<std::uint32_t>(tokens.size()))) {
+        throw std::invalid_argument("causal score window exceeds the KV page pool");
+    }
+    std::vector<float> out = execution_->score(tokens, first_target);
+    if (plan_.layout.pool_pages != 0) { execution_->release(0); }
+    return out;
 }
 
 runtime::IdentityMaterializationAssessment
@@ -180,8 +188,11 @@ ProgramImpl::inspect_admission(const PreparedPrompt& prompt, const RequestBasePl
     const bool lane_free   = !lanes_[destination.value].occupied;
     if (source == nullptr && !from_shared && !checkpoint) {
         candidate->identity = assessment(candidate->summary);
-        // The root needs the one sequence state: free only while no continuation holds it.
-        if (!lane_free || resident_) {
+        // The root needs the one sequence state: free only while no continuation holds it. With a
+        // page pool it also needs the pages of its positions free (it waits until they are).
+        if (!lane_free || resident_ ||
+            (plan_.layout.pool_pages != 0 &&
+             pool_pages_for(candidate->summary) > execution_->pool_free_pages())) {
             candidate->identity.physical_status =
                 runtime::MaterializationPhysicalStatus::Infeasible;
         }
@@ -268,9 +279,12 @@ ProgramImpl::begin_pressure_planning(std::span<const AdmissionCandidate* const> 
     }
     if (session->root) {
         const bool lane_free = !lanes_.at(session->root->destination.value).occupied;
+        const bool pages_free =
+            plan_.layout.pool_pages == 0 ||
+            pool_pages_for(session->root->summary) <= execution_->pool_free_pages();
         session->root->identity.physical_status =
-            lane_free ? runtime::MaterializationPhysicalStatus::Feasible
-                      : runtime::MaterializationPhysicalStatus::Infeasible;
+            lane_free && pages_free ? runtime::MaterializationPhysicalStatus::Feasible
+                                    : runtime::MaterializationPhysicalStatus::Infeasible;
     }
     return session;
 }
@@ -300,7 +314,9 @@ std::optional<AdmissionCandidate> ProgramImpl::seal_identity(const AdmissionCand
     }
     if (candidate.impl_->identity.physical_status !=
             runtime::MaterializationPhysicalStatus::Feasible ||
-        lanes_.at(candidate.impl_->destination.value).occupied) {
+        lanes_.at(candidate.impl_->destination.value).occupied ||
+        (plan_.layout.pool_pages != 0 &&
+         pool_pages_for(candidate.impl_->summary) > execution_->pool_free_pages())) {
         return std::nullopt;
     }
     return AdmissionCandidate(std::make_unique<AdmissionCandidateImpl>(*candidate.impl_));
@@ -350,9 +366,18 @@ ProgramImpl::progress_context_transaction(runtime::CancellationFlagView cancella
     }
     const std::uint32_t index  = open.lane.value;
     const std::uint32_t reused = plan.summary.reusable_prompt_tokens;
+    std::uint32_t kv_pages     = 0;
     switch (plan.source) {
     case AdmissionSource::Root:
         execution_->reset(index);
+        if (plan_.layout.pool_pages != 0) {
+            const std::uint32_t positions = pool_pages_for(plan.summary) * plan_.layout.page_tokens;
+            if (!execution_->map_lane(index, std::min(positions, plan_.layout.capacity))) {
+                result.status = runtime::ContextTransactionStatus::Aborted;
+                return result;
+            }
+            kv_pages = pool_pages_for(plan.summary);
+        }
         break;
     case AdmissionSource::Endpoint:
         break;
@@ -375,6 +400,7 @@ ProgramImpl::progress_context_transaction(runtime::CancellationFlagView cancella
     lane.path          = plan.summary.prefix_reuse_path;
     lane.summary       = plan.summary;
     lane.sampling      = plan.sampling;
+    lane.kv_pages      = kv_pages;
     if (const std::uint32_t K = execution_->draft_tokens(); K > 0) {
         lane.speculative =
             SpeculativeStats{.backend               = plan_.layout.draft_backend,
@@ -479,7 +505,8 @@ ProgramImpl::speculative_extent(const Lane& lane,
     // its token budget (the round licenses at most extent + 1) and with the round's K + 1 positions
     // inside the context.
     const std::uint32_t K = execution_->draft_tokens();
-    if (K == 0 || lane.tokens.size() != std::size_t(lane.executed) + 1U ||
+    if (K == 0 || !execution_->drafts(std::uint32_t(&lane - lanes_.data())) ||
+        lane.tokens.size() != std::size_t(lane.executed) + 1U ||
         lane.executed >= kSpeculativeContextLimit ||
         lane.executed + K + 1U > plan_.layout.capacity) {
         return std::nullopt;
@@ -492,7 +519,7 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
                                  runtime::ExecutionTiming* failed_timing,
                                  runtime::TokenMaskProvider* masks) {
     if (sequences.empty() || sequences.size() != budgets.size() ||
-        sequences.size() > kMaximumConcurrency) {
+        sequences.size() > kMaximumEngineConcurrency) {
         throw std::logic_error("decode round membership is invalid");
     }
     require_unconstrained(masks, sequences.size());
@@ -501,6 +528,7 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
     const std::uint32_t K = execution_->draft_tokens();
     pending_.row_stride   = K + 1U;
     const auto begin      = Clock::now();
+    if (sequences.size() > 1) { return decode_rows(sequences, budgets, begin, failed_timing); }
     for (std::size_t row = 0; row < sequences.size(); ++row) {
         Lane* lane = lane_of(sequences[row]);
         if (lane == nullptr || lane->poisoned || lane->prefilled != lane->prompt_tokens ||
@@ -578,6 +606,86 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
         const double seconds = seconds_between(row_begin, Clock::now());
         lane->timings.decode_seconds += seconds;
         if (timed) { costs_.observe(*timed, position, seconds * 1e3); }
+    }
+    runtime::ExecutionTiming timing;
+    timing.device_wait_ns = nanoseconds_between(begin, Clock::now());
+    return Access::make_pending(
+        this, pending_.transaction, sequences,
+        std::span<const TokenId>(pending_.tokens.data(), sequences.size() * pending_.row_stride),
+        std::span<const std::int32_t>(pending_.row_counts.data(), sequences.size()),
+        pending_.row_stride, timing);
+}
+
+PendingBatch ProgramImpl::decode_rows(std::span<const SequenceHandle> sequences,
+                                      std::span<const runtime::RoundBudget> budgets,
+                                      Clock::time_point begin,
+                                      runtime::ExecutionTiming* failed_timing) {
+    // Several rows: every row with only its last token to execute is a row of one ordinary step
+    // over all of them (execution decode_rows, no drafter); a row with forced tokens runs them
+    // alone first, as a single row's ordinary step does.
+    const std::uint32_t K = execution_->draft_tokens();
+    std::vector<std::size_t> together;
+    std::vector<std::uint32_t> lanes, positions;
+    std::vector<TokenId> tokens;
+    std::vector<const ResolvedSamplingParameters*> select;
+    std::vector<std::span<const TokenId>> generated;
+    const auto poison = [&] {
+        for (const SequenceHandle& sequence : sequences) {
+            if (Lane* lane = lane_of(sequence)) { lane->poisoned = true; }
+        }
+        if (failed_timing != nullptr) {
+            failed_timing->device_wait_ns = nanoseconds_between(begin, Clock::now());
+        }
+    };
+    try {
+        for (std::size_t row = 0; row < sequences.size(); ++row) {
+            Lane* lane = lane_of(sequences[row]);
+            if (lane == nullptr || lane->poisoned || lane->prefilled != lane->prompt_tokens ||
+                lane->tokens.size() <= lane->prompt_tokens ||
+                budgets[row].generated_tokens_remaining == 0) {
+                throw std::logic_error("decode sequence is not decodable");
+            }
+            if (lane->tokens.size() >= plan_.layout.capacity) {
+                throw std::logic_error("decode sequence reached its context capacity");
+            }
+            const std::uint32_t index = Access::lane(sequences[row]).value;
+            const auto history =
+                std::span<const TokenId>(lane->tokens).subspan(lane->prompt_tokens);
+            if (execution_->paired_drafters()) { lane->after_steps = true; }
+            pending_.row_counts[row] = 1;
+            if (K > 0) { lane->speculative.fallback_steps += 1; }
+            if (lane->tokens.size() == std::size_t(lane->executed) + 1U) {
+                together.push_back(row);
+                lanes.push_back(index);
+                tokens.push_back(lane->tokens.back());
+                positions.push_back(lane->executed);
+                select.push_back(&lane->sampling);
+                generated.push_back(history);
+                continue;
+            }
+            const auto row_begin                       = Clock::now();
+            pending_.tokens[row * pending_.row_stride] = execution_->decode(
+                index, std::span<const TokenId>(lane->tokens).subspan(lane->executed),
+                lane->executed, lane->sampling, history);
+            lane->executed = static_cast<std::uint32_t>(lane->tokens.size());
+            lane->timings.decode_seconds += seconds_between(row_begin, Clock::now());
+        }
+        if (!together.empty()) {
+            const auto step_begin = Clock::now();
+            const std::vector<TokenId> step =
+                execution_->decode_rows(lanes, tokens, positions, select, generated);
+            const double seconds = seconds_between(step_begin, Clock::now());
+            for (std::size_t i = 0; i < together.size(); ++i) {
+                const std::size_t row                      = together[i];
+                Lane* lane                                 = lane_of(sequences[row]);
+                pending_.tokens[row * pending_.row_stride] = step[i];
+                lane->executed = static_cast<std::uint32_t>(lane->tokens.size());
+                lane->timings.decode_seconds += seconds;
+            }
+        }
+    } catch (...) {
+        poison();
+        throw;
     }
     runtime::ExecutionTiming timing;
     timing.device_wait_ns = nanoseconds_between(begin, Clock::now());
@@ -752,6 +860,14 @@ bool ProgramImpl::isolated_request_feasible(const RequestBasePlan& base) const n
            summary.prompt_tokens <= plan_.layout.capacity && summary.effective_output_tokens != 0;
 }
 
+std::uint32_t ProgramImpl::pool_pages_for(const runtime::RequestPlanSummary& summary) const {
+    const std::uint64_t positions = std::uint64_t(summary.prompt_tokens) +
+                                    summary.effective_output_tokens + execution_->draft_tokens() +
+                                    1U;
+    const std::uint64_t bounded = std::min<std::uint64_t>(positions, plan_.layout.capacity);
+    return std::uint32_t((bounded + plan_.layout.page_tokens - 1U) / plan_.layout.page_tokens);
+}
+
 PhysicalUsageSnapshot ProgramImpl::physical_usage() const noexcept {
     PhysicalUsageSnapshot out;
     out.resource_revision = revision_;
@@ -760,7 +876,7 @@ PhysicalUsageSnapshot ProgramImpl::physical_usage() const noexcept {
     for (const Lane& lane : lanes_) {
         if (!lane.occupied) { continue; }
         ++out.device_state_slots;
-        out.device_main_kv_pages += lane_pages;
+        out.device_main_kv_pages += plan_.layout.pool_pages != 0 ? lane.kv_pages : lane_pages;
     }
     return out;
 }
@@ -782,7 +898,9 @@ DeviceKVPages ProgramImpl::device_kv_available_pages() const noexcept {
     const std::uint32_t lane_pages =
         (plan_.layout.capacity + plan_.layout.page_tokens - 1U) / plan_.layout.page_tokens;
     std::uint32_t used = 0;
-    for (const Lane& lane : lanes_) { used += lane.occupied ? lane_pages : 0; }
+    for (const Lane& lane : lanes_) {
+        used += !lane.occupied ? 0U : plan_.layout.pool_pages != 0 ? lane.kv_pages : lane_pages;
+    }
     return {.main = plan_.main_page_groups > used ? plan_.main_page_groups - used : 0};
 }
 
@@ -805,6 +923,7 @@ SequenceHandle ProgramImpl::handle_of(std::uint32_t lane) const noexcept {
 void ProgramImpl::bump_revision() noexcept { ++revision_.value; }
 
 void ProgramImpl::release_lane(Lane& lane) noexcept {
+    execution_->release(std::uint32_t(&lane - lanes_.data()));
     lane = Lane{};
     bump_revision();
 }

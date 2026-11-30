@@ -3,8 +3,11 @@
 // ninfer::ops::detail - private launch prototypes for the short convolution family.
 
 #include "core/tensor.h"
+#include "ninfer/ops/short_conv.h"
 
 #include <cuda_runtime.h>
+
+#include <span>
 
 namespace ninfer::ops::detail {
 
@@ -12,6 +15,9 @@ namespace ninfer::ops::detail {
 // (weight ne = {C, 4} plus dyn ne = {4 G, T}).
 void short_conv_launch(const Tensor& x, const Tensor& weight, const Tensor* dyn, float scale,
                        const Tensor& state_in, Tensor& state_out, Tensor& out, cudaStream_t stream);
+
+// short_conv_rows: 1..kShortConvMaxRowCalls validated calls of one token, of one kind.
+void short_conv_rows_launch(std::span<const ShortConvCall> calls, cudaStream_t stream);
 
 // Both calls in one launch when they take the one-launch channel route (false: nothing
 // launched). Same kind (dyn both null or both given) and the same T.

@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops {
 
@@ -110,5 +111,20 @@ struct ShortConvCall {
  *   CUDA Graph capturable. Workspace: none.
  */
 void short_conv_pair(const ShortConvCall& first, const ShortConvCall& second, cudaStream_t stream);
+
+// The most calls short_conv_rows takes.
+inline constexpr std::int32_t kShortConvMaxRowCalls = 32;
+
+/**
+ * Op: short_conv_rows - up to kShortConvMaxRowCalls independent one-token short convolutions
+ *
+ * Math, domain, numeric and effects: each call as short_conv_static or short_conv_dynamic with
+ * T = 1, bit for bit (the decode route of short_conv_pair); all static or all dynamic. No operand
+ * of one call is an output of another.
+ *
+ * Execution:
+ *   One launch. Stream ordered on `stream`, CUDA Graph capturable. Workspace: none.
+ */
+void short_conv_rows(std::span<const ShortConvCall> calls, cudaStream_t stream);
 
 } // namespace ninfer::ops

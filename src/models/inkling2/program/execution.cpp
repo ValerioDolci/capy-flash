@@ -51,6 +51,8 @@ constexpr std::size_t kMailboxSlotBytes = std::size_t{16} << 10;
 // Device memory planned per rank for the startup warmup and the decode graph: the kernels' code
 // loaded on first launch, the instantiated graph and its upload.
 constexpr std::size_t kGraphAllowanceBytes = std::size_t{16} << 20;
+// Device memory planned per rank for each graph of a step of batch rows.
+constexpr std::size_t kRowsGraphAllowanceBytes = std::size_t{6} << 20;
 
 // Device memory planned per rank for the speculative round beside the drafter's own: its logits,
 // convolution record and buffers, and its graph.
@@ -172,8 +174,11 @@ struct ImageRange {
     return free_bytes;
 }
 
-// The Inkling 2 forward over one sequence per rank (B = 1: one lane): prompt chunks run eagerly,
-// a single-token decode replays one captured graph (eagerly without CUDA Graphs).
+// The Inkling 2 forward over the lanes' sequences: prompt chunks run eagerly on one lane, a
+// single-token decode replays one captured graph (eagerly without CUDA Graphs), and a decode step
+// of B lanes runs as one forward of B rows (one captured graph per B). At more than one lane the
+// lane a call runs on is first placed in the working row(s) of the visit state (place()), and the
+// drafter follows at most one lane's sequence (owner_).
 class ForwardExecution final : public ProgramExecution {
 public:
     ForwardExecution(const exec::Parameters& parameters, const exec::Parameters* peer,
@@ -182,9 +187,25 @@ public:
           config_(parameters.model.config().text),
           rank_config_(tp_ == 2 ? exec::shard_text_config(config_, 2) : config_),
           parameters_{&parameters, peer} {
-        if (layout_.max_concurrency != 1) {
-            throw std::logic_error("Inkling 2 execution runs one lane");
+        if (layout_.max_concurrency == 0 || layout_.max_concurrency > kMaximumEngineConcurrency ||
+            (layout_.max_concurrency > 1 && layout_.context_cache)) {
+            throw std::logic_error("Inkling 2 execution runs 1.." +
+                                   std::to_string(kMaximumEngineConcurrency) +
+                                   " lanes, without the context cache at more than one");
         }
+        lanes_ = layout_.max_concurrency;
+        if ((layout_.pool_pages != 0) != (lanes_ > 1)) {
+            throw std::logic_error("Inkling 2 execution: a page pool exactly with more lanes");
+        }
+        // The pool's free pages, lowest index taken first.
+        free_pages_.reserve(layout_.pool_pages);
+        for (std::uint32_t page = layout_.pool_pages; page > 0; --page) {
+            free_pages_.push_back(std::int32_t(page - 1U));
+        }
+        lane_pages_.assign(lanes_, {});
+        row_lane_.assign(lanes_, -1);
+        lane_row_.assign(lanes_, -1);
+        rows_host_.assign(lanes_, 0);
         if (tp_ == 2) {
             const bool peer_access = ops::enable_peer_access(execution_);
             events_.emplace(execution_);
@@ -199,16 +220,17 @@ public:
         for (int r = 0; r < tp_; ++r) {
             const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
             LayoutBuilder builder;
-            state_layout_[at(r)] = plan_visit_state(builder, rank_config_, layout_.capacity);
+            state_layout_[at(r)] = plan_visit_state(builder, rank_config_, layout_.capacity, lanes_,
+                                                    layout_.pool_pages);
             backing_[at(r)]      = std::make_unique<DeviceBuffer>(state_layout_[at(r)].bytes);
             // Positions the sequence has not reached hold zeros, not stale device memory.
             CUDA_CHECK(cudaMemset(backing_[at(r)]->p, 0, backing_[at(r)]->bytes));
             state_[at(r)] = std::make_unique<VisitState>(
                 DeviceSpan{backing_[at(r)]->p, backing_[at(r)]->bytes}, state_layout_[at(r)]);
-            work_[at(r)] = std::make_unique<WorkspaceArena>(layout_.workspace_bytes);
-            ids_[at(r)]  = std::make_unique<DeviceBuffer>(std::size_t(layout_.prefill_chunk) * 4);
-            positions_[at(r)] =
-                std::make_unique<DeviceBuffer>(std::size_t(layout_.prefill_chunk) * 4);
+            work_[at(r)]              = std::make_unique<WorkspaceArena>(layout_.workspace_bytes);
+            const std::size_t columns = std::max(layout_.prefill_chunk, lanes_);
+            ids_[at(r)]               = std::make_unique<DeviceBuffer>(columns * 4);
+            positions_[at(r)]         = std::make_unique<DeviceBuffer>(columns * 4);
             if (layout_.context_cache) {
                 image_[at(r)] = std::make_unique<DeviceBuffer>(image_bytes(state_layout_[at(r)]));
             }
@@ -218,7 +240,7 @@ public:
         const std::size_t V = config_.unpadded_vocab_size;
         logits_mem_         = std::make_unique<DeviceBuffer>(V * std::size_t(max_logits_) * 2);
         capped_mem_         = std::make_unique<DeviceBuffer>(V * std::size_t(max_logits_) * 4);
-        argmax_mem_         = std::make_unique<DeviceBuffer>(4);
+        argmax_mem_         = std::make_unique<DeviceBuffer>(std::size_t(lanes_) * 4);
         if (layout_.draft_tokens > 0) { create_drafter(); }
         prepare();
     }
@@ -227,11 +249,144 @@ public:
         require_lane(lane);
         for (int r = 0; r < tp_; ++r) {
             const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
-            state_[at(r)]->reset(stream(r));
+            if (lanes_ == 1) {
+                state_[at(r)]->reset(stream(r));
+            } else {
+                state_[at(r)]->reset_parked(lane, stream(r));
+                if (lane_row_[lane] >= 0) {
+                    state_[at(r)]->reset_row(std::uint32_t(lane_row_[lane]), stream(r));
+                }
+            }
             CUDA_CHECK(cudaStreamSynchronize(stream(r)));
         }
+        if (owner_ >= 0 && owner_ != std::int32_t(lane)) { return; }
+        owner_ = drafter_ ? std::int32_t(lane) : -1;
         if (drafter_) { drafter_->clear_pending(); }
         forget_pending();
+    }
+
+    void release(std::uint32_t lane) noexcept override {
+        if (lanes_ > 1 && owner_ == std::int32_t(lane)) { owner_ = -1; }
+        unmap(lane);
+    }
+
+    std::uint32_t pool_free_pages() const noexcept override {
+        return std::uint32_t(free_pages_.size());
+    }
+
+    bool map_lane(std::uint32_t lane, std::uint32_t positions) override {
+        require_lane(lane);
+        const std::uint32_t pages = (positions + kVisitStatePageTokens - 1) / kVisitStatePageTokens;
+        if (layout_.pool_pages == 0 || pages > state_layout_[0].pages) {
+            throw std::logic_error("Inkling 2 execution: no pool, or pages beyond the lane");
+        }
+        unmap(lane);
+        if (pages > free_pages_.size()) { return false; }
+        std::vector<std::int32_t>& held = lane_pages_[lane];
+        held.assign(free_pages_.end() - std::ptrdiff_t(pages), free_pages_.end());
+        std::reverse(held.begin(), held.end());
+        free_pages_.resize(free_pages_.size() - pages);
+        for (int r = 0; r < tp_; ++r) {
+            const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
+            CUDA_CHECK(cudaStreamSynchronize(stream(r)));
+            state_[at(r)]->map_pages(lane, held);
+        }
+        return true;
+    }
+
+    // At one lane the drafter always follows it (also across a resume from the context cache).
+    bool drafts(std::uint32_t lane) const noexcept override {
+        return drafter_ && (lanes_ == 1 || owner_ == std::int32_t(lane));
+    }
+
+    std::vector<TokenId> decode_rows(std::span<const std::uint32_t> lanes,
+                                     std::span<const TokenId> tokens,
+                                     std::span<const std::uint32_t> positions,
+                                     std::span<const ResolvedSamplingParameters* const> select,
+                                     std::span<const std::span<const TokenId>> generated) override {
+        const std::size_t B = lanes.size();
+        if (B == 0 || B > lanes_ || tokens.size() != B || positions.size() != B ||
+            select.size() != B || generated.size() != B) {
+            throw std::logic_error("Inkling 2 decode rows are invalid");
+        }
+        for (std::size_t b = 0; b < B; ++b) {
+            require_lane(lanes[b]);
+            if (positions[b] + 1U > layout_.capacity ||
+                std::count(lanes.begin(), lanes.end(), lanes[b]) != 1) {
+                throw std::logic_error("Inkling 2 decode rows exceed their planned extent");
+            }
+        }
+        // The lane the drafter follows goes first: with paired drafters its column feeds them as
+        // its ordinary step would (feed_row0); with one drafter, which ordinary steps do not
+        // feed, the drafter stops following it.
+        std::vector<std::size_t> order(B);
+        std::iota(order.begin(), order.end(), std::size_t{0});
+        const auto owned =
+            std::find(lanes.begin(), lanes.end(), std::uint32_t(std::max(owner_, 0)));
+        const bool fed = owner_ >= 0 && owned != lanes.end() && paired_drafters();
+        if (owner_ >= 0 && owned != lanes.end() && !fed) { owner_ = -1; }
+        if (fed) { std::swap(order[0], order[std::size_t(owned - lanes.begin())]); }
+        std::vector<std::uint32_t> row_lanes(B);
+        std::vector<std::int32_t> at_positions(B);
+        std::vector<TokenId> row_tokens(B);
+        for (std::size_t b = 0; b < B; ++b) {
+            row_lanes[b]    = lanes[order[b]];
+            at_positions[b] = std::int32_t(positions[order[b]]);
+            row_tokens[b]   = tokens[order[b]];
+        }
+        if (fed && pending_columns_ >= max_draft_width()) { catch_up(positions[order[0]]); }
+        for (std::size_t b = 0; b < B; ++b) { place(row_lanes[b], std::uint32_t(b)); }
+        set_rows(row_lanes);
+        for (int r = 0; r < tp_; ++r) {
+            const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
+            CUDA_CHECK(cudaStreamSynchronize(stream(r)));
+            ids_[at(r)]->copy_from_host(row_tokens.data(), B * 4);
+            positions_[at(r)]->copy_from_host(at_positions.data(), B * 4);
+            if (fed && !fed_synced_) { fed_[at(r)]->copy_from_host(&pending_columns_, 4); }
+        }
+        const auto rows = std::int32_t(B);
+        {
+            const ScopedCurrentDevice scope(execution_.dev[0]->device);
+            if (!layout_.cuda_graph) {
+                rows_body(rows);
+            } else {
+                auto& graph = rows_graph_.at(B - 1U);
+                if (!graph.ready()) { capture_rows(rows); }
+                if (tp_ == 2) { bridge_->gate_launch(stream(1), stream(0)); }
+                graph.launch(stream(0));
+                if (tp_ == 2) { bridge_->gate_peer_after_launch(stream(1), stream(0)); }
+            }
+            if (fed) { feed_row0(rows); }
+        }
+        for (int r = 0; r < tp_; ++r) {
+            const ScopedCurrentDevice rank(execution_.dev[at(r)]->device);
+            CUDA_CHECK(cudaStreamSynchronize(stream(r)));
+        }
+        if (fed) {
+            fed_synced_ = true;
+            ++pending_columns_;
+            pending_width_ = std::max(pending_width_, pending_columns_);
+        }
+        // The rows' tokens: the device argmax for greedy rows without penalties, sample_host over
+        // the row's soft-capped logits otherwise.
+        const ScopedCurrentDevice scope(execution_.dev[0]->device);
+        const auto V = static_cast<std::int32_t>(config_.unpadded_vocab_size);
+        logits_      = Tensor(logits_mem_->p, DType::BF16, {V, rows});
+        capped_      = Tensor(capped_mem_->p, DType::FP32, {V, rows});
+        std::vector<TokenId> chosen(B), out(B);
+        CUDA_CHECK(cudaMemcpy(chosen.data(), argmax_mem_->p, B * 4, cudaMemcpyDeviceToHost));
+        std::vector<float> host;
+        for (std::size_t b = 0; b < B; ++b) {
+            const std::size_t i = order[b];
+            out[i]              = chosen[b];
+            if (!host_choice(*select[i])) { continue; }
+            host.resize(std::size_t(V));
+            CUDA_CHECK(cudaMemcpy(host.data(),
+                                  static_cast<const float*>(capped_mem_->p) + b * std::size_t(V),
+                                  host.size() * 4, cudaMemcpyDeviceToHost));
+            out[i] = sample_host(host, *select[i], generated[i], positions[i]);
+        }
+        return out;
     }
 
     void save_image(std::uint32_t lane) override {
@@ -258,10 +413,11 @@ public:
                                    std::span<const TokenId> generated,
                                    SpeculativeBackend drafter) override {
         require_lane(lane);
-        if (!drafter_ || extent > layout_.draft_tokens ||
+        if (!drafts(lane) || extent > layout_.draft_tokens ||
             frontier + layout_.draft_tokens + 1U > layout_.capacity) {
             throw std::logic_error("Inkling 2 speculative round outside its planned extent");
         }
+        bind(lane);
         // Paired drafters: round 0 is DSpark's (pairs_[0], also drafter_), round 1 DFlash2's. The
         // round materializes at most its own width of pending columns; ordinary steps may have
         // left more.
@@ -332,9 +488,10 @@ public:
 
     void settle(std::uint32_t lane, std::uint32_t committed) override {
         require_lane(lane);
-        if (last_round_ == nullptr) {
+        if (last_round_ == nullptr || !drafts(lane)) {
             throw std::logic_error("Inkling 2 settle without a speculative round");
         }
+        bind(lane);
         last_round_->recommit(static_cast<std::int32_t>(committed));
         pending_columns_ = static_cast<std::int32_t>(committed);
     }
@@ -343,8 +500,9 @@ public:
                                    std::uint32_t position,
                                    const ResolvedSamplingParameters* select) override {
         require_lane(lane);
+        bind(lane);
         run(tokens, position, select != nullptr ? 1 : 0, select != nullptr && host_choice(*select),
-            true);
+            drafts(lane));
         if (select == nullptr) { return std::nullopt; }
         return choose(*select, {}, position + std::uint32_t(tokens.size()) - 1U);
     }
@@ -353,16 +511,27 @@ public:
                    const ResolvedSamplingParameters& select,
                    std::span<const TokenId> generated) override {
         require_lane(lane);
+        // A lane the drafter does not follow decodes one token as a row of its own, unfed.
+        if (tokens.size() == 1 && drafter_ && !drafts(lane)) {
+            const ResolvedSamplingParameters* row = &select;
+            return decode_rows(std::span<const std::uint32_t>(&lane, 1), tokens,
+                               std::span<const std::uint32_t>(&position, 1),
+                               std::span<const ResolvedSamplingParameters* const>(&row, 1),
+                               std::span<const std::span<const TokenId>>(&generated, 1))
+                .front();
+        }
+        bind(lane);
         if (tokens.size() == 1 && (layout_.cuda_graph || paired_drafters())) {
             replay(tokens.front(), position);
             return choose(select, generated, position, true);
         }
-        run(tokens, position, 1, host_choice(select), true);
+        run(tokens, position, 1, host_choice(select), drafts(lane));
         return choose(select, generated, position + std::uint32_t(tokens.size()) - 1U);
     }
 
     std::vector<float> score(std::span<const TokenId> tokens, std::uint32_t first_target) override {
         reset(0);
+        bind(0);
         std::vector<float> out;
         out.reserve(tokens.size() - first_target);
         const std::size_t V = config_.unpadded_vocab_size;
@@ -421,8 +590,11 @@ public:
         out.workspace_logical_peak_bytes = work_[0]->peak_used();
         out.cuda_graph_allowance_bytes   = layout_.graph_allowance_bytes;
         out.cuda_graph_observed_bytes    = graph_observed_bytes_;
-        out.kv_payload_bytes             = layout_.page_group_bytes * state_layout_[0].pages;
-        out.prefill_chunk                = layout_.prefill_chunk;
+        out.kv_payload_bytes             = layout_.page_group_bytes *
+                               (layout_.pool_pages != 0
+                                    ? std::size_t(layout_.pool_pages)
+                                    : std::size_t(state_layout_[0].pages) * state_layout_[0].lanes);
+        out.prefill_chunk = layout_.prefill_chunk;
         return out;
     }
 
@@ -475,7 +647,56 @@ public:
 
 private:
     void require_lane(std::uint32_t lane) const {
-        if (lane != 0) { throw std::logic_error("Inkling 2 execution runs lane 0 only"); }
+        if (lane >= lanes_) { throw std::logic_error("Inkling 2 execution has no such lane"); }
+    }
+
+    // The lane's pool pages back to the pool (their table entries stay until the next mapping).
+    void unmap(std::uint32_t lane) noexcept {
+        if (lane >= lane_pages_.size()) { return; }
+        std::vector<std::int32_t>& held = lane_pages_[lane];
+        for (auto page = held.rbegin(); page != held.rend(); ++page) {
+            free_pages_.push_back(*page);
+        }
+        held.clear();
+    }
+
+    // At more than one lane: puts lane `lane`'s convolution tails into working row `row` on every
+    // rank, parking the lane that held the row and freeing the row that held the lane.
+    void place(std::uint32_t lane, std::uint32_t row) {
+        if (lanes_ == 1 || row_lane_[row] == std::int32_t(lane)) { return; }
+        const std::int32_t held = row_lane_[row], from = lane_row_[lane];
+        for (int r = 0; r < tp_; ++r) {
+            const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
+            if (held >= 0) { state_[at(r)]->park(row, std::uint32_t(held), stream(r)); }
+            if (from >= 0) { state_[at(r)]->park(std::uint32_t(from), lane, stream(r)); }
+            state_[at(r)]->unpark(lane, row, stream(r));
+        }
+        if (held >= 0) { lane_row_[std::size_t(held)] = -1; }
+        if (from >= 0) { row_lane_[std::size_t(from)] = -1; }
+        row_lane_[row]  = std::int32_t(lane);
+        lane_row_[lane] = std::int32_t(row);
+    }
+
+    // At more than one lane: the batch rows' lanes the forward reads (VisitState::rows()).
+    void set_rows(std::span<const std::uint32_t> lanes) {
+        if (lanes_ == 1 ||
+            std::equal(lanes.begin(), lanes.end(), rows_host_.begin(),
+                       [](std::uint32_t a, std::int32_t b) { return std::int32_t(a) == b; })) {
+            return;
+        }
+        std::copy(lanes.begin(), lanes.end(), rows_host_.begin());
+        for (int r = 0; r < tp_; ++r) {
+            const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
+            CUDA_CHECK(cudaStreamSynchronize(stream(r)));
+            CUDA_CHECK(cudaMemcpy(state_[at(r)]->rows(std::int32_t(lanes.size())).data,
+                                  rows_host_.data(), lanes.size() * 4, cudaMemcpyHostToDevice));
+        }
+    }
+
+    // A call on lane `lane` alone: its tails in working row 0, batch row 0 on its lane.
+    void bind(std::uint32_t lane) {
+        place(lane, 0);
+        set_rows(std::span<const std::uint32_t>(&lane, 1));
     }
 
     [[nodiscard]] cudaStream_t stream(int r) const { return execution_.dev[at(r)]->stream; }
@@ -483,6 +704,7 @@ private:
     // Saves (or restores) the image ranges of every rank's state, stream ordered, then waits.
     void copy_image(std::uint32_t lane, bool save) {
         require_lane(lane);
+        if (lanes_ != 1) { throw std::logic_error("Inkling 2 anchor images hold one lane"); }
         if (!layout_.context_cache) {
             throw std::logic_error("Inkling 2 execution has no anchor image without context cache");
         }
@@ -531,6 +753,10 @@ private:
                 fed_sinks_[at(r)] = {
                     parts_[0]->sink(r, 1)->visits,
                     Tensor(staging_[at(r)]->p, DType::BF16, {pending.ne[0], 1, 4})};
+                if (lanes_ > 1) {
+                    rows_staging_[at(r)] =
+                        std::make_unique<DeviceBuffer>(std::size_t(pending.ne[0]) * lanes_ * 4 * 2);
+                }
             }
             return;
         }
@@ -591,9 +817,11 @@ private:
     // for the speculative round's exchanges when there is a drafter) and the bridge.
     void transport() {
         if (tp_ != 2 || mailbox_) { return; }
-        mailbox_.emplace(
-            execution_, kMailboxSlotBytes, 2,
-            drafter_ ? speculative::round_exchange_bytes(config_, speculative::kMaxDrafts) : 0);
+        // Wide slots: the speculative round's columns, and the widest step of batch rows.
+        const std::uint32_t wide =
+            std::max(drafter_ ? speculative::kMaxDrafts + 1U : 0U, lanes_ > 1 ? lanes_ : 0U);
+        mailbox_.emplace(execution_, kMailboxSlotBytes, 2,
+                         wide > 0 ? speculative::round_exchange_bytes(config_, wide - 1U) : 0);
         // Every kernel that follows an exchange of the forward waits for its dependency before it
         // reads the stream's data, so an exchange may release it at entry: it launches while the
         // exchange waits on the peer.
@@ -689,6 +917,19 @@ private:
         const ResolvedSamplingParameters greedy;
         const std::uint32_t width = std::min(layout_.prefill_chunk, layout_.capacity - 1U);
         const std::vector<TokenId> block(width, 0);
+        // With a pool every lane maps the positions the warmup writes, each to pages of its own.
+        if (layout_.pool_pages != 0) {
+            for (std::uint32_t lane = 0; lane < lanes_; ++lane) {
+                if (!map_lane(lane,
+                              std::min(layout_.capacity, width + layout_.draft_tokens + 2U))) {
+                    throw std::invalid_argument(
+                        "Inkling 2 KV page pool is smaller than one prefill chunk per lane: raise "
+                        "--kv-capacity");
+                }
+            }
+        }
+        bind(0);
+        owner_ = drafter_ ? 0 : -1;
         run(block, 0, std::min<std::int32_t>(max_logits_, std::int32_t(width)), true, true);
         (void)choose(greedy, {}, width - 1U);
         const std::array<TokenId, 1> next{0};
@@ -701,7 +942,25 @@ private:
                 if (layout_.cuda_graph) { time_steps(width + 1U); }
             }
         }
-        reset(0);
+        // The steps of 1..lanes batch rows, captured like the decode step's (each row a lane of
+        // its own at the same position).
+        if (lanes_ > 1) {
+            std::vector<std::uint32_t> lanes(lanes_), positions(lanes_, width);
+            std::iota(lanes.begin(), lanes.end(), 0U);
+            const std::vector<TokenId> tokens(lanes_, 0);
+            const std::vector<const ResolvedSamplingParameters*> select(lanes_, &greedy);
+            const std::vector<std::span<const TokenId>> generated(lanes_);
+            for (std::size_t B = drafter_ ? 1 : 2; B <= lanes_; ++B) {
+                (void)decode_rows(std::span(lanes).first(B), std::span(tokens).first(B),
+                                  std::span(positions).first(B), std::span(select).first(B),
+                                  std::span(generated).first(B));
+            }
+        }
+        for (std::uint32_t lane = 0; lane < lanes_; ++lane) {
+            reset(lane);
+            unmap(lane);
+        }
+        owner_ = -1;
         if (!layout_.cuda_graph) { return; }
         for (int r = 0; r < tp_; ++r) {
             const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
@@ -812,6 +1071,88 @@ private:
         }
     }
 
+    // The step of B batch rows, captured once per B like capture_decode.
+    void capture_rows(std::int32_t B) {
+        transport();
+        for (int r = 0; r < tp_; ++r) {
+            const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
+            CUDA_CHECK(cudaStreamSynchronize(stream(r)));
+        }
+        const ScopedCurrentDevice scope(execution_.dev[0]->device);
+        auto& definition = rows_definition_.at(std::size_t(B) - 1U);
+        auto& graph      = rows_graph_.at(std::size_t(B) - 1U);
+        const auto body  = [&] { rows_body(B); };
+        if (tp_ == 2) {
+            definition.capture(stream(0), body, DecodeGraphPeerCapture{&*bridge_, stream(1)});
+        } else {
+            definition.capture(stream(0), body);
+        }
+        graph.instantiate(definition);
+        graph.upload(stream(0));
+        for (int r = 0; r < tp_; ++r) {
+            const ScopedCurrentDevice rank(execution_.dev[at(r)]->device);
+            CUDA_CHECK(cudaStreamSynchronize(stream(r)));
+        }
+    }
+
+    // After a step of B batch rows whose row 0 is the lane the paired drafters follow: that row's
+    // four states (in the rows' sink) join the pending features as decode_body's column does.
+    void feed_row0(std::int32_t B) {
+        std::array<Tensor, 2> counts;
+        for (int r = 0; r < tp_; ++r) {
+            const ScopedCurrentDevice rank(execution_.dev[at(r)]->device);
+            const Tensor& staged = fed_sinks_[at(r)].features;
+            const std::size_t H  = std::size_t(staged.ne[0]);
+            CUDA_CHECK(cudaMemcpy2DAsync(staged.data, H * 2, rows_staging_[at(r)]->p,
+                                         H * 2 * std::size_t(B), H * 2, 4, cudaMemcpyDeviceToDevice,
+                                         stream(r)));
+            const Tensor source(staged.data, DType::BF16, {staged.ne[0], 4, 1});
+            Tensor destination = features_[at(r)].permute({0, 2, 1, 3});
+            counts[at(r)]      = Tensor(fed_[at(r)]->p, DType::I32, {1});
+            const Tensor four(static_cast<std::int32_t*>(fed_[at(r)]->p) + 1, DType::I32, {1});
+            ops::scatter_bf16_batch(source, counts[at(r)], four, destination, stream(r));
+            ops::increment_i32_scalar(counts[at(r)], stream(r));
+        }
+        drafter_->commit(counts);
+    }
+
+    // The work of a step of B batch rows (decode_rows): the forward of the B tokens in ids_ at the
+    // positions in positions_ over the lanes of VisitState::rows(), the logits of every row, their
+    // soft cap and the argmax of each row on rank 0. With paired drafters every row's four states
+    // land in the rows' sink (BF16 [H, B, 4]); feed_row0 takes row 0's when it is the drafter's.
+    void rows_body(std::int32_t B) {
+        std::array<exec::ForwardRank<WorkspaceArena>, 2> ranks{};
+        std::array<Tensor, 2> ids;
+        std::array<Tensor, 2> position_tensors;
+        for (int r = 0; r < tp_; ++r) {
+            ids[at(r)]              = Tensor(ids_[at(r)]->p, DType::I32, {B});
+            position_tensors[at(r)] = Tensor(positions_[at(r)]->p, DType::I32, {B});
+            ranks[at(r)]            = {.config     = &rank_config_,
+                                       .parameters = parameters_[at(r)],
+                                       .work       = work_[at(r)].get(),
+                                       .stream     = stream(r),
+                                       .device     = execution_.dev[at(r)]->device,
+                                       .state      = state_[at(r)].get(),
+                                       .positions  = &position_tensors[at(r)],
+                                       .prefetch   = prefetch_[at(r)].get()};
+            if (rows_staging_[at(r)]) {
+                rows_sinks_[at(r)]    = {fed_sinks_[at(r)].visits,
+                                         Tensor(rows_staging_[at(r)]->p, DType::BF16,
+                                                {fed_sinks_[at(r)].features.ne[0], B, 4})};
+                ranks[at(r)].features = &rows_sinks_[at(r)];
+            }
+        }
+        exec::Forward<WorkspaceArena> forward(config_, ranks, tp_,
+                                              {&execution_, events_ ? &*events_ : nullptr},
+                                              std::int32_t(layout_.forward_tokens), max_logits_);
+        const auto V = static_cast<std::int32_t>(config_.unpadded_vocab_size);
+        logits_      = Tensor(logits_mem_->p, DType::BF16, {V, B});
+        capped_      = Tensor(capped_mem_->p, DType::FP32, {V, B});
+        forward.run(ids, exec::ForwardColumns{B, 0, B, B}, exec::ForwardLogits{&logits_, &capped_});
+        Tensor out(argmax_mem_->p, DType::I32, {B});
+        ops::argmax(logits_, out, V, stream(0));
+    }
+
     // The decode step's work (stream ordered, captured by capture_decode): the forward of the
     // token in ids_ at the position in positions_ (`position` only bounds the call), its logits,
     // soft cap and argmax. With paired drafters the forward writes the token's four states into
@@ -905,6 +1246,18 @@ private:
     std::optional<DecodeGraphPeerBridge> bridge_;
     DecodeGraphDefinition definition_;
     DecodeGraphExecutable graph_;
+    // The step of B batch rows (index B - 1).
+    std::array<DecodeGraphDefinition, kMaximumEngineConcurrency> rows_definition_;
+    std::array<DecodeGraphExecutable, kMaximumEngineConcurrency> rows_graph_;
+    // Lanes, and at more than one which lane each working row holds and where each lane is (-1:
+    // none, parked); the batch rows' lanes last written to the device; the lane the drafter
+    // follows (-1: none).
+    std::uint32_t lanes_ = 1;
+    std::vector<std::int32_t> row_lane_, lane_row_, rows_host_;
+    std::int32_t owner_ = -1;
+    // With a pool: the pages no lane holds, and each lane's pages in position order.
+    std::vector<std::int32_t> free_pages_;
+    std::vector<std::vector<std::int32_t>> lane_pages_;
     std::int32_t max_logits_ = 1;
     std::array<std::size_t, 2> graph_observed_bytes_{};
     std::array<VisitStateLayout, 2> state_layout_;
@@ -939,6 +1292,9 @@ private:
     // pending_columns_.
     std::array<std::unique_ptr<DeviceBuffer>, 2> staging_, fed_;
     std::array<exec::FeatureSink, 2> fed_sinks_{};
+    // At more than one lane: the batch rows' four states (BF16 [H, lanes, 4]) and their sink.
+    std::array<std::unique_ptr<DeviceBuffer>, 2> rows_staging_;
+    std::array<exec::FeatureSink, 2> rows_sinks_{};
     std::array<Tensor, 2> features_;
     bool fed_synced_ = false;
     std::optional<StartupCosts> startup_costs_;
@@ -962,8 +1318,9 @@ SequenceLayout plan_sequence_layout(const exec::Parameters& parameters,
     layout.prefill_chunk   = options.prefill_chunk;
     layout.page_tokens     = std::uint32_t(kVisitStatePageTokens);
     LayoutBuilder builder;
-    const VisitStateLayout state = plan_visit_state(builder, config, options.max_context);
-    std::uint32_t global_visits  = 0;
+    const VisitStateLayout state =
+        plan_visit_state(builder, config, options.max_context, options.max_concurrency);
+    std::uint32_t global_visits = 0;
     for (const Visit& visit : config.visits) {
         if (visit.kind == LayerKind::Global) { ++global_visits; }
     }
@@ -994,12 +1351,17 @@ SequenceLayout plan_sequence_layout(const exec::Parameters& parameters,
     const std::size_t V = logical.unpadded_vocab_size;
     const std::size_t io =
         std::size_t(options.prefill_chunk) * 8 + V * std::size_t(max_logits) * 6 + 4;
-    // The state carries its global K/V at max_context; the curve's page count adds none on top.
-    const std::size_t global_kv  = layout.page_group_bytes * state.pages;
-    layout.context_cache         = options.context_cache.enabled;
-    layout.cuda_graph            = options.use_cuda_graph;
-    layout.image_bytes           = layout.context_cache ? image_bytes(state) : 0;
-    layout.graph_allowance_bytes = layout.cuda_graph ? kGraphAllowanceBytes : 0;
+    // The global K/V planes are the curve's page groups (max_context per lane at one lane, the
+    // plan's pool at more): the fixed bytes leave them out.
+    const std::size_t global_kv = layout.page_group_bytes * state.pages * state.lanes;
+    layout.context_cache        = options.context_cache.enabled;
+    layout.cuda_graph           = options.use_cuda_graph;
+    layout.image_bytes          = layout.context_cache ? image_bytes(state) : 0;
+    // One graph per batch width beside the decode step's at more than one lane (a few MiB each).
+    layout.graph_allowance_bytes =
+        !layout.cuda_graph ? 0
+        : state.lanes > 1  ? 2 * kGraphAllowanceBytes + kRowsGraphAllowanceBytes * state.lanes
+                           : kGraphAllowanceBytes;
     // Paired (--spec auto): both drafters, the DFlash2 one on the DSpark one's pending features,
     // and a verification round each.
     if (blocked) {

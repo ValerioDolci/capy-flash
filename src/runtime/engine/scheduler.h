@@ -91,9 +91,9 @@ public:
     };
 
     struct RoundMembership {
-        std::array<std::uint32_t, kMaximumConcurrency> lanes{};
-        std::array<SequenceHandle, kMaximumConcurrency> sequences{};
-        std::array<RoundBudget, kMaximumConcurrency> budgets{};
+        std::array<std::uint32_t, kMaximumEngineConcurrency> lanes{};
+        std::array<SequenceHandle, kMaximumEngineConcurrency> sequences{};
+        std::array<RoundBudget, kMaximumEngineConcurrency> budgets{};
         std::size_t size = 0;
 
         [[nodiscard]] bool empty() const noexcept { return size == 0; }
@@ -112,8 +112,8 @@ public:
     };
 
     struct ControlMembership {
-        std::array<std::uint32_t, kMaximumConcurrency> lanes{};
-        std::array<SequenceHandle, kMaximumConcurrency> sequences{};
+        std::array<std::uint32_t, kMaximumEngineConcurrency> lanes{};
+        std::array<SequenceHandle, kMaximumEngineConcurrency> sequences{};
         std::vector<TokenId> tokens;
         std::uint32_t row_stride = 0;
         std::size_t size         = 0;
@@ -130,7 +130,7 @@ public:
     };
 
     struct ActiveAdmissionSet {
-        std::array<ActiveAdmissionSnapshot, kMaximumConcurrency> requests{};
+        std::array<ActiveAdmissionSnapshot, kMaximumEngineConcurrency> requests{};
         std::size_t size = 0;
 
         [[nodiscard]] std::span<const ActiveAdmissionSnapshot> span() const noexcept {

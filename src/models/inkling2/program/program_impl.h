@@ -40,6 +40,9 @@ struct SequenceLayout {
     std::uint32_t forward_tokens = 0;
     std::uint32_t logit_columns  = 0;
     std::size_t draft_bytes = 0; // per rank, the drafter's state, workspace and round; in fixed
+    // More than one lane: the Main KV page groups the lanes share (the plan's), each request
+    // holding the pages of its positions from admission to release; 0 at one lane.
+    std::uint32_t pool_pages = 0;
 };
 
 struct SequencePlannerImpl {
@@ -183,8 +186,9 @@ private:
         ResolvedSamplingParameters sampling;
         GenerationTimings timings;
         SpeculativeStats speculative;
-        DrafterChoice drafters;   // with paired drafters (--spec auto): which proposes
-        bool after_steps = false; // the last decode step was an ordinary one
+        DrafterChoice drafters;         // with paired drafters (--spec auto): which proposes
+        bool after_steps       = false; // the last decode step was an ordinary one
+        std::uint32_t kv_pages = 0;     // pool pages the lane holds (more than one lane)
         Clock::time_point started;
         Clock::time_point first_token;
     };
@@ -211,17 +215,26 @@ private:
     struct Pending {
         std::uint64_t transaction = 0;
         std::uint32_t row_stride  = 1;
-        std::array<TokenId, kMaximumConcurrency * kMaxRoundWidth> tokens{};
-        std::array<std::int32_t, kMaximumConcurrency> row_counts{};
-        std::array<bool, kMaximumConcurrency> prefill{};
-        std::array<bool, kMaximumConcurrency> speculative{};
-        std::array<std::uint32_t, kMaximumConcurrency> frontier{};
+        std::array<TokenId, kMaximumEngineConcurrency * kMaxRoundWidth> tokens{};
+        std::array<std::int32_t, kMaximumEngineConcurrency> row_counts{};
+        std::array<bool, kMaximumEngineConcurrency> prefill{};
+        std::array<bool, kMaximumEngineConcurrency> speculative{};
+        std::array<std::uint32_t, kMaximumEngineConcurrency> frontier{};
     };
 
     // Whether lane `lane`'s next decode step is a speculative round, and how many drafts it
     // verifies within the budget and the context.
     [[nodiscard]] std::optional<std::uint32_t>
     speculative_extent(const Lane& lane, const runtime::RoundBudget& budget) const noexcept;
+
+    // Pool pages a request needs: every position it may write (prompt, output, a round's drafts).
+    [[nodiscard]] std::uint32_t pool_pages_for(const runtime::RequestPlanSummary& summary) const;
+
+    // decode() of more than one row: one forward over every row with one token to execute.
+    [[nodiscard]] PendingBatch decode_rows(std::span<const SequenceHandle> sequences,
+                                           std::span<const runtime::RoundBudget> budgets,
+                                           Clock::time_point begin,
+                                           runtime::ExecutionTiming* failed_timing);
 
     [[nodiscard]] Lane* lane_of(SequenceHandle sequence) noexcept;
     [[nodiscard]] const Lane* lane_of(SequenceHandle sequence) const noexcept;

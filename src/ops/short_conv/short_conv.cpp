@@ -47,6 +47,26 @@ void require_common(const char* op, const Tensor& x, float scale, const Tensor& 
     require(!detail::overlaps(x, state_out), op, "state_out must not overlap x");
 }
 
+// The single Op's checks of one call (without launching): run through a copy of the call.
+void validate_call(const ShortConvCall& c) {
+    Tensor state = c.state_out, out = c.out;
+    if (c.dyn.data == nullptr) {
+        require_common("short_conv_static", c.x, c.scale, c.state_in, state, out);
+        require_dense(c.weight, DType::FP32, "short_conv_static", "weight");
+        require(is_matrix(c.weight, kShortConvTaps, c.x.ne[0]), "short_conv_static",
+                "weight must be ne={4,C}");
+    } else {
+        require_common("short_conv_dynamic", c.x, c.scale, c.state_in, state, out);
+        require_dense(c.weight, DType::FP32, "short_conv_dynamic", "static_weight");
+        require(is_matrix(c.weight, c.x.ne[0], kShortConvTaps), "short_conv_dynamic",
+                "static_weight must be ne={C,4}");
+        require_dense(c.dyn, DType::BF16, "short_conv_dynamic", "dyn");
+        require(is_matrix(c.dyn, c.dyn.ne[0], c.x.ne[1]) && c.dyn.ne[0] % kShortConvTaps == 0 &&
+                    c.x.ne[0] % (c.dyn.ne[0] / kShortConvTaps) == 0,
+                "short_conv_dynamic", "dyn must be ne={4G,T} with C a multiple of G");
+    }
+}
+
 } // namespace
 
 void short_conv_static(const Tensor& x, const Tensor& weight, float scale, const Tensor& state_in,
@@ -93,27 +113,8 @@ void short_conv_pair(const ShortConvCall& first, const ShortConvCall& second, cu
                     "an operand of one call must not be an output of the other");
         }
     }
-    const auto validate = [&](const ShortConvCall& c) {
-        // The single Op's checks (without launching): run them through a copy of the call.
-        Tensor state = c.state_out, out = c.out;
-        if (c.dyn.data == nullptr) {
-            require_common("short_conv_static", c.x, c.scale, c.state_in, state, out);
-            require_dense(c.weight, DType::FP32, "short_conv_static", "weight");
-            require(is_matrix(c.weight, kShortConvTaps, c.x.ne[0]), "short_conv_static",
-                    "weight must be ne={4,C}");
-        } else {
-            require_common("short_conv_dynamic", c.x, c.scale, c.state_in, state, out);
-            require_dense(c.weight, DType::FP32, "short_conv_dynamic", "static_weight");
-            require(is_matrix(c.weight, c.x.ne[0], kShortConvTaps), "short_conv_dynamic",
-                    "static_weight must be ne={C,4}");
-            require_dense(c.dyn, DType::BF16, "short_conv_dynamic", "dyn");
-            require(is_matrix(c.dyn, c.dyn.ne[0], c.x.ne[1]) && c.dyn.ne[0] % kShortConvTaps == 0 &&
-                        c.x.ne[0] % (c.dyn.ne[0] / kShortConvTaps) == 0,
-                    "short_conv_dynamic", "dyn must be ne={4G,T} with C a multiple of G");
-        }
-    };
-    validate(first);
-    validate(second);
+    validate_call(first);
+    validate_call(second);
     Tensor s0 = first.state_out, o0 = first.out, s1 = second.state_out, o1 = second.out;
     if (detail::short_conv_pair_launch(first.x, first.weight, dynamic ? &first.dyn : nullptr,
                                        first.scale, first.state_in, s0, o0, second.x, second.weight,
@@ -129,6 +130,27 @@ void short_conv_pair(const ShortConvCall& first, const ShortConvCall& second, cu
             short_conv_static(c->x, c->weight, c->scale, c->state_in, state, out, stream);
         }
     }
+}
+
+void short_conv_rows(std::span<const ShortConvCall> calls, cudaStream_t stream) {
+    constexpr const char* op = "short_conv_rows";
+    require(!calls.empty() && calls.size() <= std::size_t(kShortConvMaxRowCalls), op,
+            "takes 1..kShortConvMaxRowCalls calls");
+    const bool dynamic = calls[0].dyn.data != nullptr;
+    for (const ShortConvCall& a : calls) {
+        require((a.dyn.data != nullptr) == dynamic, op, "every call must be of the same kind");
+        require(a.x.ne[1] == 1, op, "every call takes one token");
+        validate_call(a);
+        for (const ShortConvCall& b : calls) {
+            if (&a == &b) { continue; }
+            for (const Tensor* in : {&a.x, &a.weight, &a.dyn, &a.state_in}) {
+                if (in->data == nullptr) { continue; }
+                require(!detail::overlaps(*in, b.out) && !detail::overlaps(*in, b.state_out), op,
+                        "an operand of one call must not be an output of another");
+            }
+        }
+    }
+    detail::short_conv_rows_launch(calls, stream);
 }
 
 } // namespace ninfer::ops

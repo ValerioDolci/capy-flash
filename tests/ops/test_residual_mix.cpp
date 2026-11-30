@@ -378,6 +378,132 @@ void run_case(int H, int T, int stored, int Q, bool record, bool with_base, bool
     }
 }
 
+// Per-column conv states (ResidualConv::state ne {H, 3, T}): every column of one call against
+// a one-column call on its own state, bit for bit (residual, mix, norms, state; round's out and
+// state).
+void run_rows(int H, int T, int stored, int Q, bool with_base, bool norms_on) {
+    const std::string tag = "rows H=" + std::to_string(H) + " T=" + std::to_string(T) +
+                            " n=" + std::to_string(stored) + " Q=" + std::to_string(Q) +
+                            (with_base ? " base" : "") + (norms_on ? " norms" : " mix");
+    const std::size_t HT = static_cast<std::size_t>(H) * T;
+    // Tails of 3 x H BF16 each, 256 bytes apart: the gap a strided view steps over.
+    const std::size_t stride = static_cast<std::size_t>(H) * 3 + 128;
+    auto y                   = make(HT, DType::BF16, 2.0F);
+    auto conv_w              = make(static_cast<std::size_t>(H) * 4, DType::FP32, 0.5F);
+    auto tails0              = make(stride * T, DType::BF16, 2.0F);
+    auto base                = make(HT, DType::BF16, 4.0F);
+    auto query               = make(static_cast<std::size_t>(H) * Q, DType::FP32, 0.05F);
+    std::vector<BufferPtr> states;
+    for (int s = 0; s < stored; ++s) states.push_back(make(HT, DType::BF16, 3.0F));
+    std::vector<BufferPtr> norm_w;
+    for (int q = 0; q < Q; ++q) norm_w.push_back(make(H, DType::BF16, 1.5F));
+    const float conv_scale = 0.4472136F, mix_eps = 1e-6F, mix_scale = 0.0208333F, norm_eps = 1e-6F;
+    std::vector<Tensor> nw;
+    for (auto& w : norm_w) nw.push_back(view(w, DType::BF16, {H}));
+    const auto strided = [&](const BufferPtr& b) {
+        Tensor t(b->p, DType::BF16, {H, 3});
+        t.ne[2] = T;
+        t.nb[2] = static_cast<std::int64_t>(stride) * 2;
+        t.nb[3] = t.nb[2] * T;
+        return t;
+    };
+    const auto column = [&](const BufferPtr& b, DType dtype, int t) {
+        return Tensor(static_cast<unsigned char*>(b->p) +
+                          static_cast<std::size_t>(t) * H * (dtype == DType::FP32 ? 4 : 2),
+                      dtype, {H, 1});
+    };
+    const auto tail = [&](const BufferPtr& b, int t) {
+        return Tensor(static_cast<unsigned char*>(b->p) + static_cast<std::size_t>(t) * stride * 2,
+                      DType::BF16, {H, 3});
+    };
+    Tensor q = view(query, DType::FP32, {H, Q});
+
+    // residual_conv_mix: one call over T columns.
+    auto a_tails = make(stride * T, DType::BF16);
+    a_tails->copy_from(*tails0);
+    auto a_res = make(HT, DType::FP32), a_mix = make(HT * Q, DType::FP32);
+    std::vector<BufferPtr> a_normed;
+    std::vector<Tensor> a_outs;
+    for (int j = 0; j < Q; ++j) {
+        a_normed.push_back(make(HT, DType::BF16));
+        a_outs.push_back(view(a_normed[j], DType::BF16, {H, T}));
+    }
+    {
+        std::vector<Tensor> st;
+        for (auto& s : states) st.push_back(view(s, DType::BF16, {H, T}));
+        ops::ResidualConv conv{view(y, DType::BF16, {H, T}), view(conv_w, DType::FP32, {4, H}),
+                               conv_scale, strided(a_tails), Tensor{}};
+        Tensor b = view(base, DType::BF16, {H, T}), r = view(a_res, DType::FP32, {H, T});
+        Tensor m = view(a_mix, DType::FP32, {H, T, Q});
+        ops::residual_conv_mix(conv, with_base ? &b : nullptr, st, q, mix_eps, mix_scale,
+                               norms_on ? std::span<const Tensor>(nw) : std::span<const Tensor>(),
+                               norm_eps, r, &m,
+                               norms_on ? std::span<Tensor>(a_outs) : std::span<Tensor>(), nullptr);
+    }
+    // One call per column on its own tail.
+    auto b_tails = make(stride * T, DType::BF16);
+    b_tails->copy_from(*tails0);
+    auto b_res = make(HT, DType::FP32), b_mix = make(HT * Q, DType::FP32);
+    std::vector<BufferPtr> b_normed;
+    for (int j = 0; j < Q; ++j) b_normed.push_back(make(HT, DType::BF16));
+    std::vector<BufferPtr> one_mix;
+    for (int t = 0; t < T; ++t) {
+        std::vector<Tensor> st1;
+        for (auto& s : states) st1.push_back(column(s, DType::BF16, t));
+        ops::ResidualConv conv{column(y, DType::BF16, t), view(conv_w, DType::FP32, {4, H}),
+                               conv_scale, tail(b_tails, t), Tensor{}};
+        Tensor b = column(base, DType::BF16, t), r = column(b_res, DType::FP32, t);
+        one_mix.push_back(make(static_cast<std::size_t>(H) * Q, DType::FP32));
+        Tensor m = view(one_mix.back(), DType::FP32, {H, 1, Q});
+        std::vector<Tensor> outs1;
+        for (int j = 0; j < Q; ++j) outs1.push_back(column(b_normed[j], DType::BF16, t));
+        ops::residual_conv_mix(conv, with_base ? &b : nullptr, st1, q, mix_eps, mix_scale,
+                               norms_on ? std::span<const Tensor>(nw) : std::span<const Tensor>(),
+                               norm_eps, r, &m,
+                               norms_on ? std::span<Tensor>(outs1) : std::span<Tensor>(), nullptr);
+    }
+    expect_same(*a_res, *b_res, "residual_conv_mix residual " + tag);
+    expect_same(*a_tails, *b_tails, "residual_conv_mix states " + tag);
+    for (int j = 0; j < Q && norms_on; ++j) {
+        expect_same(*a_normed[j], *b_normed[j], "residual_conv_mix normed " + tag);
+    }
+    const auto all_mix = floats(*a_mix, DType::FP32);
+    for (int t = 0; t < T; ++t) {
+        const auto alone = floats(*one_mix[static_cast<std::size_t>(t)], DType::FP32);
+        for (int j = 0; j < Q; ++j) {
+            if (std::memcmp(&all_mix[(static_cast<std::size_t>(j) * T + t) * H],
+                            &alone[static_cast<std::size_t>(j) * H], std::size_t(H) * 4) != 0) {
+                std::printf("FAIL residual_conv_mix mix %s column %d\n", tag.c_str(), t);
+                ++failures;
+            }
+        }
+    }
+
+    // residual_conv_round over the residual just written.
+    auto c_tails = make(stride * T, DType::BF16), d_tails = make(stride * T, DType::BF16);
+    c_tails->copy_from(*tails0);
+    d_tails->copy_from(*tails0);
+    auto c_out = make(HT, DType::BF16), d_out = make(HT, DType::BF16);
+    {
+        ops::ResidualConv conv{view(y, DType::BF16, {H, T}), view(conv_w, DType::FP32, {4, H}),
+                               conv_scale, strided(c_tails), Tensor{}};
+        Tensor o = view(c_out, DType::BF16, {H, T});
+        ops::residual_conv_round(conv, view(a_res, DType::FP32, {H, T}), o, nullptr);
+    }
+    for (int t = 0; t < T; ++t) {
+        ops::ResidualConv conv{column(y, DType::BF16, t), view(conv_w, DType::FP32, {4, H}),
+                               conv_scale, tail(d_tails, t), Tensor{}};
+        Tensor o = column(d_out, DType::BF16, t);
+        ops::residual_conv_round(conv, column(a_res, DType::FP32, t), o, nullptr);
+    }
+    expect_same(*c_out, *d_out, "residual_conv_round out " + tag);
+    expect_same(*c_tails, *d_tails, "residual_conv_round states " + tag);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::printf("FAIL %s: CUDA error\n", tag.c_str());
+        ++failures;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -399,6 +525,11 @@ int main() {
                 run_case(H, T, 2, 3, true, true, true);
             }
             run_case(H, 1, 5, 1, false, true, false);
+            for (const int T : {2, 5, 8, 16}) {
+                run_rows(H, T, 3, 1, true, true);
+                run_rows(H, T, 0, 1, false, true);
+                run_rows(H, T, 4, 4, true, false);
+            }
         }
     } catch (const std::exception& e) {
         std::printf("FAIL: %s\n", e.what());

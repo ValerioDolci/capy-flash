@@ -775,6 +775,103 @@ int qualify(Totals& totals) {
     return fails;
 }
 
+// One decode token of each of B rows on the model's rings (window 1024, capacity 1031, 12/4
+// heads) in one call against each row in a call of its own, bit for bit: outputs and the rings.
+// The rows use lanes in another order than the batch and positions on both sides of the window.
+int run_batch_rows(int B, std::uint32_t seed) {
+    const int D = 128, Hq = 12, Hkv = 4, dr = 16, R = 1024, window = 1024, capacity = 1031;
+    const int padded = (capacity + 127) / 128 * 128, lanes = 8;
+    const ops::AttentionHeadGeometry geometry{D, Hq, Hkv};
+    ops::RelativeSinkAttentionParams params;
+    params.relative_dim    = dr;
+    params.relative_extent = R;
+    params.qk_clip         = 22.627416997969522f;
+    params.relative_clip   = 8.0f;
+    params.clip_epsilon    = 1e-6f;
+    params.value_epsilon   = 1e-6f;
+    params.scale           = static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
+    params.log_scale_alpha = 0.0f;
+    params.log_scale_floor = 8192.0f;
+    const std::vector<int> all_positions{1500, 37, 900, 2047, 130, 1031, 5, 640};
+    std::vector<int> positions(all_positions.begin(), all_positions.begin() + B), rows(B);
+    for (int b = 0; b < B; ++b) rows[b] = (3 * b + 5) % lanes;
+    const auto bf16 = [&](std::size_t n, std::uint32_t k, float lo, float hi) {
+        return to_device(random_bf16(n, seed + k, lo, hi));
+    };
+    const std::size_t cache_elems = std::size_t(D) * padded * Hkv * lanes;
+    auto q                        = bf16(std::size_t(D) * Hq * B, 1, -3.0f, 3.0f),
+         k                        = bf16(std::size_t(D) * Hkv * B, 2, -3.0f, 3.0f),
+         v                        = bf16(std::size_t(D) * Hkv * B, 3, -2.0f, 2.0f),
+         r                        = bf16(std::size_t(dr) * Hq * B, 4, -2.0f, 2.0f),
+         sink                     = bf16(std::size_t(Hq) * B, 5, -2.0f, 2.0f),
+         gate                     = bf16(std::size_t(D) * Hq * B, 6, -3.0f, 3.0f),
+         q_scale                  = bf16(std::size_t(D) * Hq, 7, 0.5f, 2.0f),
+         r_scale                  = bf16(std::size_t(dr) * Hq, 8, 0.5f, 2.0f),
+         rel_proj                 = bf16(std::size_t(R) * dr, 9, -1.0f, 1.0f);
+    std::vector<std::uint16_t> vbits(cache_elems);
+    {
+        std::vector<float> values(cache_elems);
+        fill_uniform(values, seed + 11, -2.0f, 2.0f);
+        for (std::size_t i = 0; i < cache_elems; ++i) vbits[i] = fp16_bits(values[i]);
+    }
+    const auto ck0 = random_bf16(cache_elems, seed + 10, -3.0f, 3.0f);
+    auto d_pos = to_device(positions), d_rows = to_device(rows);
+    DeviceBuffer ck[2]  = {to_device(ck0), to_device(ck0)},
+                 cv[2]  = {to_device(vbits), to_device(vbits)};
+    DeviceBuffer out[2] = {DeviceBuffer(std::size_t(D) * Hq * B * 2),
+                           DeviceBuffer(std::size_t(D) * Hq * B * 2)};
+    DeviceContext device;
+    const auto run = [&](int which, int first, int count) {
+        const auto at = [&](const DeviceBuffer& b, std::size_t per) {
+            return static_cast<unsigned char*>(b.p) + per * 2 * first;
+        };
+        const auto capacity_bytes =
+            ops::relative_sink_attention_workspace_capacity_bytes(geometry, dr, count, 1, 1);
+        DeviceBuffer scratch(capacity_bytes);
+        DeviceArena workspace(DeviceSpan{scratch.p, capacity_bytes});
+        Tensor tq(at(q, std::size_t(D) * Hq), DType::BF16, {D, Hq, 1, count}),
+            tk(at(k, std::size_t(D) * Hkv), DType::BF16, {D, Hkv, 1, count}),
+            tv(at(v, std::size_t(D) * Hkv), DType::BF16, {D, Hkv, 1, count}),
+            tr(at(r, std::size_t(dr) * Hq), DType::BF16, {dr, Hq, 1, count}),
+            ts(at(sink, Hq), DType::BF16, {Hq, 1, count}),
+            tp(static_cast<int*>(d_pos.p) + first, DType::I32, {1, count}),
+            tl(static_cast<int*>(d_rows.p) + first, DType::I32, {count}),
+            tg(at(gate, std::size_t(D) * Hq), DType::BF16, {D, Hq, 1, count}),
+            to(at(out[which], std::size_t(D) * Hq), DType::BF16, {D, Hq, 1, count});
+        Tensor qs(q_scale.p, DType::BF16, {D, Hq}), rs(r_scale.p, DType::BF16, {dr, Hq}),
+            pr(rel_proj.p, DType::BF16, {R, dr});
+        const CyclicKVCacheLayerView view{
+            .k               = Tensor(ck[which].p, DType::BF16, {D, padded, Hkv, lanes}),
+            .v               = Tensor(cv[which].p, DType::FP16, {D, padded, Hkv, lanes}),
+            .capacity        = static_cast<std::uint32_t>(capacity),
+            .padded_capacity = static_cast<std::uint32_t>(padded),
+            .num_kv_heads    = Hkv,
+            .head_dim        = D,
+            .lane_capacity   = lanes};
+        ops::relative_sink_attention_windowed(tq, tk, tv, tr, ts, tp, tl, qs, rs, pr, geometry,
+                                              params, window, view, &tg, workspace, to,
+                                              device.stream);
+        cuda_check_last_launch("relative_sink_attention batch rows");
+        cuda_synchronize(device.stream);
+    };
+    run(0, 0, B);
+    for (int b = 0; b < B; ++b) run(1, b, 1);
+    const std::string id = "windowed-12/4-ring1031 batch rows B=" + std::to_string(B);
+    int failures         = 0;
+    const auto same      = [&](const DeviceBuffer& a, const DeviceBuffer& c, std::size_t n,
+                          const char* what) {
+        if (from_device<std::uint16_t>(a, n) != from_device<std::uint16_t>(c, n)) {
+            std::cout << "FAIL " << id << ": " << what << " differs from one row per call\n";
+            ++failures;
+        }
+    };
+    same(out[0], out[1], std::size_t(D) * Hq * B, "output");
+    same(ck[0], ck[1], cache_elems, "K ring");
+    same(cv[0], cv[1], cache_elems, "V ring");
+    if (failures == 0) std::cout << "OK " << id << '\n';
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -784,7 +881,8 @@ int main() {
     }
     try {
         Totals totals;
-        const int failures = qualify(totals);
+        int failures = qualify(totals);
+        for (const int B : {2, 3, 8}) failures += run_batch_rows(B, 4000 + 10 * B);
         std::cout << "cases=" << totals.cases << " max_abs_error=" << totals.max_abs_error
                   << " max_beyond_allowance=" << totals.max_abs_clear
                   << " max_allowance=" << totals.max_allowance

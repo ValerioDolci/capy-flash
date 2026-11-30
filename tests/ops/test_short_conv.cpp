@@ -344,6 +344,72 @@ int run_pair(std::int32_t C, std::int32_t T, std::int32_t G, std::uint32_t seed)
     return failures;
 }
 
+// short_conv_rows against one Op per call, bit for bit: N one-token calls of one kind, in place.
+int run_rows(std::int32_t C, std::int32_t N, std::int32_t G, std::uint32_t seed) {
+    const std::string id = "short_conv_rows C=" + std::to_string(C) + " N=" + std::to_string(N) +
+                           " G=" + std::to_string(G);
+    const auto Cs = static_cast<std::size_t>(C);
+
+    struct Call {
+        DeviceBuffer x, w, dyn, state, out;
+        std::vector<std::uint16_t> initial;
+    };
+
+    std::vector<Call> calls;
+    for (std::int32_t i = 0; i < N; ++i) {
+        const auto s = seed + static_cast<std::uint32_t>(10 * i);
+        Call c;
+        c.x = to_device_bf16(make_values(Cs, s, -2.0F, 2.0F));
+        c.w = to_device_f32(make_values(Cs * 4, s + 1, -0.5F, 0.5F));
+        if (G > 0) { c.dyn = to_device_bf16(make_values(std::size_t(4 * G), s + 2, -0.3F, 0.3F)); }
+        c.state   = to_device_bf16(make_values(Cs * kHistory, s + 3, -2.0F, 2.0F));
+        c.out     = DeviceBuffer(Cs * 2);
+        c.initial = from_device<std::uint16_t>(c.state, Cs * kHistory);
+        calls.push_back(std::move(c));
+    }
+    const auto call = [&](Call& c) {
+        Tensor st(c.state.p, DType::BF16, {C, kHistory});
+        return ops::ShortConvCall{Tensor(c.x.p, DType::BF16, {C, 1}),
+                                  G > 0 ? Tensor(c.w.p, DType::FP32, {C, 4})
+                                        : Tensor(c.w.p, DType::FP32, {4, C}),
+                                  G > 0 ? Tensor(c.dyn.p, DType::BF16, {4 * G, 1}) : Tensor{},
+                                  0.4472136F,
+                                  st,
+                                  st,
+                                  Tensor(c.out.p, DType::BF16, {C, 1})};
+    };
+    std::vector<ops::ShortConvCall> batch;
+    for (Call& c : calls) { batch.push_back(call(c)); }
+    ops::short_conv_rows(batch, nullptr);
+    cuda_synchronize();
+    std::vector<std::vector<std::uint16_t>> outs, states;
+    for (Call& c : calls) {
+        outs.push_back(from_device<std::uint16_t>(c.out, Cs));
+        states.push_back(from_device<std::uint16_t>(c.state, Cs * kHistory));
+        c.state.copy_from_host(c.initial.data(), c.initial.size() * 2);
+    }
+    for (Call& c : calls) {
+        ops::ShortConvCall x = call(c);
+        if (G > 0) {
+            ops::short_conv_dynamic(x.x, x.weight, x.dyn, x.scale, x.state_in, x.state_out, x.out,
+                                    nullptr);
+        } else {
+            ops::short_conv_static(x.x, x.weight, x.scale, x.state_in, x.state_out, x.out, nullptr);
+        }
+    }
+    cuda_synchronize();
+    int failures = 0;
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+        const std::string row = id + " call " + std::to_string(i);
+        failures += verify_exact((row + " out").c_str(), outs[i],
+                                 from_device<std::uint16_t>(calls[i].out, Cs));
+        failures += verify_exact((row + " state").c_str(), states[i],
+                                 from_device<std::uint16_t>(calls[i].state, Cs * kHistory));
+    }
+    std::cout << (failures ? "FAIL " : "OK ") << id << '\n';
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -374,6 +440,11 @@ int main() {
             failures += run_pair(512, T, 0, seed += 20);
             failures += run_pair(512, T, 4, seed += 20);
             failures += run_pair(2304, T, 0, seed += 20);
+        }
+        // One token of each of N batch rows, K and V of a rank's visit (static and dynamic).
+        for (const std::int32_t N : {1, 2, 7, 16, 32}) {
+            failures += run_rows(512, N, 0, seed += 20);
+            failures += run_rows(512, N, 4, seed += 20);
         }
     } catch (const std::exception& error) {
         std::cerr << "short_conv: " << error.what() << '\n';

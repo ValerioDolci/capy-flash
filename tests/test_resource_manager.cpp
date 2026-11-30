@@ -517,7 +517,7 @@ struct FakeCommitRowResult {
 };
 
 struct FakeCommitResult {
-    std::array<FakeCommitRowResult, ninfer::kMaximumConcurrency> rows{};
+    std::array<FakeCommitRowResult, ninfer::kMaximumEngineConcurrency> rows{};
     std::size_t row_count = 0;
 };
 
