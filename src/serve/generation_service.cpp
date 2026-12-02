@@ -492,6 +492,11 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     build_engine(std::move(startup_observer));
     engine_options_ = engine_->options();
     effort_family_  = reasoning_effort_family(load_summary_.architecture);
+    if (options_.default_reasoning_effort_level &&
+        effort_family_ != ReasoningEffortFamily::Inkling2) {
+        throw std::invalid_argument("--default-reasoning-effort: " + load_summary_.architecture +
+                                    " takes an effort name, not a number");
+    }
     if (options_.load_min_free_auto) {
         constexpr std::size_t kLoadMargin         = std::size_t(512) << 20;
         const std::size_t elastic                 = memory_summary_.routed_expert_pool_bytes / 2;

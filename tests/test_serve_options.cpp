@@ -629,6 +629,66 @@ int main() {
     request.enable_thinking.reset();
     request.reasoning_effort_level.reset();
 
+    // --default-reasoning-effort: a name or a number, for a thinking request that names none.
+    const ServeOptions default_high =
+        parse({"ninfer-serve", "model.ninfer", "--default-reasoning-effort", "high"});
+    const ServeOptions default_level =
+        parse({"ninfer-serve", "model.ninfer", "--default-reasoning-effort", "0.7"});
+    failures += check(default_high.default_reasoning_effort == RequestedReasoningEffort::High &&
+                          !default_high.default_reasoning_effort_level &&
+                          default_level.default_reasoning_effort_level == 0.7 &&
+                          !default_level.default_reasoning_effort,
+                      "--default-reasoning-effort did not keep its name or number");
+    bool default_rejected = true;
+    for (const char* value : {"none", "ultra", "1.0", "-0.1", "0.7x", ""}) {
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--default-reasoning-effort", value});
+            default_rejected = false;
+        } catch (const std::invalid_argument&) {}
+    }
+    failures += check(default_rejected, "--default-reasoning-effort accepted an invalid value");
+    const auto qwen_default = resolve_prompt_semantics(request, default_high, qwen);
+    failures += check(qwen_default.reasoning_effort == ninfer::ReasoningEffort::XHigh &&
+                          !qwen_default.enable_thinking,
+                      "Qwen did not fold the server's effort, or the default turned thinking on");
+    request.reasoning_effort = RequestedReasoningEffort::Low;
+    failures += check(resolve_prompt_semantics(request, default_high, qwen).reasoning_effort ==
+                          ninfer::ReasoningEffort::Low,
+                      "the server's effort won over the request's");
+    request.reasoning_effort.reset();
+    request.enable_thinking = false;
+    failures += check(!resolve_prompt_semantics(request, default_high, qwen).reasoning_effort,
+                      "the server's effort applied to a request with thinking off");
+    request.enable_thinking.reset();
+    ServeOptions no_thinking_high    = default_high;
+    no_thinking_high.enable_thinking = false;
+    failures += check(!resolve_prompt_semantics(request, no_thinking_high, qwen).reasoning_effort,
+                      "the server's effort applied with --no-thinking");
+    failures += check(resolve_prompt_semantics(request, default_high, inkling).reasoning_effort ==
+                          ninfer::ReasoningEffort::High,
+                      "Inkling 2 did not get the server's effort name as is");
+    const auto inkling_level = resolve_prompt_semantics(request, default_level, inkling);
+    failures += check(
+        inkling_level.reasoning_effort_level == 0.7 && !inkling_level.reasoning_effort &&
+            !inkling_level.enable_thinking &&
+            RequestJson::parse(inkling_level.chat_template_kwargs_json).at("reasoning_effort") ==
+                0.7,
+        "Inkling 2 did not get the server's numeric effort");
+    request.reasoning_effort = RequestedReasoningEffort::Adaptive;
+    failures += check(
+        resolve_prompt_semantics(request, default_level, inkling).reasoning_effort_level == 0.7,
+        "Inkling 2 adaptive did not take the server's effort");
+    request.reasoning_effort = RequestedReasoningEffort::Medium;
+    failures +=
+        check(resolve_prompt_semantics(request, default_level, inkling).reasoning_effort ==
+                      ninfer::ReasoningEffort::Medium &&
+                  !resolve_prompt_semantics(request, default_level, inkling).reasoning_effort_level,
+              "the server's numeric effort won over the request's name");
+    request.reasoning_effort.reset();
+    failures += check(serve_usage_text("ninfer-serve").find("--default-reasoning-effort") !=
+                          std::string::npos,
+                      "--default-reasoning-effort is missing from the usage text");
+
     failures += check(
         parse_requested_reasoning_effort("adaptive") == RequestedReasoningEffort::Adaptive &&
             requested_reasoning_effort_name(RequestedReasoningEffort::Adaptive) == "adaptive" &&

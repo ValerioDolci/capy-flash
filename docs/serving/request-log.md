@@ -21,7 +21,10 @@ they do not infer request behavior from process-global counter deltas.
 | `throughput` | interval token/decode/context-cache pressure counter deltas, authoritative worker Host-work deltas, current scheduler/resource gauges, decode-round batch statistics, and per-GPU clocks, power, energy, temperature and clock-event reasons |
 
 `requested_reasoning_effort` and `preserve_thinking` record the explicit options, or `null` when
-unspecified; a numeric effort (Inkling 2) is recorded as the number. `enable_thinking` records whether the response starts in thinking mode.
+unspecified; a numeric effort (Inkling 2) is recorded as the number. With
+`--default-reasoning-effort`, a request that names no effort records the default it was served with;
+`server_start` records the default as `default_reasoning_effort`. `enable_thinking` records whether
+the response starts in thinking mode.
 
 `request.client` (in `request_start`, `request_rejected`, `request_done` and `request_error`) is the
 value of the optional NInfer request header `X-Ninfer-Client`, or `null` when the request did not

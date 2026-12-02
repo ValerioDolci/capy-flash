@@ -383,7 +383,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--kv-dtype bf16|int8|fp8|nvfp4|k8v4] [--spec mtp|dflash2|auto|off --draft-tokens N] "
            "[--loopcd off|hidden|logits|adaptive --loopcd-omega W [--loopcd-pass B]] "
            "[--rope-yarn-factor F] [--rope-original-max-position N] "
-           "[--default-max-tokens N] [--default-thinking-budget N] "
+           "[--default-max-tokens N] [--default-thinking-budget N] [--default-reasoning-effort E] "
            "[--vision|--no-vision] [--vision-device N] [--max-vision-tokens N] [--no-cuda-graph] "
            "[--no-tp-mailbox] [--embedding-host] [--host-pinned-max-gib G] [--no-prefix-reuse] "
            "[--q8-a8 32|128] [--attn-pv-f16acc] [--tp-ar-payload fp16|int8] "
@@ -776,6 +776,11 @@ std::string serve_usage_text(const char* argv0) {
            "  --default-thinking-budget <N>\n"
            "    Cap model-origin thinking for enabled requests; control tokens count toward the "
            "request output limit.\n"
+           "  --default-reasoning-effort <E>\n"
+           "    Effort of a request that names none: minimal, low, medium, high, xhigh, max or "
+           "adaptive, resolved per model as a request's effort; Inkling 2 also takes a number in "
+           "[0, 0.99]. It does not turn thinking on.\n"
+           "    default: the chat template's\n"
            "  --no-thinking\n"
            "    Disable thinking.\n"
            "  --preserve-thinking\n"
@@ -1332,6 +1337,28 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--default-thinking-budget is out of range");
             }
             options.default_thinking_budget = static_cast<std::uint32_t>(budget);
+        } else if (arg == "--default-reasoning-effort") {
+            const std::string effort = require_value("--default-reasoning-effort");
+            const auto name          = parse_requested_reasoning_effort(effort);
+            if (name == RequestedReasoningEffort::None) {
+                throw std::invalid_argument(
+                    "--default-reasoning-effort none: use --no-thinking to turn thinking off");
+            }
+            if (name) {
+                options.default_reasoning_effort = *name;
+                options.default_reasoning_effort_level.reset();
+            } else {
+                // A double, so that 0.7 reaches the template as 0.7.
+                char* end          = nullptr;
+                const double level = std::strtod(effort.c_str(), &end);
+                if (end == effort.c_str() || *end != '\0' || !(level >= 0.0 && level <= 0.99)) {
+                    throw std::invalid_argument("--default-reasoning-effort: " + effort +
+                                                " is neither an effort name nor a number in "
+                                                "[0, 0.99]");
+                }
+                options.default_reasoning_effort_level = level;
+                options.default_reasoning_effort.reset();
+            }
         } else if (arg == "--vision") {
             options.enable_vision = true;
         } else if (arg == "--no-vision") { // also drops a profile's Vision device and token cap

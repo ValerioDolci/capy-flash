@@ -261,6 +261,21 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
                                       ? inkling2_reasoning_effort(*effort)
                                       : qwen_reasoning_effort(*effort);
     }
+    // --default-reasoning-effort, for a thinking request that names no effort (or Inkling 2's
+    // adaptive, which leaves it to the default). It does not turn thinking on: enable_thinking
+    // stays as resolved.
+    if (!result.reasoning_effort && !result.reasoning_effort_level &&
+        result.enable_thinking != false) {
+        if (server.default_reasoning_effort_level && family == ReasoningEffortFamily::Inkling2) {
+            result.reasoning_effort_level = server.default_reasoning_effort_level;
+            kwargs["reasoning_effort"]    = *server.default_reasoning_effort_level;
+        } else if (server.default_reasoning_effort) {
+            result.reasoning_effort =
+                family == ReasoningEffortFamily::Inkling2
+                    ? inkling2_reasoning_effort(*server.default_reasoning_effort)
+                    : qwen_reasoning_effort(*server.default_reasoning_effort);
+        }
+    }
     result.chat_template_kwargs_json = kwargs.dump();
     if (request.continuation == ninfer::PromptContinuationMode::ContinueFinalAssistant &&
         result.enable_thinking == true) {

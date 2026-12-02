@@ -64,6 +64,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--loopcd-pass B` | reference pass of `--loopcd`, before the last | `1` |
 | `--default-max-tokens N` | output limit when omitted by a request | the context left after the prompt |
 | `--default-thinking-budget N` | positive thinking cap inherited by thinking-enabled requests | unset |
+| `--default-reasoning-effort E` | effort of a thinking request that names none: a name (`minimal` … `max`, `adaptive`) resolved per model as a request's, or a number in [0, 0.99] for Inkling 2 (another model stops the start); does not turn thinking on | the template's |
 | `--vision` | enable media input and load Vision GPU allocations | off |
 | `--no-vision` | turn Vision off, also dropping a profile's `--vision-device` and `--max-vision-tokens` (the 27B profiles turn Vision on) | Vision off unless `--vision` |
 | `--vision-device N` | CUDA device that holds the Vision tower and encodes; one of `--devices` at `--tp 2`; see [Two GPUs](#two-gpus) | `--device` |

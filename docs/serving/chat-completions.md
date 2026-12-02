@@ -159,6 +159,14 @@ because requests can explicitly enable thinking. Anthropic
 Add `--default-thinking-budget 512` to the startup command to cap model-origin thinking at 512
 tokens for every thinking-enabled request.
 
+`--default-reasoning-effort E` sets the effort of a thinking request that names none, in place of
+the template's default, without editing the template. A name resolves per model exactly as a
+request's effort below; a number in [0, 0.99] is taken by Inkling 2 only (`--default-reasoning-effort
+0.7`), and with another model the server does not start. A request's own effort wins, and the
+default does not turn thinking on: with `--no-thinking`, or a request that disables thinking, it
+does not apply. On Inkling 2, an explicit `adaptive` takes it too. `none` is refused;
+`--no-thinking` turns thinking off.
+
 At the cap boundary, Engine first honors a natural `</think>`, stop condition, cancellation, or
 total output/context limit. If thinking remains open, it commits Qwen's canonical early-close
 guidance and close marker to the same model sequence without sampling, streams the guidance as a

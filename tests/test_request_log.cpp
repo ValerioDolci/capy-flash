@@ -237,6 +237,22 @@ int main() {
               "speculation detail cap missing from the server record");
     failures += check(server.at("server").at("public_model_id") == "deployment-alias",
                       "resolved public model id missing");
+    failures += check(server.at("server").at("default_reasoning_effort").is_null(),
+                      "an unset default reasoning effort is not null in the server record");
+    ServeOptions effort_options                  = options;
+    effort_options.default_reasoning_effort      = RequestedReasoningEffort::High;
+    ServeOptions level_options                   = options;
+    level_options.default_reasoning_effort_level = 0.7;
+    auto default_effort                          = [&](const ServeOptions& with) {
+        return Json::parse(format_server_start_json("serve-test", 1002, with, engine_options,
+                                                                             sampling_defaults, "deployment-alias", load,
+                                                                             memory, environment, std::uint64_t{123456}))
+            .at("server")
+            .at("default_reasoning_effort");
+    };
+    failures +=
+        check(default_effort(effort_options) == "high" && default_effort(level_options) == 0.7,
+              "the default reasoning effort is missing from the server record");
     failures += check(server.at("artifact").at("architecture") == "Qwen3_5ForCausalLM",
                       "server target missing");
     failures +=

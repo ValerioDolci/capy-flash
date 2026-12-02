@@ -489,6 +489,8 @@ std::string format_server_start_json(
     if (options.default_thinking_budget) {
         default_thinking_budget = *options.default_thinking_budget;
     }
+    const Json default_reasoning_effort = requested_reasoning_effort_json(
+        options.default_reasoning_effort, options.default_reasoning_effort_level);
 
     record["server"] =
         Json{{"host", options.host},
@@ -508,6 +510,7 @@ std::string format_server_start_json(
              {"default_thinking",
               options.enable_thinking ? Json(*options.enable_thinking) : Json(nullptr)},
              {"default_thinking_budget", std::move(default_thinking_budget)},
+             {"default_reasoning_effort", default_reasoning_effort},
              {"default_preserve_thinking",
               options.preserve_thinking ? Json(*options.preserve_thinking) : Json(nullptr)}};
     record["artifact"]                             = Json{{"path", options.artifact_path},
