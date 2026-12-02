@@ -75,6 +75,7 @@ set(NINFER_CPU_TESTS
   ninfer_request_json_depth_test
   ninfer_request_log_test
   ninfer_resource_manager_test
+  ninfer_runtime_counters_test
   ninfer_sampling_defaults_test
   ninfer_serve_options_test
   ninfer_suffix_drafter_test
