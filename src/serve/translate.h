@@ -6,7 +6,9 @@
 #include "serve/request.h"
 #include "serve/serve_options.h"
 
+#include <cstdint>
 #include <functional>
+#include <string_view>
 
 namespace ninfer::serve {
 
@@ -15,15 +17,28 @@ namespace ninfer::serve {
 // target frontend sees it.
 using MediaAcquirer = std::function<ninfer::OwnedMedia(const ContentPart&)>;
 
+// How a model family reads a reasoning effort.
+// - Qwen: the Qwen3.8 template knows low, medium and xhigh only, so the other names fold onto
+//   those tiers (Qwen3.6 ignores the effort); a number is rejected.
+// - Inkling2: its template maps every name itself (minimal 0.1, low 0.2, medium 0.7, high 0.9,
+//   xhigh and max 0.99) and takes a number in [0, 0.99]; both pass through unchanged.
+enum class ReasoningEffortFamily : std::uint8_t { Qwen, Inkling2 };
+
+// The family of a loaded model, from LoadSummary::architecture.
+[[nodiscard]] ReasoningEffortFamily reasoning_effort_family(std::string_view architecture) noexcept;
+
 struct ResolvedPromptSemantics {
     std::optional<bool> enable_thinking;
     std::optional<ninfer::ReasoningEffort> reasoning_effort;
+    // A numeric effort (Inkling 2), passed to the template in chat_template_kwargs_json.
+    std::optional<double> reasoning_effort_level;
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
 };
 
 ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& req,
-                                                 const ServeOptions& server);
+                                                 const ServeOptions& server,
+                                                 ReasoningEffortFamily family);
 
 // For a server without Vision: the request with every image and video part replaced by a line of
 // text for the model, so a conversation that holds one (a pasted screenshot, a picture a tool

@@ -771,8 +771,14 @@ TemplateOptions parse_template_options(const Json& body) {
 
 void parse_reasoning_effort(const Json& body, GenerationRequest& output) {
     if (!body.contains("reasoning_effort") || body.at("reasoning_effort").is_null()) { return; }
+    if (body.at("reasoning_effort").is_number()) {
+        // A level for a model whose template takes one (Inkling 2); translation checks the range
+        // and rejects it for the others.
+        output.reasoning_effort_level = body.at("reasoning_effort").get<double>();
+        return;
+    }
     if (!body.at("reasoning_effort").is_string()) {
-        bad_request("reasoning_effort must be a string or null", "reasoning_effort");
+        bad_request("reasoning_effort must be a string, a number or null", "reasoning_effort");
     }
     const std::string value = body.at("reasoning_effort").get<std::string>();
     const std::optional<RequestedReasoningEffort> parsed = parse_requested_reasoning_effort(value);

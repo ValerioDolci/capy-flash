@@ -169,12 +169,20 @@ post-close model token, preparation is rejected with HTTP 400 code
 `thinking_budget_capacity_insufficient` rather than partially inserting control. The server does
 not promise that the model will emit nonempty content or a tool call after the marker.
 
-For Chat Completions, `reasoning_effort: "none"` requests disabled thinking. The server folds the
-other standard values onto the tiers the Qwen3.8 template distinguishes before rendering: `high`,
-`max`, and `adaptive` render as `xhigh`; `minimal` renders as `low`; `low`, `medium`, and `xhigh`
-pass through unchanged. Any other value is rejected with HTTP 400. The same folding applies to
-`reasoning.effort` (Responses) and `output_config.effort` (Messages), and it works with published
-artifacts because the template they embed is left untouched.
+For Chat Completions, `reasoning_effort: "none"` requests disabled thinking. How the other
+values reach the template depends on the model:
+
+- Qwen3.8: the server folds them onto the tiers the template distinguishes before rendering:
+  `high`, `max`, and `adaptive` render as `xhigh`; `minimal` renders as `low`; `low`, `medium`, and
+  `xhigh` pass through unchanged. This works with published artifacts because the template they
+  embed is left untouched. A number is rejected with HTTP 400.
+- Inkling 2: every name passes as is and the template maps it (`minimal` 0.1, `low` 0.2, `medium`
+  0.7, `high` 0.9, `xhigh` and `max` 0.99); `adaptive` keeps the template's default effort with
+  thinking on. A number in [0, 0.99] is the effort itself (`reasoning_effort: 0.5`, or the same in
+  `chat_template_kwargs`); 0 is thinking off. Other numbers are rejected with HTTP 400.
+
+Any other value is rejected with HTTP 400. The names behave the same in `reasoning.effort`
+(Responses) and `output_config.effort` (Messages), which take names only.
 Conflicting explicit `enable_thinking` and effort values return `conflicting_template_option`.
 
 `preserve_thinking` controls reasoning retention according to the selected template. Request

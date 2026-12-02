@@ -30,6 +30,7 @@ struct RequestLogContext {
     bool enable_thinking  = true;
     std::optional<std::uint32_t> thinking_budget;
     std::optional<RequestedReasoningEffort> requested_reasoning_effort;
+    std::optional<double> requested_reasoning_effort_level; // a number (Inkling 2)
     std::optional<bool> preserve_thinking;
     bool preserve_thinking_semantic_change = false;
     ninfer::ResolvedSamplingParameters sampling;
@@ -61,6 +62,7 @@ struct RequestRejectionLogContext {
     ToolChoice tool_choice;
     bool has_tool_history = false;
     std::optional<RequestedReasoningEffort> requested_reasoning_effort;
+    std::optional<double> requested_reasoning_effort_level; // a number (Inkling 2)
     ApiError error;
 };
 

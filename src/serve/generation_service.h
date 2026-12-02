@@ -8,6 +8,7 @@
 #include "serve/reasoning_retry.h"
 #include "serve/request.h"
 #include "serve/serve_options.h"
+#include "serve/translate.h"
 
 #include <atomic>
 #include <chrono>
@@ -132,6 +133,7 @@ struct PreparedRequest {
     bool media_omitted = false;
     std::optional<std::uint32_t> thinking_budget;
     std::optional<ninfer::ReasoningEffort> reasoning_effort;
+    std::optional<double> reasoning_effort_level;
     std::optional<bool> preserve_thinking;
     // --log-speculation-detail: the per-step accepted lengths are recorded. The prompt token ids
     // are copied here before submission (n-gram overlap, --prefill-miss-dump), then released by
@@ -290,6 +292,9 @@ private:
     ninfer::EngineOptions engine_input_;
     ninfer::EngineOptions engine_options_;
     std::unique_ptr<ninfer::Engine> engine_;
+    // How the served model reads a reasoning effort; set by the first load (the artifact does not
+    // change across unload and load).
+    ReasoningEffortFamily effort_family_ = ReasoningEffortFamily::Qwen;
     // The summaries of the last Engine loaded, for the readers while it is unloaded.
     ninfer::LoadSummary load_summary_;
     ninfer::MemorySummary memory_summary_;

@@ -406,6 +406,16 @@ int main() {
     failures += check(started.at("request").at("preserve_thinking") == true &&
                           started.at("request").at("preserve_thinking_semantic_change") == true,
                       "resolved preserve-thinking metadata missing");
+    RequestLogContext numeric_effort = context;
+    numeric_effort.requested_reasoning_effort.reset();
+    numeric_effort.requested_reasoning_effort_level = 0.7;
+    failures +=
+        check(Json::parse(format_request_start_json("serve-test", 2002, numeric_effort))
+                          .at("request")
+                          .at("requested_reasoning_effort") == 0.7 &&
+                  render_request_start(numeric_effort).message.find("thinking effort 0.7") !=
+                      std::string::npos,
+              "a numeric reasoning effort is missing from the start record");
     failures += check(started.at("request").at("sampling").at("seed") == 7632647173703958409ULL,
                       "resolved seed missing");
     failures += check(started.at("request").at("media_item_count") == 1 &&
@@ -439,6 +449,14 @@ int main() {
     failures += check(rejected.at("request").at("requested_reasoning_effort") == "high" &&
                           !rejected.at("request").contains("resolved_reasoning_effort"),
                       "rejection log fabricated a resolved reasoning effort");
+    GenerationRequest rejected_numeric           = request;
+    rejected_numeric.reasoning_effort_level      = 0.5;
+    const RequestRejectionLogContext numeric_ctx = make_request_rejection_log_context(
+        9, "openai_chat_completions", rejected_numeric, metadata, preparation_error);
+    failures += check(Json::parse(format_request_rejected_json("serve-test", 2501, numeric_ctx))
+                              .at("request")
+                              .at("requested_reasoning_effort") == 0.5,
+                      "a rejected numeric reasoning effort is missing from the rejection record");
     failures += check(rejected.at("error").at("status") == 400 &&
                           rejected.at("error").at("code") == "context_length_exceeded" &&
                           rejected.at("error").at("param") == "messages" &&

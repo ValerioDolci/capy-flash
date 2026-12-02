@@ -1,3 +1,4 @@
+#include "serve/request_json.h"
 #include "serve/serve_options.h"
 #include "serve/translate.h"
 
@@ -21,6 +22,15 @@ int check(bool condition, const char* message) {
     if (condition) { return 0; }
     std::cerr << message << '\n';
     return 1;
+}
+
+// The code of the ApiException that resolving the request throws, empty if none.
+std::string resolution_error(const GenerationRequest& request, const ServeOptions& server,
+                             ReasoningEffortFamily family) {
+    try {
+        (void)resolve_prompt_semantics(request, server, family);
+    } catch (const ApiException& error) { return error.error().code; }
+    return {};
 }
 
 ServeOptions parse(std::vector<std::string> arguments) {
@@ -470,7 +480,7 @@ int main() {
 
     GenerationRequest request;
     request.max_tokens   = 1;
-    const auto semantics = resolve_prompt_semantics(request, defaults);
+    const auto semantics = resolve_prompt_semantics(request, defaults, ReasoningEffortFamily::Qwen);
     failures += check(!semantics.reasoning_effort && !semantics.enable_thinking &&
                           !semantics.reasoning_effort,
                       "omitted reasoning effort did not resolve to the template default");
@@ -495,7 +505,8 @@ int main() {
                 .execution.thinking.budget == 37,
         "thinking-enabled request did not inherit the server budget");
     request.enable_thinking = false;
-    const auto non_thinking = resolve_prompt_semantics(request, thinking_budget);
+    const auto non_thinking =
+        resolve_prompt_semantics(request, thinking_budget, ReasoningEffortFamily::Qwen);
     failures += check(!non_thinking.reasoning_effort,
                       "disabled thinking retained an effective reasoning effort");
     failures += check(!to_request_options(request, thinking_budget, non_thinking,
@@ -503,14 +514,16 @@ int main() {
                            .execution.thinking.budget,
                       "non-thinking request inherited the server thinking budget");
     request.enable_thinking.reset();
-    request.reasoning_effort   = RequestedReasoningEffort::Low;
-    const auto explicit_effort = resolve_prompt_semantics(request, defaults);
+    request.reasoning_effort = RequestedReasoningEffort::Low;
+    const auto explicit_effort =
+        resolve_prompt_semantics(request, defaults, ReasoningEffortFamily::Qwen);
     failures += check(explicit_effort.reasoning_effort == ninfer::ReasoningEffort::Low &&
                           explicit_effort.enable_thinking == true,
                       "explicit reasoning effort did not remain the effective effort");
     auto resolves_to = [&](RequestedReasoningEffort requested, ninfer::ReasoningEffort resolved) {
         request.reasoning_effort = requested;
-        const auto folded        = resolve_prompt_semantics(request, defaults);
+        const auto folded =
+            resolve_prompt_semantics(request, defaults, ReasoningEffortFamily::Qwen);
         return folded.reasoning_effort == resolved && folded.enable_thinking == true;
     };
     failures +=
@@ -526,19 +539,107 @@ int main() {
               "template-native efforts did not pass through unchanged");
     request.reasoning_effort.reset();
     request.chat_template_kwargs_json = R"({"reasoning_effort":"high"})";
-    failures += check(resolve_prompt_semantics(request, defaults).reasoning_effort ==
-                          ninfer::ReasoningEffort::XHigh,
-                      "nested reasoning_effort alias did not fold onto the template's xhigh tier");
+    failures += check(
+        resolve_prompt_semantics(request, defaults, ReasoningEffortFamily::Qwen).reasoning_effort ==
+            ninfer::ReasoningEffort::XHigh,
+        "nested reasoning_effort alias did not fold onto the template's xhigh tier");
     request.chat_template_kwargs_json.clear();
+
+    // Qwen takes names only; Inkling 2 gets every name as is and a number in [0, 0.99].
+    constexpr auto qwen    = ReasoningEffortFamily::Qwen;
+    constexpr auto inkling = ReasoningEffortFamily::Inkling2;
+    failures += check(reasoning_effort_family("Inkling2LoopForCausalLM") == inkling &&
+                          reasoning_effort_family("Qwen4ExpForCausalLM") == qwen &&
+                          reasoning_effort_family("Qwen3_5ForCausalLM") == qwen,
+                      "the effort family does not follow the architecture");
+    request.reasoning_effort.reset();
+    request.reasoning_effort_level = 0.5;
+    failures += check(resolution_error(request, defaults, qwen) == "invalid_template_option",
+                      "Qwen accepted a numeric reasoning effort");
+    request.reasoning_effort_level.reset();
+    request.chat_template_kwargs_json = R"({"reasoning_effort":0.5})";
+    failures += check(resolution_error(request, defaults, qwen) == "invalid_template_option",
+                      "Qwen accepted a numeric reasoning effort in chat_template_kwargs");
+    request.chat_template_kwargs_json.clear();
+    auto inkling_effort = [&](RequestedReasoningEffort requested) {
+        request.reasoning_effort = requested;
+        return resolve_prompt_semantics(request, defaults, inkling);
+    };
+    bool names_pass = true;
+    for (const auto [requested, resolved] :
+         {std::pair{RequestedReasoningEffort::None, ninfer::ReasoningEffort::None},
+          std::pair{RequestedReasoningEffort::Minimal, ninfer::ReasoningEffort::Minimal},
+          std::pair{RequestedReasoningEffort::Low, ninfer::ReasoningEffort::Low},
+          std::pair{RequestedReasoningEffort::Medium, ninfer::ReasoningEffort::Medium},
+          std::pair{RequestedReasoningEffort::High, ninfer::ReasoningEffort::High},
+          std::pair{RequestedReasoningEffort::XHigh, ninfer::ReasoningEffort::XHigh},
+          std::pair{RequestedReasoningEffort::Max, ninfer::ReasoningEffort::Max}}) {
+        const auto semantics = inkling_effort(requested);
+        names_pass           = names_pass && semantics.reasoning_effort == resolved &&
+                     semantics.enable_thinking == (requested != RequestedReasoningEffort::None) &&
+                     !semantics.reasoning_effort_level;
+    }
+    failures += check(names_pass, "Inkling 2 did not get the effort name as is");
+    const auto adaptive = inkling_effort(RequestedReasoningEffort::Adaptive);
+    failures += check(!adaptive.reasoning_effort && adaptive.enable_thinking == true,
+                      "Inkling 2 adaptive is not thinking at the template's default effort");
+    request.reasoning_effort.reset();
+    request.chat_template_kwargs_json = R"({"reasoning_effort":"high"})";
+    failures += check(resolve_prompt_semantics(request, defaults, inkling).reasoning_effort ==
+                          ninfer::ReasoningEffort::High,
+                      "Inkling 2 high in chat_template_kwargs did not stay high");
+    request.chat_template_kwargs_json.clear();
+    request.reasoning_effort_level = 0.7;
+    const auto level               = resolve_prompt_semantics(request, defaults, inkling);
+    failures +=
+        check(level.reasoning_effort_level == 0.7 && !level.reasoning_effort &&
+                  level.enable_thinking == true &&
+                  RequestJson::parse(level.chat_template_kwargs_json).at("reasoning_effort") == 0.7,
+              "Inkling 2 numeric effort did not reach the template");
+    request.reasoning_effort_level = 0.0;
+    failures += check(resolve_prompt_semantics(request, defaults, inkling).enable_thinking == false,
+                      "Inkling 2 effort 0 is not thinking off");
+    bool out_of_range = true;
+    for (const double rejected : {-0.01, 1.0, 0.991}) {
+        request.reasoning_effort_level = rejected;
+        out_of_range                   = out_of_range &&
+                       resolution_error(request, defaults, inkling) == "invalid_template_option";
+    }
+    failures += check(out_of_range, "Inkling 2 accepted a numeric effort outside [0, 0.99]");
+    request.reasoning_effort_level    = 0.7;
+    request.chat_template_kwargs_json = R"({"reasoning_effort":"medium"})";
+    failures += check(resolution_error(request, defaults, inkling) == "conflicting_template_option",
+                      "a numeric effort and an effort name together were accepted");
+    request.chat_template_kwargs_json = R"({"reasoning_effort":0.7})";
+    failures +=
+        check(resolve_prompt_semantics(request, defaults, inkling).reasoning_effort_level == 0.7,
+              "the same numeric effort twice was rejected");
+    request.chat_template_kwargs_json = R"({"reasoning_effort":0.2})";
+    failures += check(resolution_error(request, defaults, inkling) == "conflicting_template_option",
+                      "two different numeric efforts were accepted");
+    request.chat_template_kwargs_json = R"({"reasoning_effort":true})";
+    request.reasoning_effort_level.reset();
+    failures += check(resolution_error(request, defaults, inkling) == "invalid_template_option",
+                      "a boolean reasoning_effort was accepted");
+    request.chat_template_kwargs_json.clear();
+    request.enable_thinking        = false;
+    request.reasoning_effort_level = 0.5;
+    failures += check(resolution_error(request, defaults, inkling) == "conflicting_template_option",
+                      "thinking off with a nonzero numeric effort was accepted");
+    request.enable_thinking.reset();
+    request.reasoning_effort_level.reset();
+
     failures += check(
         parse_requested_reasoning_effort("adaptive") == RequestedReasoningEffort::Adaptive &&
             requested_reasoning_effort_name(RequestedReasoningEffort::Adaptive) == "adaptive" &&
             !parse_requested_reasoning_effort("ultra"),
         "adaptive is not a wire effort value, or an unknown effort was accepted");
-    failures += check(resolve_prompt_semantics(request, configured).preserve_thinking == true,
+    failures += check(resolve_prompt_semantics(request, configured, ReasoningEffortFamily::Qwen)
+                              .preserve_thinking == true,
                       "server preserve-thinking default was not resolved");
     request.preserve_thinking = false;
-    failures += check(resolve_prompt_semantics(request, configured).preserve_thinking == false,
+    failures += check(resolve_prompt_semantics(request, configured, ReasoningEffortFamily::Qwen)
+                              .preserve_thinking == false,
                       "request preserve-thinking override did not win");
 
     failures +=

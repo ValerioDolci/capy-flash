@@ -109,7 +109,9 @@ std::string tool_choice_name(const ToolChoice& choice) {
     return "unknown";
 }
 
-Json requested_reasoning_effort_json(const std::optional<RequestedReasoningEffort>& requested) {
+Json requested_reasoning_effort_json(const std::optional<RequestedReasoningEffort>& requested,
+                                     const std::optional<double>& level) {
+    if (level) { return Json(*level); }
     return requested ? Json(std::string(requested_reasoning_effort_name(*requested)))
                      : Json(nullptr);
 }
@@ -204,7 +206,8 @@ Json request_json(const RequestLogContext& context) {
                 {"enable_thinking", context.enable_thinking},
                 {"thinking_budget", std::move(thinking_budget)},
                 {"requested_reasoning_effort",
-                 requested_reasoning_effort_json(context.requested_reasoning_effort)},
+                 requested_reasoning_effort_json(context.requested_reasoning_effort,
+                                                 context.requested_reasoning_effort_level)},
                 {"preserve_thinking",
                  context.preserve_thinking ? Json(*context.preserve_thinking) : Json(nullptr)},
                 {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
@@ -245,7 +248,8 @@ Json rejected_request_json(const RequestRejectionLogContext& context) {
                 {"tool_choice", tool_choice_name(context.tool_choice)},
                 {"has_tool_history", context.has_tool_history},
                 {"requested_reasoning_effort",
-                 requested_reasoning_effort_json(context.requested_reasoning_effort)}};
+                 requested_reasoning_effort_json(context.requested_reasoning_effort,
+                                                 context.requested_reasoning_effort_level)}};
 }
 
 Json error_json(const ApiError& error) {

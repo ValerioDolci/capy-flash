@@ -56,7 +56,7 @@ OpenAIChatRequest parse(Json body) { return parse_chat_completion_request(body, 
 
 ResolvedPromptSemantics semantics(const GenerationRequest& request) {
     ServeOptions server;
-    return resolve_prompt_semantics(request, server);
+    return resolve_prompt_semantics(request, server, ReasoningEffortFamily::Qwen);
 }
 
 ninfer::PromptInput prompt(const GenerationRequest& request) {
@@ -902,6 +902,15 @@ int test_reasoning_and_extensions() {
     body["reasoning_effort"] = "ultra";
     failures += check(api_error([&] { (void)parse(body); }).param == "reasoning_effort",
                       "unknown reasoning_effort accepted");
+    body["reasoning_effort"]        = 0.7;
+    const GenerationRequest numeric = parse(body).generation;
+    failures += check(numeric.reasoning_effort_level == 0.7 && !numeric.reasoning_effort,
+                      "numeric reasoning_effort did not parse as a level");
+    failures += check(api_error([&] { (void)semantics(numeric); }).param == "reasoning_effort",
+                      "numeric reasoning_effort accepted for a Qwen model");
+    body["reasoning_effort"] = true;
+    failures += check(api_error([&] { (void)parse(body); }).param == "reasoning_effort",
+                      "boolean reasoning_effort accepted");
 
     body                        = base_request();
     body["repetition_penalty"]  = 1.0;

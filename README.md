@@ -271,8 +271,9 @@ its projections stored in 8 bits). `--spec auto`, the launcher's default, choose
   Reasoning cannot be switched off: `enable_thinking=false` selects the lowest effort. The chat template is the
   checkpoint's own.
 - **Reasoning effort:** `reasoning_effort` in a Chat Completions request (`reasoning.effort` on Responses,
-  `output_config.effort` on Anthropic Messages) selects it: none 0.0, minimal and low 0.2, medium 0.7, high, xhigh, max
-  and adaptive 0.99; other names are refused. A request without it gets the template's default, 0.9. On the
+  `output_config.effort` on Anthropic Messages) selects it: none 0.0, minimal 0.1, low 0.2, medium 0.7, high 0.9,
+  xhigh and max 0.99; other names are refused. Chat Completions also takes a number in [0, 0.99]. A request without
+  it, or with adaptive, gets the template's default, 0.9. On the
   [agentic coding bench](docs/reports/agentic-bench.md), with the pi agent and LoopCD, medium scored 0.44, none 0.39
   and 0.99 0.31; no difference excludes zero at 95 %.
 - **More than one request:** `--max-concurrency 2` to `16` (with `--no-prefix-reuse`) decodes the active requests

@@ -1,4 +1,5 @@
 #include "serve/translate.h"
+#include "models/inkling2/config.h"
 #include "serve/request_json.h"
 
 #include <nlohmann/json.hpp>
@@ -6,9 +7,11 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -124,10 +127,63 @@ std::string render_tool_definition(const ToolDefinition& tool) {
     return Json{{"type", "function"}, {"function", std::move(function)}}.dump();
 }
 
+// The Qwen3.8 template raises on every effort but xhigh, medium, and low, and it lives in the
+// artifact, so the wider OpenAI and Anthropic vocabularies fold onto those tiers here rather than
+// in the template: high, max, and adaptive render as xhigh; minimal renders as low. The Qwen3.6
+// template ignores the effort.
+ninfer::ReasoningEffort qwen_reasoning_effort(RequestedReasoningEffort effort) noexcept {
+    switch (effort) {
+    case RequestedReasoningEffort::None:
+        return ninfer::ReasoningEffort::None;
+    case RequestedReasoningEffort::Minimal:
+    case RequestedReasoningEffort::Low:
+        return ninfer::ReasoningEffort::Low;
+    case RequestedReasoningEffort::Medium:
+        return ninfer::ReasoningEffort::Medium;
+    case RequestedReasoningEffort::High:
+    case RequestedReasoningEffort::XHigh:
+    case RequestedReasoningEffort::Max:
+    case RequestedReasoningEffort::Adaptive:
+        break;
+    }
+    return ninfer::ReasoningEffort::XHigh;
+}
+
+// The Inkling 2 template maps every name to its own level, so the name passes as is. It has no
+// adaptive level: adaptive leaves the effort to the template's default (0.9) with thinking on.
+std::optional<ninfer::ReasoningEffort>
+inkling2_reasoning_effort(RequestedReasoningEffort effort) noexcept {
+    switch (effort) {
+    case RequestedReasoningEffort::None:
+        return ninfer::ReasoningEffort::None;
+    case RequestedReasoningEffort::Minimal:
+        return ninfer::ReasoningEffort::Minimal;
+    case RequestedReasoningEffort::Low:
+        return ninfer::ReasoningEffort::Low;
+    case RequestedReasoningEffort::Medium:
+        return ninfer::ReasoningEffort::Medium;
+    case RequestedReasoningEffort::High:
+        return ninfer::ReasoningEffort::High;
+    case RequestedReasoningEffort::XHigh:
+        return ninfer::ReasoningEffort::XHigh;
+    case RequestedReasoningEffort::Max:
+        return ninfer::ReasoningEffort::Max;
+    case RequestedReasoningEffort::Adaptive:
+        break;
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
+ReasoningEffortFamily reasoning_effort_family(std::string_view architecture) noexcept {
+    return architecture == models::inkling2::kTextArchitecture ? ReasoningEffortFamily::Inkling2
+                                                               : ReasoningEffortFamily::Qwen;
+}
+
 ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& request,
-                                                 const ServeOptions& server) {
+                                                 const ServeOptions& server,
+                                                 ReasoningEffortFamily family) {
     using Json  = RequestJson;
     Json kwargs = request.chat_template_kwargs_json.empty()
                       ? Json::object()
@@ -153,57 +209,59 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
     auto thinking = merge_boolean("enable_thinking", request.enable_thinking);
     auto preserve = merge_boolean("preserve_thinking", request.preserve_thinking);
     auto effort   = request.reasoning_effort;
+    auto level    = request.reasoning_effort_level;
     if (kwargs.contains("reasoning_effort") && !kwargs["reasoning_effort"].is_null()) {
-        if (!kwargs["reasoning_effort"].is_string())
-            invalid_prompt_option("reasoning_effort must be a string", "reasoning_effort",
-                                  "invalid_template_option");
-        const auto nested =
-            parse_requested_reasoning_effort(kwargs["reasoning_effort"].get<std::string>());
-        if (!nested)
-            invalid_prompt_option("invalid reasoning_effort", "reasoning_effort",
-                                  "invalid_template_option");
-        if (effort && effort != nested)
-            invalid_prompt_option("conflicting reasoning_effort values", "reasoning_effort",
-                                  "conflicting_template_option");
-        effort = nested;
+        const Json& nested = kwargs["reasoning_effort"];
+        if (nested.is_number()) {
+            const double nested_level = nested.get<double>();
+            if (effort || (level && *level != nested_level))
+                invalid_prompt_option("conflicting reasoning_effort values", "reasoning_effort",
+                                      "conflicting_template_option");
+            level = nested_level;
+        } else if (nested.is_string()) {
+            const auto nested_effort = parse_requested_reasoning_effort(nested.get<std::string>());
+            if (!nested_effort)
+                invalid_prompt_option("invalid reasoning_effort", "reasoning_effort",
+                                      "invalid_template_option");
+            if (level || (effort && effort != nested_effort))
+                invalid_prompt_option("conflicting reasoning_effort values", "reasoning_effort",
+                                      "conflicting_template_option");
+            effort = nested_effort;
+        } else {
+            invalid_prompt_option("reasoning_effort must be a string or a number",
+                                  "reasoning_effort", "invalid_template_option");
+        }
     }
     kwargs.erase("reasoning_effort");
+    if (level) {
+        if (family != ReasoningEffortFamily::Inkling2)
+            invalid_prompt_option("this model takes a reasoning effort name, not a number",
+                                  "reasoning_effort", "invalid_template_option");
+        if (!(*level >= 0.0 && *level <= 0.99))
+            invalid_prompt_option("reasoning_effort must be a number in [0, 0.99]",
+                                  "reasoning_effort", "invalid_template_option");
+    }
     ResolvedPromptSemantics result{
-        .enable_thinking           = thinking ? thinking : server.enable_thinking,
-        .preserve_thinking         = preserve ? preserve : server.preserve_thinking,
-        .chat_template_kwargs_json = kwargs.dump(),
+        .enable_thinking   = thinking ? thinking : server.enable_thinking,
+        .preserve_thinking = preserve ? preserve : server.preserve_thinking,
     };
-    if (effort) {
-        const bool enables = *effort != RequestedReasoningEffort::None;
+    if (effort || level) {
+        const bool enables = effort ? *effort != RequestedReasoningEffort::None : *level != 0.0;
         if (thinking && *thinking != enables)
             invalid_prompt_option("reasoning effort conflicts with enable_thinking",
                                   "reasoning_effort", "conflicting_template_option");
         // A request effort overrides the server's thinking default.
         result.enable_thinking = enables;
-        // The Qwen3.8 template raises on every effort but xhigh, medium, and low,
-        // and it lives in the artifact, so the wider OpenAI and Anthropic
-        // vocabularies fold onto those tiers here rather than in the template:
-        // high, max, and adaptive render as xhigh; minimal renders as low. The
-        // Qwen3.6 template ignores the effort.
-        switch (*effort) {
-        case RequestedReasoningEffort::None:
-            result.reasoning_effort = ninfer::ReasoningEffort::None;
-            break;
-        case RequestedReasoningEffort::Minimal:
-        case RequestedReasoningEffort::Low:
-            result.reasoning_effort = ninfer::ReasoningEffort::Low;
-            break;
-        case RequestedReasoningEffort::Medium:
-            result.reasoning_effort = ninfer::ReasoningEffort::Medium;
-            break;
-        case RequestedReasoningEffort::High:
-        case RequestedReasoningEffort::XHigh:
-        case RequestedReasoningEffort::Max:
-        case RequestedReasoningEffort::Adaptive:
-            result.reasoning_effort = ninfer::ReasoningEffort::XHigh;
-            break;
-        }
     }
+    if (level) {
+        result.reasoning_effort_level = level;
+        kwargs["reasoning_effort"]    = *level;
+    } else if (effort) {
+        result.reasoning_effort = family == ReasoningEffortFamily::Inkling2
+                                      ? inkling2_reasoning_effort(*effort)
+                                      : qwen_reasoning_effort(*effort);
+    }
+    result.chat_template_kwargs_json = kwargs.dump();
     if (request.continuation == ninfer::PromptContinuationMode::ContinueFinalAssistant &&
         result.enable_thinking == true) {
         invalid_prompt_option("assistant prefill cannot be combined with enabled thinking",
