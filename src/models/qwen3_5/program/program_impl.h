@@ -984,6 +984,9 @@ private:
         std::uint32_t consumed_state_references = 0;
         bool state_fork_required                = false;
         std::vector<StateOwnershipCandidate> state_ownership_candidates;
+        // StateImages that the consumed source drops and another owner still references, with the
+        // source's dropped checkpoint references.
+        std::vector<StateOwnershipCandidate> released_state_candidates;
         std::optional<KVAddressSpaceHandle> text;
         std::uint32_t text_pages          = 0;
         std::uint32_t text_transfer_pages = 0;

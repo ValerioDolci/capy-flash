@@ -25,7 +25,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.16.9**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.16.10**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -293,7 +293,7 @@ its projections stored in 8 bits). `--spec auto`, the launcher's default, choose
   implementation with the checkpoint's exact weights, token by token and on greedy generations
   ([validation](docs/maintainer/inkling2-model.md#numerics-and-validation)). With the drafter, the server's text was
   compared with the text without it: identical at temperature 0 and, with sampling, for the same seed, for both
-  drafters and `--spec auto`. Test suite of this release: 286 of 286 tests pass, 32 of them at tp 2 on two GPUs.
+  drafters and `--spec auto`. Test suite of this release: 287 of 287 tests pass, 32 of them at tp 2 on two GPUs.
 
 How the engine implements it: [Inkling 2 model reference](docs/maintainer/inkling2-model.md).
 
@@ -511,6 +511,13 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.16.10** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.16.10)): fixes an engine stop
+in the context cache
+- Qwen3.8-27B and Flash-Next could stop with `resource subtraction underflow in consumed source planned release` when a
+  request reused part of a cached conversation while KV pressure evicted another cached entry that shared the pages
+  beyond that point (#137). The admission plan now counts what those evictions leave to the reused conversation; the
+  check itself stays.
 
 **v0.16.9** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.16.9)): Inkling 2 Mini serves up
 to 16 requests at a time

@@ -458,6 +458,50 @@ ProgramImpl::materialization_source_protection(const ResourceCandidateState& adm
                     }
                 }
             }
+
+            // The source's preparation drops its endpoint and its checkpoints above the reuse
+            // frontier (prepare_consumed_source). A dropped StateImage that the source alone
+            // references is already in its planned release; one that another owner still
+            // references is released there only when the pressure target removes that owner.
+            const bool drops_rewrite =
+                admission.reuse == ReusePath::PrivateEndpoint &&
+                admission.rewrite_disposition != RewriteCheckpointDisposition::RetainExisting &&
+                source.rewrite_state.has_value();
+            const auto retained_by_source = [&](StateImageHandle state) {
+                if (source.endpoint_valid && source.execution_frontier <= admission.reuse_base &&
+                    source.state.read == state) {
+                    return true;
+                }
+                if (!drops_rewrite && source.rewrite_state && *source.rewrite_state == state) {
+                    return true;
+                }
+                return std::any_of(source.long_anchors.begin(), source.long_anchors.end(),
+                                   [&](const LongAnchorCheckpoint& anchor) {
+                                       return anchor.frontier <= admission.reuse_base &&
+                                              anchor.state == state;
+                                   });
+            };
+            const auto append_released_state = [&](StateImageHandle state) {
+                if (!state_store->valid(state) || retained_by_source(state) ||
+                    std::any_of(protection.released_state_candidates.begin(),
+                                protection.released_state_candidates.end(),
+                                [&](const auto& candidate) { return candidate.state == state; })) {
+                    return;
+                }
+                const std::uint32_t dropped = owned_checkpoint_references(source, state);
+                if (state_store->checkpoint_references(state) == dropped) { return; }
+                protection.released_state_candidates.push_back({
+                    .state                        = state,
+                    .source_checkpoint_references = dropped,
+                });
+            };
+            if (source.endpoint_valid && source.execution_frontier > admission.reuse_base) {
+                append_released_state(source.state.read);
+            }
+            if (drops_rewrite) { append_released_state(*source.rewrite_state); }
+            for (const LongAnchorCheckpoint& anchor : source.long_anchors) {
+                if (anchor.frontier > admission.reuse_base) { append_released_state(anchor.state); }
+            }
         }
     } else if (admission.has_shared_source) {
         if (admission.shared_source_index >= shared_prefix_capacity ||
@@ -1683,6 +1727,22 @@ std::optional<detail::PressureTargetProjection> ProgramImpl::evaluate_pressure_t
                     checked_resource_sum(projection.ownership_transfer_delta.added, transferred);
             }
         }
+        for (const auto& candidate : protection->released_state_candidates) {
+            const std::uint32_t references = state_store->checkpoint_references(candidate.state);
+            const std::uint32_t removed    = removed_state_references(candidate.state);
+            if (removed > references ||
+                references - removed < candidate.source_checkpoint_references) {
+                return std::nullopt;
+            }
+            if (references - removed != candidate.source_checkpoint_references) { continue; }
+            detail::PhysicalResources released;
+            const auto [device_resident, host_resident] = final_state_placement(candidate.state);
+            if (device_resident) { released.device.state_slots = 1; }
+            if (host_resident) { released.host.state_slots = 1; }
+            if (released == detail::PhysicalResources{}) { return std::nullopt; }
+            projection.consumed_source_release =
+                checked_resource_sum(projection.consumed_source_release, released);
+        }
 
         const auto removed_page_references = [&](LogicalKVPageStore& pages,
                                                  LogicalKVPageHandle page) {
@@ -1787,6 +1847,62 @@ std::optional<detail::PressureTargetProjection> ProgramImpl::evaluate_pressure_t
                                             *protection->backend, protection->backend_pages,
                                             protection->backend_transfer_pages,
                                             runtime::ContextResourceClass::BackendKV))) {
+            return std::nullopt;
+        }
+
+        // The source's preparation drops every KV page above the reuse frontier. A dropped page
+        // that the source alone references is already in its planned release; a page that it
+        // shares with removed owners only becomes the source's alone after their release, and
+        // the same truncation then releases it.
+        const auto append_kv_suffix_releases = [&](const KVAddressSpaceStore& addresses,
+                                                   LogicalKVPageStore& pages,
+                                                   KVAddressSpaceHandle address,
+                                                   std::uint32_t retained_pages,
+                                                   runtime::ContextResourceClass resource) {
+            if (!addresses.valid(address) || retained_pages > addresses.mapped_pages(address)) {
+                return false;
+            }
+            const std::size_t stride =
+                plan_host_kv_page_layout(pages.physical_pool().geometry(),
+                                         pages.physical_pool().host_replicas())
+                    .page_stride;
+            for (std::uint32_t offset = retained_pages; offset < addresses.mapped_pages(address);
+                 ++offset) {
+                const LogicalKVPageHandle page          = addresses.logical_page(address, offset);
+                const std::uint32_t references          = pages.address_references(page);
+                const std::uint32_t removed             = removed_page_references(pages, page);
+                const PressurePageScratchSlot* selected = find_pressure_page_scratch(pages, page);
+                const bool device_resident              = selected != nullptr && selected->projected
+                                                              ? selected->device
+                                                              : pages.device_resident(page);
+                const bool host_resident                = selected != nullptr && selected->projected
+                                                              ? selected->host
+                                                              : pages.host_resident(page);
+                if (removed >= references) { return false; }
+                if (references <= 1 || references - removed != 1) { continue; }
+                detail::PhysicalResources released;
+                if (device_resident && resource == runtime::ContextResourceClass::MainKV) {
+                    released.device.main_kv_pages = 1;
+                } else if (device_resident) {
+                    released.device.backend_kv_pages = 1;
+                }
+                if (host_resident) { released.host.kv_bytes = stride; }
+                projection.consumed_source_release =
+                    checked_resource_sum(projection.consumed_source_release, released);
+            }
+            return true;
+        };
+        const SequenceState& source = continuation_states[*protection->private_source_index];
+        if (!source.kv || !append_kv_suffix_releases(*text_kv_addresses, *text_kv_pages,
+                                                     source.kv->text, protection->text_pages,
+                                                     runtime::ContextResourceClass::MainKV)) {
+            return std::nullopt;
+        }
+        if (source.kv->backend &&
+            (!backend_kv_addresses || !backend_kv_pages ||
+             !append_kv_suffix_releases(*backend_kv_addresses, *backend_kv_pages,
+                                        *source.kv->backend, protection->backend_pages,
+                                        runtime::ContextResourceClass::BackendKV))) {
             return std::nullopt;
         }
     }
@@ -2324,9 +2440,10 @@ bool ProgramImpl::compose_pressure_candidate(
         checked_resource_sum(details.demand.reservation_added, added);
     details.demand.physical_peak_additional = positive_resource_difference(
         checked_resource_sum(details.demand.physical_peak_additional, added), removed);
-    details.demand.final_removed =
+    details.demand.final_removed = checked_resource_sum(
         checked_resource_sum(checked_resource_sum(details.demand.final_removed, removed),
-                             projection->ownership_transfer_delta.removed);
+                             projection->ownership_transfer_delta.removed),
+        projection->consumed_source_release);
     details.demand.final_added =
         checked_resource_sum(checked_resource_sum(details.demand.final_added, added),
                              projection->ownership_transfer_delta.added);

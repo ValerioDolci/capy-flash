@@ -73,6 +73,24 @@ MIT License:
     the sub-block scales (no gathers). This tree keeps the lane order and the
     operation order of its AVX-512 kernels so that both give identical bits.
 
+Prompt lookup and draft windows: prior work
+-------------------------------------------
+src/core/suffix_drafter.h and src/core/suffix_drafter.cpp (the prompt-lookup
+drafter of --prompt-lookup) are ported from the first project below, and
+src/core/draft_policy.h and src/core/draft_policy.cpp (how many drafts a verify
+round checks, and from which drafter) follow the draft policies of both. Both
+projects are licensed under the MIT License:
+
+  * Niko1221 and the Strata contributors -- https://github.com/Niko1221/Strata
+    Copyright (c) 2026 Niko1221 and the Strata contributors.
+    engine/include/strata/spec/suffix_drafter.hpp and
+    engine/src/spec/suffix_drafter.cpp: the suffix drafter; its draft policy
+    and serve defaults (matches of 3 to 64 tokens over the whole context,
+    lookup windows one and two columns wider than the MTP's).
+  * Jesús Gulfo -- Basalt, https://github.com/jesdga95/basalt
+    Copyright (c) 2026 Jesús Gulfo.
+    DraftPolicy: the choice of the verify window.
+
 Agentic A/B benchmark: prior work
 ---------------------------------
 bench/agentic_ab/ (workload.py, runner.py, analyze.py, build_control.bat and the

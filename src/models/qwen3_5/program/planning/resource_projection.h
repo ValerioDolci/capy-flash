@@ -64,6 +64,10 @@ struct PhysicalDelta {
 struct PressureTargetProjection {
     PhysicalDelta unique_object_delta;
     PhysicalDelta ownership_transfer_delta;
+    // KV pages and StateImages that a consumed source drops above its reuse frontier and that the
+    // target leaves to the source alone: the source's preparation releases them later in the same
+    // transaction. Part of the planned release, never of the peak credit.
+    PhysicalResources consumed_source_release;
     PhysicalDelta active_entitlement_delta;
     PhysicalResources source_optional_resources_added;
     std::optional<bool> source_state_fork_required;

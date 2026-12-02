@@ -110,6 +110,17 @@ set_tests_properties(
   ninfer_qwen3_5_prefix_real_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
+# The `consumed-suffix` scenario of the prefix test (a consumed source whose KV suffix is shared
+# with a branch evicted by the same materialization) on the synthetic Flash-Next artifact, which
+# fits one board, without a speculative backend and with MTP (NINFER_TEST_SPECULATIVE=none|mtp runs
+# one of them). Skips (77) without NINFER_TEST_QWEN4_ARTIFACT.
+add_test(NAME ninfer_qwen3_5_prefix_consumed_suffix_test
+  COMMAND ninfer_qwen3_5_prefix_real_test)
+set_tests_properties(
+  ninfer_qwen3_5_prefix_consumed_suffix_test
+  PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "NINFER_PREFIX_REAL_SCENARIO=consumed-suffix;NINFER_TEST_ARTIFACT=${NINFER_TEST_QWEN4_ARTIFACT}")
+
 # Qwen4Exp at tp 2 against tp 1 through the Engine. Skips (77) without
 # NINFER_TEST_QWEN4_ARTIFACT (the synthetic fn4) or without two devices.
 ninfer_add_test(ninfer_qwen4_tp2_engine_test

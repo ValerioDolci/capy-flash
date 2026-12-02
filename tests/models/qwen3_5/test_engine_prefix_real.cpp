@@ -208,6 +208,40 @@ ninfer::EngineOptions private_checkpoint_pressure_engine_options(const char* art
     return options;
 }
 
+// Text only and no Host tier: the scenario loads on one board with any Qwen3.5-family artifact
+// (the synthetic Flash-Next one included). MTP adds its Backend KV to the Main KV in play.
+ninfer::EngineOptions consumed_source_suffix_engine_options(
+    const char* artifact, ninfer::SpeculativeBackend backend = ninfer::SpeculativeBackend::None) {
+    ninfer::EngineOptions options;
+    options.artifact_path       = artifact;
+    options.max_context         = 8192;
+    options.kv_capacity         = ninfer::KvCapacityPolicy::explicit_capacity(8192);
+    options.prefill_chunk       = 1024;
+    options.speculative.backend = backend;
+    if (backend == ninfer::SpeculativeBackend::Mtp) { options.speculative.draft_tokens = 3; }
+    options.max_concurrency                                 = 1;
+    options.max_pending_requests                            = 1;
+    options.context_cache.device_state_slots                = 6;
+    options.context_cache.host_state_slots                  = 0;
+    options.context_cache.host_kv_capacity_bytes            = 0;
+    options.context_cache.max_private_continuations         = 2;
+    options.context_cache.max_shared_prefixes               = 0;
+    options.context_cache.max_long_anchors_per_continuation = 1;
+    return options;
+}
+
+// NINFER_TEST_SPECULATIVE (none or mtp) runs the scenario with that backend only; unset, with both.
+std::vector<ninfer::SpeculativeBackend> consumed_source_suffix_backends() {
+    const char* value           = std::getenv("NINFER_TEST_SPECULATIVE");
+    const std::string_view name = value != nullptr ? value : "";
+    if (name.empty()) {
+        return {ninfer::SpeculativeBackend::None, ninfer::SpeculativeBackend::Mtp};
+    }
+    if (name == "none") { return {ninfer::SpeculativeBackend::None}; }
+    if (name == "mtp") { return {ninfer::SpeculativeBackend::Mtp}; }
+    throw std::invalid_argument("unknown consumed-suffix speculative backend");
+}
+
 std::vector<std::uint8_t> gradient_ppm(int width = 64, int height = 64) {
     std::vector<std::uint8_t> ppm;
     const std::string header =
@@ -1935,6 +1969,270 @@ int exercise_private_checkpoint_pressure_retention(const char* artifact) {
     return 0;
 }
 
+// A tool loop after one user query: the template keeps the reasoning of the assistant turns after
+// the query and drops it once the turn closes, so the TurnClosure checkpoint stays at the first
+// tail assistant turn while every tool turn extends the KV beyond it.
+struct ToolLoopTurn {
+    std::string reasoning;
+    std::string result;
+};
+
+ninfer::PromptInput tool_loop_prompt(std::string_view system_text, std::string_view query,
+                                     const std::vector<ToolLoopTurn>& turns, std::string session,
+                                     ninfer::CacheRetentionHint retention,
+                                     std::optional<std::uint32_t> long_anchor_after) {
+    ninfer::PromptInput prompt;
+    ninfer::ChatMessage system;
+    system.role = ninfer::ChatRole::System;
+    system.parts.push_back(ninfer::MessagePart{
+        .kind = ninfer::MessagePartKind::Text, .text = std::string(system_text), .media = {}});
+    prompt.messages.push_back(std::move(system));
+    ninfer::ChatMessage user;
+    user.role = ninfer::ChatRole::User;
+    user.parts.push_back(ninfer::MessagePart{
+        .kind = ninfer::MessagePartKind::Text, .text = std::string(query), .media = {}});
+    prompt.messages.push_back(std::move(user));
+    for (std::size_t index = 0; index < turns.size(); ++index) {
+        const std::string call_id = "call_" + std::to_string(index + 1U);
+        ninfer::ChatMessage assistant;
+        assistant.role              = ninfer::ChatRole::Assistant;
+        assistant.reasoning_content = turns[index].reasoning;
+        assistant.tool_calls.push_back(ninfer::ToolCall{
+            .id             = call_id,
+            .name           = "read_chunk",
+            .arguments_json = "{\"chunk\":" + std::to_string(index + 1U) + "}",
+        });
+        prompt.messages.push_back(std::move(assistant));
+        ninfer::ChatMessage tool_result;
+        tool_result.role         = ninfer::ChatRole::Tool;
+        tool_result.tool_call_id = call_id;
+        tool_result.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = turns[index].result, .media = {}});
+        prompt.messages.push_back(std::move(tool_result));
+    }
+    prompt.options.enable_thinking   = true;
+    prompt.options.preserve_thinking = false;
+    prompt.options.tool_jsons        = {
+        R"({"type":"function","function":{"name":"read_chunk","description":"Read one diagnostic chunk.","parameters":{"type":"object","properties":{"chunk":{"type":"integer"}},"required":["chunk"]}}})"};
+    prompt.context_cache.session_key                            = std::move(session);
+    prompt.context_cache.retention                              = retention;
+    prompt.context_cache.allow_engine_automatic_shared_prefixes = false;
+    if (long_anchor_after) {
+        prompt.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+            .after_message_count = *long_anchor_after,
+            .kind                = ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
+            .location            = ninfer::PromptCacheMarkerLocation::MessageBoundary,
+        });
+    }
+    return prompt;
+}
+
+std::string diagnostic_chunk(std::string_view tag, std::uint32_t lines) {
+    std::string text;
+    for (std::uint32_t line = 0; line < lines; ++line) {
+        text += "chunk=";
+        text += tag;
+        text += " line=" + std::to_string(line) +
+                " key=value abcdefghijklmnopqrstuvwxyz0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ\n";
+    }
+    return text;
+}
+
+// The fewest diagnostic lines whose prompt reaches `target_tokens`.
+template <class Count>
+std::optional<std::uint32_t> lines_for_tokens(Count&& count, std::uint32_t target_tokens) {
+    std::uint32_t low  = 1;
+    std::uint32_t high = 1024;
+    if (count(high) < target_tokens) { return std::nullopt; }
+    while (low < high) {
+        const std::uint32_t middle = low + (high - low) / 2U;
+        if (count(middle) < target_tokens) {
+            low = middle + 1U;
+        } else {
+            high = middle;
+        }
+    }
+    return low;
+}
+
+// A same-session tool turn consumes its source at the TurnClosure, far below the source's KV end.
+// A private branch forked from the source's endpoint or long anchor shares the KV pages between
+// the two; when Main KV pressure evicts that branch inside the consuming materialization, those
+// pages are left to the source alone and the source's truncation releases them in the same
+// transaction. The planned source release must count them (and the engine must not stop on the
+// release check).
+int exercise_consumed_source_suffix_alias_eviction(const char* artifact,
+                                                   ninfer::SpeculativeBackend backend) {
+    constexpr std::uint32_t kPage = 64;
+    const bool mtp                = backend == ninfer::SpeculativeBackend::Mtp;
+    ninfer::Engine engine(consumed_source_suffix_engine_options(artifact, backend));
+    const std::uint32_t capacity_pages = engine.memory_summary().kv_capacity / kPage;
+
+    std::string system_text = "You are testing a tool loop. Call read_chunk once per turn.";
+    for (std::uint32_t rule = 0; rule < 48; ++rule) {
+        system_text +=
+            " Rule " + std::to_string(rule) + ": keep every chunk in its original order.";
+    }
+    constexpr std::string_view query = "Read the diagnostic chunks one at a time.";
+    const std::string source_session = "consumed-suffix-source";
+    const std::string branch_session = "consumed-suffix-branch";
+    const auto source_prompt         = [&](const std::vector<ToolLoopTurn>& turns,
+                                   std::optional<std::uint32_t> anchor) {
+        return tool_loop_prompt(system_text, query, turns, source_session,
+                                        ninfer::CacheRetentionHint::LiveSession, anchor);
+    };
+    const auto branch_prompt = [&](const std::vector<ToolLoopTurn>& turns) {
+        return tool_loop_prompt(system_text, query, turns, branch_session,
+                                ninfer::CacheRetentionHint::Disposable, std::nullopt);
+    };
+
+    // The source: one tool turn about 3,400 tokens past its TurnClosure, with a long anchor at the
+    // end of the tool result.
+    const std::optional<std::uint32_t> first_lines = lines_for_tokens(
+        [&](std::uint32_t lines) {
+            return engine.count_tokens(source_prompt(
+                {{"Read the first chunk.", diagnostic_chunk("1", lines)}}, std::nullopt));
+        },
+        4096);
+    if (!first_lines) {
+        std::cerr << "consumed-suffix fixture could not size the source tool turn\n";
+        return 1;
+    }
+    const std::vector<ToolLoopTurn> source_turns{
+        {"Read the first chunk.", diagnostic_chunk("1", *first_lines)}};
+    const ninfer::GenerationResult source =
+        engine.generate(engine.prepare(source_prompt(source_turns, 4U)), fixed_output(1));
+    const ninfer::RuntimeStats after_source = engine.runtime_stats();
+    if (source.generated_token_ids.size() != 1 ||
+        source.prefix_reuse_path != ninfer::PrefixReusePath::Root) {
+        std::cerr << "consumed-suffix source did not complete from Root\n";
+        return 1;
+    }
+
+    // The branch forks the source (Retain) from its endpoint, or from its long anchor when the
+    // endpoint does not match, and adds about 1,300 tokens of its own.
+    std::vector<ToolLoopTurn> branch_turns = source_turns;
+    branch_turns.push_back({"Read the second chunk.", diagnostic_chunk("2", 32)});
+    const std::optional<std::uint32_t> second_lines = lines_for_tokens(
+        [&](std::uint32_t lines) {
+            branch_turns.back().result = diagnostic_chunk("2", lines);
+            return engine.count_tokens(branch_prompt(branch_turns));
+        },
+        source.prompt.prompt_tokens + 1300U);
+    if (!second_lines) {
+        std::cerr << "consumed-suffix fixture could not size the branch tool turn\n";
+        return 1;
+    }
+    branch_turns.back().result = diagnostic_chunk("2", *second_lines);
+    const ninfer::GenerationResult branch =
+        engine.generate(engine.prepare(branch_prompt(branch_turns)), fixed_output(1));
+    const ninfer::RuntimeStats after_branch = engine.runtime_stats();
+    if (branch.generated_token_ids.size() != 1 ||
+        (branch.prefix_reuse_path != ninfer::PrefixReusePath::PrivateEndpoint &&
+         branch.prefix_reuse_path != ninfer::PrefixReusePath::PrivateLongAnchor) ||
+        branch.reused_prompt_tokens + kPage < source.prompt.prompt_tokens ||
+        after_branch.device_main_kv_occupied_pages <= after_source.device_main_kv_occupied_pages ||
+        (mtp && after_branch.device_backend_kv_occupied_pages <=
+                    after_source.device_backend_kv_occupied_pages) ||
+        (!mtp && after_branch.device_backend_kv_occupied_pages != 0)) {
+        std::cerr << "consumed-suffix branch did not fork the source above its closure: path="
+                  << static_cast<int>(branch.prefix_reuse_path)
+                  << " reused=" << branch.reused_prompt_tokens
+                  << " source_prompt=" << source.prompt.prompt_tokens
+                  << " pages=" << after_source.device_main_kv_occupied_pages << '/'
+                  << after_branch.device_main_kv_occupied_pages
+                  << " backend_pages=" << after_source.device_backend_kv_occupied_pages << '/'
+                  << after_branch.device_backend_kv_occupied_pages << '\n';
+        return 1;
+    }
+
+    // The follow-up rewrites the open turn: it matches the source only up to the TurnClosure.
+    // Its prompt is sized so that the free Main KV pages do not cover it and evicting the branch
+    // (all its own pages) does.
+    const std::uint32_t closure_tokens = engine.count_tokens(
+        tool_loop_prompt(system_text, query, {}, source_session,
+                         ninfer::CacheRetentionHint::LiveSession, std::nullopt));
+    const std::uint32_t branch_pages =
+        after_branch.device_main_kv_occupied_pages - after_source.device_main_kv_occupied_pages;
+    const std::uint32_t free_pages = capacity_pages - after_branch.device_main_kv_occupied_pages;
+    const std::uint32_t target_pages =
+        free_pages + branch_pages / 2U + (closure_tokens + kPage - 1U) / kPage;
+    std::vector<ToolLoopTurn> followup_turns{{"Read the first chunk again.", ""}};
+    const std::optional<std::uint32_t> followup_lines = lines_for_tokens(
+        [&](std::uint32_t lines) {
+            followup_turns.back().result = diagnostic_chunk("1b", lines);
+            return engine.count_tokens(source_prompt(followup_turns, std::nullopt));
+        },
+        target_pages * kPage - kPage / 2U);
+    if (!followup_lines || target_pages * kPage > engine.options().max_context) {
+        std::cerr << "consumed-suffix fixture could not size the follow-up: target_pages="
+                  << target_pages << '\n';
+        return 1;
+    }
+    followup_turns.back().result = diagnostic_chunk("1b", *followup_lines);
+
+    const ninfer::RuntimeStats before_followup = engine.runtime_stats();
+    ninfer::GenerationResult followup;
+    try {
+        followup = engine.generate(engine.prepare(source_prompt(followup_turns, std::nullopt)),
+                                   fixed_output(1));
+    } catch (const std::exception& error) {
+        std::cerr << "consumed-suffix follow-up failed: " << error.what()
+                  << " (engine available=" << engine.is_available() << ")\n";
+        return 1;
+    }
+    const ninfer::RuntimeStats after_followup = engine.runtime_stats();
+    const std::uint64_t evicted               = after_followup.pressure_private_owners_evicted -
+                                  before_followup.pressure_private_owners_evicted;
+    // The follow-up's continuation is the only owner left: its frontier is the prompt, or the
+    // prompt and the output token.
+    const std::uint32_t followup_pages = (followup.prompt.prompt_tokens + 1U + kPage - 1U) / kPage;
+    std::cout << "consumed-suffix: backend=" << static_cast<int>(backend)
+              << " capacity=" << capacity_pages
+              << " source_pages=" << after_source.device_main_kv_occupied_pages
+              << " branch_pages=" << branch_pages << " closure=" << closure_tokens
+              << " followup_prompt=" << followup.prompt.prompt_tokens
+              << " reused=" << followup.reused_prompt_tokens << " evicted=" << evicted
+              << " pages_after=" << after_followup.device_main_kv_occupied_pages
+              << " backend_pages_after=" << after_followup.device_backend_kv_occupied_pages << '\n';
+    if (followup.generated_token_ids.size() != 1 ||
+        followup.prefix_reuse_path != ninfer::PrefixReusePath::PrivateTurnClosure ||
+        followup.reused_prompt_tokens == 0 ||
+        followup.reused_prompt_tokens + kPage < closure_tokens ||
+        followup.reused_prompt_tokens > closure_tokens || evicted != 1 ||
+        after_followup.device_main_kv_occupied_pages > followup_pages ||
+        after_followup.device_main_kv_occupied_pages + 1U < followup_pages ||
+        after_followup.device_backend_kv_occupied_pages > followup_pages ||
+        (mtp && after_followup.device_backend_kv_occupied_pages == 0) ||
+        (!mtp && after_followup.device_backend_kv_occupied_pages != 0)) {
+        std::cerr << "consumed-suffix follow-up did not consume its TurnClosure while evicting "
+                     "the branch: path="
+                  << static_cast<int>(followup.prefix_reuse_path) << '\n';
+        return 1;
+    }
+
+    // The released pages are free for the next turn of the same session.
+    followup_turns.push_back({"Read the second chunk.", diagnostic_chunk("2b", 16)});
+    const ninfer::GenerationResult next = engine.generate(
+        engine.prepare(source_prompt(followup_turns, std::nullopt)), fixed_output(1));
+    if (next.generated_token_ids.size() != 1 || next.reused_prompt_tokens == 0) {
+        std::cerr << "consumed-suffix session did not continue after the follow-up\n";
+        return 1;
+    }
+    return 0;
+}
+
+// Without a speculative backend only Main KV is released; MTP releases its Backend KV with it.
+int exercise_consumed_source_suffix_alias_eviction(const char* artifact) {
+    for (const ninfer::SpeculativeBackend backend : consumed_source_suffix_backends()) {
+        if (const int result = exercise_consumed_source_suffix_alias_eviction(artifact, backend);
+            result != 0) {
+            return result;
+        }
+    }
+    return 0;
+}
+
 int exercise_concurrent_resource_settlement(const char* artifact) {
     ninfer::Engine engine(concurrent_engine_options(artifact));
 
@@ -2186,6 +2484,9 @@ int exercise_artifact(const char* artifact) {
     if (const int result = exercise_last_private_alias_eviction(artifact); result != 0) {
         return result;
     }
+    if (const int result = exercise_consumed_source_suffix_alias_eviction(artifact); result != 0) {
+        return result;
+    }
     if (const int result = exercise_concurrent_resource_settlement(artifact); result != 0) {
         return result;
     }
@@ -2315,9 +2616,25 @@ int main() {
     }
     const char* selected            = std::getenv("NINFER_PREFIX_REAL_SCENARIO");
     const std::string_view scenario = selected ? selected : "all";
-    // The scenarios load the text model with MTP and Vision on one device; `attention` selects its
-    // own components (an artifact may lack MTP or Vision) and checks its own fit.
-    if (scenario != "attention") {
+    // The scenarios load the text model with MTP and Vision on one device; `attention` and
+    // `consumed-suffix` select their own components (an artifact may lack MTP or Vision) and check
+    // their own fit.
+    if (scenario == "consumed-suffix") {
+        for (const ninfer::SpeculativeBackend backend : consumed_source_suffix_backends()) {
+            std::optional<std::string> shortfall;
+            try {
+                shortfall = ninfer::test::single_device_shortfall(
+                    artifact, ninfer::models::load_options(
+                                  consumed_source_suffix_engine_options(artifact, backend)));
+            } catch (const ninfer::artifact::ArtifactError& error) {
+                shortfall = std::string("artifact cannot load this backend: ") + error.what();
+            }
+            if (shortfall) {
+                std::cout << "skip: " << *shortfall << '\n';
+                return 77;
+            }
+        }
+    } else if (scenario != "attention") {
         if (const auto shortfall = ninfer::test::single_device_shortfall(
                 artifact, ninfer::models::load_options(engine_options(artifact)))) {
             std::cout << "skip: " << *shortfall << '\n';
@@ -2351,6 +2668,8 @@ int main() {
         result = exercise_private_checkpoint_pressure_retention(artifact);
     } else if (scenario == "source-pressure-protection") {
         result = exercise_materialization_source_pressure_protection(artifact);
+    } else if (scenario == "consumed-suffix") {
+        result = exercise_consumed_source_suffix_alias_eviction(artifact);
     } else if (scenario == "shared-replacement") {
         result = exercise_shared_replacement_and_full_capacity_reuse(artifact);
     } else if (scenario == "private-long-anchor") {
