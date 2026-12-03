@@ -39,6 +39,7 @@ struct MaterializationOwnerPolicy {
     std::uint64_t last_hit_epoch           = 0;
     std::uint32_t private_retention_weight = 0;
     bool explicit_shared_credit            = false;
+    PrivateAging private_aging{};
 };
 
 template <class ModelContract, class SearchClock = std::chrono::steady_clock>
@@ -1051,7 +1052,8 @@ private:
             portfolio_owner_scratch_.push_back(
                 {.owner                    = policy.owner,
                  .private_retention_weight = policy.private_retention_weight,
-                 .explicit_shared_credit   = policy.explicit_shared_credit});
+                 .explicit_shared_credit   = policy.explicit_shared_credit,
+                 .private_aging            = policy.private_aging});
         }
         portfolio_checkpoint_scratch_.clear();
         for (const auto& checkpoint : checkpoint_policies) {
@@ -1156,6 +1158,7 @@ private:
                 .owner                    = policy.owner,
                 .private_retention_weight = policy.private_retention_weight,
                 .explicit_shared_credit   = policy.explicit_shared_credit,
+                .private_aging            = policy.private_aging,
             });
         }
         portfolio_checkpoint_scratch_.clear();

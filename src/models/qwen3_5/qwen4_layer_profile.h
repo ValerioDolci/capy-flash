@@ -13,9 +13,16 @@
 #include <stdexcept>
 #include <vector>
 
+#include "models/qwen3_5/qwen4_slot_curves.h"
+
 namespace ninfer::models::qwen3_5 {
 
-// One GPU's base slots per layer at 66 slots per layer + 21 elastic columns
+// Base slots every layer keeps in the curve allocation (Qwen4OffloadExperts::layer_slot_profile,
+// models/qwen3_5/qwen4_slot_curves.h), or slots_per_layer when that is smaller.
+inline constexpr std::int32_t kQwen4MinBaseSlots = 16;
+
+// The layers' usage ranking (the pinned fallback order and the exclusive tier's tail below):
+// one GPU's base slots per layer at 66 slots per layer + 21 elastic columns
 // (Flash-Next production, tp 2, MTP layer last), fitted greedily on the replayed routing of 30
 // prompts through the expert cache policy (marginal CPU experts per slot, at least 29 base
 // slots a layer); it lowers the CPU experts per decode round on held-out prompts.
@@ -54,10 +61,11 @@ inline constexpr std::int32_t kQwen4PinnedTopLayers = 12;
     return layers;
 }
 
-// Exclusive tier: the experts of a layer without a host copy, as a multiple of its slot weight.
-// The base slots run above the fitted weights (mean 79-84 per GPU against 66), so the tail can too;
-// the slot profile raises a layer whose base slots fall short (Qwen4OffloadExperts::
-// layer_slot_profile), and the backend refuses at start where they still do.
+// Exclusive tier: the experts of a layer without a host copy, as a multiple of its slot weight
+// (kQwen4LayerSlotWeights, the usage ranking). The base slots come from the demand curves
+// (Qwen4OffloadExperts::layer_slot_profile), not from these weights, so the tail is sized
+// independently of them; layer_slot_profile raises a layer whose base slots fall short of half its
+// tail, and the backend refuses at start where they still do.
 inline constexpr double kQwen4ExclusiveScale = 1.4;
 
 // Exclusive tier: host slots per layer beyond the experts that keep a host copy, i.e. the
@@ -65,9 +73,11 @@ inline constexpr double kQwen4ExclusiveScale = 1.4;
 inline constexpr std::int32_t kQwen4ExclusiveSpare = 2;
 
 // Experts of a layer without a host slot when the first `exclusive_layers` layers are exclusive
-// (qwen4_exclusive_layers()): the highest ids, twice one GPU's base slots at the fitted profile
-// times kQwen4ExclusiveScale (half on each GPU at tp 2). The base slots at load are not known yet
-// (startup.cpp sizes them); the backend refuses at start if they are fewer.
+// (qwen4_exclusive_layers()): the highest ids, twice the layer's slot weight
+// (kQwen4LayerSlotWeights) times kQwen4ExclusiveScale, the product rounded down to even (half on
+// each GPU at tp 2). The base slots at load are not known yet (startup.cpp sizes them,
+// layer_slot_profile raises a layer below half its tail); the backend refuses at start if they are
+// still fewer.
 [[nodiscard]] inline std::int32_t qwen4_exclusive_tail(std::int32_t layer,
                                                        std::int32_t exclusive_layers) noexcept {
     return layer >= 0 && layer < exclusive_layers &&

@@ -7,8 +7,13 @@ extend-exclude = [
   "bench/fixtures/",
   "examples/cli/messages/",
   "bench/capy_flash/sessions.json",
+  "bench/slot_curves/requests/",
   "app/web/i18n.js",
 ]
+
+[default]
+# A block between "typos: off" and "typos: on" comments (prompts in other languages inside code).
+extend-ignore-re = ["(?s)#\\s*typos: off.*?\\n\\s*#\\s*typos: on"]
 
 [default.extend-words]
 # kernel and test identifiers

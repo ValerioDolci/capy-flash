@@ -25,7 +25,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.16.10**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.16.11**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -271,8 +271,10 @@ its projections stored in 8 bits). `--spec auto`, the launcher's default, choose
   Reasoning cannot be switched off: `enable_thinking=false` selects the lowest effort. The chat template is the
   checkpoint's own.
 - **Reasoning effort:** `reasoning_effort` in a Chat Completions request (`reasoning.effort` on Responses,
-  `output_config.effort` on Anthropic Messages) selects it: none 0.0, minimal and low 0.2, medium 0.7, high, xhigh, max
-  and adaptive 0.99; other names are refused. A request without it gets the template's default, 0.9. On the
+  `output_config.effort` on Anthropic Messages) selects it: none 0.0, minimal 0.1, low 0.2, medium 0.7, high 0.9,
+  xhigh and max 0.99; other names are refused. Chat Completions also takes a number in [0, 0.99]. A request without
+  it, or with adaptive, gets `--default-reasoning-effort` when the server sets one, else the template's
+  default, 0.9. On the
   [agentic coding bench](docs/reports/agentic-bench.md), with the pi agent and LoopCD, medium scored 0.44, none 0.39
   and 0.99 0.31; no difference excludes zero at 95 %.
 - **More than one request:** `--max-concurrency 2` to `16` (with `--no-prefix-reuse`) decodes the active requests
@@ -293,7 +295,7 @@ its projections stored in 8 bits). `--spec auto`, the launcher's default, choose
   implementation with the checkpoint's exact weights, token by token and on greedy generations
   ([validation](docs/maintainer/inkling2-model.md#numerics-and-validation)). With the drafter, the server's text was
   compared with the text without it: identical at temperature 0 and, with sampling, for the same seed, for both
-  drafters and `--spec auto`. Test suite of this release: 287 of 287 tests pass, 32 of them at tp 2 on two GPUs.
+  drafters and `--spec auto`. Test suite of this release: 289 of 289 tests pass, 32 of them at tp 2 on two GPUs.
 
 How the engine implements it: [Inkling 2 model reference](docs/maintainer/inkling2-model.md).
 
@@ -511,6 +513,20 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.16.11** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.16.11)): live statistics,
+a context cache that keeps the active agent, reasoning effort per model, Flash-Next expert slots by measured demand
+(all from Mici81)
+- `GET /stats` (#134, #128) returns what the server is doing now and over the last hour, as one JSON object for a
+  dashboard: rates, active and finished requests, KV, speculation, expert slots, GPU and CPU telemetry. No cost on
+  decode on our four models.
+- A private continuation nobody returns to now ages out of the context cache (#135), so it no longer outranks the
+  conversation of an agent that is still working (#130: from a full prefill per turn to 98.8 % cached).
+- Reasoning effort is resolved per model family (#138): Qwen3.8 renders the same prompts as before; Inkling 2 Mini gets
+  `high` as 0.9 (it got 0.99) and accepts a number. `--default-reasoning-effort` sets the effort of requests that name
+  none.
+- Flash-Next divides its expert slots between the layers by per-layer demand curves from a public workload (#123,
+  `bench/slot_curves/`): decode rounds 2.2-2.9 % shorter on the NVFP4 edition at the launcher's point, GSM8K unchanged.
 
 **v0.16.10** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.16.10)): fixes an engine stop
 in the context cache

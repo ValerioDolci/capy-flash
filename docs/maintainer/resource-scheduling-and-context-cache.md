@@ -756,6 +756,34 @@ earlier TurnClosure or long anchor. The weights are:
 | RecentPrivate | 4 |
 | LiveSession | 16 |
 
+An idle owner without a live session ages with the reclaim's GreedyDual inflation \(L\) (the
+largest priority released so far, raised by every private release: a planned eviction, the capture
+reclaim, the lease reclaim and idle-KV demotion). Its priority is \(H_o=L_o+R_o\), the inflation
+when it was last published or selected as a retained source plus its rebuild tokens, and its
+`PrivateLoss` counts in the proportion of credit still above the inflation:
+
+\[
+PrivateLoss_o \leftarrow PrivateLoss_o\cdot\frac{\min(R_o,\max(0,H_o-L))}{R_o}
+\]
+
+A continuation in use is republished at the current inflation, or has its \(L_o\) renewed when a
+request reads it as a retained source (a historical fork), and keeps its full loss; one nobody
+returns to loses it once an owner worth more than it has been released, instead of outliving a
+cheaper conversation that is used every turn.
+
+The same \(L\) also sets the capture reclaim's allowance (inflation plus the work the capture
+protects plus its skip debt) and the \(L_o\) of every later publication, through which \(H_o\)
+orders the lease reclaim and idle-KV demotion. Planned evictions raise it too, so they also let a
+capture take idle owners sooner where the capture reclaim is on (every tp 2 server). A read as a
+retained source renews \(L_o\), so it also moves that owner later in the capture reclaim, the
+lease reclaim and idle-KV demotion.
+
+Known limitation: the planners evict by weighted loss and page need, not by the lowest \(H\), so
+\(L\) can rise past the \(H\) of owners they chose to keep. Evicting an idle Disposable owner of
+60k tokens raises \(L\) to its priority and leaves an idle RecentPrivate agent of 30k, published
+before, without credit. The lease reclaim and idle-KV demotion could already raise \(L\) that way,
+but until the planners read \(L\) that only moved the capture reclaim's allowance.
+
 A shared owner has no fixed retention multiplier. `ExplicitBoundary` or `RequestedAutomatic` brings an
 owner-scoped credit at publication; it is consumed at the first subsequent exact match, or expires
 after 32 successful materializations. Multiple evidence flags at the same frontier do not stack credit.

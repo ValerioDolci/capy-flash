@@ -159,6 +159,15 @@ because requests can explicitly enable thinking. Anthropic
 Add `--default-thinking-budget 512` to the startup command to cap model-origin thinking at 512
 tokens for every thinking-enabled request.
 
+`--default-reasoning-effort E` sets the effort of a thinking request that names none, in place of
+the template's default, without editing the template. A name resolves per model exactly as a
+request's effort below; a number in (0, 0.99] is taken by Inkling 2 only (`--default-reasoning-effort
+0.7`), and with another model the server does not start. A request's own effort wins, and the
+default does not turn thinking on: with `--no-thinking`, or a request that disables thinking, it
+does not apply. On Inkling 2, an explicit `adaptive` takes it too; on Qwen3.8 an explicit `adaptive`
+renders as `xhigh`, as without the option. `none` and 0 are refused, since `--no-thinking` turns
+thinking off; `adaptive` is refused too, since it would leave the effort to the template.
+
 At the cap boundary, Engine first honors a natural `</think>`, stop condition, cancellation, or
 total output/context limit. If thinking remains open, it commits Qwen's canonical early-close
 guidance and close marker to the same model sequence without sampling, streams the guidance as a
@@ -169,12 +178,20 @@ post-close model token, preparation is rejected with HTTP 400 code
 `thinking_budget_capacity_insufficient` rather than partially inserting control. The server does
 not promise that the model will emit nonempty content or a tool call after the marker.
 
-For Chat Completions, `reasoning_effort: "none"` requests disabled thinking. The server folds the
-other standard values onto the tiers the Qwen3.8 template distinguishes before rendering: `high`,
-`max`, and `adaptive` render as `xhigh`; `minimal` renders as `low`; `low`, `medium`, and `xhigh`
-pass through unchanged. Any other value is rejected with HTTP 400. The same folding applies to
-`reasoning.effort` (Responses) and `output_config.effort` (Messages), and it works with published
-artifacts because the template they embed is left untouched.
+For Chat Completions, `reasoning_effort: "none"` requests disabled thinking. How the other
+values reach the template depends on the model:
+
+- Qwen3.8: the server folds them onto the tiers the template distinguishes before rendering:
+  `high`, `max`, and `adaptive` render as `xhigh`; `minimal` renders as `low`; `low`, `medium`, and
+  `xhigh` pass through unchanged. This works with published artifacts because the template they
+  embed is left untouched. A number is rejected with HTTP 400.
+- Inkling 2: every name passes as is and the template maps it (`minimal` 0.1, `low` 0.2, `medium`
+  0.7, `high` 0.9, `xhigh` and `max` 0.99); `adaptive` keeps the template's default effort with
+  thinking on. A number in [0, 0.99] is the effort itself (`reasoning_effort: 0.5`, or the same in
+  `chat_template_kwargs`); 0 is thinking off. Other numbers are rejected with HTTP 400.
+
+Any other value is rejected with HTTP 400. The names behave the same in `reasoning.effort`
+(Responses) and `output_config.effort` (Messages), which take names only.
 Conflicting explicit `enable_thinking` and effort values return `conflicting_template_option`.
 
 `preserve_thinking` controls reasoning retention according to the selected template. Request

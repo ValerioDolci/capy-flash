@@ -30,11 +30,16 @@ struct RequestLogContext {
     bool enable_thinking  = true;
     std::optional<std::uint32_t> thinking_budget;
     std::optional<RequestedReasoningEffort> requested_reasoning_effort;
+    std::optional<double> requested_reasoning_effort_level; // a number (Inkling 2)
     std::optional<bool> preserve_thinking;
     bool preserve_thinking_semantic_change = false;
     ninfer::ResolvedSamplingParameters sampling;
     double acquisition_seconds = 0.0;
     ninfer::PromptPreparationStats preparation;
+    // The prepared prompt's tokens and the Engine's id of the request (GET /stats joins the
+    // Engine's live progress by it; 0 when the request never reached the Engine queue).
+    int prompt_tokens               = 0;
+    std::uint64_t engine_request_id = 0;
 };
 
 struct RequestLogMetadata {
@@ -61,6 +66,7 @@ struct RequestRejectionLogContext {
     ToolChoice tool_choice;
     bool has_tool_history = false;
     std::optional<RequestedReasoningEffort> requested_reasoning_effort;
+    std::optional<double> requested_reasoning_effort_level; // a number (Inkling 2)
     ApiError error;
 };
 

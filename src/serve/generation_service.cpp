@@ -491,6 +491,12 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
         options_.load_min_free_auto ? free_device_memory() : std::vector<std::size_t>{};
     build_engine(std::move(startup_observer));
     engine_options_ = engine_->options();
+    effort_family_  = reasoning_effort_family(load_summary_.architecture);
+    if (options_.default_reasoning_effort_level &&
+        effort_family_ != ReasoningEffortFamily::Inkling2) {
+        throw std::invalid_argument("--default-reasoning-effort: " + load_summary_.architecture +
+                                    " takes an effort name, not a number");
+    }
     if (options_.load_min_free_auto) {
         constexpr std::size_t kLoadMargin         = std::size_t(512) << 20;
         const std::size_t elastic                 = memory_summary_.routed_expert_pool_bytes / 2;
@@ -842,16 +848,18 @@ PreparedRequest GenerationService::prepare_impl(
     prepared.media_omitted = original.media_item_count() != 0 && !options_.enable_vision;
     const GenerationRequest without_media =
         prepared.media_omitted ? media_as_text(original) : GenerationRequest{};
-    const GenerationRequest& request        = prepared.media_omitted ? without_media : original;
-    prepared.speculation_detail             = speculation_detail;
-    prepared.constraint_param               = request.constraint_param;
-    const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
-    ninfer::RequestOptions request_options  = to_request_options(
+    const GenerationRequest& request = prepared.media_omitted ? without_media : original;
+    prepared.speculation_detail      = speculation_detail;
+    prepared.constraint_param        = request.constraint_param;
+    const ResolvedPromptSemantics semantics =
+        resolve_prompt_semantics(request, options_, effort_family_);
+    ninfer::RequestOptions request_options = to_request_options(
         request, options_, semantics, cache_participation == CacheParticipation::ReadWrite);
-    prepared.thinking_budget   = request_options.execution.thinking.budget;
-    prepared.reasoning_effort  = semantics.reasoning_effort;
-    prepared.preserve_thinking = semantics.preserve_thinking;
-    prepared.lifetime          = acquire_request_lifetime(deadline_policy);
+    prepared.thinking_budget        = request_options.execution.thinking.budget;
+    prepared.reasoning_effort       = semantics.reasoning_effort;
+    prepared.reasoning_effort_level = semantics.reasoning_effort_level;
+    prepared.preserve_thinking      = semantics.preserve_thinking;
+    prepared.lifetime               = acquire_request_lifetime(deadline_policy);
     if (deadline_policy == DeadlinePolicy::ClientPendingTimeout &&
         engine_state() != EngineState::Loaded) {
         // An unloaded Engine is loaded for this request; the load does not count against the
@@ -944,7 +952,8 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& original,
     ensure_loaded("token count");
     const Clock::time_point deadline =
         Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
-    const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
+    const ResolvedPromptSemantics semantics =
+        resolve_prompt_semantics(request, options_, effort_family_);
     try {
         std::size_t remaining_media_bytes =
             std::min(options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes);

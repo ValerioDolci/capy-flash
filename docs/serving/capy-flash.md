@@ -316,7 +316,8 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   structured output and grammars, `tool_choice` other than automatic, continuing a final assistant message.
 - The chat template is the checkpoint's own (embedded in the artifact); `--chat-template` replaces it. Reasoning is
   always on: `enable_thinking=false` selects the lowest reasoning effort. `reasoning_effort` selects it (none 0.0,
-  minimal and low 0.2, medium 0.7, high, xhigh, max and adaptive 0.99; without it the template's default, 0.9;
+  minimal 0.1, low 0.2, medium 0.7, high 0.9, xhigh and max 0.99, or a number in [0, 0.99]; adaptive and no effort
+  give the template's default, 0.9;
   [README](../../README.md#inkling-2-mini)). Thinking budgets work. The reasoning EOS
   guard is off for this model (the server prints why at startup).
 - Architecture, validation and limits: [Inkling 2 model reference](../maintainer/inkling2-model.md).

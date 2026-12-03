@@ -212,6 +212,11 @@ void template_rejections(const ink::CompiledChatTemplate& chat) {
     const auto off = chat.render(user, {.enable_thinking = false}).text;
     check(off.find("Thinking effort level: 0<|end_message|>") != std::string::npos,
           "enable_thinking=false is not effort 0: " + off);
+    // The kwargs ninfer-serve writes for --default-reasoning-effort 0.7 (test_serve_options.cpp).
+    const auto level =
+        chat.render(user, {.chat_template_kwargs_json = R"({"reasoning_effort":0.7})"}).text;
+    check(level.find("Thinking effort level: 0.7<|end_message|>") != std::string::npos,
+          "a numeric effort of 0.7 does not render as 0.7: " + level);
     const std::vector<ninfer::ChatMessage> developer{
         {.role = ninfer::ChatRole::Developer, .parts = {{.text = "rules"}}},
         {.role = ninfer::ChatRole::User, .parts = {{.text = "hi"}}}};

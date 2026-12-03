@@ -127,6 +127,10 @@ struct ServeOptions {
     std::optional<bool> enable_thinking;
     std::optional<bool> preserve_thinking;
     std::optional<std::uint32_t> default_thinking_budget;
+    // --default-reasoning-effort: the effort of a request that names none, a name or a number in
+    // [0, 0.99] (Inkling 2 only, checked when the model is loaded). At most one is set.
+    std::optional<RequestedReasoningEffort> default_reasoning_effort;
+    std::optional<double> default_reasoning_effort_level;
     int default_max_tokens = 0;     // --default-max-tokens; 0 = the context left after the prompt
     bool enable_cors       = false; // send permissive CORS headers for browser UIs
     // Process-level explicit overrides layered between registered model/mode defaults and request

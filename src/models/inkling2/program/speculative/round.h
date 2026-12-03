@@ -54,6 +54,8 @@ namespace ninfer::models::inkling2::speculative {
 
 inline constexpr std::uint32_t kMaxDrafts = kVisitStateMaxDrafts;
 inline constexpr std::uint32_t kMaxWidth  = kMaxDrafts + 1;
+static_assert(kMaxDrafts <= kMaximumDraftPositions,
+              "RuntimeStats counts acceptance at every draft position");
 
 // Host-to-device record of one round, copied whole to every rank.
 struct VerifyIngress {

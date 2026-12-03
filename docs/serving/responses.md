@@ -53,7 +53,7 @@ wire response contains typed `output` Items.
 | `top_p` | finite number in `[0,1]` |
 | `metadata` | at most 16 string pairs; keys at most 64 characters and values at most 512 |
 | `client_metadata` | Codex client extension; an object or `null`, accepted as opaque tracing metadata with no generation effect |
-| `reasoning.effort` | `none` requests disabled thinking; other standard effort values fold onto the template tiers as for Chat Completions (`high`, `max`, `adaptive` render as `xhigh`; `minimal` as `low`) |
+| `reasoning.effort` | `none` requests disabled thinking; other standard effort values reach the template as for Chat Completions (on Qwen3.8 `high`, `max`, `adaptive` render as `xhigh` and `minimal` as `low`; on Inkling 2 every name passes as is) |
 | `reasoning.summary` | omitted or `auto`, `concise`, `detailed`; accepted and ignored — this model writes no summaries and clients tolerate their absence |
 | `chat_template_kwargs` | template parameters as a JSON object; standard options merge with typed fields |
 | `preserve_thinking` | alias for `chat_template_kwargs.preserve_thinking`; conflicting values are rejected |

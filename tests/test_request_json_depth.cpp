@@ -103,15 +103,17 @@ struct Case {
 ninfer::PromptInput lower_chat(const RequestJson& body) {
     const auto request = parse_chat_completion_request(body, RequestLimits{});
     const ServeOptions server;
-    return to_prompt_input(request.generation, resolve_prompt_semantics(request.generation, server),
-                           {});
+    return to_prompt_input(
+        request.generation,
+        resolve_prompt_semantics(request.generation, server, ReasoningEffortFamily::Qwen), {});
 }
 
 ninfer::PromptInput lower_anthropic(const RequestJson& body) {
     const auto request = parse_anthropic_messages_request(body, RequestLimits{});
     const ServeOptions server;
-    return to_prompt_input(request.generation, resolve_prompt_semantics(request.generation, server),
-                           {});
+    return to_prompt_input(
+        request.generation,
+        resolve_prompt_semantics(request.generation, server, ReasoningEffortFamily::Qwen), {});
 }
 
 ninfer::PromptInput lower_responses(const RequestJson& body) {
@@ -119,8 +121,9 @@ ninfer::PromptInput lower_responses(const RequestJson& body) {
     OpenAIResponsesStore store(8, 1ULL << 20);
     const auto resolved = resolve_openai_responses_prompt(request.prompt, store, "resp_x", false);
     const ServeOptions server;
-    return to_prompt_input(resolved.generation,
-                           resolve_prompt_semantics(resolved.generation, server), {});
+    return to_prompt_input(
+        resolved.generation,
+        resolve_prompt_semantics(resolved.generation, server, ReasoningEffortFamily::Qwen), {});
 }
 
 std::vector<Case> cases() {

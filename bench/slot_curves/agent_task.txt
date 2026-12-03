@@ -1,0 +1,5 @@
+Find out how the Flash-Next expert slot cache in this repository decides which routed experts stay resident on the GPU: admission, eviction, the decayed frequency and its half-life, the elastic columns, and how the per-layer slot profile divides the pool between layers. Read the code and the docs; do not build the C++ code. Then:
+
+1. Write docs/notes/expert-slot-cache-walkthrough.md for a new contributor, with a file:line reference for every rule you describe.
+2. Write tools/expert_cache_sim.py, a small Python simulator of the policy (standard library only). It generates a synthetic routing trace (10 experts per token out of 256, a Zipf-like popularity per layer that drifts slowly over time) and prints the hit rate for slot counts 16, 32, 64, 96 and 128.
+3. Run the simulator, check that the numbers make sense, and add its output and your interpretation to the walkthrough.

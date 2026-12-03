@@ -45,6 +45,7 @@ set(NINFER_CPU_TESTS
   ninfer_json_schema_oracle_test
   ninfer_json_schema_test
   ninfer_kv_capacity_test
+  ninfer_live_stats_test
   ninfer_materialization_budget_test
   ninfer_media_decode_test
   ninfer_openai_responses_store_test
@@ -75,6 +76,7 @@ set(NINFER_CPU_TESTS
   ninfer_request_json_depth_test
   ninfer_request_log_test
   ninfer_resource_manager_test
+  ninfer_runtime_counters_test
   ninfer_sampling_defaults_test
   ninfer_serve_options_test
   ninfer_suffix_drafter_test

@@ -12,6 +12,9 @@ inline constexpr std::uint32_t kPrefillChunkAlignment = 128;
 // window (the host experts and expert slots take at most 8 tokens per call).
 inline constexpr std::uint32_t kMaximumMtpDraftTokens    = 7;
 inline constexpr std::uint32_t kMaximumDFlashDraftTokens = 15;
+static_assert(kMaximumMtpDraftTokens <= kMaximumDraftPositions &&
+                  kMaximumDFlashDraftTokens <= kMaximumDraftPositions,
+              "RuntimeStats counts acceptance at every draft position");
 
 } // namespace ninfer::models::qwen3_5
 

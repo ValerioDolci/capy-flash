@@ -273,7 +273,11 @@ OperationalRecord render_request_start(const RequestLogContext& context) {
                static_cast<std::uint64_t>(std::max(context.requested_output_tokens, 0)));
     out << " | thinking ";
     if (context.enable_thinking) {
-        out << requested_effort_name(context);
+        if (context.requested_reasoning_effort_level) {
+            out << "effort " << *context.requested_reasoning_effort_level;
+        } else {
+            out << requested_effort_name(context);
+        }
         if (context.thinking_budget) {
             out << ", budget " << product::format_pretty_count(*context.thinking_budget);
         }

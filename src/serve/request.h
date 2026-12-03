@@ -141,8 +141,8 @@ struct SamplingParams {
 };
 
 // Protocol-level effort vocabulary. Each wire adapter accepts the values from
-// its external contract; translation folds them onto the tiers the selected
-// template distinguishes (see resolve_prompt_semantics).
+// its external contract; translation resolves them for the served model family
+// (see resolve_prompt_semantics).
 enum class RequestedReasoningEffort : std::uint8_t {
     None,
     Minimal,
@@ -204,6 +204,9 @@ struct GenerationRequest {
     std::optional<bool> enable_thinking;      // unset => use the server default
     std::optional<std::uint32_t> thinking_budget;
     std::optional<RequestedReasoningEffort> reasoning_effort;
+    // A number in Chat Completions reasoning_effort (Inkling 2 takes [0, 0.99]); never set
+    // together with reasoning_effort.
+    std::optional<double> reasoning_effort_level;
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
     ninfer::PromptContinuationMode continuation = ninfer::PromptContinuationMode::NewAssistantTurn;

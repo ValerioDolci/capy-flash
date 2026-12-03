@@ -12,10 +12,21 @@
 
 namespace ninfer::runtime {
 
+// The GreedyDual credit a private owner still holds: of its rebuild tokens, the part of its
+// priority (the reclaim inflation when it was last published or read as a retained source, plus
+// its rebuild tokens) above the inflation now. Its private loss counts in that proportion, so an
+// owner nobody returns to ages out as the releases of more valuable owners raise the inflation.
+// cost_tokens == 0: not aged.
+struct PrivateAging {
+    std::uint64_t credit_tokens = 0;
+    std::uint64_t cost_tokens   = 0;
+};
+
 struct ContextPortfolioOwnerPolicy {
     PlanningOwnerId owner;
     std::uint32_t private_retention_weight = 0;
     bool explicit_shared_credit            = false;
+    PrivateAging private_aging{};
 };
 
 struct ContextPortfolioCheckpointValue {
@@ -55,7 +66,8 @@ public:
             owner_scratch_.push_back(
                 OwnerValue{.owner                    = policy.owner,
                            .private_retention_weight = policy.private_retention_weight,
-                           .explicit_shared_credit   = policy.explicit_shared_credit});
+                           .explicit_shared_credit   = policy.explicit_shared_credit,
+                           .private_aging            = policy.private_aging});
         }
 
         for (const ContextPortfolioCheckpointValue& checkpoint : checkpoints) {
@@ -92,7 +104,8 @@ public:
         }
         for (const OwnerValue& owner : owner_scratch_) {
             if (owner.private_retention_weight != 0) {
-                add_weighted(result.private_transition_loss, owner.private_transition_loss,
+                add_weighted(result.private_transition_loss,
+                             aged(owner.private_transition_loss, owner.private_aging),
                              owner.private_retention_weight, result.saturated);
             }
             if (owner.explicit_shared_credit) {
@@ -108,10 +121,22 @@ private:
         PlanningOwnerId owner;
         std::uint32_t private_retention_weight = 0;
         bool explicit_shared_credit            = false;
-        std::uint64_t baseline_best            = 0;
-        std::uint64_t target_best              = 0;
-        std::uint64_t private_transition_loss  = 0;
+        PrivateAging private_aging{};
+        std::uint64_t baseline_best           = 0;
+        std::uint64_t target_best             = 0;
+        std::uint64_t private_transition_loss = 0;
     };
+
+    // value * credit / cost, rounded down; the credit never exceeds the cost.
+    [[nodiscard]] static std::uint64_t aged(std::uint64_t value,
+                                            const PrivateAging& aging) noexcept {
+        if (aging.cost_tokens == 0 || aging.credit_tokens >= aging.cost_tokens) { return value; }
+        if (aging.credit_tokens == 0) { return 0; }
+        const std::uint64_t whole = value / aging.cost_tokens;
+        const std::uint64_t rest  = value % aging.cost_tokens;
+        // whole * credit <= value; rest * credit < cost^2 does not overflow for any token count.
+        return whole * aging.credit_tokens + rest * aging.credit_tokens / aging.cost_tokens;
+    }
 
     static void add(std::uint64_t& value, std::uint64_t increment, bool& saturated) noexcept {
         if (increment > std::numeric_limits<std::uint64_t>::max() - value) {
