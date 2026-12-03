@@ -777,9 +777,9 @@ std::string serve_usage_text(const char* argv0) {
            "    Cap model-origin thinking for enabled requests; control tokens count toward the "
            "request output limit.\n"
            "  --default-reasoning-effort <E>\n"
-           "    Effort of a request that names none: minimal, low, medium, high, xhigh, max or "
-           "adaptive, resolved per model as a request's effort; Inkling 2 also takes a number in "
-           "[0, 0.99]. It does not turn thinking on.\n"
+           "    Effort of a request that names none: minimal, low, medium, high, xhigh or max, "
+           "resolved per model as a request's effort; Inkling 2 also takes a number in "
+           "(0, 0.99]. It does not turn thinking on.\n"
            "    default: the chat template's\n"
            "  --no-thinking\n"
            "    Disable thinking.\n"
@@ -1344,6 +1344,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument(
                     "--default-reasoning-effort none: use --no-thinking to turn thinking off");
             }
+            if (name == RequestedReasoningEffort::Adaptive) {
+                throw std::invalid_argument("--default-reasoning-effort adaptive leaves the effort "
+                                            "to the template: omit the option");
+            }
             if (name) {
                 options.default_reasoning_effort = *name;
                 options.default_reasoning_effort_level.reset();
@@ -1351,10 +1355,11 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 // A double, so that 0.7 reaches the template as 0.7.
                 char* end          = nullptr;
                 const double level = std::strtod(effort.c_str(), &end);
-                if (end == effort.c_str() || *end != '\0' || !(level >= 0.0 && level <= 0.99)) {
+                // 0 is thinking off, which --no-thinking sets.
+                if (end == effort.c_str() || *end != '\0' || !(level > 0.0 && level <= 0.99)) {
                     throw std::invalid_argument("--default-reasoning-effort: " + effort +
                                                 " is neither an effort name nor a number in "
-                                                "[0, 0.99]");
+                                                "(0, 0.99]");
                 }
                 options.default_reasoning_effort_level = level;
                 options.default_reasoning_effort.reset();

@@ -640,7 +640,7 @@ int main() {
                           !default_level.default_reasoning_effort,
                       "--default-reasoning-effort did not keep its name or number");
     bool default_rejected = true;
-    for (const char* value : {"none", "ultra", "1.0", "-0.1", "0.7x", ""}) {
+    for (const char* value : {"none", "adaptive", "0", "0.0", "ultra", "1.0", "-0.1", "0.7x", ""}) {
         try {
             (void)parse({"ninfer-serve", "model.ninfer", "--default-reasoning-effort", value});
             default_rejected = false;
@@ -674,6 +674,10 @@ int main() {
             RequestJson::parse(inkling_level.chat_template_kwargs_json).at("reasoning_effort") ==
                 0.7,
         "Inkling 2 did not get the server's numeric effort");
+    // The template reads the number from this text (test_frontend.cpp renders the same kwargs).
+    failures += check(inkling_level.chat_template_kwargs_json.find(R"("reasoning_effort":0.7)") !=
+                          std::string::npos,
+                      "the server's numeric effort is not written as 0.7");
     request.reasoning_effort = RequestedReasoningEffort::Adaptive;
     failures += check(
         resolve_prompt_semantics(request, default_level, inkling).reasoning_effort_level == 0.7,
