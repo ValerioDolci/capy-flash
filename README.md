@@ -576,9 +576,9 @@ few questions. The 3-bit 27B loses MMLU-Pro points mostly because more answers r
 tokens while reasoning; the v0.7 empty-reply guards bring back the ones that stopped inside their reasoning (9 of 9,
 all correct: about +3.6 points, estimated on those questions). Agent tasks (2026-10-14 build): 5 multi-step coding
 tasks of a private task bank, 4 runs each, OpenCode with the model's sampling: 20/20 solved, 42.9k generated tokens per
-run (the GB300 reference: 26.5k), no malformed tool call in 1,124. The 9-task coding-agent bench (October and November
-2026: Claude models as reference points, Flash-Next, the 27B and Inkling 2 Mini, scored blind by Claude Opus 5):
-[agentic coding bench](docs/reports/agentic-bench.md).
+run (the GB300 reference: 26.5k), no malformed tool call in 1,124. The 9-task coding-agent bench (October to December
+2026: Claude models as reference points, Flash-Next, the 27B, Inkling 2 Mini and Qwen4-35B-A3B, scored blind by
+Claude Opus 5): [agentic coding bench](docs/reports/agentic-bench.md).
 
 ## Known limits
 - Flash-Next's profiles serve one request at a time (`--max-concurrency 1`) and only the machine above is tested. With

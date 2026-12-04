@@ -1,7 +1,7 @@
 # Agentic coding bench
 
 What the models capy-flash serves get done on real work, next to Claude models as fixed reference points. This page
-collects the bench results of October and November 2026 in one place. Speed is in the
+collects the bench results of October to December 2026 in one place. Speed is in the
 [speed report](capy-flash-v0.16.6-speed-report.pdf); this page is about whether the patch is right.
 
 ## The bench in short
@@ -123,6 +123,34 @@ differences say (none of them excludes zero at 95 %):
   P(>0) 0.05), tokens per task go from 30k to 57k and the runs without a patch from 3 to 10 of 27. "none" is 0.05
   below 0.7 (P 0.74).
 
+## Qwen4-35B-A3B (December 2026)
+
+Qwen4-35B-A3B NVFP4 on capy-flash v0.17.0, the release artifact (routed experts in NVFP4 with BF16 activations) served
+text only with `--profile 35b-a3b`, 2x RTX 5070 Ti, runs of 4 December. Effort and temperature are not sent, so the
+chat template's default thinking applies with both agents. Both agents ran on the same build, so the two rows compare
+agents and nothing else. Tokens and minutes per task as in the October table.
+
+| Agent | Score [95 %] | Runs without a patch | Patches that do not compile | Tokens per task | Minutes per task |
+|---|---|---|---|---|---|
+| OpenCode | 0.41 [0.19-0.64] | 10 of 27 | 0 of 17 | 101k | 8 |
+| pi | 0.31 [0.16-0.48] | 8 of 27 | 3 of 19 | 49k | 4 |
+
+Paired on the same tasks:
+
+- **Against the other local models.** On OpenCode: −0.09 against Flash-Next NVFP4 (P(>0) 0.15), +0.07 against the
+  27B NVFP4 (P 0.80), +0.03 against Inkling 2 Mini with LoopCD (P 0.59); −0.07 against Claude Haiku 5.5 (P 0.14). On
+  pi: −0.22 against Flash-Next NVFP4 ([−0.44; −0.04], P 0.01, the only one of these differences that excludes zero)
+  and −0.15 against the 27B NVFP4 (P 0.10).
+- **pi against OpenCode**: −0.09 ([−0.31; +0.09], P(>0) 0.19). It is the only model that does not score higher on pi
+  (Flash-Next +0.04, 27B +0.12). The automatic score does not see the drop (0.37 on pi, 0.36 on OpenCode). On pi it
+  uses half the tokens and half the time per task and leaves fewer runs without a patch, and 3 of its patches do not
+  compile.
+- **Where the OpenCode runs go.** Of the 10 runs without a patch, 7 use up the 80 steps, 2 reach the 32k-token limit
+  of a response while still reasoning, and 1 stops to ask for confirmation. Reasoning is 88 % of the tokens
+  (Flash-Next 83 %). The first edit comes at step 44, median (Flash-Next 35), and 67 % of the runs edit a file at
+  least once (Flash-Next 96 %). The patches it does write match Flash-Next's: right file in 15 of 17, patch
+  precision 0.72 (Flash-Next 0.72).
+
 ## Per task
 
 Judge score, mean of 3 runs. With 3 runs the possible values are multiples of 1/12.
@@ -137,9 +165,11 @@ Judge score, mean of 3 runs. With 3 runs the possible values are multiples of 1/
 | Haiku 5.5 | 0.50 | 0.75 | 0.25 | 0.17 | 0.50 | 0.50 | 1.00 | 0.42 | 0.17 | 0.47 |
 | 27B NVFP4, pi | 0.50 | 0.92 | 0.50 | 0.08 | 0.42 | 0.67 | 0.67 | 0.33 | 0.08 | 0.46 |
 | Inkling 2 Mini, pi, LoopCD, effort 0.7 | 0.67 | 0.25 | 0.25 | 0.00 | 0.67 | 0.50 | 0.83 | 0.50 | 0.25 | 0.44 |
+| Qwen4-35B-A3B, OpenCode | 0.67 | 0.67 | 0.00 | 0.00 | 0.42 | 0.50 | 1.00 | 0.33 | 0.08 | 0.41 |
 | 27B 3-bit, OpenCode | 1.00 | 0.92 | 0.33 | 0.00 | 0.17 | 0.50 | 0.42 | 0.17 | 0.00 | 0.39 |
 | Inkling 2 Mini, pi, LoopCD, effort none | 0.50 | 0.25 | 0.25 | 0.08 | 0.67 | 0.50 | 0.42 | 0.58 | 0.25 | 0.39 |
 | 27B NVFP4, OpenCode | 0.67 | 0.67 | 0.17 | 0.00 | 0.17 | 0.67 | 0.67 | 0.08 | 0.00 | 0.34 |
+| Qwen4-35B-A3B, pi | 0.58 | 0.25 | 0.00 | 0.17 | 0.50 | 0.50 | 0.33 | 0.50 | 0.00 | 0.31 |
 | Sonnet 5 | 0.50 | 0.25 | 0.33 | 0.08 | 0.50 | 0.42 | 0.00 | 0.33 | 0.08 | 0.28 |
 | Inkling 2 Mini, pi, effort none | 0.50 | 0.25 | 0.00 | 0.00 | 0.00 | 0.50 | 0.83 | 0.25 | 0.00 | 0.26 |
 | Inkling 2 Mini, OpenCode | 0.67 | 0.25 | 0.00 | 0.00 | 0.00 | 0.42 | 0.58 | 0.08 | 0.00 | 0.22 |
@@ -158,5 +188,5 @@ October automatic score).
 - The judge is a Claude model. The automatic score is there to check it (r = 0.77), but it is still a limit.
 - No builds or tests in the sandbox: this measures diagnosis and patching from reading code, not the full
   edit-build-test loop. Patches are compiled afterwards, only to apply the 0.25 cap.
-- The runs span engine builds from October (v0.7) to v0.16.6 (November); the bench measures the model and its
+- The runs span engine builds from October (v0.7) to v0.17.0 (December); the bench measures the model and its
   settings, not the engine's speed.
