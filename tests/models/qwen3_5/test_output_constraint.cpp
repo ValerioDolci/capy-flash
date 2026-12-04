@@ -65,11 +65,14 @@ struct Harness {
     std::array<TokenId, 256> byte_token{};
 };
 
-Harness make_harness(const std::string& directory) {
+Harness make_harness(const std::string& directory,
+                     const char* chat_template = NINFER_SOURCE_DIR
+                     "/tools/chat_templates/qwen3_8.jinja",
+                     const std::function<void(Files&)>& edit = {}) {
     Files files{read_file(directory + "/tokenizer.json"),
                 read_file(directory + "/tokenizer_config.json"),
-                read_file(directory + "/generation_config.json"),
-                read_file(NINFER_SOURCE_DIR "/tools/chat_templates/qwen3_8.jinja")};
+                read_file(directory + "/generation_config.json"), read_file(chat_template)};
+    if (edit) { edit(files); }
     auto tokenizer = std::make_shared<const fi::Tokenizer>(fi::TokenizerResources{
         files.tokenizer_json, files.tokenizer_config_json, files.generation_config_json});
     q35::FrontendResources resources{files.tokenizer_json, files.tokenizer_config_json,
@@ -424,6 +427,144 @@ void thinking_frame(Harness& harness) {
     }
 }
 
+// The Qwen4 chat format (compact reasoning): the constrained thinking frame ends at the bare
+// "</think>" and the content follows it byte for byte (the invoice case of llama.cpp's
+// tests/test-chat.cpp for the Qwen4 template); the thinking budget closes with "</think>" too.
+void qwen4_frame(const std::string& directory) {
+    Harness harness =
+        make_harness(directory, NINFER_SOURCE_DIR "/tools/chat_templates/qwen4.jinja");
+    check(harness.frontend.chat_format() == ninfer::ChatFormat::Qwen4,
+          "qwen4.jinja is not recognized as the Qwen4 chat format");
+    const auto p = harness.frontend.prepare(prompt(true));
+    const char* invoice =
+        R"({"type":"object","properties":{"amount":{"type":"number"},"date":{"type":"string"}},)"
+        R"("required":["amount","date"]})";
+    const std::string reasoning = "I need to output the invoice details in JSON";
+    const std::string answer    = R"({"amount": 123.45, "date": "2025-12-03"})";
+    for (const std::string_view close :
+         {std::string_view("</think>"), std::string_view("\n</think>\n\n")}) {
+        auto session = harness.frontend.make_output_session(p, {}, {}, {},
+                                                            OutputConstraint::json_schema(invoice));
+        std::vector<TokenId> tokens =
+            harness.frontend.tokenize_text(reasoning + std::string(close) + answer);
+        tokens.push_back(harness.eos.front());
+        Transcript transcript;
+        check(feed(harness, session, tokens, transcript), "Qwen4 thinking + JSON refused");
+        // The Qwen3.5 close is not the Qwen4 one: its newlines stay on either side of "</think>".
+        const bool compact = close == "</think>";
+        check(transcript.reasoning == (compact ? reasoning : reasoning + "\n") &&
+                  transcript.content == (compact ? answer : "\n\n" + answer) &&
+                  transcript.finish == FinishReason::StopToken,
+              "Qwen4 constrained reasoning/content split is wrong: [" + transcript.reasoning +
+                  "] [" + transcript.content + "]");
+    }
+    // The Qwen4 encoder tokenizes each role header and each content part on its own: a system
+    // message that starts with a newline keeps two "\n" tokens, two text parts do not merge.
+    {
+        ninfer::PromptInput input;
+        input.messages.push_back(
+            {.role  = ninfer::ChatRole::System,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "\nYou are terse."}}});
+        input.messages.push_back(
+            {.role  = ninfer::ChatRole::User,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "part one, "},
+                       {.kind = ninfer::MessagePartKind::Text, .text = "part two"}}});
+        const auto ids        = harness.frontend.prepare(std::move(input)).token_ids();
+        const TokenId start   = harness.frontend.tokenize_text("<|im_start|>")[0];
+        const TokenId system  = harness.frontend.tokenize_text("system")[0];
+        const TokenId newline = harness.frontend.tokenize_text("\n")[0];
+        std::vector<TokenId> header{start, system, newline, newline};
+        std::vector<TokenId> parts = harness.frontend.tokenize_text("part one, ");
+        const auto second          = harness.frontend.tokenize_text("part two");
+        parts.insert(parts.end(), second.begin(), second.end());
+        check(std::search(ids.begin(), ids.end(), header.begin(), header.end()) != ids.end() &&
+                  std::search(ids.begin(), ids.end(), parts.begin(), parts.end()) != ids.end(),
+              "Qwen4 prompt joined a role header or two content parts in one token run");
+    }
+    ninfer::ThinkingControlOptions budget;
+    budget.budget = 2;
+    auto capped   = harness.frontend.make_output_session(p, {}, {}, budget,
+                                                         OutputConstraint::json_schema(invoice));
+    Transcript capped_text;
+    const TokenId hmm = harness.frontend.tokenize_text("hmm")[0];
+    const std::array<TokenId, 2> two{hmm, hmm};
+    check(feed(harness, capped, two, capped_text), "Qwen4 budgeted reasoning refused");
+    const auto pending = capped.pending_control_tokens();
+    const std::vector<TokenId> control(pending.begin(), pending.end());
+    check(harness.tokenizer->decode(control).ends_with("directly now.</think>"),
+          "the Qwen4 thinking control does not end with the bare close");
+    (void)capped.preview_control(control, 4000);
+    publish(capped_text, capped.commit_preview());
+    std::vector<TokenId> tail = harness.frontend.tokenize_text(answer);
+    tail.push_back(harness.eos.front());
+    check(feed(harness, capped, tail, capped_text) && capped_text.content == answer &&
+              capped_text.finish == FinishReason::StopToken,
+          "language after the Qwen4 thinking control is wrong: [" + capped_text.content + "]");
+}
+
+// Qwen4's tokenizer (the Qwen3.8 vocabulary without a normalizer, with ignore_merges, and
+// <think>, </think>, <tool_call>, </tool_call> special): the constrained frame still closes on the
+// special </think>, which the grammar licenses as its text, and the budget control too.
+void qwen4_special_frame(const std::string& directory) {
+    Harness harness = make_harness(
+        directory, NINFER_SOURCE_DIR "/tools/chat_templates/qwen4.jinja", [](Files& files) {
+            auto tokenizer          = nlohmann::json::parse(files.tokenizer_json);
+            auto config             = nlohmann::json::parse(files.tokenizer_config_json);
+            tokenizer["normalizer"] = nullptr;
+            tokenizer["model"]["ignore_merges"] = true;
+            for (auto& token : tokenizer["added_tokens"]) {
+                const auto content = token["content"].get<std::string>();
+                if (content == "<think>" || content == "</think>" || content == "<tool_call>" ||
+                    content == "</tool_call>") {
+                    token["special"] = true;
+                    config["added_tokens_decoder"][std::to_string(token["id"].get<int>())]
+                          ["special"] = true;
+                }
+            }
+            files.tokenizer_json        = tokenizer.dump();
+            files.tokenizer_config_json = config.dump();
+        });
+    const auto think_close = harness.frontend.tokenize_text("</think>");
+    check(think_close.size() == 1 && harness.tokenizer->is_special_token(think_close[0]),
+          "the edited tokenizer does not mark </think> special");
+    const auto p             = harness.frontend.prepare(prompt(true));
+    const std::string answer = R"({"amount": 123.45, "date": "2025-12-03"})";
+    const char* invoice =
+        R"({"type":"object","properties":{"amount":{"type":"number"},"date":{"type":"string"}},)"
+        R"("required":["amount","date"]})";
+    auto session =
+        harness.frontend.make_output_session(p, {}, {}, {}, OutputConstraint::json_schema(invoice));
+    std::vector<TokenId> tokens = harness.frontend.tokenize_text("JSON it is</think>" + answer);
+    tokens.push_back(harness.eos.front());
+    Transcript transcript;
+    check(feed(harness, session, tokens, transcript) && transcript.reasoning == "JSON it is" &&
+              transcript.content == answer && transcript.finish == FinishReason::StopToken,
+          "the special </think> did not close the constrained Qwen4 frame: [" +
+              transcript.reasoning + "] [" + transcript.content + "]");
+    ninfer::ThinkingControlOptions budget;
+    budget.budget = 2;
+    auto capped   = harness.frontend.make_output_session(p, {}, {}, budget,
+                                                         OutputConstraint::json_schema(invoice));
+    Transcript capped_text;
+    const TokenId hmm = harness.frontend.tokenize_text("hmm")[0];
+    const std::array<TokenId, 2> two{hmm, hmm};
+    check(feed(harness, capped, two, capped_text), "Qwen4 special budgeted reasoning refused");
+    const auto pending = capped.pending_control_tokens();
+    const std::vector<TokenId> control(pending.begin(), pending.end());
+    check(!control.empty() && control.back() == think_close[0],
+          "the Qwen4 control does not end with the special </think>");
+    try {
+        (void)capped.preview_control(control, 4000);
+        publish(capped_text, capped.commit_preview());
+    } catch (const std::exception& error) {
+        check(false, std::string("the special control suffix was refused: ") + error.what());
+    }
+    std::vector<TokenId> tail = harness.frontend.tokenize_text(answer);
+    tail.push_back(harness.eos.front());
+    check(feed(harness, capped, tail, capped_text) && capped_text.content == answer,
+          "language after the special Qwen4 control is wrong: [" + capped_text.content + "]");
+}
+
 // Audit B1: the thinking budget can stop the model between the byte-level tokens of one character.
 // The forced control suffix must stay in the language at every cut, and the reasoning published
 // under a constraint must equal the free one (U+FFFD for the cut character).
@@ -700,6 +841,8 @@ int main() {
         bounded_whitespace(harness);
         transactions(harness);
         mask_cost(harness);
+        qwen4_frame(directory);
+        qwen4_special_frame(directory);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
         return 1;
@@ -711,6 +854,6 @@ int main() {
     std::cout
         << "output constraint frontend: rejections, real-token JSON, split UTF-8, thinking "
            "frame, budget cut inside characters, single close, bounded whitespace, lookahead, "
-           "preview/discard/commit passed\n";
+           "preview/discard/commit, Qwen4 compact frame, Qwen4 special tags passed\n";
     return 0;
 }

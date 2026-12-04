@@ -406,6 +406,7 @@ ninfer::EngineOptions to_engine_options(const ServeOptions& options) {
     out.kv_cache               = options.kv_cache;
     out.elastic_kv             = options.elastic_kv;
     out.kv_ram_active          = options.kv_ram_active;
+    if (options.experts) { out.routed_experts.backend = *options.experts; }
     if (options.miss_split) {
         out.routed_experts.miss_split.mode      = *options.miss_split;
         out.routed_experts.miss_split.calibrate = options.miss_split_calibrate;
@@ -491,7 +492,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
         options_.load_min_free_auto ? free_device_memory() : std::vector<std::size_t>{};
     build_engine(std::move(startup_observer));
     engine_options_ = engine_->options();
-    effort_family_  = reasoning_effort_family(load_summary_.architecture);
+    effort_family_  = reasoning_effort_family(load_summary_.chat_format);
     if (options_.default_reasoning_effort_level &&
         effort_family_ != ReasoningEffortFamily::Inkling2) {
         throw std::invalid_argument("--default-reasoning-effort: " + load_summary_.architecture +

@@ -463,6 +463,12 @@ using FoldGeometry36x24 = FoldGeometry<36, 8, 24, 5120>;
 using FoldGeometry3x48 = FoldGeometry<3, 16, 48, 10240>;
 // And one rank's shard of them at tp 2 (MTP rounds at tp 2 on the synthetic checkpoints).
 using FoldGeometry3x24 = FoldGeometry<3, 8, 24, 5120>;
+// One rank's shard of FoldGeometry30x32 under two-device tensor parallelism: 8 key heads, 16 value
+// heads and their 4096 convolution channels (Qwen4-35B-A3B's 30 GDN layers at tp 2).
+using FoldGeometry30x16 = FoldGeometry<30, 8, 16, 4096>;
+// The 4-layer synthetic checkpoints of 16/32 heads (3 GDN layers), and one rank's shard.
+using FoldGeometry3x32 = FoldGeometry<3, 16, 32, 8192>;
+using FoldGeometry3x16 = FoldGeometry<3, 8, 16, 4096>;
 
 template <class Geometry>
 struct FoldAccess {

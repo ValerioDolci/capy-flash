@@ -401,6 +401,14 @@ bool RetainedHostWeights::matches(const MaterializationPlan& plan,
     return true;
 }
 
+std::uint64_t MaterializedArtifact::release_pageable_host_weights() {
+    if (host_pageable_ == nullptr) { return 0; }
+    const std::uint64_t bytes = host_pageable_->size();
+    host_pageable_.reset();
+    host_record_.reset();
+    return bytes;
+}
+
 std::shared_ptr<RetainedHostWeights> MaterializedArtifact::release_host_weights() {
     if (host_record_ == nullptr || host_tails_ != nullptr ||
         (host_mapped_ == nullptr && host_pageable_ == nullptr)) {
@@ -590,6 +598,13 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             retained != nullptr && tail_total == 0 && retained->matches(plan, reader.artifact_id());
         if (!adopt) { require_host_memory(host_mapped_total); }
         const std::span<const HostMappedPlacement> placements(compact);
+        // Load-only copies (plan.host_pageable_ranked): every ranked parent pageable, the rank 0
+        // parents alone page-locked, whatever the limit.
+        const bool ranked_pageable = !adopt && plan.host_pageable_ranked && tail_total == 0;
+        HostResidency ranked;
+        if (ranked_pageable) { ranked = plan_host_residency(placements, host_mapped_total, 0); }
+        const std::uint64_t pinned_weights =
+            ranked_pageable ? ranked.pinned_bytes : host_mapped_total;
         std::uint64_t pinned_limit =
             adopt ? retained->host_pinned_limit_bytes : host_pinned_limit(plan);
         const std::uint64_t reserved = plan.host_pinned_reserved_bytes;
@@ -597,7 +612,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             // Without an explicit limit, keep the page-locked part outside free CMA memory.
             const HostMemInfo memory = read_host_meminfo();
             pinned_limit = cma_pinned_limit(memory.total, memory.available, memory.cma_free,
-                                            host_mapped_total, reserved, kPinnedReserveBytes);
+                                            pinned_weights, reserved, kPinnedReserveBytes);
             if (pinned_limit != 0) {
                 std::fprintf(stderr,
                              "host-mapped weights: %s of the available RAM is CMA (CmaFree), which "
@@ -625,6 +640,26 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         out.stats_.host_pinned_limit_bytes = pinned_limit;
         HostResidency residency;
         bool placed_whole = false;
+        if (ranked_pageable) {
+            residency = ranked;
+            if (limit != 0 && residency.pinned_bytes > limit) {
+                throw ArtifactError(
+                    "host-mapped weights: the parents that must stay page-locked need " +
+                    gib_text(residency.pinned_bytes) + ", more than the " + gib_text(limit) +
+                    " allowed (--host-pinned-max-gib / NINFER_HOST_PINNED_MAX_GIB, or free CMA "
+                    "memory); drop --embedding-host or raise the limit");
+            }
+            if (residency.pinned_bytes != 0) {
+                out.host_mapped_ = std::make_unique<PinnedHostBuffer>(
+                    static_cast<std::size_t>(residency.pinned_bytes), HostMapping::Yes,
+                    PinnedHostPages::Huge);
+            }
+            if (residency.pageable_bytes != 0) {
+                out.host_pageable_ = std::make_unique<PageableHostBuffer>(
+                    static_cast<std::size_t>(residency.pageable_bytes));
+            }
+            placed_whole = true;
+        }
         if (adopt) {
             out.host_mapped_                    = std::move(retained->pinned);
             out.host_pageable_                  = std::move(retained->pageable);
@@ -635,7 +670,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         }
         // Even without pageable candidates, an explicit cap must hold. The residency planner
         // below reports mandatory pinned bytes above the budget and refuses before allocation.
-        if (!adopt && (limit == 0 || limit >= host_mapped_total)) {
+        if (!adopt && !placed_whole && (limit == 0 || limit >= host_mapped_total)) {
             try {
                 out.host_mapped_ =
                     std::make_unique<PinnedHostBuffer>(static_cast<std::size_t>(host_mapped_total),

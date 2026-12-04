@@ -1,5 +1,6 @@
 // moe_grouped_nvfp4 (prefill-width routed experts over a slot pool, NVFP4 tensor cores) against
-// FP64 oracles at the Qwen3.8-Flash-Next geometry (hidden 2560, expert intermediate 640, top-10).
+// FP64 oracles at every registered MoE geometry (moe_test_geometry.h: Qwen3.8-Flash-Next
+// 2560/640/top-10 of 512, Qwen4-35B-A3B 2048/512/top-8 of 256).
 //
 // Oracles (FP64 from the represented inputs; the helpers are test_moe_slots.cpp's):
 //   * mathematical: unquantized activations (W4A4 vs FP64, the moe_slots_nvfp4 bound 0.18);
@@ -15,6 +16,7 @@
 #include "ninfer/ops/moe_slots.h"
 
 #include "core/arena.h"
+#include "ops/moe_test_geometry.h"
 #include "ops/nvfp4_test_codec.h"
 #include "ops/op_tester.h"
 #include "ops/metadata_timing.cuh"
@@ -38,16 +40,28 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr int kH = 2560, kI = 640, kK = 10, kE = 512, kRows13 = 2 * kI;
-constexpr int kHB = kH / 16, kIB = kI / 16;
-constexpr std::int64_t kSlotBytes = ops::kMoeSlotsGateUpCodeBytes + ops::kMoeSlotsGateUpScaleBytes +
-                                    ops::kMoeSlotsDownCodeBytes +
-                                    ops::kMoeSlotsDownScaleBytes; // 2 764 800
+// The geometry under test (use_geometry): hidden, expert width, top-k, experts, gate|up rows,
+// scale blocks per row of x and h, bytes of one slot.
+ops::MoeGeometry kGeometry;
+int kH = 0, kI = 0, kK = 0, kE = 0, kRows13 = 0, kHB = 0, kIB = 0;
+std::int64_t kSlotBytes = 0;
+
+void use_geometry(const ops::MoeGeometry& g) {
+    kGeometry  = g;
+    kH         = g.hidden;
+    kI         = g.intermediate;
+    kK         = g.top_k;
+    kE         = g.experts;
+    kRows13    = 2 * kI;
+    kHB        = kH / 16;
+    kIB        = kI / 16;
+    kSlotBytes = g.expert_bytes();
+}
 
 // W4A4 vs the unquantized FP64 oracle. Two NVFP4 activation quantizations in series (x before
 // gemm1, h before gemm2); the single-quantization A4 allowance of the Linear suites is 0.16 and
 // F0-A measured 0.157-0.164 for this recipe (author's kernel, same data model). 0.18 covers the
-// two stages with ~10 % margin over F0-A. Gross cap: the largest error of a 2560*T Gaussian-like
+// two stages with ~10 % margin over F0-A. Gross cap: the largest error of an H*T Gaussian-like
 // error field relative to the largest reference value is ~ the relative L2 (both extremes
 // ~4 sigma), so 0.30 is ~2x.
 constexpr ReductionCriterion kW4A4{0.18, 0.0, 0.30};
@@ -97,8 +111,8 @@ void parallel_for(int n, const std::function<void(int)>& fn) {
         if (e) std::rethrow_exception(e);
 }
 
-// One routed expert in the bank's row order: gate|up [1280,2560] (gate rows first), down
-// [2560,640]; natural (row-major) scale words.
+// One routed expert in the bank's row order: gate|up [2I,H] (gate rows first), down [H,I];
+// natural (row-major) scale words.
 struct Expert {
     std::vector<std::uint8_t> w13, s13, w2, s2;
 };
@@ -135,7 +149,7 @@ void decode(const std::vector<std::uint8_t>& codes, const std::vector<std::uint8
 
 struct Model {
     std::vector<int> ids;      // materialized expert ids
-    std::vector<int> index_of; // [512] -> index in experts or -1
+    std::vector<int> index_of; // [E] -> index in experts or -1
     std::vector<Expert> experts;
     std::vector<float> div13, div2; // [2E], [E]
 };
@@ -171,9 +185,9 @@ struct DevicePool {
 
 DevicePool make_pool(const Model& m, const std::vector<std::vector<int>>& placement, int slots,
                      Layout layout, std::uint32_t seed) {
-    const std::int64_t plane_bytes[4] = {ops::kMoeSlotsGateUpCodeBytes,
-                                         ops::kMoeSlotsGateUpScaleBytes,
-                                         ops::kMoeSlotsDownCodeBytes, ops::kMoeSlotsDownScaleBytes};
+    const std::int64_t plane_bytes[4] = {kGeometry.gate_up_code_bytes(),
+                                         kGeometry.gate_up_scale_bytes(),
+                                         kGeometry.down_code_bytes(), kGeometry.down_scale_bytes()};
     std::int64_t base[4], stride[4];
     if (layout == Layout::Planar) {
         std::int64_t at = 0;
@@ -243,7 +257,7 @@ struct Call {
     float a1 = 0.F, a2 = 0.F;
 };
 
-// Each row: 10 distinct ids from the materialized set; weights = softmax of random logits.
+// Each row: K distinct ids from the materialized set; weights = softmax of random logits.
 Call make_call(const Model& m, int tokens, std::uint32_t seed) {
     std::mt19937 rng(seed);
     Call c;
@@ -425,8 +439,9 @@ std::vector<double> as_double(const std::vector<float>& v) { return {v.begin(), 
 class Runner {
 public:
     Runner(const Model& m, int max_tokens)
-        : workspace_(ops::moe_grouped_nvfp4_workspace_bytes(max_tokens) +
-                     ops::moe_slots_nvfp4_workspace_bytes(ops::kMoeSlotsMaxTokens) + 1024),
+        : workspace_(ops::moe_grouped_nvfp4_workspace_bytes(kGeometry, max_tokens) +
+                     ops::moe_slots_nvfp4_workspace_bytes(kGeometry, ops::kMoeSlotsMaxTokens) +
+                     1024),
           div13_(to_device(m.div13)), div2_(to_device(m.div2)), table_(kE * sizeof(int)) {
         cuda_check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream");
     }
@@ -439,6 +454,7 @@ public:
 
     ops::MoeSlotsLayer layer(const Call& c, void* table_device) const {
         ops::MoeSlotsLayer l;
+        l.geometry              = kGeometry;
         l.slot_table            = Tensor(table_device, DType::I32, {kE});
         l.gate_up_divisors      = Tensor(div13_.p, DType::FP32, {2 * kE});
         l.down_divisors         = Tensor(div2_.p, DType::FP32, {kE});
@@ -763,13 +779,18 @@ int validation_cases(const Model& m, Runner& runner, const DevicePool& pool,
         tw(dw.p, DType::FP32, {kK, 20}), to(dout.p, DType::FP32, {kH, 20});
     expect_throw("stride below one expert's plane", [&] {
         auto p                 = pool.pool;
-        p.gate_up_codes.stride = ops::kMoeSlotsGateUpCodeBytes - 16;
+        p.gate_up_codes.stride = kGeometry.gate_up_code_bytes() - 16;
         ops::moe_grouped_nvfp4(tx, ti, tw, layer, p, to, runner.workspace(), runner.stream());
     });
     expect_throw("misaligned stride", [&] {
         auto p              = pool.pool;
-        p.down_codes.stride = ops::kMoeSlotsDownCodeBytes + 8;
+        p.down_codes.stride = kGeometry.down_code_bytes() + 8;
         ops::moe_grouped_nvfp4(tx, ti, tw, layer, p, to, runner.workspace(), runner.stream());
+    });
+    expect_throw("unregistered geometry", [&] {
+        auto l = layer;
+        ++l.geometry.top_k;
+        ops::moe_grouped_nvfp4(tx, ti, tw, l, pool.pool, to, runner.workspace(), runner.stream());
     });
     expect_throw("BF16 out", [&] {
         Tensor o(dout.p, DType::BF16, {kH, 20});
@@ -777,7 +798,7 @@ int validation_cases(const Model& m, Runner& runner, const DevicePool& pool,
                                runner.stream());
     });
     expect_throw("workspace too small", [&] {
-        WorkspaceArena small(ops::moe_grouped_nvfp4_workspace_bytes(20) - 1024);
+        WorkspaceArena small(ops::moe_grouped_nvfp4_workspace_bytes(kGeometry, 20) - 1024);
         ops::moe_grouped_nvfp4(tx, ti, tw, layer, pool.pool, to, small, runner.stream());
     });
     return failures;
@@ -787,49 +808,70 @@ int validation_cases(const Model& m, Runner& runner, const DevicePool& pool,
 
 int main(int argc, char** argv) {
     try {
-        const bool benchmark = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
-        if (argc > 1 && !benchmark) { throw std::invalid_argument("usage: test [--bench]"); }
+        const bool benchmark  = argc >= 2 && std::strcmp(argv[1], "--bench") == 0;
+        const auto geometries = moe_test_geometries(argc, argv);
+        if (argc > 1 && !benchmark && std::strcmp(argv[1], "--geometry") != 0) {
+            throw std::invalid_argument("usage: test [--bench] [--geometry flash-next|qwen4-35b]");
+        }
         if (cuda_unavailable()) {
             std::cout << "SKIP: no CUDA device\n";
             return 77;
         }
-        const Model m         = make_model(64, 21U);
-        const int slots       = 3 * static_cast<int>(m.ids.size()) + 7;
-        const auto place      = random_placement(m, slots, 22U);
-        const DevicePool pool = make_pool(m, place, slots, Layout::Planar, 23U);
-        Runner runner(m, benchmark ? 16384 : 2 * ops::kMoeGroupedChunkColumns + 77);
         int failures = 0;
-        if (benchmark) {
-            // Both pool layouts the op takes: planar, and slot-major (the Qwen4Exp slot pool).
-            const DevicePool slot_major = make_pool(m, place, slots, Layout::Contiguous, 23U);
-            std::puts("case,size,columns,sample,us");
-            for (int tokens : {1, 9, 64, 200, 256, 777, 2048, 2049, 4096, 4173, 16384}) {
-                for (bool skewed : {false, true}) {
-                    auto c  = make_call(m, tokens, 100U + tokens);
-                    c.table = table_from(m, place);
-                    c.a1    = 2688.0F / 4.5F * kDivisorJitter;
-                    c.a2    = 2688.0F / 60.0F;
-                    if (skewed) {
-                        for (std::size_t i = 0; i < c.ids.size(); ++i) { c.ids[i] = m.ids[i % kK]; }
+        for (const ops::MoeGeometry& geometry : geometries) {
+            use_geometry(geometry);
+            const std::string name = moe_geometry_name(geometry);
+            int fails              = 0;
+            try {
+                const Model m         = make_model(64, 21U);
+                const int slots       = 3 * static_cast<int>(m.ids.size()) + 7;
+                const auto place      = random_placement(m, slots, 22U);
+                const DevicePool pool = make_pool(m, place, slots, Layout::Planar, 23U);
+                Runner runner(m, benchmark ? 16384 : 2 * ops::kMoeGroupedChunkColumns + 77);
+                if (benchmark) {
+                    // Both pool layouts the op takes: planar, and slot-major (the Qwen4Exp slot
+                    // pool).
+                    const DevicePool slot_major =
+                        make_pool(m, place, slots, Layout::Contiguous, 23U);
+                    std::puts("case,size,columns,sample,us");
+                    for (int tokens : {1, 9, 64, 200, 256, 777, 2048, 2049, 4096, 4173, 16384}) {
+                        for (bool skewed : {false, true}) {
+                            auto c  = make_call(m, tokens, 100U + tokens);
+                            c.table = table_from(m, place);
+                            c.a1    = 2688.0F / 4.5F * kDivisorJitter;
+                            c.a2    = 2688.0F / 60.0F;
+                            if (skewed) {
+                                for (std::size_t i = 0; i < c.ids.size(); ++i) {
+                                    c.ids[i] = m.ids[i % kK];
+                                }
+                            }
+                            runner.run(c, pool.pool, true, fails,
+                                       skewed ? "moe-grouped-skewed" : "moe-grouped", true);
+                            runner.run(c, slot_major.pool, true, fails,
+                                       skewed ? "moe-grouped-skewed-slot-major"
+                                              : "moe-grouped-slot-major",
+                                       true);
+                        }
                     }
-                    runner.run(c, pool.pool, true, failures,
-                               skewed ? "moe-grouped-skewed" : "moe-grouped", true);
-                    runner.run(c, slot_major.pool, true, failures,
-                               skewed ? "moe-grouped-skewed-slot-major" : "moe-grouped-slot-major",
-                               true);
+                    failures += fails;
+                    continue;
                 }
+                fails += oracle_cases(m, runner, pool, place);
+                fails += permutation_case(m, runner, pool, place);
+                fails += slot_major_case(m, runner, pool, place, slots);
+                fails += missing_case(m, runner, pool, place);
+                fails += piece_case(m, runner, pool, place, 77, 600U);
+                fails += piece_case(m, runner, pool, place, 0, 610U);
+                fails += piece_done_case(m, runner, pool, place);
+                fails += graph_case(m, runner, pool, place);
+                fails += validation_cases(m, runner, pool, place);
+            } catch (const std::exception& e) {
+                std::cerr << name << " moe_grouped_nvfp4: " << e.what() << '\n';
+                ++fails;
             }
-            return failures ? 1 : 0;
+            std::cout << (fails == 0 ? "OK " : "FAIL ") << name << " moe_grouped_nvfp4\n";
+            failures += fails;
         }
-        failures += oracle_cases(m, runner, pool, place);
-        failures += permutation_case(m, runner, pool, place);
-        failures += slot_major_case(m, runner, pool, place, slots);
-        failures += missing_case(m, runner, pool, place);
-        failures += piece_case(m, runner, pool, place, 77, 600U);
-        failures += piece_case(m, runner, pool, place, 0, 610U);
-        failures += piece_done_case(m, runner, pool, place);
-        failures += graph_case(m, runner, pool, place);
-        failures += validation_cases(m, runner, pool, place);
         if (failures != 0) {
             std::cerr << "moe_grouped_nvfp4: " << failures << " failure(s)\n";
             return 1;

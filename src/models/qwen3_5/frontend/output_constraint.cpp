@@ -5,6 +5,7 @@
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "text/grammar.h"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -12,10 +13,12 @@
 namespace ninfer::models::qwen3_5::frontend {
 
 ConstraintCompiler::ConstraintCompiler(std::shared_ptr<const Tokenizer> tokenizer,
-                                       std::vector<TokenId> eos, std::size_t cache_bytes,
+                                       std::vector<TokenId> eos,
+                                       std::vector<TokenId> format_specials,
+                                       std::size_t cache_bytes,
                                        const OutputConstraintLimits& limits)
-    : tokenizer_(std::move(tokenizer)), eos_(std::move(eos)), cache_bytes_(cache_bytes),
-      limits_(limits) {}
+    : tokenizer_(std::move(tokenizer)), eos_(std::move(eos)),
+      format_specials_(std::move(format_specials)), cache_bytes_(cache_bytes), limits_(limits) {}
 
 ConstraintCompiler::~ConstraintCompiler() = default;
 
@@ -24,14 +27,18 @@ text::GrammarCompiler& ConstraintCompiler::grammars() const {
         // As ninfer's Frontend::Impl::grammars(): the decoded bytes of every ordinary
         // token; special and invalid IDs stay empty (forbidden), EOS is passed separately and is
         // licensed only where the language is complete. The tags <think>, </think>,
-        // <tool_call>... are ordinary tokens in every Qwen3.8 artifact (special=false), so the
-        // grammar can generate them as single tokens or split into byte-level pieces alike.
+        // <tool_call>... are ordinary tokens in every Qwen3.8 artifact (special=false) and
+        // format specials in Qwen4's, so the grammar can generate them as single tokens or split
+        // into byte-level pieces alike.
         std::vector<std::string> vocabulary(tokenizer_->vocab_size());
         for (std::size_t id = 0; id < vocabulary.size(); ++id) {
             const auto token = static_cast<TokenId>(id);
             if (!tokenizer_->is_valid_token(token)) { continue; }
             const DecodedTokenView decoded = tokenizer_->decoded_token(token);
-            if (!decoded.special) { vocabulary[id] = std::string(decoded.bytes); }
+            if (!decoded.special || std::find(format_specials_.begin(), format_specials_.end(),
+                                              token) != format_specials_.end()) {
+                vocabulary[id] = std::string(decoded.bytes);
+            }
         }
         compiler_ = std::make_unique<text::GrammarCompiler>(std::move(vocabulary), eos_,
                                                             cache_bytes_, limits_);
@@ -49,11 +56,10 @@ void validate_tool_choice(const ToolChoice& tool_choice) {
     }
 }
 
-std::unique_ptr<text::GrammarSession> make_constraint_session(const ConstraintCompiler& compiler,
-                                                              const PreparedPromptData& prompt,
-                                                              const OutputConstraint& constraint,
-                                                              const StopPolicy& caller_stop,
-                                                              const OutputOptions& output) {
+std::unique_ptr<text::GrammarSession>
+make_constraint_session(const ConstraintCompiler& compiler, const PreparedPromptData& prompt,
+                        const OutputConstraint& constraint, const StopPolicy& caller_stop,
+                        const OutputOptions& output, std::string_view reasoning_close) {
     if (prompt.has_active_tools) {
         throw RequestError(RequestErrorKind::UnsupportedOutputCombination,
                            "output constraints cannot be combined with active tools yet");
@@ -75,7 +81,7 @@ std::unique_ptr<text::GrammarSession> make_constraint_session(const ConstraintCo
                            "output constraints require text output without raw or special tokens");
     }
     const std::string_view close =
-        prompt.starts_in_reasoning ? kCanonicalReasoningCloseSerialization : std::string_view{};
+        prompt.starts_in_reasoning ? reasoning_close : std::string_view{};
     try {
         return compiler.grammars().compile(constraint, close, {});
     } catch (const RequestError&) { throw; } catch (const std::invalid_argument& error) {

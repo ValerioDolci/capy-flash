@@ -14,8 +14,7 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr const char* kOp       = "moe_grouped_nvfp4";
-constexpr std::int32_t kExperts = 512;
+constexpr const char* kOp = "moe_grouped_nvfp4";
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::invalid_argument(std::string(kOp) + ": " + message); }
@@ -49,14 +48,22 @@ void require_plane(const MoeSlotPlane& plane, std::int64_t bytes, std::int64_t a
 
 constexpr std::size_t align(std::size_t value) { return (value + 255) / 256 * 256; }
 
+void require_geometry(const MoeGeometry& g) {
+    require(moe_geometry_registered(g),
+            "unsupported expert geometry (hidden " + std::to_string(g.hidden) + ", width " +
+                std::to_string(g.intermediate) + ", " + std::to_string(g.experts) +
+                " experts, top-" + std::to_string(g.top_k) + ")");
+}
+
 } // namespace
 
 namespace detail {
 
-MoeGroupedLayout moe_grouped_layout(std::int32_t columns) {
+MoeGroupedLayout moe_grouped_layout(const MoeGeometry& g, std::int32_t columns) {
     const auto tokens             = static_cast<std::size_t>(columns);
-    const std::size_t assignments = tokens * kMoeSlotsTopK;
-    const auto jobs               = static_cast<std::size_t>(moe_grouped_max_jobs(columns));
+    const auto experts            = static_cast<std::size_t>(g.experts);
+    const std::size_t assignments = tokens * g.top_k;
+    const auto jobs               = static_cast<std::size_t>(moe_grouped_max_jobs(g, columns));
     MoeGroupedLayout out{};
     std::size_t cursor = 0;
     auto take          = [&](std::size_t bytes) {
@@ -64,10 +71,10 @@ MoeGroupedLayout moe_grouped_layout(std::int32_t columns) {
         cursor += align(bytes);
         return at;
     };
-    out.input_codes   = take(tokens * kMoeSlotsHidden / 2);
-    out.input_scales  = take(tokens * kMoeSlotsHidden / 16);
-    out.counts        = take(static_cast<std::size_t>(kExperts) * 4);
-    out.offsets       = take(static_cast<std::size_t>(kExperts + 1) * 4);
+    out.input_codes   = take(tokens * g.hidden / 2);
+    out.input_scales  = take(tokens * g.hidden / 16);
+    out.counts        = take(experts * 4);
+    out.offsets       = take((experts + 1) * 4);
     out.rank          = take(assignments * 4);
     out.packed_token  = take(assignments * 4);
     out.packed_index  = take(assignments * 4);
@@ -75,21 +82,22 @@ MoeGroupedLayout moe_grouped_layout(std::int32_t columns) {
     out.job_columns   = take(jobs * 4);
     out.job_slots     = take(jobs * 4);
     out.job_count     = take(4);
-    out.middle_codes  = take(assignments * kMoeSlotsIntermediate / 2);
-    out.middle_scales = take(assignments * kMoeSlotsIntermediate / 16);
-    out.grouped       = take(assignments * kMoeSlotsHidden * 4);
+    out.middle_codes  = take(assignments * g.intermediate / 2);
+    out.middle_scales = take(assignments * g.intermediate / 16);
+    out.grouped       = take(assignments * g.hidden * 4);
     out.total         = cursor;
     return out;
 }
 
-MoeGroupedWideLayout moe_grouped_wide_layout(std::int32_t columns) {
+MoeGroupedWideLayout moe_grouped_wide_layout(const MoeGeometry& g, std::int32_t columns) {
     const auto tokens             = static_cast<std::size_t>(columns);
-    const std::size_t assignments = tokens * kMoeSlotsTopK;
-    const auto jobs               = static_cast<std::size_t>(moe_grouped_max_jobs(columns));
+    const auto experts            = static_cast<std::size_t>(g.experts);
+    const std::size_t assignments = tokens * g.top_k;
+    const auto jobs               = static_cast<std::size_t>(moe_grouped_max_jobs(g, columns));
     const auto piece_assignments =
-        static_cast<std::size_t>(std::min(columns, kMoeGroupedChunkColumns)) * kMoeSlotsTopK;
-    const auto piece_jobs =
-        static_cast<std::size_t>(moe_grouped_max_jobs(std::min(columns, kMoeGroupedChunkColumns)));
+        static_cast<std::size_t>(std::min(columns, kMoeGroupedChunkColumns)) * g.top_k;
+    const auto piece_jobs = static_cast<std::size_t>(
+        moe_grouped_max_jobs(g, std::min(columns, kMoeGroupedChunkColumns)));
     MoeGroupedWideLayout out{};
     std::size_t cursor = 0;
     auto take          = [&](std::size_t bytes) {
@@ -97,10 +105,10 @@ MoeGroupedWideLayout moe_grouped_wide_layout(std::int32_t columns) {
         cursor += align(bytes);
         return at;
     };
-    out.input_codes       = take(tokens * kMoeSlotsHidden / 2);
-    out.input_scales      = take(tokens * kMoeSlotsHidden / 16);
-    out.counts            = take(static_cast<std::size_t>(kExperts) * 4);
-    out.offsets           = take(static_cast<std::size_t>(kExperts + 1) * 4);
+    out.input_codes       = take(tokens * g.hidden / 2);
+    out.input_scales      = take(tokens * g.hidden / 16);
+    out.counts            = take(experts * 4);
+    out.offsets           = take((experts + 1) * 4);
     out.rank              = take(assignments * 4);
     out.packed_token      = take(assignments * 4);
     out.packed_index      = take(assignments * 4);
@@ -108,10 +116,10 @@ MoeGroupedWideLayout moe_grouped_wide_layout(std::int32_t columns) {
     out.job_columns       = take(jobs * 4);
     out.job_slots         = take(jobs * 4);
     out.job_count         = take(4);
-    out.middle_codes      = take(assignments * kMoeSlotsIntermediate / 2);
-    out.middle_scales     = take(assignments * kMoeSlotsIntermediate / 16);
-    out.piece_counts      = take(static_cast<std::size_t>(kExperts) * 4);
-    out.piece_offsets     = take(static_cast<std::size_t>(kExperts + 1) * 4);
+    out.middle_codes      = take(assignments * g.intermediate / 2);
+    out.middle_scales     = take(assignments * g.intermediate / 16);
+    out.piece_counts      = take(experts * 4);
+    out.piece_offsets     = take((experts + 1) * 4);
     out.piece_rank        = take(piece_assignments * 4);
     out.piece_index       = take(piece_assignments * 4);
     out.piece_middle_row  = take(piece_assignments * 4);
@@ -119,21 +127,23 @@ MoeGroupedWideLayout moe_grouped_wide_layout(std::int32_t columns) {
     out.piece_job_columns = take(piece_jobs * 4);
     out.piece_job_slots   = take(piece_jobs * 4);
     out.piece_job_count   = take(4);
-    out.grouped           = take(piece_assignments * kMoeSlotsHidden * 4);
+    out.grouped           = take(piece_assignments * g.hidden * 4);
     out.total             = cursor;
     return out;
 }
 
 } // namespace detail
 
-std::size_t moe_grouped_nvfp4_workspace_bytes(std::int32_t max_tokens) {
+std::size_t moe_grouped_nvfp4_workspace_bytes(const MoeGeometry& geometry,
+                                              std::int32_t max_tokens) {
+    require_geometry(geometry);
     require(max_tokens >= 1, "max_tokens must be positive");
     // Wider calls group the whole call for gate/up: the wide layout of max_tokens covers
     // every narrower call (its arrays only grow with the width).
     const std::size_t piece =
-        detail::moe_grouped_layout(std::min(max_tokens, kMoeGroupedChunkColumns)).total;
+        detail::moe_grouped_layout(geometry, std::min(max_tokens, kMoeGroupedChunkColumns)).total;
     const std::size_t wide = max_tokens > kMoeGroupedChunkColumns
-                                 ? detail::moe_grouped_wide_layout(max_tokens).total
+                                 ? detail::moe_grouped_wide_layout(geometry, max_tokens).total
                                  : 0;
     return std::max(piece, wide) + 256;
 }
@@ -148,40 +158,42 @@ void moe_grouped_nvfp4(const Tensor& x, const Tensor& routed_ids, const Tensor& 
                        const MoeSlotsLayer& layer, const MoeSlotPool& pool, Tensor& out,
                        WorkspaceArena& workspace, cudaStream_t stream,
                        const MoeGroupedPieceDone& piece_done) {
+    const MoeGeometry& g = layer.geometry;
+    require_geometry(g);
     require_dense(x, DType::BF16, "x");
     const std::int32_t tokens = x.ne[1];
     require(tokens >= 1, "T must be positive");
-    require_columns(x, kMoeSlotsHidden, tokens, "x");
+    require_columns(x, g.hidden, tokens, "x");
     require_dense(routed_ids, DType::I32, "routed_ids");
-    require_columns(routed_ids, kMoeSlotsTopK, tokens, "routed_ids");
+    require_columns(routed_ids, g.top_k, tokens, "routed_ids");
     require_dense(routed_weights, DType::FP32, "routed_weights");
-    require_columns(routed_weights, kMoeSlotsTopK, tokens, "routed_weights");
+    require_columns(routed_weights, g.top_k, tokens, "routed_weights");
 
     require_dense(layer.slot_table, DType::I32, "slot_table");
-    require(layer.slot_table.numel() == kExperts, "slot_table must be [512]");
+    require(layer.slot_table.numel() == g.experts, "slot_table must be [E]");
     require_dense(layer.gate_up_divisors, DType::FP32, "gate_up_divisors");
-    require(layer.gate_up_divisors.numel() == 2 * kExperts, "gate_up_divisors must be [1024]");
+    require(layer.gate_up_divisors.numel() == 2 * g.experts, "gate_up_divisors must be [2E]");
     require_dense(layer.down_divisors, DType::FP32, "down_divisors");
-    require(layer.down_divisors.numel() == kExperts, "down_divisors must be [512]");
+    require(layer.down_divisors.numel() == g.experts, "down_divisors must be [E]");
     for (const float d : {layer.gate_up_input_divisor, layer.down_input_divisor}) {
         require(std::isfinite(d) && d > 0.0F, "input divisors must be finite and positive");
     }
 
     require(pool.slots >= 1 &&
-                static_cast<std::int64_t>(pool.slots) * kMoeSlotsHidden < (std::int64_t(1) << 31),
-            "pool slots must be in [1, 2^31 / 2560)");
-    require_plane(pool.gate_up_codes, kMoeSlotsGateUpCodeBytes, 16, "gate_up_codes");
-    require_plane(pool.gate_up_scales, kMoeSlotsGateUpScaleBytes, 16, "gate_up_scales");
-    require_plane(pool.down_codes, kMoeSlotsDownCodeBytes, 16, "down_codes");
-    require_plane(pool.down_scales, kMoeSlotsDownScaleBytes, 16, "down_scales");
+                static_cast<std::int64_t>(pool.slots) * g.hidden < (std::int64_t(1) << 31),
+            "pool slots must be in [1, 2^31 / H)");
+    require_plane(pool.gate_up_codes, g.gate_up_code_bytes(), 16, "gate_up_codes");
+    require_plane(pool.gate_up_scales, g.gate_up_scale_bytes(), 16, "gate_up_scales");
+    require_plane(pool.down_codes, g.down_code_bytes(), 16, "down_codes");
+    require_plane(pool.down_scales, g.down_scale_bytes(), 16, "down_scales");
 
     require_dense(out, DType::FP32, "out");
-    require_columns(out, kMoeSlotsHidden, tokens, "out");
+    require_columns(out, g.hidden, tokens, "out");
 
     const std::int32_t chunk              = std::min(tokens, kMoeGroupedChunkColumns);
     const bool wide                       = tokens > kMoeGroupedChunkColumns;
-    const detail::MoeGroupedLayout layout = detail::moe_grouped_layout(chunk);
-    const std::size_t need = wide ? detail::moe_grouped_wide_layout(tokens).total : layout.total;
+    const detail::MoeGroupedLayout layout = detail::moe_grouped_layout(g, chunk);
+    const std::size_t need = wide ? detail::moe_grouped_wide_layout(g, tokens).total : layout.total;
     require(workspace.base() != nullptr && workspace.capacity() >= need &&
                 workspace.used() <= workspace.capacity() - need,
             "insufficient workspace capacity");
@@ -196,6 +208,7 @@ void moe_grouped_nvfp4(const Tensor& x, const Tensor& routed_ids, const Tensor& 
     auto scope        = workspace.scope();
     auto* base        = static_cast<std::byte*>(workspace.alloc_bytes(need).data);
     const auto common = [&](detail::MoeGroupedPiece& c) {
+        c.geometry              = g;
         c.table                 = static_cast<const std::int32_t*>(layer.slot_table.data);
         c.slots                 = pool.slots;
         c.gate_up_divisors      = static_cast<const float*>(layer.gate_up_divisors.data);
@@ -212,7 +225,7 @@ void moe_grouped_nvfp4(const Tensor& x, const Tensor& routed_ids, const Tensor& 
         c.strides[3]            = pool.down_scales.stride;
     };
     if (wide) {
-        const detail::MoeGroupedWideLayout l = detail::moe_grouped_wide_layout(tokens);
+        const detail::MoeGroupedWideLayout l = detail::moe_grouped_wide_layout(g, tokens);
         const auto at                        = [&](std::size_t offset) { return base + offset; };
         detail::MoeGroupedWide w{};
         detail::MoeGroupedPiece& c = w.call;
@@ -249,9 +262,10 @@ void moe_grouped_nvfp4(const Tensor& x, const Tensor& routed_ids, const Tensor& 
         return;
     }
     for (std::int32_t begin = 0; begin < tokens; begin += chunk) {
-        const std::int64_t k0 = static_cast<std::int64_t>(begin) * kMoeSlotsTopK;
-        const std::int64_t h0 = static_cast<std::int64_t>(begin) * kMoeSlotsHidden;
+        const std::int64_t k0 = static_cast<std::int64_t>(begin) * g.top_k;
+        const std::int64_t h0 = static_cast<std::int64_t>(begin) * g.hidden;
         detail::MoeGroupedPiece c{};
+        c.geometry              = g;
         c.x                     = static_cast<const __nv_bfloat16*>(x.data) + h0;
         c.ids                   = static_cast<const std::int32_t*>(routed_ids.data) + k0;
         c.weights               = static_cast<const float*>(routed_weights.data) + k0;

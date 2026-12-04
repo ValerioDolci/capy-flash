@@ -12,8 +12,8 @@ recipes `qwen3_8_flash_next_nvfp4` and `qwen3_8_flash_next_nvfp4_dense`) and the
 binds (`load/text.cpp` `bind_qwen4_text`/`bind_qwen4_mtp`); see [Artifact and loading](#artifact-and-loading).
 Text executes at one device (`--tp 1`) and at two (`--tp 2`): chunked Prefill, CausalScoring and
 ordinary decode with CUDA Graphs, and MTP speculative decoding (`--spec mtp --draft-tokens K`,
-K = 1..5, full-vocabulary proposal; at tp 2 with the offload expert backend only); see
-[Execution](#execution). Vision, DFlash and a trimmed proposal head are refused. This reference
+K = 1..5, full-vocabulary proposal; at tp 2 with the offload or the resident expert backend); see
+[Execution](#execution). DFlash and a trimmed proposal head are refused. This reference
 and its artifact
 naming come from giveen/ninfer-ext (Apache-2.0), which executes the architecture.
 
@@ -22,8 +22,16 @@ without PLE, serves dense checkpoints of this architecture at any hidden width. 
 validated on synthetic checkpoints against the FP64 oracle (`tools/ref_q4/synthetic.sh`, see
 [tools](../../tools/README.md)).
 
+The Transformers classes `Qwen4ForConditionalGeneration`/`Qwen4ForCausalLM` (`qwen4`: dense FFN, no PLE)
+and `Qwen4MoeForConditionalGeneration`/`Qwen4MoeForCausalLM` (`qwen4_moe`) compute this mathematics and
+save the same tensor names; their configs name the QSA blocks `indexed_attention`, and their default
+indexers (16 heads of 256 dense, 4 of 256 MoE) are wider than the engine's (at most 4 heads of 128,
+`kQsaIndexKeyDim`). The converter accepts the four class names and writes the same Qwen4Exp artifact.
+`tools/ref_q4/ref_dump.py --impl official` runs such a class as a reference, and `tools/ref_q4/day0.sh`
+checks a release from its config and safetensors headers before its weights are downloaded.
+
 The upstream authorities are:
-- Transformers `models/qwen4_exp` for Text;
+- Transformers `models/qwen4_exp` for Text (`models/qwen4` and `models/qwen4_moe` inherit it);
 - SGLang `qwen4_exp_mtp.py` for MTP, because Transformers ignores `mtp.*`.
 
 Shared pieces keep their [Qwen3.5 reference](qwen3_5-model.md) definitions:
@@ -31,7 +39,8 @@ Shared pieces keep their [Qwen3.5 reference](qwen3_5-model.md) definitions:
 - gated GQA;
 - interleaved MRoPE;
 - Vision tower and multimodal positions;
-- tokenizer and frontend semantics.
+- tokenizer and frontend semantics, with the `ignore_merges` tokenizer and the compact chat format of
+  the Qwen4 templates ([vocabulary and frontend resources](qwen3_5-model.md#vocabulary-and-frontend-resources)).
 
 This document lists only what differs.
 
@@ -150,7 +159,9 @@ The attention projections are unchanged from Qwen3.5:
 
 QSA restricts which cached keys each query may see.
 
-The indexer computes `index_qk_proj(x)`, giving `[4·128 | 128]`: the query heads and one raw key.
+The indexer computes `index_qk_proj(x)`, giving `[heads·dim | dim]` (`[4·128 | 128]` in
+Flash-Next): the query heads and one raw key. The engine implements 1 to 16 heads of 128 or 256
+(the official Qwen4 configuration defaults are 16 × 256 dense and 4 × 256 MoE).
 - **Raw key:** cached per token (a new KV-like plane), with no norm and no RoPE.
 - **Query heads:** offset-RMSNorm, then RoPE on their first 64 dimensions at the query position.
 
@@ -159,7 +170,7 @@ For a query that sees cache indices `[0, n)`:
 ```text
 blocks  = floor(n / 4); block b covers indices [4b, 4b+4)
 k̄_b    = RoPE(offset_rmsnorm(mean(raw_key[4b .. 4b+3]), k_layernorm), position(4b))
-score_b = Σ_heads relu(q_h · k̄_b) / sqrt(128)
+score_b = Σ_heads relu(q_h · k̄_b) / sqrt(dim)
 keep    = min(512, blocks) blocks with the largest scores
 visible = tokens of kept blocks ∪ tail [4·blocks, n)
 ```
@@ -237,8 +248,9 @@ banks (`mtp.layers.0.mlp.*`).
 ## Vision
 
 The tower has the Qwen3.5 geometry (depth 27, width 1152, patch 16, merge 2). Its merger emits
-2560-wide columns, which replace placeholder embeddings before the embedding is repeated into the
-hc streams. PLE hashes the placeholder token IDs themselves.
+H-wide columns (2560 for Flash-Next, 2048 for Qwen4-35B-A3B), which replace placeholder embeddings
+before the embedding is repeated into the hc streams. PLE hashes the placeholder token IDs
+themselves. The Flash-Next recipes store the tower Q8, the merger output included.
 
 ## Per-sequence state
 
@@ -339,6 +351,19 @@ OMP_NUM_THREADS=8 python -m tools.convert --model /path/to/qwen3.8-27b-bf16 --re
 For a dense Qwen4 checkpoint the recipe is `qwen4_nvfp4_rtn_all`; the proposal head and the
 chat template follow what the release's serving needs.
 
+**Routed experts from BF16.** The expert Ops are W4A4: their activations are quantized against one
+divisor per layer and input, which ModelOpt calibrates on data (`input_scale`) and a BF16 release
+does not carry. `qwen4_moe_nvfp4` (and the Flash-Next recipes, given 16-bit experts) quantize the
+routed experts by `nvfp4_mse_stacked` and set the divisors from the weights alone
+(`official_recipes._data_free_divisors`), divisor = 2688 / range with range = 16 x a scale of the input:
+for x (gate/up) `max |1 + w|` of the block's `ffn_hc` norm (x mixes RMS-normalized streams), for h
+(down) the largest `||W_gate,j * c|| ||W_up,j * c||` over the layer's experts and rows, `c_i = max_s |1
++ w_s,i|`. The W4A4 error is flat while the range lies between the largest activation and ~64x it; on
+Flash-Next's 48 layers these ranges are 6-30x (x) and 4-30x (h) ModelOpt's calibrated ones, and 9x and
+3x the largest MTP-layer activations measured on the real model. Strict bounds are no use here (the
+Cauchy-Schwarz bound on h is 2,000-23,000x the calibrated range). The quality of the result is measured
+on the released model, as for any NVFP4 artifact (lower precision than the BF16 checkpoint).
+
 The light quality check that compares an artifact with a reference artifact: GSM8K `--limit 330`
 and MMLU-Pro `--limit 18` (252), think on, greedy, 8192 output tokens, one request at a time, paired
 per question (exact McNemar), plus `ninfer-perplexity --quick`. About one hour of both GPUs per
@@ -359,15 +384,19 @@ Program-owned inputs and taps in `execution/forward_runtime.h`), entry points in
   round, Prefill column, StateImage continuation and CausalScoring tile is the committed **wide
   residual** [S*H]; the output mixer runs where logits are needed. Each mixer has two routes: the
   fused **small-T** route (T <= 8 columns, two launches) for every format at H = 2560 and low rank
-  320, and for Q8 at H = 5120, where a lane's Down segment is split over H/2560 CTAs of one cluster
-  that add their square partials through DSMEM in a fixed order and Up+mix keeps its operands in
-  registers; and the **general** route for longer calls and every other H (multiple of 8) and rank,
-  BF16 or Q8 (NVFP4 mixers only at H = 2560).
+  320, and for Q8 at H = 5120 and low rank 320 or 640, where a lane's Down segment is split over
+  H/2560 CTAs of one cluster that add their square partials through DSMEM in a fixed order and
+  Up+mix keeps its operands in registers (at rank 640 the rank-320 Down runs on each half of the
+  Down rows and Up+mix loads one 320-K half at a time: three launches), and for Q8 at H = 2048 and
+  low rank 256 (one Down CTA per lane, Up+mix over K = 256); and the **general** route for longer
+  calls and every other H (multiple of 8) and rank, BF16 or Q8 (Q8 only at the registered Linear
+  shapes; NVFP4 mixers only at H = 2560).
 - **QSA**: `qsa_append` (K/V plus the index records and pooled block keys), `qsa_select`,
   `qsa_attention` for every call, also below the dense-equivalent extent (the selection is then all
   visible keys). The two index planes of every attention layer live in the Main KV page pool after
-  the K/V planes (`DecoderStateSpec::qsa_index`), so paging, prefix reuse and host tiers move them
-  with the K/V bytes.
+  the K/V planes (`DecoderStateSpec::qsa_index_dim`: raw keys and positions, `dim + 8` BF16 words
+  per token, and pooled block keys, `dim / 4`; 336 B per token and layer at 128, 656 B at 256), so
+  paging, prefix reuse and host tiers move them with the K/V bytes.
 - **GDN**: Linear projection, `causal_conv1d_silu_split` (Prefill) or `gdn_projected_conv_snapshot`
   (decode), `gated_delta_net[_batch_update]`, `gated_rmsnorm_sigmoid` (`gated_rmsnorm` for a
   `silu` output gate).
@@ -377,9 +406,37 @@ Program-owned inputs and taps in `execution/forward_runtime.h`), entry points in
 - **Dense FFN**: the gate|up parent as one SwiGLU projection (the fused `linear_swiglu` where its
   shape is registered, otherwise Linear then `silu_mul`), then the down projection into the block
   output (tp 2: gate|up column-parallel, down row-parallel with one all-reduce, as the mixer output).
-- **MoE**: `moe_route` (top-10 renormalized, sigmoid shared gate), the shared expert as Q8 Linear,
+- **MoE**: `moe_route` (top-K renormalized, sigmoid shared gate), the shared expert as a Linear,
   the routed experts through a backend that returns the FP32 partial sum, and `moe_combine_shared`
-  (one BF16 rounding). Backends (`execution/qwen4_experts.h`, `EngineOptions::routed_experts`):
+  (one BF16 rounding). The expert Ops (`moe_route`, `moe_slots_nvfp4`, `moe_grouped_nvfp4`) are
+  compiled for the expert geometries of `ops/moe_geometry.h` (hidden, expert width, experts,
+  top-k): Flash-Next's 2560 / 640 / 512 / 10 and Qwen4-35B-A3B's 2048 / 512 / 256 / 8; another
+  geometry is one more entry there, and a checkpoint at an unlisted geometry is refused when its
+  Parameters are prepared. Backends (`execution/qwen4_experts.h`, `EngineOptions::routed_experts`,
+  `--experts`); the offload and mapped backends, with the host executor, the mailbox, the expert
+  cache and the GGUF Ops, implement the Flash-Next geometry alone:
+  - **Resident** (`--experts resident`): every routed expert of the GPU's partition (all at one
+    GPU, the expert ID parity at tp 2) copied once at startup from the stored banks into a planned
+    device pool (`Qwen4PersistentLayout::resident_pool`, the Text layers then the MTP layer, expert
+    e in slot e / tp of its layer), with its weight divisors; no CPU path, no cache policy, no
+    window work. Calls of fewer than 64 columns (every decode and verification window: at most 8
+    lanes x 6 columns) run `moe_slots_nvfp4` in slices of 8 columns, so a column's bits do not
+    depend on the lanes beside it; wider calls (prompt chunks) run `moe_grouped_nvfp4` once over
+    the call (each expert's weights read once; at tp 2 reported in column groups to the pipelined
+    exchange). The two routes keep the W4A4 recipe and differ in a column's bits only by the FP32
+    summation order. For models whose experts fit the GPUs: Qwen4-35B-A3B in NVFP4 holds
+    (40 + 1) x 128 experts of 1,769,472 bytes, 8.65 GiB per GPU at tp 2. The load reads the
+    banks into pageable host memory (`MaterializationPlan::host_pageable_ranked`: no page-locked
+    copy) and the Engine frees it once every rank holds its pool, so the host keeps none of the
+    17.3 GiB (`--embedding-host` stays page-locked).
+    A layer whose bank is stored for BF16 activations (every expert input `A16Only`, no activation
+    divisor: `qwen3_8_flash_next_nvfp4_a16`) runs W4A16 instead: the GPU holds the contiguous
+    experts `[r E / tp, (r + 1) E / tp)` as two stacked NVFP4 parents (gate|up, down) and every call
+    runs `moe_bank_capped_swiglu` (Inkling 2's A16 expert Op) with both caps at 2^100, where its
+    capped SwiGLU is SwiGLU: BF16 activations, gate/up, h and each expert's output rounded to BF16,
+    FP32 sum of the weighted outputs; a call's per-token bits do not depend on T up to 47 columns.
+    The W4A4 layers (an A16 artifact's MTP layer) keep the planar pool; the offload and mapped
+    backends refuse A16 banks.
   - **Offload** (default): a device slot cache per layer (`ExpertCache`, slot table read by
     `moe_slots_nvfp4`, W4A4) for the hot experts, and the CPU for the routed experts the table does
     not hold (`ops/host_moe`: `HostMoeMailbox` + `HostMoeExecutor`, NVFP4 W4A8 in AVX-512

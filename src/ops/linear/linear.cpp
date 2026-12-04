@@ -231,8 +231,12 @@ std::array<Tensor, 2> validate_split(const std::array<Tensor, 2>& x, const std::
         detail::require_rank_residency(ec, static_cast<int>(rank), x[rank].data, w[rank].payload,
                                        out[rank].data,
                                        "linear split: rank arguments must reside on its device");
-        required[rank] = linear_workspace_capacity_bytes(w[rank].qtype, w[rank].n, w[rank].k,
-                                                         policy, x[rank].ne[1], x[rank].ne[1]);
+        // A draft-head row block is admitted by its layout, which the shape registry cannot see.
+        required[rank] =
+            detail::fp8_draft_row_block(w[rank])
+                ? detail::fp8_draft_row_block_workspace_bytes(x[rank].ne[1])
+                : linear_workspace_capacity_bytes(w[rank].qtype, w[rank].n, w[rank].k, policy,
+                                                  x[rank].ne[1], x[rank].ne[1]);
     }
     detail::require_split_workspace(workspace, required, op);
     return destination;

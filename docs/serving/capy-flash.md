@@ -1,9 +1,10 @@
 # capy-flash serving
 
-capy-flash serves three models with the same `ninfer-serve` binary: **Qwen3.8-Flash-Next** (MoE; the routed
+capy-flash serves four models with the same `ninfer-serve` binary: **Qwen3.8-Flash-Next** (MoE; the routed
 experts that do not fit in VRAM stay in host RAM and run on the CPU), the dense **Qwen3.8-27B**, on one or
-two 16 GB `sm_120` boards, and **Inkling 2 Mini** (MoE, entirely on two 16 GB boards; text only, one request at a
-time: [On Inkling 2 Mini](#on-inkling-2-mini)). The rest of this page is NInfer's general server reference; this section is what is
+two 16 GB `sm_120` boards, **Qwen4-35B-A3B** (MoE, every routed expert resident on two 16 GB boards, Vision with `--vision`:
+[Qwen4-35B-A3B](../../README.md#qwen4-35b-a3b)) and **Inkling 2 Mini** (MoE, entirely on two 16 GB boards; text only:
+[On Inkling 2 Mini](#on-inkling-2-mini)). The rest of this page is NInfer's general server reference; this section is what is
 specific to capy-flash: launchers, profiles, RAM, chat template, CPU threads and client setup.
 
 ## Launchers and profiles
@@ -19,13 +20,14 @@ the profile:
 | `flash-next-64gb` | `Feyd89/Qwen3.8-Flash-Next-GSQ-RCO-capy-flash` | `serve-flash-next.sh` (install.sh adds `--host-kv-mib 1024 --host-state-slots 2`); `NINFER_DEVICES=0` for one GPU | `flash-next`; one GPU: `flash-next-1gpu` | 1 or 2 |
 | `27b` | `Feyd89/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer` | `serve-tp2.sh` | `27b` | 2 |
 | `27b-16gb` | `Feyd89/Qwen3.8-27B-GSQ-3bit-capy-flash` | `serve-27b-16gb.sh` | `27b-16gb` | 1 |
+| `qwen4-35b` | `Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash` | `serve-qwen4-35b.sh` (the artifact's chat template; `NINFER_CHAT_TEMPLATE` names another file) | `35b-a3b` | 2 |
 | `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` | `capy-serve-inkling2-mini.sh` (text only, one request at a time; both drafters (`--spec auto`), `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none; `NINFER_LOOPCD=1` turns LoopCD on; `NINFER_DEVICES=0` = one 32 GB GPU, not verified) | none (flags in the launcher) | 2 |
 
 RAM, disk and download size of each model: [Pick a model](../../README.md#pick-a-model).
 
 Launcher environment (defaults in brackets): `NINFER_HOST` (`127.0.0.1`), `NINFER_PORT` (`8080`),
 `NINFER_MAX_CONTEXT` (the profile's; `253952` for Inkling, `229376` there with `NINFER_LOOPCD=1` and both drafters, with `NINFER_PREFILL_CHUNK` `4096`), `NINFER_MODEL_ID` (`capy-flash` for Flash-Next, `qwen3.8-27b`
-for the 27B, `inkling-2-mini` for Inkling),
+for the 27B, `qwen4-35b-a3b` for Qwen4-35B-A3B, `inkling-2-mini` for Inkling),
 `NINFER_DEVICES` (`0,1`; `serve-flash-next.sh` switches to `flash-next-1gpu` when it holds one id),
 `NINFER_DEVICE` (`0`, `serve-27b-16gb.sh`), `NINFER_VISION=0` (the two 27B launchers: `--no-vision`) and
 `NINFER_DRAFTER` (`capy-serve-inkling2-mini.sh`: `auto` or unset `--spec auto --draft-tokens 3`, `1` or `mtp` `--spec mtp
@@ -45,6 +47,7 @@ unless the profile sets it. `ninfer-serve --help` prints the same expansions.
 | `flash-next-1gpu` | `--device 0 --kv-dtype int8 --elastic --max-context 262144 --max-concurrency 1 --spec mtp --draft-tokens 3 --embedding-host --host-kv-mib 1024 --host-state-slots 8` |
 | `27b` | `--tp 2 --devices 0,1 --kv-dtype int8 --max-context 196608 --device-state-slots 4 --max-concurrency 1 --spec mtp --draft-tokens 3 --vision --vision-device 0 --max-vision-tokens 4096 --host-state-slots 8 --host-kv-mib 8192 --prefill-chunk 2048`; with an artifact that carries the DFlash2 drafter (a `dflash2` component, as `qwen3_8_27b_quasar_nvfp4_dflash2.ninfer`) and no `--spec` on the command line, `--spec dflash2 --draft-tokens 7 --lm-head-draft` instead of `--spec mtp --draft-tokens 3` |
 | `27b-16gb` | `--device 0 --kv-dtype int8 --max-context 65536 --kv-capacity auto --vram-headroom-mib 384 --device-state-slots 2 --max-concurrency 1 --spec mtp --draft-tokens 3 --lm-head-draft --prompt-lookup --embedding-host --vision --vision-device 0 --max-vision-tokens 4096 --host-state-slots 8 --host-kv-mib 4096 --prefill-chunk 2048` |
+| `35b-a3b` | `--tp 2 --devices 0,1 --kv-dtype int8 --experts resident --max-context 262144 --max-concurrency 1 --spec mtp --draft-tokens 3 --host-kv-mib 4096 --host-state-slots 8 --embedding-host` (Qwen4-35B-A3B: every routed expert resident on the GPUs, no elastic KV) |
 
 `flash-next-multi` is `flash-next` for two or three clients at once (agents, several chats): three requests run
 together instead of queueing, the KV of the generating conversations lives in RAM (`--kv-ram-active`) so the VRAM
@@ -76,6 +79,8 @@ uses `flash-next` with `--host-kv-mib 1024 --host-state-slots 2` (smaller RAM ca
   `--vision-device` and `--max-vision-tokens`).
 - Inkling 2 Mini is text only: `--vision` stops the start.
 - The Flash-Next artifacts that `install.sh` downloads are text only, and the Flash-Next profiles leave Vision off.
+- The Qwen4-35B-A3B artifact carries its tower (Q8); `--profile 35b-a3b` leaves Vision off. Add `--vision --vision-device 1
+  --max-vision-tokens 4096` after the artifact: the tower and its encoder workspace go on the second board.
   Images on Flash-Next need the separate artifact `Feyd89/Qwen3.8-Flash-Next-NVFP4-Vision-capy-flash` (download it by
   hand; `install.sh` never fetches it) or a conversion with `python tools/capy_flash/convert.py --model <checkpoint
   dir> --out <dir> --vision`, and `--vision` on the command line (`serve-flash-next.sh <vision artifact> --vision`).
@@ -93,6 +98,11 @@ uses `flash-next` with `--host-kv-mib 1024 --host-state-slots 2` (smaller RAM ca
   `--profile flash-next` on a 96 GB machine the two checks add up to about 75 GiB free at startup; `install.sh` fails
   below 75 GiB in total and warns below 75 GiB free (56 GiB for the 64 GB edition). The 27B needs no RAM beyond its
   context cache.
+- **Qwen4-35B-A3B experts and n-gram table.** With `--experts resident` (its profile) the expert banks (17.3 GiB) are
+  read into pageable RAM while loading and freed once both GPUs hold their halves: the peak is at startup
+  (the server process peaks at about 28 GB with the profile), about 10 GB once it runs. The n-gram table (20.8 GB) is never
+  loaded: it stays in the artifact file, mapped read-only, and its rows are read in place (keep the artifact on an
+  SSD; the page cache keeps the rows in use).
 - **CMA memory (Ubuntu 26.04, Linux 7.0).** The kernel may hold part of the RAM as CMA (`CmaTotal` / `CmaFree` in
   `/proc/meminfo`; the kexec-handover scratch takes about 9 GiB on a 64 GiB machine). Free CMA counts in MemAvailable
   but cannot be page-locked, and pinning more than the RAM outside it stalls the load in reclaim until systemd-oomd
@@ -104,7 +114,7 @@ uses `flash-next` with `--host-kv-mib 1024 --host-state-slots 2` (smaller RAM ca
 - **Context cache in RAM (Host KV and Host StateImages).** On one GPU (`--tp 1`) they are on by default: 8 Host
   StateImages and 8 GiB of pinned Host KV. At `--tp 2` an unset `--host-kv-mib` or `--host-state-slots` becomes 0.
   The profiles set them: `flash-next` 4096 MiB + 8 states, `flash-next-1gpu` 1024 MiB + 8, `27b` 8192 MiB + 8,
-  `27b-16gb` 4096 MiB + 8. The server refuses to start when these pinned tiers would leave less than max(4 GiB, 5 %
+  `27b-16gb` 4096 MiB + 8, `35b-a3b` 4096 MiB + 8. The server refuses to start when these pinned tiers would leave less than max(4 GiB, 5 %
   of RAM) available (`NINFER_HOST_TIER_RAM_GUARD=0` skips that check).
 - **Page-locked limit (Windows WDDM / WSL2).** When the system grants less pinned memory than the experts need, the
   banks of the least used layers stay in pageable RAM: the CPU reads them in place and the GPUs copy them through a
@@ -128,6 +138,10 @@ messages after the first turn, so Codex CLI and other Responses clients need `qw
 - release tarball: `chat_templates/qwen3_8.jinja`;
 - source tree: `tools/chat_templates/qwen3_8.jinja`;
 - Docker image (`docker/Dockerfile.release`): `/opt/capy-flash/chat_templates/qwen3_8.jinja`.
+
+`serve-qwen4-35b.sh` passes no template: Qwen4-35B-A3B renders with the template its artifact carries (the release's
+`tokenizer-compat/chat_template.jinja`, which accepts the `developer` role), and the server reads the Qwen4 chat
+format (compact `<think>…</think>`, its effort names) from that template. `NINFER_CHAT_TEMPLATE=FILE` passes another.
 
 `python3 tools/replace_chat_template.py ENTRY.ninfer TEMPLATE.jinja OUT_DIR` writes a copy of an artifact with
 another embedded template instead (weights unchanged; the unchanged parts are hard links to the input, which is

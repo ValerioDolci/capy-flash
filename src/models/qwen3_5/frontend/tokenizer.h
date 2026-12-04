@@ -133,10 +133,13 @@ public:
 
     std::vector<int> encode(std::string_view text, EncodeOptions options = {}) const;
     // Literal spans suppress added-token recognition without splitting ordinary NFC/BPE runs.
-    BoundaryEncodedText
-    encode_with_boundaries(std::string_view text, std::span<const std::size_t> byte_boundaries,
-                           EncodeOptions options                         = {},
-                           std::span<const text::ByteSpan> literal_spans = {}) const;
+    // Run breaks (ascending byte offsets) do split them: the text on either side is tokenized on
+    // its own, as the Qwen4 encoder tokenizes each of its segments.
+    BoundaryEncodedText encode_with_boundaries(std::string_view text,
+                                               std::span<const std::size_t> byte_boundaries,
+                                               EncodeOptions options                         = {},
+                                               std::span<const text::ByteSpan> literal_spans = {},
+                                               std::span<const std::size_t> run_breaks = {}) const;
     std::string decode(std::span<const int> ids, DecodeOptions options = {}) const;
     [[nodiscard]] DecodedTokenView decoded_token(int id) const;
     [[nodiscard]] std::string_view decode_token_bytes(int id,
@@ -157,6 +160,13 @@ private:
     std::vector<bool> valid_token_ids_;
     std::vector<bool> special_token_ids_;
     std::unordered_map<std::string, int> vocab_token_to_id_;
+    // model.ignore_merges: a pre-tokenized word found whole in the vocabulary (by its bytes) is
+    // emitted as that token without applying merges.
+    bool ignore_merges_ = false;
+    // NFC normalization of ordinary text: tokenizer.json's normalizer, NFC when omitted, none when
+    // null.
+    bool nfc_ = true;
+    std::unordered_map<std::string, int> whole_word_ids_;
     BpeMergeTable bpe_merge_rules_;
     std::array<int, 256> byte_token_ids_{};
     std::vector<AddedToken> added_tokens_;

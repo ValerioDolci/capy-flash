@@ -61,7 +61,8 @@ void merge_option(Json& context, std::string_view key, const Json& value) {
     context[name] = value;
 }
 
-Json template_parameters(const ChatRenderOptions& options, const Json& special_tokens) {
+Json template_parameters(const ChatRenderOptions& options, const Json& special_tokens,
+                         ChatFormat format) {
     Json context = options.chat_template_kwargs_json.empty()
                        ? Json::object()
                        : Json::parse(options.chat_template_kwargs_json);
@@ -96,17 +97,20 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     }
     if (context.contains("reasoning_effort")) {
         const auto& effort = context["reasoning_effort"];
+        // "off" is "none", the name the Qwen4 template gives disabled thinking.
+        const bool off = effort == "off";
         if (!effort.is_string() ||
             (effort != "none" && effort != "minimal" && effort != "low" && effort != "medium" &&
-             effort != "high" && effort != "xhigh" && effort != "max")) {
+             effort != "high" && effort != "xhigh" && effort != "max" && !off)) {
             throw std::invalid_argument("invalid reasoning_effort template parameter");
         }
-        const bool thinking = effort != "none";
+        const bool thinking = effort != "none" && !off;
         if (context.contains("enable_thinking") && context["enable_thinking"] != thinking) {
             throw std::invalid_argument("reasoning_effort conflicts with enable_thinking");
         }
         // The protocol's 'none' is an explicit disable. Other efforts retain template defaults.
         if (!thinking) context["enable_thinking"] = false;
+        if (!thinking) context["reasoning_effort"] = format == ChatFormat::Qwen4 ? "off" : "none";
     }
     context.update(special_tokens);
     return context;
@@ -151,6 +155,31 @@ bool real_user(const ChatMessage& message) {
     return !(body.starts_with("<tool_response>") && body.ends_with("</tool_response>"));
 }
 
+// The format probes of CompiledChatTemplate::resolve. A template that cannot render a probe keeps
+// the Qwen3.5 format.
+ChatFormat recognize_format(const text::JinjaTemplate& compiled, const Json& special_tokens) {
+    const auto render = [&](Json messages, bool generation) -> std::optional<std::string> {
+        Json context                      = Json::object();
+        context["enable_thinking"]        = false;
+        context["continue_final_message"] = false;
+        context["messages"]               = std::move(messages);
+        context["add_generation_prompt"]  = generation;
+        context.update(special_tokens);
+        try {
+            return compiled.render(context).text;
+        } catch (const std::exception&) { return std::nullopt; }
+    };
+    const Json user = {{"role", "user"}, {"content", "x"}};
+    const auto off  = render(Json::array({user}), true);
+    const auto turn = render(
+        Json::array({user, {{"role", "assistant"}, {"content", "y"}, {"reasoning_content", "r"}}}),
+        false);
+    const bool compact =
+        off && off->ends_with("<|im_start|>assistant\n<think></think>") && turn &&
+        turn->find("<|im_start|>assistant\n<think>r</think>y<|im_end|>") != std::string::npos;
+    return compact ? ChatFormat::Qwen4 : ChatFormat::Qwen3_5;
+}
+
 } // namespace
 
 bool ChatMessage::has_media() const noexcept {
@@ -160,8 +189,9 @@ bool ChatMessage::has_media() const noexcept {
 
 CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std::string source_name,
                                                    Json special_tokens) {
-    return CompiledChatTemplate(text::JinjaTemplate(std::string(source), std::move(source_name)),
-                                std::move(special_tokens));
+    text::JinjaTemplate compiled(std::string(source), std::move(source_name));
+    const ChatFormat format = recognize_format(compiled, special_tokens);
+    return CompiledChatTemplate(std::move(compiled), std::move(special_tokens), format);
 }
 
 RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,
@@ -171,7 +201,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     check_preparation_control(control, "chat template");
     const bool continuation =
         options.continuation == PromptContinuationMode::ContinueFinalAssistant;
-    Json context = template_parameters(options, special_tokens_);
+    Json context = template_parameters(options, special_tokens_, format_);
     if (continuation) {
         const auto& final = messages.back();
         if (final.role != ChatRole::Assistant || final.has_media() ||
@@ -261,7 +291,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         .regions           = regions,
         .control_variables = control_variables};
     auto output = compiled_.render(context, execution);
-    auto layout = inspect_prompt_layout(output, media);
+    auto layout = inspect_prompt_layout(output, media, format_);
     if (continuation) {
         const auto content = unique_output_region(output, sources.back().tag);
         if (!content || layout.messages.empty())
@@ -282,7 +312,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         if (!output.literal_spans.empty())
             output.literal_spans.back().end =
                 std::min(output.literal_spans.back().end, output.text.size());
-        layout = inspect_prompt_layout(output, media);
+        layout = inspect_prompt_layout(output, media, format_);
     }
     RenderedChat result;
     result.starts_in_reasoning          = layout.starts_in_reasoning;
@@ -474,6 +504,45 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             }
             break;
         }
+    }
+    if (format_ == ChatFormat::Qwen4) {
+        // The Qwen4 encoder tokenizes each role header, each message content part and each tool
+        // definition on its own; inside an assistant body control tokens separate them already,
+        // and a tool call's markup is one segment with its names and values.
+        std::vector<std::size_t> breaks;
+        for (const auto& block : layout.messages) {
+            if (block.role != ChatRole::Assistant) breaks.push_back(block.content_begin);
+        }
+        for (std::size_t i = 0; i < sources.size(); ++i) {
+            if (messages[i].role == ChatRole::Assistant) continue;
+            const auto& origin = sources[i];
+            for (const auto& region : output.regions) {
+                if (region.tag == origin.tag ||
+                    std::find(origin.part_tags.begin(), origin.part_tags.end(), region.tag) !=
+                        origin.part_tags.end()) {
+                    breaks.push_back(region.begin);
+                    breaks.push_back(region.end);
+                }
+            }
+            for (const std::size_t part_end : origin.part_ends) {
+                if (const auto mapped = source_boundary(output, origin.tag, part_end)) {
+                    breaks.push_back(*mapped);
+                }
+            }
+        }
+        for (const auto tool_tag : tool_tags) {
+            for (const auto& region : output.regions) {
+                if (region.tag != tool_tag) continue;
+                breaks.push_back(region.begin);
+                breaks.push_back(region.end);
+            }
+        }
+        std::erase_if(breaks, [&](std::size_t offset) {
+            return offset == 0 || offset >= output.text.size();
+        });
+        std::sort(breaks.begin(), breaks.end());
+        breaks.erase(std::unique(breaks.begin(), breaks.end()), breaks.end());
+        result.run_breaks = std::move(breaks);
     }
     result.text          = std::move(output.text);
     result.literal_spans = std::move(output.literal_spans);

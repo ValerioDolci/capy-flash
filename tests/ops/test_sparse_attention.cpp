@@ -1,5 +1,8 @@
 // Qwen Sparse Attention Ops at the Qwen3.8-Flash-Next geometry (24/2 heads of 256, indexer 4x128,
-// budget 2048 in blocks of 4) over permuted physical pages, plus the two-device shard (12/1).
+// budget 2048 in blocks of 4) over permuted physical pages, plus the two-device shard (12/1), and
+// the indexer Ops (append, publication, selection, the decode chain) at the other indexer
+// geometries (kIndexVariants: 1 to 16 heads of 128 or 256). `--index HxD` runs the indexer Ops at
+// one geometry.
 //
 // Ported from giveen/ninfer-ext tests/ops/test_sparse_attention.cpp (Apache-2.0) and extended:
 // published pooled block keys, cross-call and speculative-rollback publication, selection over
@@ -27,6 +30,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -46,19 +50,27 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr std::int32_t kHeadDim    = 256;
-constexpr std::int32_t kIndexHeads = 4;
-constexpr std::int32_t kIndexDim   = 128;
-constexpr std::int32_t kRatio      = 4;
-constexpr std::int32_t kRotary     = 64;
-constexpr double kEps              = 1.0e-6;
-constexpr std::int32_t kPage       = kPagedKVPageSize;
+constexpr std::int32_t kHeadDim = 256;
+constexpr std::int32_t kRatio   = 4;
+constexpr std::int32_t kRotary  = 64;
+constexpr double kEps           = 1.0e-6;
+constexpr std::int32_t kPage    = kPagedKVPageSize;
 // A selection may differ from the oracle only at a near tie of the cut. The device scores use
 // FP16 prepared queries and FP32 accumulation over the same BF16 block keys the oracle rounds to;
 // a one-ulp BF16 disagreement of a key element moves a score by ~4e-4 of its scale.
 constexpr double kNearTie = 2.0e-3; // relative to the largest block score
 
-const ops::QsaGeometry kGeometry = ops::qwen3_8_flash_next_qsa_geometry();
+// The geometry under test: Flash-Next's, with the indexer heads and dimension use_index_geometry
+// sets.
+ops::QsaGeometry g_geometry = ops::qwen3_8_flash_next_qsa_geometry();
+
+std::int32_t index_heads() { return g_geometry.index_heads; }
+
+std::int32_t index_dim() { return g_geometry.index_dim; }
+
+std::int32_t record_words() { return ops::qsa_index_record_words(g_geometry.index_dim); }
+
+std::int32_t block_key_words() { return ops::qsa_block_key_words(g_geometry.index_dim); }
 
 std::uint16_t bf16_bits(double x) { return f32_to_bf16(static_cast<float>(x)); }
 
@@ -141,7 +153,7 @@ std::vector<double> rotate(std::vector<double> v, const std::int32_t position[3]
         const double factor = g_yarn != nullptr ? g_yarn->attention_scale : 1.0;
         // The contract's angle is the FP32 product (Hugging Face); the rotation is FP64.
         const double angle = static_cast<double>(
-            static_cast<float>(position[kGeometry.pair_axes[static_cast<std::size_t>(i)]]) *
+            static_cast<float>(position[g_geometry.pair_axes[static_cast<std::size_t>(i)]]) *
             inv_freq);
         const double c = std::cos(angle) * factor, s = std::sin(angle) * factor;
         const double x0 = v[i], x1 = v[i + kRotary / 2];
@@ -169,7 +181,7 @@ struct Layer {
     DeviceBuffer k_pages, v_pages, k_scales, v_scales, records, block_keys;
     PagedKVBatchLayerView kv{};
     ops::QsaIndexPlanes index{};
-    // Host copy of the raw index keys as stored, per lane [capacity][128].
+    // Host copy of the raw index keys as stored, per lane [capacity][index_dim].
     std::vector<std::vector<float>> raw;
 
     Layer(std::int32_t lanes_, std::int32_t capacity_, KvCacheStorage storage_,
@@ -212,18 +224,15 @@ struct Layer {
         kv.head_dim     = kHeadDim;
         kv.num_kv_heads = kv_heads;
         kv.storage      = storage;
-        records =
-            DeviceBuffer(static_cast<std::size_t>(ops::kQsaIndexRecordWords) * kPage * pages * 2);
+        records = DeviceBuffer(static_cast<std::size_t>(record_words()) * kPage * pages * 2);
         records.fill(0);
-        block_keys =
-            DeviceBuffer(static_cast<std::size_t>(ops::kQsaBlockKeyWords) * kPage * pages * 2);
+        block_keys = DeviceBuffer(static_cast<std::size_t>(block_key_words()) * kPage * pages * 2);
         block_keys.fill(0);
-        index.records =
-            Tensor(records.p, DType::BF16, {ops::kQsaIndexRecordWords, kPage, 1, pages});
-        index.block_keys =
-            Tensor(block_keys.p, DType::BF16, {ops::kQsaBlockKeyWords, kPage, 1, pages});
+        index.records    = Tensor(records.p, DType::BF16, {record_words(), kPage, 1, pages});
+        index.block_keys = Tensor(block_keys.p, DType::BF16, {block_key_words(), kPage, 1, pages});
         index.block_tables = kv.block_tables;
-        raw.assign(lanes, std::vector<float>(static_cast<std::size_t>(capacity) * kIndexDim, 0.0F));
+        raw.assign(lanes,
+                   std::vector<float>(static_cast<std::size_t>(capacity) * index_dim(), 0.0F));
     }
 
     Tensor rows() const { return Tensor(d_rows.p, DType::I32, {lanes}); }
@@ -249,13 +258,21 @@ float index_key_value(int lane, int token, int d, int salt) {
 }
 
 std::vector<float> norm_weight(std::uint64_t seed) {
-    std::vector<float> w(kIndexDim);
-    for (int d = 0; d < kIndexDim; ++d) { w[d] = hashed(mix(seed, d), -0.3F, 0.3F); }
+    std::vector<float> w(index_dim());
+    for (int d = 0; d < index_dim(); ++d) { w[d] = hashed(mix(seed, d), -0.3F, 0.3F); }
     return w;
 }
 
-const std::vector<float> kKeyNorm   = norm_weight(0x23);
-const std::vector<float> kQueryNorm = norm_weight(0x22);
+std::vector<float> g_key_norm   = norm_weight(0x23);
+std::vector<float> g_query_norm = norm_weight(0x22);
+
+void use_index_geometry(std::int32_t heads, std::int32_t dim) {
+    g_geometry             = ops::qwen3_8_flash_next_qsa_geometry();
+    g_geometry.index_heads = heads;
+    g_geometry.index_dim   = dim;
+    g_key_norm             = norm_weight(0x23);
+    g_query_norm           = norm_weight(0x22);
+}
 
 struct Window {
     std::int32_t width;
@@ -269,7 +286,7 @@ void append(Layer& layer, const Window& window, const DeviceBuffer& key_norm, cu
     const int W = window.width, B = layer.lanes;
     const std::size_t columns = static_cast<std::size_t>(W) * B;
     std::vector<std::uint16_t> k(columns * layer.kv_heads * kHeadDim),
-        v(columns * layer.kv_heads * kHeadDim), idx(columns * kIndexDim);
+        v(columns * layer.kv_heads * kHeadDim), idx(columns * index_dim());
     std::vector<int> cache(columns), rope(columns * 3);
     for (int b = 0; b < B; ++b) {
         for (int w = 0; w < W; ++w) {
@@ -284,11 +301,11 @@ void append(Layer& layer, const Window& window, const DeviceBuffer& key_norm, cu
                     v[at]                = f32_to_bf16(v_value(b, t, h, d, window.salt));
                 }
             }
-            for (int d = 0; d < kIndexDim; ++d) {
-                const float x          = index_key_value(b, t, d, window.salt);
-                idx[c * kIndexDim + d] = f32_to_bf16(x);
+            for (int d = 0; d < index_dim(); ++d) {
+                const float x            = index_key_value(b, t, d, window.salt);
+                idx[c * index_dim() + d] = f32_to_bf16(x);
                 if (w < window.valid[b]) {
-                    layer.raw[b][static_cast<std::size_t>(t) * kIndexDim + d] = x;
+                    layer.raw[b][static_cast<std::size_t>(t) * index_dim() + d] = x;
                 }
             }
         }
@@ -298,11 +315,11 @@ void append(Layer& layer, const Window& window, const DeviceBuffer& key_norm, cu
                  dvalid = to_device_i32(window.valid);
     ops::qsa_append(Tensor(dk.p, DType::BF16, {kHeadDim, layer.kv_heads, W, B}),
                     Tensor(dv.p, DType::BF16, {kHeadDim, layer.kv_heads, W, B}),
-                    Tensor(di.p, DType::BF16, {kIndexDim, W, B}),
+                    Tensor(di.p, DType::BF16, {index_dim(), W, B}),
                     Tensor(dr.p, DType::I32, {static_cast<std::int32_t>(columns), 3}),
                     Tensor(dc.p, DType::I32, {W, B}), Tensor(dvalid.p, DType::I32, {B}),
-                    layer.rows(), Tensor(key_norm.p, DType::BF16, {kIndexDim}), kGeometry, layer.kv,
-                    layer.index, stream);
+                    layer.rows(), Tensor(key_norm.p, DType::BF16, {index_dim()}), g_geometry,
+                    layer.kv, layer.index, stream);
     cuda_synchronize(stream);
 }
 
@@ -317,17 +334,17 @@ Window bulk(int lanes, int first, int count) {
 
 // FP64 pooled key of block `blk` of a lane, rounded once to BF16 as the contract publishes it.
 std::vector<double> pooled_key(const Layer& layer, int lane, int blk, bool round_storage) {
-    std::vector<double> mean(kIndexDim, 0.0);
+    std::vector<double> mean(index_dim(), 0.0);
     for (int t = 0; t < kRatio; ++t) {
-        for (int d = 0; d < kIndexDim; ++d) {
+        for (int d = 0; d < index_dim(); ++d) {
             mean[d] +=
-                layer.raw[lane][(static_cast<std::size_t>(blk) * kRatio + t) * kIndexDim + d];
+                layer.raw[lane][(static_cast<std::size_t>(blk) * kRatio + t) * index_dim() + d];
         }
     }
     for (double& m : mean) { m = bf16_round(m / kRatio); } // upstream pools in BF16
     std::int32_t pos[3];
     for (int a = 0; a < 3; ++a) { pos[a] = axis_position(blk * kRatio, a); }
-    auto key = rotate(offset_norm(mean, kKeyNorm), pos);
+    auto key = rotate(offset_norm(mean, g_key_norm), pos);
     if (round_storage) {
         for (double& x : key) { x = bf16_round(x); }
     }
@@ -336,15 +353,15 @@ std::vector<double> pooled_key(const Layer& layer, int lane, int blk, bool round
 
 int check_block_keys(const Layer& layer, int lane, int tokens, const std::string& label) {
     const auto stored = from_device<std::uint16_t>(
-        layer.block_keys, static_cast<std::size_t>(ops::kQsaBlockKeyWords) * kPage * layer.pages);
+        layer.block_keys, static_cast<std::size_t>(block_key_words()) * kPage * layer.pages);
     std::vector<double> got, ref;
     for (int blk = 0; blk < tokens / kRatio; ++blk) {
         const std::size_t base =
             (static_cast<std::size_t>(layer.page[lane][blk * kRatio / kPage]) * kPage +
              (blk * kRatio) % kPage) *
-            ops::kQsaBlockKeyWords;
+            block_key_words();
         const auto key = pooled_key(layer, lane, blk, false);
-        for (int d = 0; d < kIndexDim; ++d) {
+        for (int d = 0; d < index_dim(); ++d) {
             got.push_back(bf16_to_f32(stored[base + d]));
             ref.push_back(key[d]);
         }
@@ -433,7 +450,7 @@ int attend(const Layer& layer, const std::string& label, std::int32_t width,
            std::int32_t query_heads, const std::vector<int>& sel, const std::vector<int>& cnt,
            std::uint32_t seed) {
     const int B       = layer.lanes;
-    const int max_sel = kGeometry.max_selected();
+    const int max_sel = g_geometry.max_selected();
     const HostCache host(layer);
     std::vector<float> q(static_cast<std::size_t>(kHeadDim) * query_heads * width * B);
     for (std::size_t i = 0; i < q.size(); ++i) { q[i] = hashed(mix(seed, i), -1.0F, 1.0F); }
@@ -446,7 +463,7 @@ int attend(const Layer& layer, const std::string& label, std::int32_t width,
     Tensor tc(dcnt.p, DType::I32, {width, B});
     Tensor tout(out.data(), DType::BF16, {kHeadDim, query_heads, width, B});
     const float scale  = 1.0F / 16.0F;
-    ops::QsaGeometry g = kGeometry;
+    ops::QsaGeometry g = g_geometry;
     g.query_heads      = query_heads;
     g.kv_heads         = layer.kv_heads;
     WorkspaceArena workspace(ops::qsa_attention_workspace_bytes(g, width * B));
@@ -525,7 +542,7 @@ std::vector<int> pick(int tokens, int count, std::uint32_t seed) {
 }
 
 std::vector<int> synthetic(int width, int lanes, int tokens, const std::vector<int>& counts) {
-    const int max_sel = kGeometry.max_selected();
+    const int max_sel = g_geometry.max_selected();
     std::vector<int> sel(static_cast<std::size_t>(max_sel) * width * lanes, 0);
     for (std::size_t c = 0; c < counts.size(); ++c) {
         const auto list = pick(tokens, counts[c], 0x40U + static_cast<std::uint32_t>(c));
@@ -550,7 +567,7 @@ struct QueryWindow {
 };
 
 std::vector<float> index_query(const QueryWindow& qw, int lanes) {
-    std::vector<float> q(static_cast<std::size_t>(kIndexHeads) * kIndexDim * qw.width * lanes);
+    std::vector<float> q(static_cast<std::size_t>(index_heads()) * index_dim() * qw.width * lanes);
     for (std::size_t i = 0; i < q.size(); ++i) { q[i] = hashed(mix(qw.seed, i), -2.0F, 2.0F); }
     return q;
 }
@@ -570,21 +587,21 @@ SelectResult run_select(const Layer& layer, const QueryWindow& qw, std::uint32_t
             for (int a = 0; a < 3; ++a) { rope[a * columns + c] = axis_position(cache[c], a); }
         }
     }
-    std::vector<std::uint16_t> qn(kIndexDim);
-    for (int d = 0; d < kIndexDim; ++d) { qn[d] = f32_to_bf16(kQueryNorm[d]); }
+    std::vector<std::uint16_t> qn(index_dim());
+    for (int d = 0; d < index_dim(); ++d) { qn[d] = f32_to_bf16(g_query_norm[d]); }
     DeviceBuffer dq = to_device(qb), dc = to_device_i32(cache), dr = to_device_i32(rope),
                  dvalid = to_device_i32(qw.valid), dqn = to_device(qn);
-    const int max_sel = kGeometry.max_selected();
+    const int max_sel = g_geometry.max_selected();
     GuardedDeviceBuffer selected(static_cast<std::size_t>(max_sel) * columns * 4);
     GuardedDeviceBuffer counts(columns * 4);
     Tensor tsel(selected.data(), DType::I32, {max_sel, W, B});
     Tensor tcnt(counts.data(), DType::I32, {W, B});
-    WorkspaceArena workspace(ops::qsa_select_workspace_bytes(kGeometry, max_visible, W, B));
-    ops::qsa_select(Tensor(dq.p, DType::BF16, {kIndexHeads * kIndexDim, W, B}),
+    WorkspaceArena workspace(ops::qsa_select_workspace_bytes(g_geometry, max_visible, W, B));
+    ops::qsa_select(Tensor(dq.p, DType::BF16, {index_heads() * index_dim(), W, B}),
                     Tensor(dr.p, DType::I32, {static_cast<std::int32_t>(columns), 3}),
                     Tensor(dc.p, DType::I32, {W, B}), Tensor(dvalid.p, DType::I32, {B}),
-                    layer.rows(), Tensor(dqn.p, DType::BF16, {kIndexDim}), layer.index, kGeometry,
-                    max_visible, workspace, tsel, tcnt, stream);
+                    layer.rows(), Tensor(dqn.p, DType::BF16, {index_dim()}), layer.index,
+                    g_geometry, max_visible, workspace, tsel, tcnt, stream);
     cuda_synchronize(stream);
     if (const char* dir = std::getenv("NINFER_TEST_DUMP_DIR"); dir != nullptr && *dir != '\0') {
         // Every selection (ids, then counts), numbered in call order, for bit comparisons.
@@ -613,7 +630,7 @@ int check_select(const Layer& layer, const QueryWindow& qw, const SelectResult& 
                  const std::string& name, int* differing_blocks = nullptr) {
     int failures      = 0;
     const int W       = qw.width;
-    const int max_sel = kGeometry.max_selected();
+    const int max_sel = g_geometry.max_selected();
     const auto q      = index_query(qw, layer.lanes);
     std::map<std::pair<int, int>, std::vector<double>> keys; // (lane, block) -> key
     for (int b = 0; b < layer.lanes; ++b) {
@@ -632,19 +649,20 @@ int check_select(const Layer& layer, const QueryWindow& qw, const SelectResult& 
             const int blocks = n / kRatio;
             std::vector<int> expected;
             std::vector<double> scores(blocks, 0.0);
-            if (blocks <= kGeometry.block_topk()) {
+            if (blocks <= g_geometry.block_topk()) {
                 expected.resize(n);
                 std::iota(expected.begin(), expected.end(), 0);
             } else {
                 std::int32_t qpos[3];
                 for (int a = 0; a < 3; ++a) { qpos[a] = axis_position(qw.positions[b][w], a); }
-                std::vector<std::vector<double>> queries(kIndexHeads);
-                for (int h = 0; h < kIndexHeads; ++h) {
-                    std::vector<double> raw(kIndexDim);
-                    for (int d = 0; d < kIndexDim; ++d) {
-                        raw[d] = q[(static_cast<std::size_t>(c) * kIndexHeads + h) * kIndexDim + d];
+                std::vector<std::vector<double>> queries(index_heads());
+                for (int h = 0; h < index_heads(); ++h) {
+                    std::vector<double> raw(index_dim());
+                    for (int d = 0; d < index_dim(); ++d) {
+                        raw[d] =
+                            q[(static_cast<std::size_t>(c) * index_heads() + h) * index_dim() + d];
                     }
-                    queries[h] = rotate(offset_norm(raw, kQueryNorm), qpos);
+                    queries[h] = rotate(offset_norm(raw, g_query_norm), qpos);
                 }
                 for (int blk = 0; blk < blocks; ++blk) {
                     auto& key = keys[{b, blk}];
@@ -652,16 +670,16 @@ int check_select(const Layer& layer, const QueryWindow& qw, const SelectResult& 
                     double score = 0.0;
                     for (const auto& qh : queries) {
                         double dot = 0.0;
-                        for (int d = 0; d < kIndexDim; ++d) { dot += qh[d] * key[d]; }
+                        for (int d = 0; d < index_dim(); ++d) { dot += qh[d] * key[d]; }
                         score += std::max(dot, 0.0);
                     }
-                    scores[blk] = score / std::sqrt(double(kIndexDim));
+                    scores[blk] = score / std::sqrt(double(index_dim()));
                 }
                 std::vector<int> order(blocks);
                 std::iota(order.begin(), order.end(), 0);
                 std::stable_sort(order.begin(), order.end(),
                                  [&](int x, int y) { return scores[x] > scores[y]; });
-                std::vector<int> kept(order.begin(), order.begin() + kGeometry.block_topk());
+                std::vector<int> kept(order.begin(), order.begin() + g_geometry.block_topk());
                 std::sort(kept.begin(), kept.end());
                 for (const int blk : kept) {
                     for (int t = 0; t < kRatio; ++t) { expected.push_back(blk * kRatio + t); }
@@ -681,7 +699,7 @@ int check_select(const Layer& layer, const QueryWindow& qw, const SelectResult& 
             if (got != expected) {
                 std::vector<double> sorted = scores;
                 std::sort(sorted.rbegin(), sorted.rend());
-                const double cut   = sorted[kGeometry.block_topk() - 1];
+                const double cut   = sorted[g_geometry.block_topk() - 1];
                 const double scale = sorted.front();
                 std::set<int> a(got.begin(), got.end()), e(expected.begin(), expected.end());
                 bool near  = true;
@@ -711,8 +729,8 @@ int test_append_profiles() {
     int failures          = 0;
     constexpr int kLanes  = 2;
     constexpr int kTokens = 300;
-    std::vector<std::uint16_t> kn(kIndexDim);
-    for (int d = 0; d < kIndexDim; ++d) { kn[d] = f32_to_bf16(kKeyNorm[d]); }
+    std::vector<std::uint16_t> kn(index_dim());
+    for (int d = 0; d < index_dim(); ++d) { kn[d] = f32_to_bf16(g_key_norm[d]); }
     DeviceBuffer dkn = to_device(kn);
     for (const KvCacheStorage storage :
          {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
@@ -769,21 +787,20 @@ int test_append_profiles() {
                                  bytes_of(reference.kv.v_scale_pages, reference.v_scales));
         // Records: raw keys and the three positions, exactly.
         const auto records = from_device<std::uint16_t>(
-            layer.records,
-            static_cast<std::size_t>(ops::kQsaIndexRecordWords) * kPage * layer.pages);
+            layer.records, static_cast<std::size_t>(record_words()) * kPage * layer.pages);
         int mismatches = 0;
         for (int b = 0; b < kLanes; ++b) {
             for (int t = 0; t < kTokens; ++t) {
                 const std::size_t base =
                     (static_cast<std::size_t>(layer.page[b][t / kPage]) * kPage + t % kPage) *
-                    ops::kQsaIndexRecordWords;
-                for (int d = 0; d < kIndexDim; ++d) {
+                    record_words();
+                for (int d = 0; d < index_dim(); ++d) {
                     mismatches += records[base + d] != f32_to_bf16(index_key_value(b, t, d, 0));
                 }
                 for (int a = 0; a < 3; ++a) {
                     const auto p = static_cast<std::uint32_t>(axis_position(t, a));
-                    mismatches += records[base + kIndexDim + 2 * a] != (p & 0xFFFFU);
-                    mismatches += records[base + kIndexDim + 2 * a + 1] != (p >> 16);
+                    mismatches += records[base + index_dim() + 2 * a] != (p & 0xFFFFU);
+                    mismatches += records[base + index_dim() + 2 * a + 1] != (p >> 16);
                 }
             }
         }
@@ -806,8 +823,8 @@ int test_incremental_publication() {
     int failures         = 0;
     constexpr int kLanes = 2;
     constexpr int kEnd   = 403;
-    std::vector<std::uint16_t> kn(kIndexDim);
-    for (int d = 0; d < kIndexDim; ++d) { kn[d] = f32_to_bf16(kKeyNorm[d]); }
+    std::vector<std::uint16_t> kn(index_dim());
+    for (int d = 0; d < index_dim(); ++d) { kn[d] = f32_to_bf16(g_key_norm[d]); }
     DeviceBuffer dkn = to_device(kn);
     Layer once(kLanes, kEnd + 8, KvCacheStorage::BFloat16);
     append(once, bulk(kLanes, 0, kEnd), dkn, nullptr);
@@ -839,7 +856,7 @@ int test_incremental_publication() {
     }
     const auto blocks_of = [&](const Layer& l) {
         return from_device<std::uint16_t>(
-            l.block_keys, static_cast<std::size_t>(ops::kQsaBlockKeyWords) * kPage * l.pages);
+            l.block_keys, static_cast<std::size_t>(block_key_words()) * kPage * l.pages);
     };
     const auto a = blocks_of(once), s = blocks_of(steps);
     int mismatches = 0;
@@ -848,8 +865,8 @@ int test_incremental_publication() {
             const std::size_t base =
                 (static_cast<std::size_t>(once.page[b][blk * kRatio / kPage]) * kPage +
                  (blk * kRatio) % kPage) *
-                ops::kQsaBlockKeyWords;
-            for (int d = 0; d < kIndexDim; ++d) { mismatches += a[base + d] != s[base + d]; }
+                block_key_words();
+            for (int d = 0; d < index_dim(); ++d) { mismatches += a[base + d] != s[base + d]; }
         }
     }
     if (mismatches != 0) {
@@ -860,11 +877,13 @@ int test_incremental_publication() {
     return failures;
 }
 
-int test_select_and_attention() {
+// The selection over a 20000-token cache; with `attention`, the attention over it on every cache
+// profile (the attention does not depend on the indexer geometry).
+int test_select_and_attention(bool attention) {
     int failures         = 0;
     constexpr int kLanes = 2;
-    std::vector<std::uint16_t> kn(kIndexDim);
-    for (int d = 0; d < kIndexDim; ++d) { kn[d] = f32_to_bf16(kKeyNorm[d]); }
+    std::vector<std::uint16_t> kn(index_dim());
+    for (int d = 0; d < index_dim(); ++d) { kn[d] = f32_to_bf16(g_key_norm[d]); }
     DeviceBuffer dkn = to_device(kn);
 
     // Lane 0 holds 20000 tokens (5000 blocks), lane 1 2300 (575 blocks, barely sparse).
@@ -873,6 +892,7 @@ int test_select_and_attention() {
     for (const KvCacheStorage storage :
          {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
           KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value}) {
+        if (!attention && storage != KvCacheStorage::BFloat16) { continue; }
         auto layer = std::make_unique<Layer>(kLanes, kTokens, storage);
         append(*layer, bulk(kLanes, 0, kTokens), dkn, nullptr);
         layers.push_back(std::move(layer));
@@ -904,11 +924,12 @@ int test_select_and_attention() {
         failures += check_select(bf16, prefill, run_select(bf16, prefill, kTokens, nullptr),
                                  "qsa_select prefill W=300");
     }
+    if (!attention) { return failures; }
 
     for (const auto& layer : layers) {
         const std::string profile = std::string("qsa_attention ") + profile_name(layer->storage);
         failures += attend(*layer, profile + " select W=4", 4, 24, r.selected, r.counts, 0x31U);
-        const std::vector<int> decode_counts = {kGeometry.max_selected(), 1};
+        const std::vector<int> decode_counts = {g_geometry.max_selected(), 1};
         failures += attend(*layer, profile + " decode", 1, 24,
                            synthetic(1, kLanes, 2300, decode_counts), decode_counts, 0x32U);
         // 64 columns x 2 lanes x 2 KV heads fill the GPU: one CTA per pair, counts 0..max.
@@ -916,10 +937,10 @@ int test_select_and_attention() {
         std::vector<int> counts(static_cast<std::size_t>(kWide) * kLanes);
         for (std::size_t c = 0; c < counts.size(); ++c) {
             counts[c] = static_cast<int>((c * 977U) %
-                                         static_cast<std::size_t>(kGeometry.max_selected() + 1));
+                                         static_cast<std::size_t>(g_geometry.max_selected() + 1));
         }
         counts[1] = 0;
-        counts[2] = kGeometry.max_selected();
+        counts[2] = g_geometry.max_selected();
         failures += attend(*layer, profile + " wide", kWide, 24,
                            synthetic(kWide, kLanes, 2300, counts), counts, 0x33U);
     }
@@ -928,8 +949,8 @@ int test_select_and_attention() {
 
 // Deep decode: 90001 visible tokens (22500 blocks) exceed the staged top-k capacity (20480).
 int test_deep_select() {
-    std::vector<std::uint16_t> kn(kIndexDim);
-    for (int d = 0; d < kIndexDim; ++d) { kn[d] = f32_to_bf16(kKeyNorm[d]); }
+    std::vector<std::uint16_t> kn(index_dim());
+    for (int d = 0; d < index_dim(); ++d) { kn[d] = f32_to_bf16(g_key_norm[d]); }
     DeviceBuffer dkn      = to_device(kn);
     constexpr int kTokens = 90004;
     Layer layer(1, kTokens, KvCacheStorage::Fp8E4M3Row256);
@@ -950,16 +971,16 @@ int test_deep_select() {
 // The two-device shard: one KV head and its 12 query heads per GPU.
 int test_shard_attention() {
     int failures = 0;
-    std::vector<std::uint16_t> kn(kIndexDim);
-    for (int d = 0; d < kIndexDim; ++d) { kn[d] = f32_to_bf16(kKeyNorm[d]); }
+    std::vector<std::uint16_t> kn(index_dim());
+    for (int d = 0; d < index_dim(); ++d) { kn[d] = f32_to_bf16(g_key_norm[d]); }
     DeviceBuffer dkn = to_device(kn);
     for (const KvCacheStorage storage :
          {KvCacheStorage::BFloat16, KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Int8Group64,
           KvCacheStorage::Nvfp4Group16}) {
         Layer layer(2, 2400, storage, /*kv_heads=*/1);
         append(layer, bulk(2, 0, 2400), dkn, nullptr);
-        const std::vector<int> counts = {kGeometry.max_selected(), 777, 5,
-                                         kGeometry.max_selected()};
+        const std::vector<int> counts = {g_geometry.max_selected(), 777, 5,
+                                         g_geometry.max_selected()};
         failures += attend(layer, std::string("qsa_attention shard 12/1 ") + profile_name(storage),
                            2, 12, synthetic(2, 2, 2400, counts), counts, 0x34U);
     }
@@ -976,14 +997,14 @@ int test_yarn_indexer() {
     cuda_check(cudaGetDeviceCount(&device_count), "cudaGetDeviceCount");
     std::vector<int> devices;
     for (int d = 0; d < std::min(device_count, 2); ++d) { devices.push_back(d); }
-    ops::rope_install_text_yarn(devices, 4.0F, 262144, kRotary, kGeometry.rope_theta);
+    ops::rope_install_text_yarn(devices, 4.0F, 262144, kRotary, g_geometry.rope_theta);
     g_rope_offset = 1'040'000;
     int failures  = 0;
     for (const int device : devices) {
         cuda_check(cudaSetDevice(device), "cudaSetDevice");
-        g_yarn = ops::detail::text_rope_yarn(kRotary, kGeometry.rope_theta);
-        std::vector<std::uint16_t> kn(kIndexDim);
-        for (int d = 0; d < kIndexDim; ++d) { kn[d] = f32_to_bf16(kKeyNorm[d]); }
+        g_yarn = ops::detail::text_rope_yarn(kRotary, g_geometry.rope_theta);
+        std::vector<std::uint16_t> kn(index_dim());
+        for (int d = 0; d < index_dim(); ++d) { kn[d] = f32_to_bf16(g_key_norm[d]); }
         DeviceBuffer dkn      = to_device(kn);
         constexpr int kTokens = 2600;
         Layer layer(1, kTokens, KvCacheStorage::BFloat16);
@@ -996,7 +1017,7 @@ int test_yarn_indexer() {
     }
     g_yarn        = nullptr;
     g_rope_offset = 0;
-    ops::rope_install_text_yarn(devices, 1.0F, 262144, kRotary, kGeometry.rope_theta);
+    ops::rope_install_text_yarn(devices, 1.0F, 262144, kRotary, g_geometry.rope_theta);
     cuda_check(cudaSetDevice(0), "cudaSetDevice");
     return failures;
 }
@@ -1006,26 +1027,26 @@ int test_yarn_indexer() {
 int test_graph_replay() {
     int failures         = 0;
     constexpr int kLanes = 2, W = 4, kTokens = 9000, kMaxVisible = 9100;
-    std::vector<std::uint16_t> kn(kIndexDim), qn(kIndexDim);
-    for (int d = 0; d < kIndexDim; ++d) {
-        kn[d] = f32_to_bf16(kKeyNorm[d]);
-        qn[d] = f32_to_bf16(kQueryNorm[d]);
+    std::vector<std::uint16_t> kn(index_dim()), qn(index_dim());
+    for (int d = 0; d < index_dim(); ++d) {
+        kn[d] = f32_to_bf16(g_key_norm[d]);
+        qn[d] = f32_to_bf16(g_query_norm[d]);
     }
     DeviceBuffer dkn = to_device(kn), dqn = to_device(qn);
     Layer layer(kLanes, kMaxVisible, KvCacheStorage::BFloat16);
     append(layer, bulk(kLanes, 0, kTokens), dkn, nullptr);
 
     const std::size_t columns = static_cast<std::size_t>(W) * kLanes;
-    const int max_sel         = kGeometry.max_selected();
+    const int max_sel         = g_geometry.max_selected();
     DeviceBuffer dk(columns * 2 * kHeadDim * 2), dv(columns * 2 * kHeadDim * 2),
-        dik(columns * kIndexDim * 2), diq(columns * kIndexHeads * kIndexDim * 2),
+        dik(columns * index_dim() * 2), diq(columns * index_heads() * index_dim() * 2),
         dq(columns * 24 * kHeadDim * 2), dcache(columns * 4), drope(columns * 3 * 4),
         dvalid(kLanes * 4), dsel(static_cast<std::size_t>(max_sel) * columns * 4),
         dcnt(columns * 4), dout(columns * 24 * kHeadDim * 2);
     const Tensor tk(dk.p, DType::BF16, {kHeadDim, 2, W, kLanes});
     const Tensor tv(dv.p, DType::BF16, {kHeadDim, 2, W, kLanes});
-    const Tensor tik(dik.p, DType::BF16, {kIndexDim, W, kLanes});
-    const Tensor tiq(diq.p, DType::BF16, {kIndexHeads * kIndexDim, W, kLanes});
+    const Tensor tik(dik.p, DType::BF16, {index_dim(), W, kLanes});
+    const Tensor tiq(diq.p, DType::BF16, {index_heads() * index_dim(), W, kLanes});
     const Tensor tq(dq.p, DType::BF16, {kHeadDim, 24, W, kLanes});
     const Tensor tcache(dcache.p, DType::I32, {W, kLanes});
     const Tensor trope(drope.p, DType::I32, {static_cast<std::int32_t>(columns), 3});
@@ -1033,24 +1054,25 @@ int test_graph_replay() {
     Tensor tsel(dsel.p, DType::I32, {max_sel, W, kLanes});
     Tensor tcnt(dcnt.p, DType::I32, {W, kLanes});
     Tensor tout(dout.p, DType::BF16, {kHeadDim, 24, W, kLanes});
-    WorkspaceArena workspace(ops::qsa_select_workspace_bytes(kGeometry, kMaxVisible, W, kLanes) +
-                             ops::qsa_attention_workspace_bytes(kGeometry, W * kLanes));
+    WorkspaceArena workspace(ops::qsa_select_workspace_bytes(g_geometry, kMaxVisible, W, kLanes) +
+                             ops::qsa_attention_workspace_bytes(g_geometry, W * kLanes));
     cudaStream_t stream = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
     const auto chain = [&] {
         ops::qsa_append(tk, tv, tik, trope, tcache, tvalid, layer.rows(),
-                        Tensor(dkn.p, DType::BF16, {kIndexDim}), kGeometry, layer.kv, layer.index,
-                        stream);
+                        Tensor(dkn.p, DType::BF16, {index_dim()}), g_geometry, layer.kv,
+                        layer.index, stream);
         ops::qsa_select(tiq, trope, tcache, tvalid, layer.rows(),
-                        Tensor(dqn.p, DType::BF16, {kIndexDim}), layer.index, kGeometry,
+                        Tensor(dqn.p, DType::BF16, {index_dim()}), layer.index, g_geometry,
                         kMaxVisible, workspace, tsel, tcnt, stream);
         ops::qsa_attention(tq, tsel, tcnt, layer.rows(), layer.kv, 1.0F / 16.0F, workspace, tout,
                            stream);
     };
     // Round inputs: round r appends positions kTokens + 4r .. +3 (lane 1 accepts three).
     const auto upload = [&](int round) {
-        std::vector<std::uint16_t> k(columns * 2 * kHeadDim), v(k.size()), ik(columns * kIndexDim),
-            iq(columns * kIndexHeads * kIndexDim), q(columns * 24 * kHeadDim);
+        std::vector<std::uint16_t> k(columns * 2 * kHeadDim), v(k.size()),
+            ik(columns * index_dim()), iq(columns * index_heads() * index_dim()),
+            q(columns * 24 * kHeadDim);
         std::vector<int> cache(columns), rope(columns * 3);
         for (std::size_t c = 0; c < columns; ++c) {
             const int b = static_cast<int>(c) / W, w = static_cast<int>(c) % W;
@@ -1061,11 +1083,11 @@ int test_graph_replay() {
                 k[c * 2 * kHeadDim + i] = f32_to_bf16(k_value(b, t, i / kHeadDim, i % kHeadDim, 3));
                 v[c * 2 * kHeadDim + i] = f32_to_bf16(v_value(b, t, i / kHeadDim, i % kHeadDim, 3));
             }
-            for (int d = 0; d < kIndexDim; ++d) {
-                ik[c * kIndexDim + d] = f32_to_bf16(index_key_value(b, t, d, 3));
+            for (int d = 0; d < index_dim(); ++d) {
+                ik[c * index_dim() + d] = f32_to_bf16(index_key_value(b, t, d, 3));
             }
-            for (int i = 0; i < kIndexHeads * kIndexDim; ++i) {
-                iq[c * kIndexHeads * kIndexDim + i] =
+            for (int i = 0; i < index_heads() * index_dim(); ++i) {
+                iq[c * index_heads() * index_dim() + i] =
                     f32_to_bf16(hashed(mix(9, round, c, i), -2.0F, 2.0F));
             }
             for (int i = 0; i < 24 * kHeadDim; ++i) {
@@ -1129,13 +1151,13 @@ int test_graph_replay() {
 // kernel builds.
 int bench_attention(int tokens, int columns, int reps, const char* dump) {
     Layer layer(1, tokens, KvCacheStorage::Int8Group64, /*kv_heads=*/1);
-    std::vector<std::uint16_t> kn(kIndexDim);
-    for (int d = 0; d < kIndexDim; ++d) kn[d] = f32_to_bf16(kKeyNorm[d]);
+    std::vector<std::uint16_t> kn(index_dim());
+    for (int d = 0; d < index_dim(); ++d) kn[d] = f32_to_bf16(g_key_norm[d]);
     DeviceBuffer dkn = to_device(kn);
     for (int first = 0; first < tokens; first += 8192) {
         append(layer, bulk(1, first, std::min(8192, tokens - first)), dkn, nullptr);
     }
-    const int max_sel = kGeometry.max_selected();
+    const int max_sel = g_geometry.max_selected();
     std::vector<int> sel(static_cast<std::size_t>(max_sel) * columns, 0), cnt(columns, 0);
     std::uint64_t rs = 12345;
     auto rnd         = [&]() {
@@ -1147,7 +1169,7 @@ int bench_attention(int tokens, int columns, int reps, const char* dump) {
         std::set<int> blocks;
         for (int b = std::max(0, last - 63); b <= last; ++b) blocks.insert(b);
         const int older = std::max(0, last - 63);
-        while (static_cast<int>(blocks.size()) < kGeometry.block_topk() &&
+        while (static_cast<int>(blocks.size()) < g_geometry.block_topk() &&
                static_cast<int>(blocks.size()) < last + 1) {
             blocks.insert(static_cast<int>(rnd() % static_cast<std::uint32_t>(std::max(older, 1))));
         }
@@ -1169,7 +1191,7 @@ int bench_attention(int tokens, int columns, int reps, const char* dump) {
     Tensor ts(dsel.p, DType::I32, {max_sel, columns, 1});
     Tensor tc(dcnt.p, DType::I32, {columns, 1});
     Tensor tout(out.p, DType::BF16, {kHeadDim, qh, columns, 1});
-    ops::QsaGeometry g = kGeometry;
+    ops::QsaGeometry g = g_geometry;
     g.query_heads      = qh;
     g.kv_heads         = 1;
     WorkspaceArena workspace(ops::qsa_attention_workspace_bytes(g, columns));
@@ -1201,6 +1223,34 @@ int bench_attention(int tokens, int columns, int reps, const char* dump) {
     return 0;
 }
 
+// Indexer geometries beside Flash-Next's 4x128: the official Qwen4 defaults (16x256 dense, 4x256
+// MoE), 16 heads of 128, and head counts that leave part of a head group empty (1, 5, 8).
+constexpr std::array<std::array<std::int32_t, 2>, 6> kIndexVariants{
+    {{16, 256}, {4, 256}, {8, 256}, {1, 256}, {16, 128}, {5, 128}}};
+
+// The indexer Ops at one geometry: append and publication on every cache profile, the selection
+// (verify, decode, dense-equivalent, prefill passes, a deep staged/split top-k), the captured
+// decode chain and the indexer under YaRN.
+int test_index_geometry(std::int32_t heads, std::int32_t dim) {
+    use_index_geometry(heads, dim);
+    const std::string name =
+        "sparse_attention index " + std::to_string(heads) + "x" + std::to_string(dim);
+    int failures = 0;
+    try {
+        failures += test_append_profiles();
+        failures += test_incremental_publication();
+        failures += test_select_and_attention(false);
+        failures += test_deep_select();
+        failures += test_graph_replay();
+        failures += test_yarn_indexer();
+    } catch (const std::exception& error) {
+        std::cerr << name << ": " << error.what() << '\n';
+        ++failures;
+    }
+    std::cout << (failures == 0 ? "OK " : "FAIL ") << name << '\n';
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1221,15 +1271,25 @@ int main(int argc, char** argv) {
             }
             return bench_attention(nums[0], nums[1], nums[2], dump);
         }
+        if (argc == 3 && std::strcmp(argv[1], "--index") == 0) {
+            int heads = 0, dim = 0;
+            if (std::sscanf(argv[2], "%dx%d", &heads, &dim) != 2) {
+                throw std::invalid_argument("--index takes HEADSxDIM, e.g. 16x256");
+            }
+            return test_index_geometry(heads, dim) == 0 ? 0 : 1;
+        }
         int failures = 0;
         failures += test_append_profiles();
         failures += test_incremental_publication();
-        failures += test_select_and_attention();
+        failures += test_select_and_attention(true);
         failures += test_deep_select();
         failures += test_shard_attention();
         failures += test_graph_replay();
         failures += test_yarn_indexer();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " sparse_attention\n";
+        for (const auto& [heads, dim] : kIndexVariants) {
+            failures += test_index_geometry(heads, dim);
+        }
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "sparse_attention: " << error.what() << '\n';

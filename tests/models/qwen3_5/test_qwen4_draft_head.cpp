@@ -19,6 +19,12 @@
 // depends on the block's row count, so the full head is not the bitwise reference here) and within
 // one BF16 rounding of an FP64 host dot product; proposal = argmax of those logits; log-probability
 // as above. BF16 heads with unaligned rows are refused.
+// The same with a random FP8 row-scaled head [20000, 5120] (the output head of qwen4_nvfp4_rtn_all
+// at hidden 5120): rows rounded to 16 (the FP8 GEMV's row tile), gathered code and scale rows
+// byte-identical, every shortlist logit equal, bit for bit, to the full-head logit of its token
+// computed by the same T = 1 route over a view of all the head's rows (one warp per row pair: a
+// row's GEMV does not depend on the other rows; the stored [20000, 5120] itself is not a
+// registered FP8 shape and is refused), proposal = argmax, log-probability as above.
 // --bench: the BF16 draft head at Flash-Next sizes (K 2560, vocabulary 248320, the production
 // shortlist's 117056 rows = prefix 98304 + 18752 extras) against the full head, B = 1..4.
 #include "models/qwen3_5/execution/qwen4_draft_head.h"
@@ -282,6 +288,188 @@ void gpu_cases() {
     }
     for (auto* p : extra) { CUDA_CHECK(cudaFree(p)); }
     for (auto* p : plane) { CUDA_CHECK(cudaFree(p)); }
+    CUDA_CHECK(cudaFree(map_d));
+}
+
+// An FP8 row-scaled head [n, k] over one payload: codes [n, k], then the BF16 row scales at the
+// next 256-byte boundary (the stored layout the FP8 linear validates).
+LinearParameters fp8_head(void* payload, std::int32_t n, std::int32_t k) {
+    const std::size_t codes = static_cast<std::size_t>(n) * k;
+    const std::size_t scale = (codes + 255) / 256 * 256;
+    LinearParameters head;
+    Weight& w         = head.weight;
+    w.qtype           = QType::FP8_E4M3FN_ROW_BF16;
+    w.layout          = QuantLayout::RowScale;
+    w.scale_dtype     = DType::BF16;
+    w.group_size      = static_cast<std::uint32_t>(k);
+    w.group           = k;
+    w.n               = n;
+    w.k               = k;
+    w.ndim            = 2;
+    w.shape[0]        = n;
+    w.shape[1]        = k;
+    w.padded_shape[0] = n;
+    w.padded_shape[1] = k;
+    w.scale_ne[0]     = n;
+    w.scale_nb[0]     = 2;
+    for (int i = 1; i < 4; ++i) { w.scale_nb[i] = static_cast<std::int64_t>(n) * 2; }
+    w.payload       = payload;
+    w.payload_bytes = scale + static_cast<std::size_t>(n) * 2;
+    w.qdata         = payload;
+    w.scales        = static_cast<std::byte*>(payload) + scale;
+    head.policy     = ops::LinearPolicy::AllowA8;
+    return head;
+}
+
+void fp8_cases() {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+        std::cout << "skip: no CUDA device for the FP8 cases\n";
+        return;
+    }
+    constexpr std::int32_t N = 20000, K = 5120;
+    const std::array<std::size_t, 3> row{K, 0, 2};
+    std::mt19937 rng(5120);
+    std::vector<std::uint8_t> codes(static_cast<std::size_t>(N) * K);
+    std::vector<std::uint16_t> scales(N);
+    for (auto& c : codes) {
+        c = static_cast<std::uint8_t>(rng());
+        if ((c & 0x7F) == 0x7F) { c ^= 1; } // no NaN code
+    }
+    for (auto& v : scales) { v = static_cast<std::uint16_t>(0x3B80 + rng() % 0x80); }
+    const std::size_t scale_offset = (codes.size() + 255) / 256 * 256;
+    void* payload                  = nullptr;
+    CUDA_CHECK(cudaMalloc(&payload, scale_offset + scales.size() * 2));
+    CUDA_CHECK(cudaMemcpy(payload, codes.data(), codes.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(static_cast<std::byte*>(payload) + scale_offset, scales.data(),
+                          scales.size() * 2, cudaMemcpyHostToDevice));
+    const LinearParameters head = fp8_head(payload, N, K);
+    const Weight& w             = head.weight;
+    check(draft_head_supported(w) && draft_row_multiple(w) == 16,
+          "FP8 row-scaled head accepted, rows in multiples of 16");
+    check(draft_row_plane_bytes(w) == row, "FP8 head: K code bytes and one BF16 scale per row");
+    // The reference route: every row of the head as one row block (the stored matrix itself is
+    // not a registered FP8 shape).
+    const LinearParameters all_rows = draft_row_view(head, 0, N);
+
+    std::vector<std::int32_t> ids;
+    for (std::int32_t i = 0; i < 8000; ++i) { ids.push_back(i); }
+    std::set<std::int32_t> picked;
+    while (picked.size() < 1003) { picked.insert(8000 + static_cast<std::int32_t>(rng() % 12000)); }
+    ids.insert(ids.end(), picked.begin(), picked.end());
+    std::shuffle(ids.begin(), ids.end(), rng);
+    const auto split     = split_draft_shortlist(ids, N, N, draft_row_multiple(w));
+    const std::int32_t P = split.prefix, M = static_cast<std::int32_t>(split.extras.size());
+    check(P == 8000 && P + M == 9008, "FP8 shortlist: prefix 8000, 9008 rows");
+
+    std::array<std::byte*, 3> extra{};
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&extra[0]), row[0] * M));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&extra[2]), row[2] * M));
+    gather_draft_rows(w, split.extras, extra, 0, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    {
+        bool same = true;
+        const std::array<const std::uint8_t*, 3> src{
+            codes.data(), nullptr, reinterpret_cast<const std::uint8_t*>(scales.data())};
+        for (std::size_t p : {std::size_t{0}, std::size_t{2}}) {
+            std::vector<std::uint8_t> got(row[p] * M);
+            CUDA_CHECK(cudaMemcpy(got.data(), extra[p], got.size(), cudaMemcpyDeviceToHost));
+            for (std::int32_t i = 0; i < M && same; ++i) {
+                same = std::memcmp(got.data() + row[p] * i,
+                                   src[p] + row[p] * split.extras[static_cast<std::size_t>(i)],
+                                   row[p]) == 0;
+            }
+        }
+        check(same, "FP8 gathered code and scale rows are byte-identical to the head rows");
+    }
+    std::vector<std::int32_t> map(static_cast<std::size_t>(P + M));
+    for (std::int32_t i = 0; i < P; ++i) { map[static_cast<std::size_t>(i)] = i; }
+    std::copy(split.extras.begin(), split.extras.end(), map.begin() + P);
+    std::int32_t* map_d = nullptr;
+    CUDA_CHECK(cudaMalloc(&map_d, map.size() * 4));
+    CUDA_CHECK(cudaMemcpy(map_d, map.data(), map.size() * 4, cudaMemcpyHostToDevice));
+    Qwen4DraftHead draft;
+    draft.prefix_rows = P;
+    draft.extra_rows  = M;
+    draft.prefix      = draft_row_view(head, 0, P);
+    draft.extra       = draft_rows_weight(head, extra, M);
+    draft.token_ids   = map_d;
+
+    WorkspaceArena work(1 << 20);
+    for (const std::int32_t B : {1, 2}) {
+        std::vector<std::uint16_t> xh(static_cast<std::size_t>(K) * B);
+        std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+        for (auto& v : xh) { v = bf16(u(rng)); }
+        void *x_d = nullptr, *full_d = nullptr, *logits_d = nullptr, *tok_d = nullptr,
+             *lp_d = nullptr;
+        CUDA_CHECK(cudaMalloc(&x_d, xh.size() * 2));
+        CUDA_CHECK(cudaMalloc(&full_d, static_cast<std::size_t>(N) * B * 2));
+        CUDA_CHECK(cudaMalloc(&logits_d, static_cast<std::size_t>(N) * B * 2));
+        CUDA_CHECK(cudaMalloc(&tok_d, B * 4));
+        CUDA_CHECK(cudaMalloc(&lp_d, B * 4));
+        CUDA_CHECK(cudaMemcpy(x_d, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+        // Reference: all the head's rows through the same T = 1 route, one column at a time.
+        for (std::int32_t b = 0; b < B; ++b) {
+            Tensor xb(static_cast<std::uint16_t*>(x_d) + static_cast<std::size_t>(b) * K,
+                      DType::BF16, {K, 1});
+            Tensor ob(static_cast<std::uint16_t*>(full_d) + static_cast<std::size_t>(b) * N,
+                      DType::BF16, {N, 1});
+            ops::linear(xb, all_rows.weight, ob, head.policy, work, nullptr);
+        }
+        Tensor x(x_d, DType::BF16, {K, B});
+        Tensor logits(logits_d, DType::BF16, {N, B});
+        Tensor tokens(tok_d, DType::I32, {B});
+        Tensor logprobs(lp_d, DType::FP32, {B});
+        draft_head_propose(draft, x, logits, tokens, &logprobs, work, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<std::uint16_t> full(static_cast<std::size_t>(N) * B),
+            got(static_cast<std::size_t>(P + M) * B);
+        std::vector<std::int32_t> tok(B);
+        std::vector<float> lp(B);
+        CUDA_CHECK(cudaMemcpy(full.data(), full_d, full.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got.data(), logits_d, got.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(tok.data(), tok_d, B * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(lp.data(), lp_d, B * 4, cudaMemcpyDeviceToHost));
+        bool bits = true, argmax = true, member = true, logprob = true, finite = true;
+        double worst = 0;
+        for (std::int32_t b = 0; b < B; ++b) {
+            const std::uint16_t* f = full.data() + static_cast<std::size_t>(b) * N;
+            const std::uint16_t* g = got.data() + static_cast<std::size_t>(b) * (P + M);
+            std::int32_t best      = -1;
+            double best_v = -1e300, mx = -1e300;
+            for (std::int32_t i = 0; i < P + M; ++i) {
+                const std::int32_t id = map[static_cast<std::size_t>(i)];
+                bits                  = bits && g[i] == f[id];
+                const double v        = from_bf16(f[id]);
+                finite                = finite && std::isfinite(v);
+                if (v > best_v || (v == best_v && id < best)) {
+                    best_v = v;
+                    best   = id;
+                }
+                mx = std::max(mx, from_bf16(g[i]));
+            }
+            argmax     = argmax && tok[static_cast<std::size_t>(b)] == best;
+            member     = member && std::find(map.begin(), map.end(),
+                                             tok[static_cast<std::size_t>(b)]) != map.end();
+            double sum = 0;
+            for (std::int32_t i = 0; i < P + M; ++i) { sum += std::exp(from_bf16(g[i]) - mx); }
+            const double ref = best_v - mx - std::log(sum);
+            worst            = std::max(worst, std::fabs(ref - lp[static_cast<std::size_t>(b)]));
+            logprob          = logprob && std::fabs(ref - lp[static_cast<std::size_t>(b)]) <= 1e-4;
+        }
+        const std::string tag = " (FP8, B = " + std::to_string(B) + ")";
+        check(bits && finite,
+              "shortlist logits = full-head logits of their tokens, bit for bit" + tag);
+        check(argmax && member, "proposal = shortlist argmax of the full-head logits" + tag);
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "log-probability vs FP64 oracle, max |error| %.2e <= 1e-4",
+                      worst);
+        check(logprob, buf + tag);
+        for (void* p : {x_d, full_d, logits_d, tok_d, lp_d}) { CUDA_CHECK(cudaFree(p)); }
+    }
+    CUDA_CHECK(cudaFree(extra[0]));
+    CUDA_CHECK(cudaFree(extra[2]));
+    CUDA_CHECK(cudaFree(payload));
     CUDA_CHECK(cudaFree(map_d));
 }
 
@@ -576,6 +764,7 @@ int main(int argc, char** argv) {
         split_cases();
         gpu_cases();
         bf16_cases();
+        fp8_cases();
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << '\n';
         return 1;

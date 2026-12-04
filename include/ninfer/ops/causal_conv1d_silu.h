@@ -24,10 +24,11 @@ namespace ninfer::ops {
 // Split-output form: the rows of `ideal` are written to three destinations, partitioned in row
 // order as out0, out1, out2. Every destination is contiguous BF16 with the column count of x, and
 // every operand is four-byte aligned. The supported row profiles are (2048, 2048, 6144) over
-// C = 10240 and its two-device half (1024, 1024, 3072) over C = 5120; any other profile is
-// rejected. conv_state_in and conv_state_out may be disjoint or exactly the same storage;
-// conv_state_out receives the trailing width-3 window of concat(conv_state_in,x). No destination
-// may overlap another, x, weight, or either state.
+// C = 10240, (2048, 2048, 4096) over C = 8192, and their two-device halves (1024, 1024, 3072) over
+// C = 5120 and (1024, 1024, 2048) over C = 4096; any other profile is rejected. conv_state_in and
+// conv_state_out may be disjoint or exactly the same storage; conv_state_out receives the trailing
+// width-3 window of concat(conv_state_in,x). No destination may overlap another, x, weight, or
+// either state.
 void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
                               Tensor& conv_state_out, Tensor& out0, Tensor& out1, Tensor& out2,
                               cudaStream_t stream);

@@ -362,15 +362,15 @@ void split_shares(HostMoeMailboxConfig cfg, const LayerData& data, const std::ve
     cfg.trace_capacity   = 0;
     HostMoeMailbox mailbox(cfg, {layer});
     const nops::MoeSlotPool bank{
-        .gate_up_codes  = {layer.gate_up.codes, nops::kMoeSlotsGateUpCodeBytes},
-        .gate_up_scales = {layer.gate_up.scales, nops::kMoeSlotsGateUpScaleBytes},
-        .down_codes     = {layer.down.codes, nops::kMoeSlotsDownCodeBytes},
-        .down_scales    = {layer.down.scales, nops::kMoeSlotsDownScaleBytes},
+        .gate_up_codes  = {layer.gate_up.codes, nops::kMoeFlashNext.gate_up_code_bytes()},
+        .gate_up_scales = {layer.gate_up.scales, nops::kMoeFlashNext.gate_up_scale_bytes()},
+        .down_codes     = {layer.down.codes, nops::kMoeFlashNext.down_code_bytes()},
+        .down_scales    = {layer.down.scales, nops::kMoeFlashNext.down_scale_bytes()},
         .slots          = E,
     };
     const std::array<std::int64_t, 4> plane_bytes{
-        nops::kMoeSlotsGateUpCodeBytes, nops::kMoeSlotsGateUpScaleBytes,
-        nops::kMoeSlotsDownCodeBytes, nops::kMoeSlotsDownScaleBytes};
+        nops::kMoeFlashNext.gate_up_code_bytes(), nops::kMoeFlashNext.gate_up_scale_bytes(),
+        nops::kMoeFlashNext.down_code_bytes(), nops::kMoeFlashNext.down_scale_bytes()};
     std::array<std::byte*, 4> staging{}, staging_narrow{};
     for (int q = 0; q < 4; ++q)
         CK(cudaMalloc(&staging[q], plane_bytes[q] * HostMoeSplit::kMaxReads));
@@ -417,7 +417,7 @@ void split_shares(HostMoeMailboxConfig cfg, const LayerData& data, const std::ve
     std::vector<std::int32_t> ident(E);
     for (int e = 0; e < E; ++e) ident[e] = e;
     CK(cudaMemcpy(dident, ident.data(), 4 * E, cudaMemcpyHostToDevice));
-    ninfer::WorkspaceArena work(nops::moe_slots_nvfp4_workspace_bytes(T));
+    ninfer::WorkspaceArena work(nops::moe_slots_nvfp4_workspace_bytes(nops::kMoeFlashNext, T));
     cudaStream_t s;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     HostCpuPool pool(ref_cpus);
@@ -429,6 +429,7 @@ void split_shares(HostMoeMailboxConfig cfg, const LayerData& data, const std::ve
     float x_divisor = 600.0F, h_divisor = 2000.0F;
     auto slots_layer = [&](std::int32_t* table) {
         nops::MoeSlotsLayer l;
+        l.geometry              = nops::kMoeFlashNext;
         l.slot_table            = ninfer::Tensor(table, ninfer::DType::I32, {E});
         l.gate_up_divisors      = ninfer::Tensor(d13, ninfer::DType::FP32, {2 * E});
         l.down_divisors         = ninfer::Tensor(d2, ninfer::DType::FP32, {E});

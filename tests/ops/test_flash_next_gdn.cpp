@@ -1,7 +1,7 @@
 // Qwen3.8-Flash-Next Gated DeltaNet mixer composed from the tp2 Ops, after the projections:
 //
 //   gdn_projected_conv_{snapshot,record} -> gdn_gating -> gated_delta_net_{batch_update,
-//   replay_record} -> gated_rmsnorm_sigmoid, then gdn_replay_fold over the 36-layer geometry.
+//   replay_record} -> gated_rmsnorm_sigmoid, then gdn_replay_fold over the geometry's layers.
 //
 // Ports the intent of ninfer6000 tests/ops/test_flash_next_gdn.cpp (FP64 oracle of the complete
 // block with nonzero persistent state, selected slots and a CUDA Graph replay) to the tp2 ReplaySSM
@@ -9,7 +9,8 @@
 // the destination slot, ordinary decode updates selected slots inside a captured graph. Every round
 // is judged against an FP64 oracle evaluated from the represented device state the round started
 // from, so each round is one bounded-length qualification. It runs at the full 16/48-head geometry
-// and at one rank's 8/24-head half of a two-device split.
+// (36 layers) and at one rank's 8/24-head half of a two-device split, and at the 16/32-head
+// geometry of Qwen4-35B-A3B (30 layers) and its 8/16-head half.
 //
 // Oracle boundaries: the BF16 q/k/v convolution outputs and the BF16 recurrent output are public
 // tensors between Ops, so the oracle rounds them to BF16 (RNE) and is FP64 otherwise; g/beta are
@@ -44,8 +45,7 @@ using namespace ninfer::test;
 namespace {
 
 constexpr int kDim        = 128;
-constexpr int kLayers     = 36;
-constexpr int kLayer      = 7; // the layer the chain runs on; the fold covers all 36
+constexpr int kLayer      = 7; // the layer the chain runs on; the fold covers all of them
 constexpr int kRows       = 2;
 constexpr int kSlots      = 6;
 constexpr double kNormEps = 1.0e-6;
@@ -59,6 +59,7 @@ struct Geometry {
     const char* name;
     int qk_heads;
     int value_heads;
+    int layers = 36;
 
     int query_rows() const { return qk_heads * kDim; }
 
@@ -217,7 +218,7 @@ struct Fixture {
 
         LayoutBuilder state_builder;
         state_layout = plan_linear_attention_state_pool(
-            state_builder, {.layers         = static_cast<std::uint32_t>(kLayers),
+            state_builder, {.layers         = static_cast<std::uint32_t>(g.layers),
                             .conv_channels  = C,
                             .conv_width     = 3,
                             .value_heads    = Hv,
@@ -263,7 +264,7 @@ struct Fixture {
     }
 };
 
-// ReplaySSM records of one verify width (the Program fixes K+1 per family), all 36 layers.
+// ReplaySSM records of one verify width (the Program fixes K+1 per family), every layer.
 struct Records {
     DeviceBuffer storage;
     GdnReplayRecordLayout layout;
@@ -272,7 +273,7 @@ struct Records {
 
     Records(const Geometry& g, int width, const LinearAttentionStatePool& pool) {
         LayoutBuilder builder;
-        layout                  = plan_gdn_replay_records(builder, {.layers          = kLayers,
+        layout                  = plan_gdn_replay_records(builder, {.layers          = g.layers,
                                                                     .record_capacity = kRows,
                                                                     .width           = width,
                                                                     .conv_channels   = g.channels(),
@@ -590,6 +591,8 @@ int main() {
         int failures = 0;
         failures += run_geometry({"16/48", 16, 48});
         failures += run_geometry({"shard 8/24", 8, 24});
+        failures += run_geometry({"16/32", 16, 32, 30});
+        failures += run_geometry({"shard 8/16", 8, 16, 30});
         std::cout << (failures == 0 ? "OK" : "FAIL") << " flash_next_gdn\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

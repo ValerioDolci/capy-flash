@@ -13,8 +13,8 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr std::int32_t kGateUpRows = 2 * kMoeSlotsIntermediate; // 1280
-constexpr std::int32_t kDownRows   = kMoeSlotsHidden;           // 2560
+constexpr std::int32_t kGateUpRows = 2 * kMoeFlashNext.intermediate; // 1280
+constexpr std::int32_t kDownRows   = kMoeFlashNext.hidden;           // 2560
 
 void require(bool condition, const char* op, const std::string& message) {
     if (!condition) { throw std::invalid_argument(std::string(op) + ": " + message); }
@@ -44,12 +44,12 @@ std::int32_t validate_inputs(const Tensor& x, const Tensor& routed_ids,
     require_dense(x, DType::BF16, op, "x");
     const std::int32_t tokens = x.ne[1];
     require(tokens >= 1, op, "T must be positive");
-    require_columns(x, kMoeSlotsHidden, tokens, op, "x");
+    require_columns(x, kMoeFlashNext.hidden, tokens, op, "x");
     require(aligned16(x.data), op, "x must be 16-byte aligned");
     require_dense(routed_ids, DType::I32, op, "routed_ids");
-    require_columns(routed_ids, kMoeSlotsTopK, tokens, op, "routed_ids");
+    require_columns(routed_ids, kMoeFlashNext.top_k, tokens, op, "routed_ids");
     require_dense(routed_weights, DType::FP32, op, "routed_weights");
-    require_columns(routed_weights, kMoeSlotsTopK, tokens, op, "routed_weights");
+    require_columns(routed_weights, kMoeFlashNext.top_k, tokens, op, "routed_weights");
 
     require_dense(layer.slot_table, DType::I32, op, "slot_table");
     require(layer.slot_table.numel() <= (std::int64_t(1) << 30), op, "slot_table is too large");
@@ -75,16 +75,16 @@ std::int32_t validate_inputs(const Tensor& x, const Tensor& routed_ids,
 
 detail::GgufExperts experts_of(const MoeGgufLayer& layer) {
     detail::GgufExperts e;
-    e.table          = static_cast<const std::int32_t*>(layer.slot_table.data);
-    e.experts        = static_cast<std::int32_t>(layer.slot_table.numel());
-    e.slots          = layer.slots;
-    e.slot_offset    = layer.slot_offset;
-    e.base           = reinterpret_cast<const std::uint8_t*>(layer.base);
-    e.gate_up_base   = reinterpret_cast<const std::uint8_t*>(layer.gate_up_base);
-    e.down_base      = reinterpret_cast<const std::uint8_t*>(layer.down_base);
-    e.host_table     = layer.host_table;
-    e.gate_up_bytes  = kGateUpRows * moe_gguf_row_bytes(layer.gate_up_format, kMoeSlotsHidden);
-    e.down_bytes     = kDownRows * moe_gguf_row_bytes(layer.down_format, kMoeSlotsIntermediate);
+    e.table         = static_cast<const std::int32_t*>(layer.slot_table.data);
+    e.experts       = static_cast<std::int32_t>(layer.slot_table.numel());
+    e.slots         = layer.slots;
+    e.slot_offset   = layer.slot_offset;
+    e.base          = reinterpret_cast<const std::uint8_t*>(layer.base);
+    e.gate_up_base  = reinterpret_cast<const std::uint8_t*>(layer.gate_up_base);
+    e.down_base     = reinterpret_cast<const std::uint8_t*>(layer.down_base);
+    e.host_table    = layer.host_table;
+    e.gate_up_bytes = kGateUpRows * moe_gguf_row_bytes(layer.gate_up_format, kMoeFlashNext.hidden);
+    e.down_bytes    = kDownRows * moe_gguf_row_bytes(layer.down_format, kMoeFlashNext.intermediate);
     e.gate_up_format = layer.gate_up_format;
     e.down_format    = layer.down_format;
     return e;
@@ -123,7 +123,7 @@ void moe_slots_gguf(const Tensor& x, const Tensor& routed_ids, const Tensor& rou
     require(tokens <= kMoeSlotsMaxTokens, kOp, "T must be in [1,8]");
     require(out.dtype == DType::FP32 || out.dtype == DType::BF16, kOp, "out must be FP32 or BF16");
     require_dense(out, out.dtype, kOp, "out");
-    require_columns(out, kMoeSlotsHidden, tokens, kOp, "out");
+    require_columns(out, kMoeFlashNext.hidden, tokens, kOp, "out");
     require(aligned16(out.data), kOp, "out must be 16-byte aligned");
     require(mode == MoeSlotsOutput::Store || out.dtype == DType::FP32, kOp,
             "Accumulate requires an FP32 out");
@@ -168,7 +168,7 @@ void moe_grouped_gguf(const Tensor& x, const Tensor& routed_ids, const Tensor& r
     require(layer.slot_table.numel() <= detail::kGgufGroupedMaxExperts, kOp,
             "slot_table must have at most 1024 experts");
     require_dense(out, DType::FP32, kOp, "out");
-    require_columns(out, kMoeSlotsHidden, tokens, kOp, "out");
+    require_columns(out, kMoeFlashNext.hidden, tokens, kOp, "out");
     require(aligned16(out.data), kOp, "out must be 16-byte aligned");
 
     const std::int32_t chunk          = std::min(tokens, detail::kGgufGroupedChunkColumns);
@@ -180,8 +180,8 @@ void moe_grouped_gguf(const Tensor& x, const Tensor& routed_ids, const Tensor& r
     auto* base = static_cast<std::byte*>(workspace.alloc_bytes(l.total).data);
     const detail::GgufExperts experts = experts_of(layer);
     for (std::int32_t begin = 0; begin < tokens; begin += chunk) {
-        const std::int64_t k0 = static_cast<std::int64_t>(begin) * kMoeSlotsTopK;
-        const std::int64_t h0 = static_cast<std::int64_t>(begin) * kMoeSlotsHidden;
+        const std::int64_t k0 = static_cast<std::int64_t>(begin) * kMoeFlashNext.top_k;
+        const std::int64_t h0 = static_cast<std::int64_t>(begin) * kMoeFlashNext.hidden;
         detail::GgufGroupedPiece c;
         c.x              = static_cast<const __nv_bfloat16*>(x.data) + h0;
         c.ids            = static_cast<const std::int32_t*>(routed_ids.data) + k0;

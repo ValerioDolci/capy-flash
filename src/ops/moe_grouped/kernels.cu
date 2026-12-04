@@ -14,7 +14,7 @@
 // Pipeline per piece of <= kMoeGroupedChunkColumns tokens:
 //   * assignments (token, k) with a slot are counted per expert and placed in expert order;
 //   * x is quantized once with the layer's gate/up input divisor;
-//   * a job is one 64-column tile of one expert: gate/up reads that expert's 1280 rows from its
+//   * a job is one 64-column tile of one expert: gate/up reads that expert's 2I rows from its
 //     slot and only its columns, applies SwiGLU and writes h as NVFP4 with the down divisor;
 //   * down writes one FP32 row per assignment; the merge sums the routes of a token in k order.
 #include "ops/moe_grouped/launch.h"
@@ -22,6 +22,7 @@
 
 #include "core/device.h" // CUDA_CHECK
 #include "ops/common/math.cuh"
+#include "ops/common/moe_geometry_dispatch.h"
 #include "ops/common/moe_grouping.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
@@ -36,10 +37,8 @@
 namespace ninfer::ops::detail {
 namespace {
 
-constexpr int H = kMoeSlotsHidden; // 2560
-constexpr int E = 512;
-constexpr int K = kMoeSlotsTopK;         // 10
-constexpr int I = kMoeSlotsIntermediate; // 640
+// The pipeline is instantiated per registered geometry: hidden H, expert width I, E experts,
+// top-K.
 
 // ---- routed NVFP4 W4A4 MMA kernel (from ninfer-ext nvfp4_w4a4_mma.cuh) ------------------------
 
@@ -436,11 +435,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 using Schedule = MmaSchedule<64, 128, 128, 2, 4, 2, 3>;
 static_assert(Schedule::kBlockM == kMoeGroupedJobColumns);
 constexpr int kPairRows = Schedule::kBlockN / 2;
-static_assert((kPairRows & (kPairRows - 1)) == 0 && I % kPairRows == 0);
-static_assert(H % Schedule::kBlockN == 0);
-
-using GateUpGeometry = Geometry<2 * I, H>;
-using DownGeometry   = Geometry<H, I>;
+static_assert((kPairRows & (kPairRows - 1)) == 0);
 
 // The grid is sized from a host bound on the work list; the real count lives on the device.
 struct Jobs {
@@ -488,6 +483,7 @@ struct DownRaster {
 
 // A pair tile stages kPairRows gate rows and the matching up rows of the job's slot (rows within
 // the slot: the kernel adds slot * stride to each plane).
+template <int I>
 struct GateUpRows {
     static constexpr bool kContiguous = false;
 
@@ -543,7 +539,8 @@ struct GatherMiddle {
     }
 };
 
-// Weight divisors by expert id: gate of e at 2e, up at 2e+1 (row of the slot's 1280 rows).
+// Weight divisors by expert id: gate of e at 2e, up at 2e+1 (row of the slot's 2I rows).
+template <int I>
 struct GateUpDivisor {
     const float* __restrict__ divisors;
     Jobs jobs;
@@ -601,6 +598,7 @@ __device__ __forceinline__ std::uint32_t pack_e2m1x8(const float2 (&values)[4]) 
 // One store is half an NVFP4 group of h; the group maximum is completed across the neighbouring
 // lane, which always holds the same token. The CTA covers intermediate rows
 // [blockIdx.x * kPairRows, + kPairRows); `local_row` is the row within them.
+template <int I>
 struct GateUpOutput {
     std::uint8_t* codes;
     std::uint8_t* scales;
@@ -643,6 +641,7 @@ struct GateUpOutput {
     }
 };
 
+template <int H>
 struct DownOutput {
     float* data;
     const std::int32_t* __restrict__ offsets;
@@ -659,6 +658,7 @@ struct DownOutput {
 };
 
 // rank[a] orders assignment a among those of its expert; -1 = the expert has no slot.
+template <int E>
 __global__ void count_kernel(const std::int32_t* __restrict__ ids,
                              const std::int32_t* __restrict__ table, std::int32_t slots,
                              std::int32_t assignments, std::int32_t* __restrict__ counts,
@@ -712,6 +712,7 @@ namespace {
 
 // count / scan / place of `columns` tokens' assignments: offsets, the job list, packed_token
 // (grouped position -> token) and packed_index (assignment -> grouped position).
+template <int E, int K>
 void group_launch(const std::int32_t* ids, std::int32_t columns, const std::int32_t* table,
                   std::int32_t slots, std::int32_t* counts, std::int32_t* rank,
                   std::int32_t* offsets, const Jobs& jobs, std::int32_t* packed_token,
@@ -719,7 +720,7 @@ void group_launch(const std::int32_t* ids, std::int32_t columns, const std::int3
     const int assignments = columns * K;
     const int blocks      = (assignments + 255) / 256;
     CUDA_CHECK(cudaMemsetAsync(counts, 0, sizeof(std::int32_t) * E, stream));
-    count_kernel<<<blocks, 256, 0, stream>>>(ids, table, slots, assignments, counts, rank);
+    count_kernel<E><<<blocks, 256, 0, stream>>>(ids, table, slots, assignments, counts, rank);
     CUDA_CHECK(cudaGetLastError());
     grouped_scan_kernel<E><<<1, E, 0, stream>>>(
         counts, table, offsets, const_cast<std::int32_t*>(jobs.experts),
@@ -734,39 +735,42 @@ void group_launch(const std::int32_t* ids, std::int32_t columns, const std::int3
 }
 
 // x quantized once, then gate/up of every job of the grouping into middle (grouped order).
+template <int H, int I>
 void gate_up_launch(const MoeGroupedPiece& c, const Jobs& jobs, std::int32_t max_jobs,
                     cudaStream_t stream) {
-    const int groups = c.columns * (H / 16);
+    static_assert(I % kPairRows == 0 && H % Schedule::kBlockN == 0);
+    using GateUpGeometry = Geometry<2 * I, H>;
+    const int groups     = c.columns * (H / 16);
     quantize_kernel<<<(groups + 255) / 256, 256, 0, stream>>>(c.x, c.input_codes, c.input_scales,
                                                               groups, c.gate_up_input_divisor);
     CUDA_CHECK(cudaGetLastError());
     const Activation input{c.input_codes, c.input_scales};
-    const GateUpOutput output{c.middle_codes, c.middle_scales, c.offsets, jobs,
-                              c.down_input_divisor};
-    const GateUpDivisor epilogue{c.gate_up_divisors, jobs};
+    const GateUpOutput<I> output{c.middle_codes, c.middle_scales, c.offsets, jobs,
+                                 c.down_input_divisor};
+    const GateUpDivisor<I> epilogue{c.gate_up_divisors, jobs};
     const dim3 grid(I / kPairRows, max_jobs);
-    grouped_mma_kernel<GateUpGeometry, Schedule, GateUpDivisor, GateUpOutput, GateUpRows, true,
-                       GatherTokens, GateUpRaster><<<grid, Schedule::kThreads, 0, stream>>>(
+    grouped_mma_kernel<GateUpGeometry, Schedule, GateUpDivisor<I>, GateUpOutput<I>, GateUpRows<I>,
+                       true, GatherTokens, GateUpRaster><<<grid, Schedule::kThreads, 0, stream>>>(
         input, c.planes[0], c.planes[1], c.strides[0], c.strides[1], 1.0F / c.gate_up_input_divisor,
-        epilogue, output, GateUpRows{}, GatherTokens{c.packed_token, c.offsets, jobs},
+        epilogue, output, GateUpRows<I>{}, GatherTokens{c.packed_token, c.offsets, jobs},
         GateUpRaster{jobs});
     CUDA_CHECK(cudaGetLastError());
 }
 
-} // namespace
-
-void moe_grouped_launch(const MoeGroupedPiece& c, cudaStream_t stream) {
+template <int H, int I, int E, int K>
+void piece_launch(const MoeGroupedPiece& c, cudaStream_t stream) {
+    using DownGeometry = Geometry<H, I>;
     const Jobs jobs{c.job_experts, c.job_columns, c.job_slots, c.job_count};
-    const int max_jobs = moe_grouped_max_jobs(c.columns);
-    group_launch(c.ids, c.columns, c.table, c.slots, c.counts, c.rank, c.offsets, jobs,
-                 c.packed_token, c.packed_index, stream);
-    gate_up_launch(c, jobs, max_jobs, stream);
+    const int max_jobs = moe_grouped_max_jobs(c.geometry, c.columns);
+    group_launch<E, K>(c.ids, c.columns, c.table, c.slots, c.counts, c.rank, c.offsets, jobs,
+                       c.packed_token, c.packed_index, stream);
+    gate_up_launch<H, I>(c, jobs, max_jobs, stream);
     {
         const Activation middle{c.middle_codes, c.middle_scales};
-        const DownOutput output{c.grouped, c.offsets, jobs};
+        const DownOutput<H> output{c.grouped, c.offsets, jobs};
         const DownDivisor epilogue{c.down_divisors, jobs};
         const dim3 grid(H / Schedule::kBlockN, max_jobs);
-        grouped_mma_kernel<DownGeometry, Schedule, DownDivisor, DownOutput, IdentityRows, false,
+        grouped_mma_kernel<DownGeometry, Schedule, DownDivisor, DownOutput<H>, IdentityRows, false,
                            PackedTokens, DownRaster, true><<<grid, Schedule::kThreads, 0, stream>>>(
             middle, c.planes[2], c.planes[3], c.strides[2], c.strides[3],
             1.0F / c.down_input_divisor, epilogue, output, IdentityRows{},
@@ -778,31 +782,32 @@ void moe_grouped_launch(const MoeGroupedPiece& c, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-void moe_grouped_wide_launch(
-    const MoeGroupedWide& w, cudaStream_t stream,
-    const std::function<void(std::int32_t first, std::int32_t count)>& piece_done) {
+template <int H, int I, int E, int K>
+void wide_launch(const MoeGroupedWide& w, cudaStream_t stream,
+                 const std::function<void(std::int32_t first, std::int32_t count)>& piece_done) {
+    using DownGeometry       = Geometry<H, I>;
     const MoeGroupedPiece& c = w.call;
     const Jobs jobs{c.job_experts, c.job_columns, c.job_slots, c.job_count};
-    group_launch(c.ids, c.columns, c.table, c.slots, c.counts, c.rank, c.offsets, jobs,
-                 c.packed_token, c.packed_index, stream);
-    gate_up_launch(c, jobs, moe_grouped_max_jobs(c.columns), stream);
+    group_launch<E, K>(c.ids, c.columns, c.table, c.slots, c.counts, c.rank, c.offsets, jobs,
+                       c.packed_token, c.packed_index, stream);
+    gate_up_launch<H, I>(c, jobs, moe_grouped_max_jobs(c.geometry, c.columns), stream);
     const Jobs piece_jobs{w.piece_job_experts, w.piece_job_columns, w.piece_job_slots,
                           w.piece_job_count};
     const Activation middle{c.middle_codes, c.middle_scales};
     for (std::int32_t begin = 0; begin < c.columns; begin += kMoeGroupedChunkColumns) {
         const std::int32_t columns = std::min(kMoeGroupedChunkColumns, c.columns - begin);
         const std::int64_t k0      = static_cast<std::int64_t>(begin) * K;
-        group_launch(c.ids + k0, columns, c.table, c.slots, w.piece_counts, w.piece_rank,
-                     w.piece_offsets, piece_jobs, nullptr, nullptr, stream);
+        group_launch<E, K>(c.ids + k0, columns, c.table, c.slots, w.piece_counts, w.piece_rank,
+                           w.piece_offsets, piece_jobs, nullptr, nullptr, stream);
         const int assignments = columns * K;
         place_piece_kernel<<<(assignments + 255) / 256, 256, 0, stream>>>(
             c.ids + k0, w.piece_rank, assignments, w.piece_offsets, c.packed_index + k0,
             w.piece_index, w.piece_middle_row);
         CUDA_CHECK(cudaGetLastError());
-        const DownOutput output{c.grouped, w.piece_offsets, piece_jobs};
+        const DownOutput<H> output{c.grouped, w.piece_offsets, piece_jobs};
         const DownDivisor epilogue{c.down_divisors, piece_jobs};
-        const dim3 grid(H / Schedule::kBlockN, moe_grouped_max_jobs(columns));
-        grouped_mma_kernel<DownGeometry, Schedule, DownDivisor, DownOutput, IdentityRows, false,
+        const dim3 grid(H / Schedule::kBlockN, moe_grouped_max_jobs(c.geometry, columns));
+        grouped_mma_kernel<DownGeometry, Schedule, DownDivisor, DownOutput<H>, IdentityRows, false,
                            GatherMiddle, DownRaster, true><<<grid, Schedule::kThreads, 0, stream>>>(
             middle, c.planes[2], c.planes[3], c.strides[2], c.strides[3],
             1.0F / c.down_input_divisor, epilogue, output, IdentityRows{},
@@ -813,6 +818,34 @@ void moe_grouped_wide_launch(
         CUDA_CHECK(cudaGetLastError());
         if (piece_done) { piece_done(begin, columns); }
     }
+}
+
+// Runs launch.template operator()<H, I, E, K>() for the registered geometry `g`.
+template <class Launch>
+void dispatch(const MoeGeometry& g, Launch&& launch) {
+    const bool launched = visit_moe_geometry(
+        [&](const MoeGeometry& r) { return r == g; },
+        [&](auto index) {
+            constexpr MoeGeometry G = kMoeGeometries[decltype(index)::value];
+            launch.template operator()<G.hidden, G.intermediate, G.experts, G.top_k>();
+        });
+    if (!launched) {
+        throw std::invalid_argument("moe_grouped_nvfp4: unsupported expert geometry");
+    }
+}
+
+} // namespace
+
+void moe_grouped_launch(const MoeGroupedPiece& c, cudaStream_t stream) {
+    dispatch(c.geometry,
+             [&]<int H, int I, int E, int K>() { piece_launch<H, I, E, K>(c, stream); });
+}
+
+void moe_grouped_wide_launch(
+    const MoeGroupedWide& w, cudaStream_t stream,
+    const std::function<void(std::int32_t first, std::int32_t count)>& piece_done) {
+    dispatch(w.call.geometry,
+             [&]<int H, int I, int E, int K>() { wide_launch<H, I, E, K>(w, stream, piece_done); });
 }
 
 } // namespace ninfer::ops::detail

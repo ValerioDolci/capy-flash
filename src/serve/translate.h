@@ -20,12 +20,15 @@ using MediaAcquirer = std::function<ninfer::OwnedMedia(const ContentPart&)>;
 // How a model family reads a reasoning effort.
 // - Qwen: the Qwen3.8 template knows low, medium and xhigh only, so the other names fold onto
 //   those tiers (Qwen3.6 ignores the effort); a number is rejected.
+// - Qwen4: its template knows low, high, xhigh and off (disabled thinking); the other names fold
+//   onto those tiers, off is none; a number is rejected.
 // - Inkling2: its template maps every name itself (minimal 0.1, low 0.2, medium 0.7, high 0.9,
 //   xhigh and max 0.99) and takes a number in [0, 0.99]; both pass through unchanged.
-enum class ReasoningEffortFamily : std::uint8_t { Qwen, Inkling2 };
+// off is none for every family.
+enum class ReasoningEffortFamily : std::uint8_t { Qwen, Qwen4, Inkling2 };
 
-// The family of a loaded model, from LoadSummary::architecture.
-[[nodiscard]] ReasoningEffortFamily reasoning_effort_family(std::string_view architecture) noexcept;
+// The family of a loaded model, from LoadSummary::chat_format.
+[[nodiscard]] ReasoningEffortFamily reasoning_effort_family(ninfer::ChatFormat format) noexcept;
 
 struct ResolvedPromptSemantics {
     std::optional<bool> enable_thinking;

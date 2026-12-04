@@ -197,6 +197,7 @@ ConstructedModel construct_model(const EngineOptions& options, ExecutionContext&
     summary.architecture      = std::string(kTextArchitecture);
     summary.turn_anchors      = 0;
     summary.model_name        = instance->model->info().name;
+    summary.chat_format       = ChatFormat::Inkling2;
     summary.prefill_signature = signature;
     std::set<std::string> formats;
     const auto& loaded = *instance->model;

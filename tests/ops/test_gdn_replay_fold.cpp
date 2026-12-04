@@ -789,6 +789,14 @@ int main() {
     // The 4-layer synthetic Flash-Next checkpoints (3 GDN layers), MTP verify windows.
     failures += run_case({3, 48, 10240}, 4, 1, {3}, 1903U, true);
     failures += run_case({3, 48, 10240}, 4, 2, {0, 4}, 1905U);
+    // The 16/32 head geometry (Qwen4-35B-A3B): its 30 GDN layers on one rank at tp 2, and the
+    // 4-layer synthetic checkpoints (3 GDN layers) at tp 1 and tp 2.
+    failures += run_case({30, 16, 4096, 8}, 4, 1, {3}, 1907U, true);
+    failures += run_case({30, 16, 4096, 8}, 8, 4, {8, 0, 2, 5}, 1909U);
+    failures += run_case({3, 32, 8192}, 4, 1, {3}, 1911U, true);
+    failures += run_case({3, 32, 8192}, 4, 2, {0, 4}, 1913U);
+    failures += run_case({3, 16, 4096, 8}, 4, 1, {3}, 1915U, true);
+    failures += run_case({3, 16, 4096, 8}, 4, 2, {4, 1}, 1917U);
     failures += run_record_fold_rounds();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_replay_fold\n";
     return failures == 0 ? 0 : 1;

@@ -6,7 +6,8 @@
 #
 #   --dir DIR          where the release and the model go (default ~/capy-flash)
 #   --model NAME       flash-next (default, Qwen3.8-Flash-Next, 126.6 GB), flash-next-64gb (64 GB of RAM,
-#                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB)
+#                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
+#                      qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images)
 #                      or inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
 #   --version vX.Y.Z   release tag (default: the latest release)
 #   --check            only check the machine, download nothing
@@ -16,10 +17,11 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-usage: install.sh [--dir DIR] [--model flash-next|flash-next-64gb|27b|27b-16gb|inkling2-mini] [--version vX.Y.Z] [--check] [--no-model] [--verify-model]
+usage: install.sh [--dir DIR] [--model flash-next|flash-next-64gb|27b|27b-16gb|qwen4-35b|inkling2-mini] [--version vX.Y.Z] [--check] [--no-model] [--verify-model]
   --dir DIR          where the release and the model go (default ~/capy-flash)
   --model NAME       flash-next (default, Qwen3.8-Flash-Next, 126.6 GB), flash-next-64gb (64 GB of RAM,
-                     108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB)
+                     108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
+                     qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images)
                      or inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
   --version vX.Y.Z   release tag (default: the latest release)
   --check            only check the machine, download nothing
@@ -78,6 +80,14 @@ case $model in
     launcher=serve-tp2.sh
     model_id=qwen3.8-27b
     need_ram_gib=8 need_disk_gb=22 need_simd=0 need_gpus=2 ;;
+  qwen4-35b)
+    # Every routed expert resident on the two GPUs; the expert banks pass through RAM while loading, and the
+    # n-gram table is read in place from the artifact file (keep it on an SSD).
+    hf_repo=Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash
+    artifact=qwen4_35b_a3b_nvfp4_a16_vision.ninfer
+    launcher=serve-qwen4-35b.sh
+    model_id=qwen4-35b-a3b
+    need_ram_gib=28 need_disk_gb=47 need_simd=0 need_gpus=2 ;;
   inkling2-mini)
     # The artifact holds the text model and both drafters (DSpark, DFlash2): the released weights, not requantized.
     hf_repo=Feyd89/Inkling-2-Mini-NVFP4-capy-flash
@@ -85,7 +95,7 @@ case $model in
     launcher=capy-serve-inkling2-mini.sh
     model_id=inkling-2-mini
     need_ram_gib=8 need_disk_gb=23 need_simd=0 need_gpus=2 ;;
-  *) echo "install.sh: --model must be flash-next, flash-next-64gb, 27b, 27b-16gb or inkling2-mini" >&2; exit 2 ;;
+  *) echo "install.sh: --model must be flash-next, flash-next-64gb, 27b, 27b-16gb, qwen4-35b or inkling2-mini" >&2; exit 2 ;;
 esac
 convert_model=0
 if [ -z "$hf_repo" ] && [ "$fetch_model" = 1 ]; then fetch_model=0; convert_model=1; fi
@@ -222,6 +232,9 @@ $( [ "$model" = flash-next-64gb ] && echo "
 (one GPU: NINFER_DEVICES=0 $dir/current/$launcher $dir/models/$model/$artifact)" )
 $( case "$model" in 27b|27b-16gb) echo "
 (text only, more room for the KV: NINFER_VISION=0 $dir/current/$launcher $dir/models/$model/$artifact)" ;;
+  qwen4-35b) echo "
+(images: $dir/current/$launcher $dir/models/$model/$artifact --vision --vision-device 1 --max-vision-tokens 4096)
+(up to 1,048,576 tokens with the KV cache in RAM: NINFER_MAX_CONTEXT=1048576 $dir/current/$launcher $dir/models/$model/$artifact --kv-capacity 1048576 --kv-ram-active)" ;;
   inkling2-mini) echo "
 (both drafters are on, same text; the DSpark drafter alone: NINFER_DRAFTER=1 $dir/current/$launcher $dir/models/$model/$artifact)
 (no drafter: NINFER_DRAFTER=0 $dir/current/$launcher $dir/models/$model/$artifact)

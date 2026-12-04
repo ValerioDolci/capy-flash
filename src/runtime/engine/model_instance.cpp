@@ -477,6 +477,13 @@ ConstructedModel construct_model_on(const EngineOptions& requested, DeviceContex
             : models::qwen3_5::create_program(instance->parameters, std::move(sequence), device,
                                               options.startup_observer);
     synchronize_ranks(device, execution);
+    // Resident experts: every rank copied its partition of the expert banks into its pool while
+    // the Program was built; nothing reads the host copy any more.
+    const std::uint64_t host_released =
+        options.routed_experts.backend == RoutedExpertBackend::Resident &&
+                instance->model->config().text.qwen4_routed_experts()
+            ? instance->model->release_pageable_host_weights()
+            : 0;
     program.complete();
     instance->kv_capacity_resolution.available_after_startup_bytes =
         free_runtime_bytes(device, execution);
@@ -486,6 +493,7 @@ ConstructedModel construct_model_on(const EngineOptions& requested, DeviceContex
     summary.architecture      = std::string(registered.text);
     summary.turn_anchors      = registered.turn_anchors;
     summary.model_name        = instance->model->info().name;
+    summary.chat_format       = instance->frontend.chat_format();
     summary.prefill_signature = signature;
     // Every rank's resident formats: at tp 2 the Vision tower may sit on rank 1 alone and the
     // drafter and proposal head on rank 0 alone, so neither rank's views list them all.
@@ -511,6 +519,7 @@ ConstructedModel construct_model_on(const EngineOptions& requested, DeviceContex
     summary.host_mapped_objects      = stats.host_mapped_objects;
     summary.host_pinned_limit_bytes  = stats.host_pinned_limit_bytes;
     summary.host_pinned_alloc_failed = stats.host_pinned_alloc_failed;
+    summary.host_released_bytes      = host_released;
     for (int i = 0; i < stats.device_count; ++i) {
         const auto rank = static_cast<std::size_t>(i);
         summary.devices.push_back(

@@ -355,6 +355,14 @@ int main() {
                                6200U + static_cast<std::uint32_t>(T));
     }
 
+    // The 16/32-head GDN geometry (Qwen4-35B-A3B: 8192 channels) and its two-device half.
+    for (const std::int32_t T : {1, 16, 17, 65, 257}) {
+        failures += split_case(8192, 2048, 2048, 4096, T, T == 17, false,
+                               6400U + static_cast<std::uint32_t>(T));
+        failures += split_case(4096, 1024, 1024, 2048, T, false, false,
+                               6500U + static_cast<std::uint32_t>(T));
+    }
+
     // Argument rejection, on both sides of the route bound.
     failures += split_rejection_case(16);
     failures += split_rejection_case(128);

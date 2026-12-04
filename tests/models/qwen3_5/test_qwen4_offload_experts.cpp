@@ -61,8 +61,8 @@ using namespace ninfer;
 using namespace ninfer::models::qwen3_5::execution;
 
 constexpr std::int32_t kExperts = 512;
-constexpr std::int32_t kTopK    = ops::kMoeSlotsTopK;
-constexpr std::int32_t kHidden  = ops::kMoeSlotsHidden;
+constexpr std::int32_t kTopK    = ops::kMoeFlashNext.top_k;
+constexpr std::int32_t kHidden  = ops::kMoeFlashNext.hidden;
 constexpr std::int32_t kLayers  = 2; // layer 0: a Text layer, layer 1: the MTP layer
 constexpr std::int32_t kSlots   = 16;
 constexpr std::int32_t kPrompt  = 12; // largest prompt call (columns)
@@ -116,9 +116,9 @@ struct Bank {
     Qwen4ExpertBank view;
 
     explicit Bank(std::uint64_t seed) {
-        const std::int64_t bytes[4] = {ops::kMoeSlotsGateUpCodeBytes,
-                                       ops::kMoeSlotsGateUpScaleBytes, ops::kMoeSlotsDownCodeBytes,
-                                       ops::kMoeSlotsDownScaleBytes};
+        const std::int64_t bytes[4] = {
+            ops::kMoeFlashNext.gate_up_code_bytes(), ops::kMoeFlashNext.gate_up_scale_bytes(),
+            ops::kMoeFlashNext.down_code_bytes(), ops::kMoeFlashNext.down_scale_bytes()};
         for (int q = 0; q < 4; ++q) {
             plane[q] = host_mapped<std::byte>(static_cast<std::size_t>(bytes[q]) * kExperts);
         }
@@ -146,10 +146,10 @@ struct Bank {
         for (std::int32_t e = 0; e < kResidentSet; ++e) { fill(e); }
         for (std::int32_t e = kMissFirst; e < kMissFirst + kMissCount; ++e) { fill(e); }
         view.bank = ops::MoeSlotPool{
-            .gate_up_codes  = {plane[0], ops::kMoeSlotsGateUpCodeBytes},
-            .gate_up_scales = {plane[1], ops::kMoeSlotsGateUpScaleBytes},
-            .down_codes     = {plane[2], ops::kMoeSlotsDownCodeBytes},
-            .down_scales    = {plane[3], ops::kMoeSlotsDownScaleBytes},
+            .gate_up_codes  = {plane[0], ops::kMoeFlashNext.gate_up_code_bytes()},
+            .gate_up_scales = {plane[1], ops::kMoeFlashNext.gate_up_scale_bytes()},
+            .down_codes     = {plane[2], ops::kMoeFlashNext.down_code_bytes()},
+            .down_scales    = {plane[3], ops::kMoeFlashNext.down_scale_bytes()},
             .slots          = kExperts,
         };
         view.gate_up_divisors      = gate_up_divisors;

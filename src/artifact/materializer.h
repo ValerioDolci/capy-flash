@@ -104,6 +104,11 @@ struct MaterializationPlan {
     // in RAM's Host planes): the host-mapped parents keep at most the limit minus them
     // page-locked, and a failed whole allocation leaves room for them.
     std::uint64_t host_pinned_reserved_bytes = 0;
+    // Load-only copies: every host-mapped parent with pageable_rank > 0 goes to pageable memory,
+    // whatever the page-locked limit (the rank 0 parents stay page-locked), for a model backend
+    // that copies them to its devices once and then gives them back
+    // (MaterializedArtifact::release_pageable_host_weights).
+    bool host_pageable_ranked = false;
     // Residency::HostFile objects, mapped read-only from their files (object order).
     std::vector<ObjectHandle> file_objects;
     // The host-mapped bytes of an earlier Engine of this process, adopted when they match.
@@ -198,6 +203,13 @@ public:
     // artifact; null without any, or with the exclusive tier (it writes them). The parents keep
     // pointing into them, so the caller frees the Engine using them right after.
     [[nodiscard]] std::shared_ptr<RetainedHostWeights> release_host_weights();
+
+    // Frees the pageable host copies of the host-mapped parents (pinned fallback, or every ranked
+    // parent under MaterializationPlan::host_pageable_ranked) and returns their bytes; 0 without
+    // any. Their parents keep pointing at the freed memory: only a caller whose readers are done
+    // with them (a backend that holds device copies) releases them. release_host_weights() then
+    // hands out nothing: a later load reads every parent again.
+    std::uint64_t release_pageable_host_weights();
 
 private:
     friend MaterializedArtifact materialize(const Reader&, MaterializationPlan&&,

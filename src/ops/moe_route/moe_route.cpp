@@ -4,6 +4,7 @@
 
 #include "ops/moe_route/launch.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -20,20 +21,28 @@ void require_dense(const Tensor& t, DType dtype, const char* op, const char* lab
             std::string(label) + " must be contiguous and non-empty with the expected dtype");
 }
 
-void require_routed(const Tensor& t, DType dtype, std::int32_t columns, const char* op,
-                    const char* label) {
+void require_routed(const Tensor& t, DType dtype, std::int32_t top_k, std::int32_t columns,
+                    const char* op, const char* label) {
     require_dense(t, dtype, op, label);
-    require(t.ne[0] == kMoeRouteTopK && t.ne[1] == columns && t.ne[2] == 1 && t.ne[3] == 1, op,
-            std::string(label) + " must be [10,T]");
+    require(t.ne[0] == top_k && t.ne[1] == columns && t.ne[2] == 1 && t.ne[3] == 1, op,
+            std::string(label) + " must be [K,T]");
 }
 
 constexpr std::size_t align256(std::size_t value) { return (value + 255) / 256 * 256; }
 
+std::string geometry_text(std::int32_t hidden, std::int32_t experts, std::int32_t top_k) {
+    return "hidden " + std::to_string(hidden) + ", " + std::to_string(experts) + " experts, top-" +
+           std::to_string(top_k);
+}
+
 } // namespace
 
-std::size_t moe_route_workspace_bytes(std::int32_t tokens) {
-    if (tokens <= 0) { throw std::invalid_argument("moe_route_workspace_bytes: T <= 0"); }
-    return align256(static_cast<std::size_t>(tokens) * (kMoeRouteExperts + 1) * sizeof(float)) +
+std::size_t moe_route_workspace_bytes(std::int32_t experts, std::int32_t tokens) {
+    if (tokens <= 0 || experts <= 0) {
+        throw std::invalid_argument("moe_route_workspace_bytes: E <= 0 or T <= 0");
+    }
+    return align256(static_cast<std::size_t>(tokens) * (static_cast<std::size_t>(experts) + 1) *
+                    sizeof(float)) +
            256;
 }
 
@@ -42,12 +51,19 @@ void moe_route(const Tensor& x, const Tensor& router, WorkspaceArena& workspace,
                const Tensor* valid_columns, MoeRouteColumns routed_columns) {
     constexpr const char* op = "moe_route";
     require_dense(x, DType::BF16, op, "x");
-    require(x.ne[0] == kMoeRouteHidden && x.ne[2] == 1 && x.ne[3] == 1, op, "x must be [2560,T]");
+    require(x.ne[2] == 1 && x.ne[3] == 1, op, "x must be [H,T]");
     require_dense(router, DType::BF16, op, "router");
-    require(router.numel() == static_cast<std::int64_t>(kMoeRouteExperts + 1) * kMoeRouteHidden, op,
-            "router must be BF16 [2560,513]");
-    require_routed(ids, DType::I32, x.ne[1], op, "ids");
-    require_routed(weights, DType::FP32, x.ne[1], op, "weights");
+    require(router.ne[0] == x.ne[0] && router.ne[1] >= 2 && router.ne[2] == 1 && router.ne[3] == 1,
+            op, "router must be BF16 [H,E+1]");
+    require_dense(ids, DType::I32, op, "ids");
+    const std::int32_t hidden = x.ne[0], experts = router.ne[1] - 1, top_k = ids.ne[0];
+    require(std::any_of(kMoeGeometries.begin(), kMoeGeometries.end(),
+                        [&](const MoeGeometry& g) {
+                            return g.hidden == hidden && g.experts == experts && g.top_k == top_k;
+                        }),
+            op, "unsupported router geometry (" + geometry_text(hidden, experts, top_k) + ")");
+    require_routed(ids, DType::I32, top_k, x.ne[1], op, "ids");
+    require_routed(weights, DType::FP32, top_k, x.ne[1], op, "weights");
     require_dense(shared_gate, DType::FP32, op, "shared gate");
     require(shared_gate.numel() == x.ne[1], op, "shared gate must be [T]");
     require(reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0 &&
@@ -62,10 +78,11 @@ void moe_route(const Tensor& x, const Tensor& router, WorkspaceArena& workspace,
     require(valid_columns != nullptr || routed_columns == MoeRouteColumns::ValidPrefix, op,
             "LastValid routing needs valid columns");
     auto scope   = workspace.scope();
-    auto* logits = static_cast<float*>(
-        workspace
-            .alloc_bytes(static_cast<std::size_t>(x.ne[1]) * (kMoeRouteExperts + 1) * sizeof(float))
-            .data);
+    auto* logits = static_cast<float*>(workspace
+                                           .alloc_bytes(static_cast<std::size_t>(x.ne[1]) *
+                                                        (static_cast<std::size_t>(experts) + 1) *
+                                                        sizeof(float))
+                                           .data);
     detail::moe_route_launch(x, router, logits, ids, weights, shared_gate, valid_columns,
                              routed_columns == MoeRouteColumns::LastValid, stream);
 }

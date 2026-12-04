@@ -389,13 +389,15 @@ public:
 
     Qwen4ExpertBank expert_bank(const MoeWeights& moe, bool mtp = false,
                                 UniformDivisors* uniform = nullptr) const {
-        const auto& config = model_.config().text;
-        const auto& geo    = std::get<MoeConfig>(config.ffn);
-        if (geo.num_experts != 512 || geo.num_experts_per_tok != ops::kMoeSlotsTopK ||
-            geo.moe_intermediate_size != ops::kMoeSlotsIntermediate ||
-            config.hidden_size != ops::kMoeSlotsHidden) {
+        const auto& config           = model_.config().text;
+        const auto& geo              = std::get<MoeConfig>(config.ffn);
+        const ops::MoeGeometry shape = routed_expert_geometry(config);
+        if (!ops::moe_geometry_registered(shape)) {
             throw std::invalid_argument(
-                "routed experts implement the 2560/512/top-10/640 geometry");
+                "routed experts of hidden " + std::to_string(shape.hidden) + ", width " +
+                std::to_string(shape.intermediate) + ", " + std::to_string(shape.experts) +
+                " experts, top-" + std::to_string(shape.top_k) +
+                ": no expert kernels for this geometry (ops/moe_geometry.h lists them)");
         }
         const auto single = [&](WeightId id) -> const WeightRegion& {
             const auto& parts = weight(id).view.parts;
@@ -420,6 +422,10 @@ public:
         }
         if (gate_up->geometry.layout == QuantLayout::GgufBlocks ||
             down->geometry.layout == QuantLayout::GgufBlocks) {
+            if (shape != ops::kMoeFlashNext) {
+                throw std::invalid_argument(
+                    "GGUF routed experts implement the Flash-Next expert geometry alone");
+            }
             return gguf_bank(*gate_up, *down);
         }
         for (const auto* parent : {gate_up, down}) {
@@ -437,13 +443,12 @@ public:
                 "routed expert banks must keep one weight divisor per matrix (stacked planes)");
         }
         Qwen4ExpertBank out;
-        out.bank.gate_up_codes  = {gate_up->data, ops::kMoeSlotsGateUpCodeBytes};
+        out.bank.gate_up_codes  = {gate_up->data, shape.gate_up_code_bytes()};
         out.bank.gate_up_scales = {gate_up->data + gate_up->geometry.scale_offset,
-                                   ops::kMoeSlotsGateUpScaleBytes};
-        out.bank.down_codes     = {down->data, ops::kMoeSlotsDownCodeBytes};
-        out.bank.down_scales    = {down->data + down->geometry.scale_offset,
-                                   ops::kMoeSlotsDownScaleBytes};
-        out.bank.slots          = static_cast<std::int32_t>(geo.num_experts);
+                                   shape.gate_up_scale_bytes()};
+        out.bank.down_codes     = {down->data, shape.down_code_bytes()};
+        out.bank.down_scales = {down->data + down->geometry.scale_offset, shape.down_scale_bytes()};
+        out.bank.slots       = static_cast<std::int32_t>(geo.num_experts);
         out.gate_up_divisors =
             reinterpret_cast<const float*>(gate_up->data + gate_up->geometry.divisor_offset);
         out.down_divisors =
@@ -459,20 +464,25 @@ public:
             out.gate_up_divisors = nullptr;
             out.down_divisors    = nullptr;
         }
-        if (mtp) {
-            // Calibrated activation divisors stored with the bank (AllowA4 uses) are used like the
-            // Text layers'; the checkpoint has none for MTP, so its banks are A16Only and the
-            // divisors are derived later (Qwen4MtpParameters).
-            bool calibrated = true;
-            for (const auto& expert : moe.experts) {
-                for (const WeightId id : {expert.gate, expert.up, expert.down}) {
-                    const ops::WeightInput use = input(id);
-                    calibrated = calibrated && use.policy == ops::LinearPolicy::AllowA4 &&
-                                 use.activation_input_divisor &&
-                                 *use.activation_input_divisor > 0.0F;
-                }
+        out.gate_up_parent = gate_up;
+        out.down_parent    = down;
+        // Calibrated activation divisors stored with the bank (AllowA4 uses) run the experts W4A4.
+        // A Text bank stored A16Only throughout runs them with BF16 activations (A16); the
+        // checkpoint calibrates none for MTP, so an A16Only MTP bank keeps W4A4 with divisors
+        // derived later (Qwen4MtpParameters).
+        bool calibrated = true, a16 = true;
+        for (const auto& expert : moe.experts) {
+            for (const WeightId id : {expert.gate, expert.up, expert.down}) {
+                const ops::WeightInput use = input(id);
+                calibrated = calibrated && use.policy == ops::LinearPolicy::AllowA4 &&
+                             use.activation_input_divisor && *use.activation_input_divisor > 0.0F;
+                a16 = a16 && use.policy == ops::LinearPolicy::A16Only;
             }
-            if (!calibrated) { return out; }
+        }
+        if (!calibrated && mtp) { return out; }
+        if (a16) {
+            out.a16 = true;
+            return out;
         }
         // moe_slots_nvfp4 quantizes each input once per call with one activation divisor per
         // layer and projection input. ModelOpt calibrates the same input_scale for every expert of
@@ -506,10 +516,13 @@ public:
     Qwen4MoeParameters qwen4_moe(const MoeWeights& w, bool mtp = false,
                                  UniformDivisors* uniform = nullptr) const {
         Qwen4MoeParameters out;
-        out.router = joined_matrix({w.router, w.shared_score});
-        if (out.router.ne[0] != ops::kMoeRouteHidden ||
-            out.router.ne[1] != ops::kMoeRouteExperts + 1) {
-            throw std::invalid_argument("router must be BF16 [513, 2560]");
+        out.router                   = joined_matrix({w.router, w.shared_score});
+        const ops::MoeGeometry shape = routed_expert_geometry(model_.config().text);
+        if (out.router.dtype != DType::BF16 || out.router.ne[0] != shape.hidden ||
+            out.router.ne[1] != shape.experts + 1) {
+            throw std::invalid_argument("router must be BF16 [E+1, H] = [" +
+                                        std::to_string(shape.experts + 1) + ", " +
+                                        std::to_string(shape.hidden) + "]");
         }
         if (resident(w.shared.gate)) {
             out.shared = Qwen4SharedExpertParameters{
@@ -740,6 +753,14 @@ Qwen4Parameters decode_parameters(const Qwen4Parameters& prefill) {
 
 } // namespace
 
+ops::MoeGeometry routed_expert_geometry(const TextConfig& config) {
+    const auto& moe = std::get<MoeConfig>(config.ffn);
+    return ops::MoeGeometry{.hidden       = dimension(config.hidden_size),
+                            .intermediate = dimension(moe.moe_intermediate_size),
+                            .experts      = dimension(moe.num_experts),
+                            .top_k        = dimension(moe.num_experts_per_tok)};
+}
+
 Parameters::Parameters(const Model& source, int rank) : model(source), device(rank) {
     const Prepare prepare(model, device);
     const auto& w = model.weights();
@@ -777,6 +798,12 @@ Parameters::Parameters(const Model& source, int rank) : model(source), device(ra
                 float gate_up = std::numeric_limits<float>::infinity();
                 float down    = std::numeric_limits<float>::infinity();
                 for (const auto& layer : qwen4->layers) {
+                    if (layer.moe().experts.a16) {
+                        throw std::invalid_argument(
+                            "mtp: the MTP experts store no activation divisors and the Text "
+                            "experts "
+                            "run A16, which calibrates none to derive them from");
+                    }
                     gate_up = std::min(gate_up, layer.moe().experts.gate_up_input_divisor);
                     down    = std::min(down, layer.moe().experts.down_input_divisor);
                 }

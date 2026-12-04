@@ -430,10 +430,39 @@ The official tokenizer has 248,077 addressable IDs within 248,320 matrix rows. R
 rows are not assumed zero and do not become public tokens.
 
 Token spelling, special-token roles and EOS are derived from loaded resources. The frontend checks
-the tokenizer's supported BPE/normalization semantics and token-domain agreement. Template bytes
-select a compiled Qwen template; arbitrary Jinja execution is not implemented. Mode sampling
-presets are architecture-owned, with explicit application/request overrides. Resource loading
-does not infer execution identity from tokenizer filenames, release names or sampling values.
+the tokenizer's supported BPE/normalization semantics and token-domain agreement. With
+`model.ignore_merges` (Qwen4) a pre-tokenized word found whole in the vocabulary is that token, and
+only the other words go through the merges; `"normalizer": null` (Qwen4) is no normalization, an
+omitted normalizer NFC. Template bytes select a compiled Qwen template;
+arbitrary Jinja execution is not implemented. Mode sampling presets are architecture-owned, with
+explicit application/request overrides. Resource loading does not infer execution identity from
+tokenizer filenames, release names or sampling values.
+
+The template also fixes the chat format, which the artifact does not record (a Qwen4 artifact is a
+Qwen4Exp one). `CompiledChatTemplate::resolve` renders two probes: thinking off at the generation
+prompt, and a closed assistant turn with reasoning. When both show the compact layout
+(`<think></think>`, `<think>r</think>y`) the format is Qwen4, otherwise Qwen3.5:
+
+| | Qwen3.5 (Qwen3.6, Qwen3.8) | Qwen4 |
+|---|---|---|
+| thinking opener at the end of the prompt | `<think>\n` | `<think>` |
+| canonical close: reasoning channel under a constraint, prefill and reply frontiers, retry suffix | `\n</think>\n\n` | `</think>` |
+| thinking-budget control | the guidance sentence + `\n</think>\n\n` | the guidance sentence + `</think>` |
+| efforts the template takes | `xhigh`, `medium`, `low` (`off` renders as `none`) | `xhigh`, `high`, `low`, `off` (`none` renders as `off`) |
+| the unconstrained reply's reasoning ends at | `</think>` | `</think>`, or `<tool_call>`, which starts the content (as in llama.cpp) |
+
+A constrained reply closes its reasoning on the canonical close only. After the close the reply
+drops the whitespace that leads the content; tool calls are the same XML, after the content.
+
+Qwen4's tokenizer marks `<think>`, `</think>`, `<tool_call>` and `</tool_call>` special (Qwen3.8's
+does not). Message text never becomes them (it is encoded without control tokens, so `<think>`
+typed by a user is ordinary text), the template's tags do; the reply's reading, the thinking control,
+the retry, the EOS guard and the grammar still see their text. The Qwen4 reference encoder
+(`encoding_qwen4.py` of the release) tokenizes each of its segments on its own: the Qwen4 prompt
+does not join token runs across role headers, message content parts and tool definitions, which a
+re-tokenized rendered string does. `tools/ref_q4/frontend_oracle.py` compares the tokenizer ids and
+the rendered bytes with Hugging Face, and with `--official` the prompt ids and the reading of replies
+with the reference encoder.
 
 ## State and numerical boundaries
 

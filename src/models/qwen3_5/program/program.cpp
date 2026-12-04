@@ -650,6 +650,11 @@ std::vector<std::string> resolve_routed_expert_options(const execution::Paramete
                                                        RoutedExpertOptions& options) {
     std::vector<std::string> log;
     const bool gguf_banks = gguf_routed_experts(parameters);
+    if (parameters.qwen4 && parameters.model.config().text.qwen4_routed_experts() &&
+        options.backend == RoutedExpertBackend::Resident) {
+        log.push_back("routed experts: resident, every expert of each GPU's partition in VRAM\n");
+        return log;
+    }
     if (parameters.qwen4 && parameters.model.config().text.qwen4_routed_experts()) {
         // CPU threads of the missing experts: an explicit value (--expert-cpu-threads) wins, 0 is
         // resolved from this machine.

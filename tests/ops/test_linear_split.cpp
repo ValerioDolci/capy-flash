@@ -20,7 +20,8 @@
 // cases use the FP8 A8 tolerance.
 //
 // Every case needs two CUDA devices in one process and the suite reports 77 with fewer. The
-// registry probe is host-only and runs first.
+// registry probe is host-only and runs first. The draft proposal head's FP8 row blocks, which only
+// their layout admits, are checked as a column-parallel pair against the single-device route.
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/tp2/linear.h"
@@ -448,6 +449,111 @@ int verify_split_rejections(const ExecutionContext& ec, const ops::PeerEvents& e
     return failures;
 }
 
+// The tp 2 split draft proposal head at hidden 5120 (models/qwen3_5/execution/qwen4_draft_head.h):
+// each rank scores a row block of the FP8 output head, a view or copied rows (payload_bytes 0),
+// which the layout admits at T = 1 although the shape registry does not name [1024, 5120]. The
+// column-parallel pair reproduces, bit for bit, the single-device T = 1 route over the parent's
+// rows (one warp per row pair: a row's dot product does not depend on the others). The same pair at
+// T = 2, and the shards stored as matrices of their own, are refused before anything runs.
+int verify_draft_row_blocks(const ExecutionContext& ec) {
+    constexpr std::int32_t kRows  = 1024;
+    constexpr std::int32_t kK     = 5120;
+    constexpr std::uint32_t kSeed = 31U;
+    const std::string head        = "fp8 draft-head row blocks column [2048,5120] -> [1024,5120]";
+    std::cout << head << '\n';
+    const auto packed_parent = make_weight(QType::FP8_E4M3FN_ROW_BF16, 2 * kRows, kK, kSeed, 0, 0);
+    std::array<std::optional<qw::PackedWeight>, 2> packed_shard;
+    int failures = 0;
+    for (std::size_t rank = 0; rank < 2; ++rank) {
+        const std::int32_t origin = static_cast<std::int32_t>(rank) * kRows;
+        packed_shard[rank].emplace(
+            make_weight(QType::FP8_E4M3FN_ROW_BF16, kRows, kK, kSeed, origin, 0));
+        failures += verify_shard_is_parent_block(head + " shard " + std::to_string(rank),
+                                                 packed_parent, *packed_shard[rank], origin, 0);
+    }
+    failures +=
+        verify_shards_are_distinct(head, packed_shard[0]->payload, packed_shard[1]->payload);
+    if (failures != 0) { return failures; }
+
+    set_device(ec, 0);
+    RankWeight parent           = upload(packed_parent);
+    parent.weight.payload_bytes = 0;
+    std::array<RankWeight, 2> shard;
+    std::array<Weight, 2> rows;
+    for (std::size_t rank = 0; rank < 2; ++rank) {
+        set_device(ec, static_cast<int>(rank));
+        shard[rank]              = upload(*packed_shard[rank]);
+        rows[rank]               = shard[rank].weight;
+        rows[rank].payload_bytes = 0;
+    }
+
+    std::vector<float> activation(static_cast<std::size_t>(kK) * 2);
+    fill_uniform(activation, kSeed * 31U, -1.0F, 1.0F);
+    round_to_bf16(activation);
+    std::array<DeviceBuffer, 2> x_device;
+    std::array<DeviceBuffer, 2> out_device;
+    for (std::size_t rank = 0; rank < 2; ++rank) {
+        set_device(ec, static_cast<int>(rank));
+        x_device[rank] = to_device_bf16(activation);
+        out_device[rank] =
+            DeviceBuffer(static_cast<std::size_t>(kRows) * 2 * sizeof(std::uint16_t));
+    }
+    set_device(ec, 0);
+    DeviceBuffer reference(static_cast<std::size_t>(2 * kRows) * sizeof(std::uint16_t));
+    {
+        const Tensor x(x_device[0].p, DType::BF16, {kK, 1});
+        Tensor out(reference.p, DType::BF16, {2 * kRows, 1});
+        ops::linear(x, parent.weight, out, ec.dev[0]->stream);
+        cuda_check(cudaStreamSynchronize(ec.dev[0]->stream), "cudaStreamSynchronize");
+    }
+    const std::vector<double> expected = from_device_bf16(reference.p, 2 * kRows);
+    for (const ops::LinearPolicy policy :
+         {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8}) {
+        const std::array<Tensor, 2> x{Tensor(x_device[0].p, DType::BF16, {kK, 1}),
+                                      Tensor(x_device[1].p, DType::BF16, {kK, 1})};
+        const std::array<Tensor, 2> out{Tensor(out_device[0].p, DType::BF16, {kRows, 1}),
+                                        Tensor(out_device[1].p, DType::BF16, {kRows, 1})};
+        retire_staging(ec);
+        ops::linear_column_parallel(x, rows, out, policy, {nullptr, nullptr}, ec);
+        synchronize_both(ec);
+        for (std::size_t rank = 0; rank < 2; ++rank) {
+            set_device(ec, static_cast<int>(rank));
+            const std::vector<double> got = from_device_bf16(out_device[rank].p, kRows);
+            if (!std::equal(got.begin(), got.end(),
+                            expected.begin() + static_cast<std::ptrdiff_t>(rank) * kRows)) {
+                std::cerr << head << ' ' << policy_name(policy) << " rank " << rank
+                          << ": rows differ from the single-device route\n";
+                ++failures;
+            }
+        }
+    }
+    const auto expect_refused = [&](const char* what, auto&& body) {
+        try {
+            body();
+            std::cerr << head << ": " << what << " was accepted\n";
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+    };
+    expect_refused("the pair at T = 2", [&] {
+        const std::array<Tensor, 2> x{Tensor(x_device[0].p, DType::BF16, {kK, 2}),
+                                      Tensor(x_device[1].p, DType::BF16, {kK, 2})};
+        const std::array<Tensor, 2> out{Tensor(out_device[0].p, DType::BF16, {kRows, 2}),
+                                        Tensor(out_device[1].p, DType::BF16, {kRows, 2})};
+        ops::linear_column_parallel(x, rows, out, ops::LinearPolicy::A16Only, {nullptr, nullptr},
+                                    ec);
+    });
+    expect_refused("the shards stored as matrices of their own", [&] {
+        const std::array<Tensor, 2> x{Tensor(x_device[0].p, DType::BF16, {kK, 1}),
+                                      Tensor(x_device[1].p, DType::BF16, {kK, 1})};
+        const std::array<Tensor, 2> out{Tensor(out_device[0].p, DType::BF16, {kRows, 1}),
+                                        Tensor(out_device[1].p, DType::BF16, {kRows, 1})};
+        ops::linear_column_parallel(x, {shard[0].weight, shard[1].weight}, out,
+                                    ops::LinearPolicy::A16Only, {nullptr, nullptr}, ec);
+    });
+    std::cout << (failures ? "FAIL" : "OK") << " draft-head row blocks\n";
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -480,6 +586,7 @@ int main() {
                   << '\n';
         const ops::PeerEvents events(ec);
         failures += verify_split_rejections(ec, events);
+        failures += verify_draft_row_blocks(ec);
 
         constexpr auto kA16 = ops::LinearPolicy::A16Only;
         constexpr auto kA8  = ops::LinearPolicy::AllowA8;

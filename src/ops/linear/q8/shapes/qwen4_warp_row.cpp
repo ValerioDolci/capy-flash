@@ -32,4 +32,21 @@ Q8Launch select_q8_qwen4_n48_k2560(std::int32_t tokens) {
     return select_q8_few_rows_wide_k(tokens);
 }
 
+// Hidden 2048 (Qwen4-35B-A3B), on the schedules of the K = 2560 rows and of the Flash-Next shared
+// expert's down [2560, 640]. K = 2048 row projections: the shared-expert gate|up [1024, 2048], the
+// tp 2 row half of the attention and GDN output and the MTP stem [2048, 2048], and the tp 2 shard
+// of the GDN q|k|v|z [6144, 2048].
+Q8Launch select_q8_qwen4_rows_k2048(std::int32_t tokens) {
+    if (tokens <= 4) return launch_q8_a16_warp_row_r4_p8;
+    if (tokens <= 8) return launch_q8_a16_warp_row_r4_p8_t8;
+    return select_q8_generic(tokens);
+}
+
+// Shared-expert down [2048, 512].
+Q8Launch select_q8_qwen4_n2048_k512(std::int32_t tokens) {
+    if (tokens <= 4) return launch_q8_a16_warp_row_r4_p2;
+    if (tokens <= 8) return launch_q8_a16_warp_row_r4_p2_t8;
+    return select_q8_generic(tokens);
+}
+
 } // namespace ninfer::ops::detail

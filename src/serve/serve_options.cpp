@@ -187,6 +187,31 @@ const std::vector<ServeProfile>& serve_profiles() {
           "--draft-tokens",
           "7",
           "--lm-head-draft"}},
+        // Qwen4-35B-A3B on two 16 GB GPUs: every routed expert resident in VRAM (8.65 GiB per GPU
+        // in NVFP4, no CPU path and no host copy once loaded), so no elastic KV (it trades KV
+        // against offloaded expert slots).
+        {"35b-a3b",
+         {"--tp",
+          "2",
+          "--devices",
+          "0,1",
+          "--kv-dtype",
+          "int8",
+          "--experts",
+          "resident",
+          "--max-context",
+          "262144",
+          "--max-concurrency",
+          "1",
+          "--spec",
+          "mtp",
+          "--draft-tokens",
+          "3",
+          "--host-kv-mib",
+          "4096",
+          "--host-state-slots",
+          "8",
+          "--embedding-host"}},
         // Qwen3.8-Flash-Next on ONE 16 GB GPU (GSQ-RCO 64 GB edition, 57 GiB of RAM): the
         // flash-next configuration at one device with small RAM caches. 8 Host StateImages
         // (+0.66 GiB pinned): at one device only 1 Device StateImage fits, and with 2 Host ones
@@ -260,7 +285,7 @@ const ServeProfile& find_profile(std::string_view name) {
     }
     throw std::invalid_argument(
         "unknown --profile " + std::string(name) +
-        " (known: flash-next, flash-next-multi, flash-next-1gpu, 27b, 27b-16gb)");
+        " (known: flash-next, flash-next-multi, flash-next-1gpu, 27b, 27b-16gb, 35b-a3b)");
 }
 
 std::string profile_text(std::string_view name) {
@@ -346,7 +371,8 @@ std::vector<std::string_view> serve_profile_flags(std::string_view name, bool df
 
 std::string serve_usage_text(const char* argv0) {
     return std::string("usage: ") + argv0 +
-           " <model.ninfer> [--profile flash-next|flash-next-multi|flash-next-1gpu|27b|27b-16gb] "
+           " <model.ninfer> [--profile "
+           "flash-next|flash-next-multi|flash-next-1gpu|27b|27b-16gb|35b-a3b] "
            "[--host H] "
            "[--port N] [--api-key KEY|--api-key-file FILE] "
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--max-concurrency N] "
@@ -371,7 +397,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--max-long-anchors-per-continuation N] [--turn-anchors N] [--no-endpoint-reuse] "
            "[--elastic] [--kv-grow N] [--kv-budget-gib G] [--kv-ram-active] "
            "[--kv-ram-region-tokens N] [--kv-ram-cache-blocks N] "
-           "[--miss-split auto|calibrate|off] "
+           "[--experts offload|resident] [--miss-split auto|calibrate|off] "
            "[--stream-min-tokens N] [--expert-cpu-threads N] [--expert-cpus LIST] "
            "[--expert-exclusive-layers N] [--gguf-hybrid-cost A,B,C] [--expert-half-life N] "
            "[--request-log-jsonl FILE] [--log-speculation-detail] "
@@ -400,7 +426,7 @@ std::string serve_usage_text(const char* argv0) {
            "Serves OpenAI Responses/Chat Completions and Anthropic Messages endpoints.\n"
            "\n"
            "General:\n"
-           "  --profile <flash-next|flash-next-multi|flash-next-1gpu|27b|27b-16gb>\n"
+           "  --profile <flash-next|flash-next-multi|flash-next-1gpu|27b|27b-16gb|35b-a3b>\n"
            "    Apply the tested configuration of a model before the other flags, which override "
            "it (27b-16gb: one 16 GB GPU, 3-bit GSQ 27B artifact).\n"
            "    flash-next: " +
@@ -417,6 +443,9 @@ std::string serve_usage_text(const char* argv0) {
            "\n"
            "    27b-16gb: " +
            profile_text("27b-16gb") +
+           "\n"
+           "    35b-a3b: " +
+           profile_text("35b-a3b") +
            "\n"
            "  --model-id <ID>\n"
            "    Override the artifact metadata.name reported by the server.\n"
@@ -592,6 +621,12 @@ std::string serve_usage_text(const char* argv0) {
            "past selections on the GPU for more VRAM (results unchanged; "
            "NINFER_KVRAM_CACHE_BLOCKS also sets it).\n"
            "    default: 4096\n"
+           "  --experts <offload|resident>\n"
+           "    Where the routed experts run: offload keeps the hot experts in a VRAM cache and "
+           "computes the others on the CPU (Qwen3.8-Flash-Next); resident copies every expert to "
+           "the GPUs at startup (each GPU its half at two GPUs), for MoE models whose experts fit "
+           "them (Qwen4-35B-A3B).\n"
+           "    default: offload\n"
            "  --miss-split <auto|calibrate|off>\n"
            "    Auto lets the GPU read part of each window's missing experts (best at one GPU); "
            "calibrate does the same with costs measured on this machine (GPU copy rate at startup, "
@@ -788,7 +823,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --reasoning-close-retry, --no-reasoning-close-retry\n"
            "    Enable closing a reply that ends with the model's terminal token inside its "
            "thinking (or right after </think> with blank content and no tool call) with "
-           "\"\\n</think>\\n\\n\" and continuing once (on by default).\n"
+           "the chat format's close (\"\\n</think>\\n\\n\", Qwen4 \"</think>\") and continuing "
+           "once (on by default).\n"
            "  --reasoning-eos-guard, --no-reasoning-eos-guard\n"
            "    Enable the guard that the first token of a reply that starts in thinking is never "
            "a terminal token; a terminal draw is redrawn without them (on by default).\n"
@@ -1154,6 +1190,15 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             }
             if (!(gib > 0.0)) { throw std::invalid_argument("--kv-budget-gib must be positive"); }
             options.elastic_kv.kv_budget_bytes = static_cast<std::size_t>(gib * 1073741824.0);
+        } else if (arg == "--experts") {
+            const std::string value = require_value("--experts");
+            if (value == "offload") {
+                options.experts = RoutedExpertBackend::Offload;
+            } else if (value == "resident") {
+                options.experts = RoutedExpertBackend::Resident;
+            } else {
+                throw std::invalid_argument("--experts must be offload or resident");
+            }
         } else if (arg == "--miss-split") {
             const std::string value      = require_value("--miss-split");
             options.miss_split_calibrate = false;
@@ -1340,9 +1385,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--default-reasoning-effort") {
             const std::string effort = require_value("--default-reasoning-effort");
             const auto name          = parse_requested_reasoning_effort(effort);
-            if (name == RequestedReasoningEffort::None) {
-                throw std::invalid_argument(
-                    "--default-reasoning-effort none: use --no-thinking to turn thinking off");
+            if (name == RequestedReasoningEffort::None || name == RequestedReasoningEffort::Off) {
+                throw std::invalid_argument("--default-reasoning-effort " + effort +
+                                            ": use --no-thinking to turn thinking off");
             }
             if (name == RequestedReasoningEffort::Adaptive) {
                 throw std::invalid_argument("--default-reasoning-effort adaptive leaves the effort "

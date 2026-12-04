@@ -1,12 +1,12 @@
 // moe_route / moe_combine_shared / moe_accumulate_shared against an FP64 oracle
-// (include/ninfer/ops/moe_route.h).
+// (include/ninfer/ops/moe_route.h), at every registered MoE geometry (moe_test_geometry.h).
 //
 // Router: logits l_e = router[e] . x evaluated in FP64 from the represented BF16 inputs. The Op
 // accumulates in FP32, so its selection may differ from the FP64 selection only between experts
 // whose FP64 logits lie within the FP32 accumulation bound of each other:
-//   bound(t) = 2 * 2560 * 2^-24 * max_e sum_i |router[e,i] x[i,t]|   (a sum of 2560 products in
+//   bound(t) = 2 * H * 2^-24 * max_e sum_i |router[e,i] x[i,t]|   (a sum of H products in
 //   FP32 has a relative error below n*u of the absolute sum; doubled for the order of the two-level
-//   warp reduction), so every chosen expert must have an FP64 logit >= the FP64 10th-largest logit
+//   warp reduction), so every chosen expert must have an FP64 logit >= the FP64 K-th largest logit
 //   minus bound, the order must be non-increasing within bound, and the ids distinct.
 // Weights: softmax renormalized over the Op's own chosen ids from FP64 logits, |err| <= 2e-5 (FP32
 // exp of logits shifted by the maximum: a few ulp of values <= 1, plus the logit error times the
@@ -20,6 +20,7 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "ninfer/ops/moe_route.h"
+#include "ops/moe_test_geometry.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -37,9 +38,8 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr int H = ops::kMoeRouteHidden;
-constexpr int E = ops::kMoeRouteExperts;
-constexpr int K = ops::kMoeRouteTopK;
+// The geometry under test (main).
+int H = 0, E = 0, K = 0;
 
 std::vector<std::uint16_t> encode_bf16(const std::vector<float>& values) {
     std::vector<std::uint16_t> bits(values.size());
@@ -89,7 +89,7 @@ int run_route_case(const std::string& label, int tokens, std::uint32_t seed, boo
     Tensor tids(dids.data(), DType::I32, {K, tokens});
     Tensor tweights(dweights.data(), DType::FP32, {K, tokens});
     Tensor tgate(dgate.data(), DType::FP32, {tokens});
-    WorkspaceArena work(ops::moe_route_workspace_bytes(tokens));
+    WorkspaceArena work(ops::moe_route_workspace_bytes(E, tokens));
     const int lanes = valid.empty() ? 1 : static_cast<int>(valid.size());
     const int width = tokens / lanes;
     GuardedDeviceBuffer dvalid(std::max<std::size_t>(valid.size(), 1) * 4);
@@ -181,7 +181,7 @@ int run_route_case(const std::string& label, int tokens, std::uint32_t seed, boo
             seen[e] = true;
             if (l[e] < tenth - bound) {
                 std::cerr << label << ": token " << t << " chose expert " << e << " logit " << l[e]
-                          << " below the 10th " << tenth << " - " << bound << '\n';
+                          << " below the K-th " << tenth << " - " << bound << '\n';
                 ++failures;
             }
             if (k > 0 && l[e] > l[row[k - 1]] + bound) {
@@ -291,34 +291,52 @@ int run_combine_case(int rows, int tokens, std::uint32_t seed) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
     int failures = 0;
     try {
-        for (const int tokens : {1, 3, 8, 65, 300}) {
-            failures += run_route_case("moe_route T=" + std::to_string(tokens), tokens,
+        for (const ops::MoeGeometry& geometry : moe_test_geometries(argc, argv)) {
+            H                   = geometry.hidden;
+            E                   = geometry.experts;
+            K                   = geometry.top_k;
+            const std::string g = moe_geometry_name(geometry) + " ";
+            int fails           = 0;
+            try {
+                for (const int tokens : {1, 3, 8, 65, 300}) {
+                    fails +=
+                        run_route_case(g + "moe_route T=" + std::to_string(tokens), tokens,
                                        1000U + static_cast<std::uint32_t>(tokens), false, false);
+                }
+                fails += run_route_case(g + "moe_route ties", 9, 77U, true, false);
+                fails += run_route_case(g + "moe_route graph", 4, 91U, false, true);
+                // A verify window W = 4 of 3 lanes: extents 3 (all valid), 0 (anchor only), 1.
+                fails +=
+                    run_route_case(g + "moe_route valid columns", 12, 93U, false, false, {4, 1, 2});
+                fails += run_route_case(g + "moe_route valid columns graph", 12, 95U, false, true,
+                                        {4, 1, 2});
+                // MTP AR step: one column per lane, lanes past their extent route nothing.
+                fails += run_route_case(g + "moe_route valid columns W=1", 3, 97U, false, false,
+                                        {1, 0, 1});
+                // MTP alignment: W = 4 of 4 lanes, only the accepted (last valid) column routes;
+                // counts 4, 1, 0 (nothing), 2.
+                fails += run_route_case(g + "moe_route last valid", 16, 99U, false, false,
+                                        {4, 1, 0, 2}, true);
+                fails += run_route_case(g + "moe_route last valid graph", 16, 101U, false, true,
+                                        {4, 1, 0, 2}, true);
+            } catch (const std::exception& error) {
+                std::cerr << g << "moe_route: " << error.what() << '\n';
+                ++fails;
+            }
+            std::cout << (fails == 0 ? "OK " : "FAIL ") << g << "moe_route\n";
+            failures += fails;
         }
-        failures += run_route_case("moe_route ties", 9, 77U, true, false);
-        failures += run_route_case("moe_route graph", 4, 91U, false, true);
-        // A verify window W = 4 of 3 lanes: extents 3 (all valid), 0 (anchor only), 1.
-        failures += run_route_case("moe_route valid columns", 12, 93U, false, false, {4, 1, 2});
-        failures +=
-            run_route_case("moe_route valid columns graph", 12, 95U, false, true, {4, 1, 2});
-        // MTP AR step: one column per lane, lanes past their extent route nothing.
-        failures += run_route_case("moe_route valid columns W=1", 3, 97U, false, false, {1, 0, 1});
-        // MTP alignment: W = 4 of 4 lanes, only the accepted (last valid) column routes;
-        // counts 4, 1, 0 (nothing), 2.
-        failures +=
-            run_route_case("moe_route last valid", 16, 99U, false, false, {4, 1, 0, 2}, true);
-        failures +=
-            run_route_case("moe_route last valid graph", 16, 101U, false, true, {4, 1, 0, 2}, true);
         failures += run_combine_case(2560, 1, 5U);
         failures += run_combine_case(2560, 8, 6U);
         failures += run_combine_case(2560, 129, 7U);
+        failures += run_combine_case(2048, 3, 8U);
     } catch (const std::exception& error) {
         std::cerr << "moe_route test error: " << error.what() << '\n';
         return 1;

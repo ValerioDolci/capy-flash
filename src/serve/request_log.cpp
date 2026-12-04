@@ -513,9 +513,11 @@ std::string format_server_start_json(
              {"default_reasoning_effort", default_reasoning_effort},
              {"default_preserve_thinking",
               options.preserve_thinking ? Json(*options.preserve_thinking) : Json(nullptr)}};
+    const std::string chat_format(ninfer::chat_format_name(load.chat_format));
     record["artifact"]                             = Json{{"path", options.artifact_path},
                                                           {"size_bytes", std::move(artifact_size)},
                                                           {"architecture", load.architecture},
+                                                          {"chat_format", chat_format},
                                                           {"name", load.model_name},
                                                           {"formats", load.weight_formats},
                                                           {"prefill_signature", load.prefill_signature},

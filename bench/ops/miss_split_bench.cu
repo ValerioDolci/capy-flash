@@ -44,12 +44,13 @@ using namespace ninfer::ops::host;
 
 namespace {
 
-constexpr int H = ops::kMoeSlotsHidden, I = ops::kMoeSlotsIntermediate, K = ops::kMoeSlotsTopK,
-              E                    = 512;
+constexpr int H = ops::kMoeFlashNext.hidden, I = ops::kMoeFlashNext.intermediate,
+              K = ops::kMoeFlashNext.top_k, E = 512;
 constexpr int kMaxN                = 16;
 constexpr double kExpertBytes      = 2764800.0;
-constexpr long long kPlaneBytes[4] = {ops::kMoeSlotsGateUpCodeBytes, ops::kMoeSlotsGateUpScaleBytes,
-                                      ops::kMoeSlotsDownCodeBytes, ops::kMoeSlotsDownScaleBytes};
+constexpr long long kPlaneBytes[4] = {
+    ops::kMoeFlashNext.gate_up_code_bytes(), ops::kMoeFlashNext.gate_up_scale_bytes(),
+    ops::kMoeFlashNext.down_code_bytes(), ops::kMoeFlashNext.down_scale_bytes()};
 
 double now_us() {
     return std::chrono::duration<double, std::micro>(
@@ -294,11 +295,13 @@ struct Gpu {
         CUDA_CHECK(cudaMalloc(&d_w, w.size() * 4));
         CUDA_CHECK(cudaMemcpy(d_w, w.data(), w.size() * 4, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMalloc(&d_out, sizeof(float) * 8 * H));
-        work = new WorkspaceArena(ops::moe_slots_nvfp4_workspace_bytes(8));
+        work = new WorkspaceArena(ops::moe_slots_nvfp4_workspace_bytes(ops::kMoeFlashNext, 8));
     }
 
     void compute(const Call& c, int T, cudaStream_t s) {
         ops::MoeSlotsLayer layer;
+        layer.geometry              = ops::kMoeFlashNext;
+        layer.geometry              = ops::kMoeFlashNext;
         layer.slot_table            = Tensor(c.d_stage_table, DType::I32, {E});
         layer.gate_up_divisors      = Tensor(bank->d_div13, DType::FP32, {2 * E});
         layer.down_divisors         = Tensor(bank->d_div2, DType::FP32, {E});

@@ -15,7 +15,8 @@
 
 namespace ninfer::ops::detail {
 
-// The mixer geometry compiled into the fused route (4 streams of 2560, low rank 320).
+// The mixer geometry compiled into the fused route (4 streams of 2560, low rank 320; Q8 also at
+// 2 kHcHidden, with low rank kHcRank or 2 kHcRank).
 inline constexpr std::int32_t kHcStreams   = 4;
 inline constexpr std::int32_t kHcHidden    = 2560;
 inline constexpr std::int32_t kHcWide      = kHcStreams * kHcHidden;
@@ -46,7 +47,9 @@ void hyper_connection_expand_launch(const Tensor& x, std::int32_t streams, Tenso
                                     cudaStream_t stream);
 
 // Small-T mix (T <= 8) over Q8 row-split, NVFP4 or BF16 Down/Up: two launches (mix_small_t.cu).
-// Compiled for H = kHcHidden (every format) and for Q8 at H = 2 kHcHidden.
+// Compiled for H = kHcHidden (every format) and for Q8 at H = 2 kHcHidden, at low rank kHcRank;
+// for Q8 at H = 2 kHcHidden also at low rank 2 kHcRank (three launches: Down on each half of the
+// Down rows, low = [2][T][kHcRank]).
 // The residual is written only with a pending combine (previous_y non-null).
 struct HcFusedMix {
     __nv_bfloat16* residual         = nullptr; // [S*H,T]
@@ -58,13 +61,13 @@ struct HcFusedMix {
     const __half* down_scales     = nullptr; // Q8 [rows, S*H/32]
     // Q8 [S*H, 384] / NVFP4 E2M1 [S*H, R/2] / BF16 [S*H, R] (bytes)
     const std::int8_t* up_codes = nullptr;
-    const __half* up_scales     = nullptr; // Q8 [S*H, 12]
+    const __half* up_scales     = nullptr; // Q8 [S*H, K_pad/32] (12 at R = 320, 20 at R = 640)
     __nv_bfloat16* mixed        = nullptr; // [H,T]
     float* inject               = nullptr; // [S,T] or nullptr
     float* square_sums          = nullptr; // workspace [T, S]
     __half* low                 = nullptr; // workspace [T, R] low-rank activation (FP16; BF16
                                            // bits with BF16 weights)
-    std::int32_t rows   = 0;               // kHcRank or kHcRowsCap
+    std::int32_t rows   = 0;               // R or R + S (inject rows)
     std::int32_t tokens = 0;
     float eps           = 0.0F;
     // NVFP4 weights (option): E4M3 scale planes (BlockScaleK16M128x4) and matrix divisors; Down is
@@ -90,10 +93,22 @@ struct HcFusedMaps {
 
 // Whether the current device runs the small-T route (thread block clusters, sm_90+).
 [[nodiscard]] bool hyper_connection_fused_supported();
-// Whether the small-T route is compiled for hidden width H and the weight format (Q8 when neither
-// fp4 nor bf16): every format at kHcHidden, Q8 also at 2 kHcHidden.
-[[nodiscard]] bool hyper_connection_fused_compiled(std::int32_t hidden, bool fp4, bool bf16);
-[[nodiscard]] std::size_t hyper_connection_fused_workspace_bytes(std::int32_t tokens);
-void hyper_connection_fused_mix_launch(const HcFusedMix& params, cudaStream_t stream);
+// Whether the small-T route is compiled for hidden width H, low rank R and the weight format (Q8
+// when neither fp4 nor bf16): R = kHcRank in every format at kHcHidden and in Q8 at 2 kHcHidden;
+// R = 2 kHcRank in Q8 at 2 kHcHidden; R = 256 in Q8 at H = 2048.
+[[nodiscard]] bool hyper_connection_fused_compiled(std::int32_t hidden, std::int32_t rank, bool fp4,
+                                                   bool bf16);
+[[nodiscard]] std::size_t hyper_connection_fused_workspace_bytes(std::int32_t tokens,
+                                                                 std::int32_t rank);
+// `rank`: the low rank R of the mixer (the K of Up), one that hyper_connection_fused_compiled
+// accepts for params.hidden and the format.
+void hyper_connection_fused_mix_launch(const HcFusedMix& params, std::int32_t rank,
+                                       cudaStream_t stream);
+// up_rank640.cu: the Up + mix launch of the small-T route of Q8 mixers at H = 2 kHcHidden and low
+// rank 2 kHcRank, over low = [2][T][kHcRank] (a programmatic dependent of the last Down launch).
+void hc_up_mix_rank640_launch(const HcFusedMix& params, cudaStream_t stream);
+// mix_h2048.cu: both launches (Down, then Up + mix) of the small-T route of Q8 mixers at H = 2048
+// and low rank 256.
+void hc_fused_mix_h2048_launch(const HcFusedMix& params, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

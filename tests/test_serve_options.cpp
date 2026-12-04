@@ -547,11 +547,48 @@ int main() {
 
     // Qwen takes names only; Inkling 2 gets every name as is and a number in [0, 0.99].
     constexpr auto qwen    = ReasoningEffortFamily::Qwen;
+    constexpr auto qwen4   = ReasoningEffortFamily::Qwen4;
     constexpr auto inkling = ReasoningEffortFamily::Inkling2;
-    failures += check(reasoning_effort_family("Inkling2LoopForCausalLM") == inkling &&
-                          reasoning_effort_family("Qwen4ExpForCausalLM") == qwen &&
-                          reasoning_effort_family("Qwen3_5ForCausalLM") == qwen,
-                      "the effort family does not follow the architecture");
+    failures += check(reasoning_effort_family(ninfer::ChatFormat::Inkling2) == inkling &&
+                          reasoning_effort_family(ninfer::ChatFormat::Qwen4) == qwen4 &&
+                          reasoning_effort_family(ninfer::ChatFormat::Qwen3_5) == qwen,
+                      "the effort family does not follow the chat format");
+    // Qwen4: the template's low, high, xhigh and off; the other names fold upward, off is none.
+    bool qwen4_folds = true;
+    for (const auto [requested, resolved] :
+         {std::pair{RequestedReasoningEffort::None, ninfer::ReasoningEffort::None},
+          std::pair{RequestedReasoningEffort::Off, ninfer::ReasoningEffort::None},
+          std::pair{RequestedReasoningEffort::Minimal, ninfer::ReasoningEffort::Low},
+          std::pair{RequestedReasoningEffort::Low, ninfer::ReasoningEffort::Low},
+          std::pair{RequestedReasoningEffort::Medium, ninfer::ReasoningEffort::High},
+          std::pair{RequestedReasoningEffort::High, ninfer::ReasoningEffort::High},
+          std::pair{RequestedReasoningEffort::Adaptive, ninfer::ReasoningEffort::High},
+          std::pair{RequestedReasoningEffort::XHigh, ninfer::ReasoningEffort::XHigh},
+          std::pair{RequestedReasoningEffort::Max, ninfer::ReasoningEffort::XHigh}}) {
+        request.reasoning_effort = requested;
+        const auto folded        = resolve_prompt_semantics(request, defaults, qwen4);
+        const bool thinking      = requested != RequestedReasoningEffort::None &&
+                              requested != RequestedReasoningEffort::Off;
+        qwen4_folds = qwen4_folds && folded.reasoning_effort == resolved &&
+                      folded.enable_thinking == thinking;
+    }
+    failures += check(qwen4_folds, "Qwen4 did not fold the efforts onto its template's tiers");
+    request.reasoning_effort.reset();
+    request.chat_template_kwargs_json = R"({"reasoning_effort":"off"})";
+    bool off_is_none                  = true;
+    for (const auto family : {qwen, qwen4, inkling}) {
+        const auto off = resolve_prompt_semantics(request, defaults, family);
+        off_is_none    = off_is_none && off.reasoning_effort == ninfer::ReasoningEffort::None &&
+                      off.enable_thinking == false;
+    }
+    failures += check(off_is_none, "off is not none for every family");
+    request.chat_template_kwargs_json.clear();
+    request.reasoning_effort = RequestedReasoningEffort::Off;
+    request.enable_thinking  = true;
+    failures += check(resolution_error(request, defaults, qwen4) == "conflicting_template_option",
+                      "Qwen4 accepted off with thinking enabled");
+    request.enable_thinking.reset();
+    request.reasoning_effort.reset();
     request.reasoning_effort.reset();
     request.reasoning_effort_level = 0.5;
     failures += check(resolution_error(request, defaults, qwen) == "invalid_template_option",
@@ -640,7 +677,8 @@ int main() {
                           !default_level.default_reasoning_effort,
                       "--default-reasoning-effort did not keep its name or number");
     bool default_rejected = true;
-    for (const char* value : {"none", "adaptive", "0", "0.0", "ultra", "1.0", "-0.1", "0.7x", ""}) {
+    for (const char* value :
+         {"none", "off", "adaptive", "0", "0.0", "ultra", "1.0", "-0.1", "0.7x", ""}) {
         try {
             (void)parse({"ninfer-serve", "model.ninfer", "--default-reasoning-effort", value});
             default_rejected = false;
@@ -696,8 +734,10 @@ int main() {
     failures += check(
         parse_requested_reasoning_effort("adaptive") == RequestedReasoningEffort::Adaptive &&
             requested_reasoning_effort_name(RequestedReasoningEffort::Adaptive) == "adaptive" &&
+            parse_requested_reasoning_effort("off") == RequestedReasoningEffort::Off &&
+            requested_reasoning_effort_name(RequestedReasoningEffort::Off) == "off" &&
             !parse_requested_reasoning_effort("ultra"),
-        "adaptive is not a wire effort value, or an unknown effort was accepted");
+        "adaptive or off is not a wire effort value, or an unknown effort was accepted");
     failures += check(resolve_prompt_semantics(request, configured, ReasoningEffortFamily::Qwen)
                               .preserve_thinking == true,
                       "server preserve-thinking default was not resolved");
@@ -1175,6 +1215,15 @@ int main() {
                           dense.vision_device == 0 && dense.max_vision_tokens == 4096u &&
                           !dense.elastic_kv.enabled,
                       "--profile 27b does not apply the launcher configuration");
+    const ServeOptions moe35 = parse({"ninfer-serve", "model.ninfer", "--profile", "35b-a3b"});
+    failures += check(moe35.tp == 2 && moe35.devices == std::vector<int>{0, 1} &&
+                          moe35.experts == ninfer::RoutedExpertBackend::Resident &&
+                          moe35.kv_cache == ninfer::KvCacheStorage::Int8Group64 &&
+                          !moe35.elastic_kv.enabled && moe35.max_context == 262144 &&
+                          moe35.max_concurrency == 1 && moe35.embedding_host &&
+                          moe35.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
+                          moe35.speculative.draft_tokens == 3,
+                      "--profile 35b-a3b does not apply the Qwen4-35B-A3B configuration");
     const ServeOptions fn1 =
         parse({"ninfer-serve", "model.ninfer", "--profile", "flash-next-1gpu"});
     failures += check(

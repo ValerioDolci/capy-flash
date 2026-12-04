@@ -13,7 +13,7 @@
 
 namespace ninfer::ops::detail {
 
-inline constexpr std::int32_t kGgufMaxPairs = kMoeSlotsMaxTokens * kMoeSlotsTopK; // 80
+inline constexpr std::int32_t kGgufMaxPairs = kMoeSlotsMaxTokens * kMoeFlashNext.top_k; // 80
 
 // Where one call finds its experts (MoeGgufLayer with the row sizes resolved).
 struct GgufExperts {
@@ -84,7 +84,7 @@ inline constexpr std::int32_t kGgufGroupedTileTokens = 64;
 
 [[nodiscard]] constexpr std::int32_t gguf_grouped_max_tiles(std::int32_t columns,
                                                             std::int32_t experts) {
-    const std::int32_t pairs = columns * kMoeSlotsTopK;
+    const std::int32_t pairs = columns * kMoeFlashNext.top_k;
     return pairs / kGgufGroupedTileTokens + (experts < pairs ? experts : pairs) + 1;
 }
 

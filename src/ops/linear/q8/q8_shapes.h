@@ -63,5 +63,7 @@ using Q8N124160K5120 = Q8LinearGeometry<124160, 5120>;
 [[nodiscard]] Q8Launch select_q8_qwen4_rows_k2560(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_qwen4_n2560_k640(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_qwen4_n48_k2560(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_qwen4_rows_k2048(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_qwen4_n2048_k512(std::int32_t tokens);
 
 } // namespace ninfer::ops::detail

@@ -213,18 +213,112 @@ _FLASH_NEXT_BF16_GROUPS = {
 }
 
 
-def _flash_next(model, recipe, *, nvfp4_dense: bool, nvfp4_groups=None, nvfp4_head=None, bf16_groups=()):
+# Routed experts quantized from 16-bit weights run W4A4 with activation divisors set from the
+# weights alone, one per layer and input: 2688 / range (2688 = 6 * 448, ModelOpt's input_scale),
+# range = _EXPERT_RANGE_MARGIN x a scale of the input. x (gate/up input) is the block's FFN
+# hyper-connection mix of RMS-normalized streams, so its scale is c = max |1 + w| of the block's
+# ffn_hc norm; h (down input, silu(gate x) * up x) takes max over experts and rows of
+# ||W_gate,j * c|| ||W_up,j * c||, the product of the two rows' output deviations for unit,
+# independent input channels scaled by c. On Qwen3.8-Flash-Next (48 layers, ModelOpt's calibrated
+# input scales) the ranges these give with a margin of 16 are 6-27x (x) and 4-32x (h) the
+# calibrated ones: inside the range where the W4A4 error is flat, none below the calibrated maximum.
+_EXPERT_RANGE_MARGIN = 16.0
+
+
+def _data_free_divisors(model, prefix: str) -> tuple[float, float]:
+    """(x divisor, h divisor) of the routed experts of the block whose parameters start with ``prefix``."""
+    config = model.config  # the Text configuration: the MTP layer has the same geometry
+    hc, experts, width = config["hc_count"], config["num_experts"], config["moe_intermediate_size"]
+    norm = model.parameters[prefix + "ffn_hc/norm"].source.values().float().reshape(hc, -1)
+    scale = (1.0 + norm).abs()
+    channel = scale.amax(dim=0)
+    h_scale = 0.0
+    for expert in range(experts):
+        rows = [
+            model.parameters[f"{prefix}moe/experts/{expert}/{role}"].source.rows(0, width).float() * channel
+            for role in ("gate", "up")
+        ]
+        h_scale = max(h_scale, float((rows[0].norm(dim=1) * rows[1].norm(dim=1)).max()))
+    x_range = _EXPERT_RANGE_MARGIN * float(scale.max())
+    h_range = _EXPERT_RANGE_MARGIN * h_scale
+    if not (x_range > 0 and h_range > 0):
+        raise ValueError(f"{prefix}: routed expert activation ranges must be positive")
+    return 2688.0 / x_range, 2688.0 / h_range
+
+
+def _routed_experts(model, recipe, *, a16_text: bool = False):
+    """Every routed-expert bank (Text and MTP) as NVFP4, one stacked parent per layer and projection.
+
+    A ModelOpt NVFP4 checkpoint (Qwen3.8-Flash-Next) keeps the Text experts' codes, block scales,
+    weight divisors and calibrated activation divisors (``import_encoded``, AllowA4) and re-encodes
+    its block-FP8 MTP experts by nvfp4_mse_stacked (A16Only: the engine derives their activation
+    divisors from the Text layers'). A checkpoint whose Text experts are 16-bit (the BF16 release
+    of a Qwen4 MoE) quantizes every routed expert by nvfp4_mse_stacked with the data-free activation
+    divisors above (AllowA4), Text and MTP alike. With ``a16_text`` the Text experts are stored for
+    BF16 activations instead (A16Only: the engine's resident backend runs them W4A16, with no
+    activation divisor), ModelOpt codes imported or 16-bit experts quantized by nvfp4_mse_stacked,
+    and the MTP experts keep W4A4 with the data-free divisors. Each layer's gate/up and down
+    projections become one parent each, a stack with one divisor per source matrix, so an expert is
+    a fixed row range of its bank (in the code plane, the swizzled scale plane and one divisor word
+    per projection).
+    """
+    names = [name for name in model.parameters if "/moe/experts/" in name]
+    # One source format per checkpoint: the first expert's gate of every Text layer decides.
+    text = [name for name in names if name.startswith("text/") and name.endswith("/experts/0/gate")]
+    encoded = {_encoded_format(model.parameters[name].source) == "nvfp4" for name in text}
+    if len(encoded) > 1:
+        raise ValueError("routed Text experts mix NVFP4 and other source formats")
+    if a16_text:
+        for name in names:
+            parameter = model.parameters[name]
+            if not name.startswith("text/"):
+                continue
+            if encoded == {True}:
+                recipe.assign(
+                    name, format="nvfp4", method=import_encoded, source=parameter.source, activation_policy="A16Only"
+                )
+            else:
+                recipe.assign(name, format="nvfp4", method=nvfp4_mse_stacked, activation_policy="A16Only")
+        names = [name for name in names if not name.startswith("text/")]
+    if encoded == {True} and not a16_text:
+        for name in names:
+            parameter = model.parameters[name]
+            if name.startswith("text/"):
+                recipe.assign(
+                    name, format="nvfp4", method=import_encoded, source=parameter.source, activation_policy="AllowA4"
+                )
+            else:
+                recipe.assign(name, format="nvfp4", method=nvfp4_mse_stacked, activation_policy="A16Only")
+    else:
+        blocks = sorted({name[: name.index("moe/experts/")] for name in names})
+        for prefix in blocks:
+            x_divisor, h_divisor = _data_free_divisors(model, prefix)
+            for name in (name for name in names if name.startswith(prefix + "moe/experts/")):
+                recipe.assign(name, format="nvfp4", method=nvfp4_mse_stacked)
+                divisor = h_divisor if name.endswith("/down") else x_divisor
+                for input_name in model.parameters[name].inputs:
+                    recipe.use(
+                        name,
+                        input_name,
+                        activation_policy="AllowA4",
+                        auxiliaries={"activation_input_divisor": divisor},
+                    )
+    for group in model.packing_groups:
+        if all("/moe/experts/" in name for name in group):
+            recipe.group(group)
+
+
+def _flash_next(
+    model, recipe, *, nvfp4_dense: bool, nvfp4_groups=None, nvfp4_head=None, bf16_groups=(), a16_experts=False
+):
     """Qwen3.8-Flash-Next (Qwen4Exp) from the ModelOpt NVFP4 checkpoint.
 
     Routed Text experts keep their ModelOpt NVFP4 codes, block scales, weight divisors and
-    activation divisors (``import_encoded``, AllowA4). Each layer's routed gate/up and down
-    projections become one parent each, a stack with one divisor per source matrix, so an expert
-    is a fixed row range of its bank: in the code plane, in the swizzled scale plane (each source
-    covers whole 128-row tiles) and one FP32 divisor word per projection. The MTP layer's block-FP8
-    experts are re-encoded to NVFP4 by nvfp4_mse_stacked, so they have the same per-matrix divisor
-    layout (A16Only: the checkpoint has no activation calibration for them; ninfer-ext instead
-    stores one absmax divisor for the whole MTP bank). The n-gram table keeps its FP8 codes under the shared
-    multiplier. Routers, shared-expert gates, norms and small vectors stay direct; the token
+    activation divisors (``import_encoded``, AllowA4), the MTP layer's block-FP8 experts are
+    re-encoded by nvfp4_mse_stacked (A16Only: the checkpoint has no activation calibration for them;
+    ninfer-ext instead stores one absmax divisor for the whole MTP bank), and a checkpoint with
+    16-bit routed experts quantizes them all: ``_routed_experts``. The n-gram table keeps its FP8 codes under the shared
+    multiplier; a 16-bit table (a BF16 release) becomes row-scaled FP8 (fp8_row_maxabs, as in qwen4_bf16). Routers, shared-expert gates, norms and small vectors stay direct; the token
     embedding is Q8.
 
     Dense projections are Q8 with a Q6 output head, exactly as ninfer-ext's recipe of the same
@@ -260,7 +354,11 @@ def _flash_next(model, recipe, *, nvfp4_dense: bool, nvfp4_groups=None, nvfp4_he
         if name.startswith("vision/") or not (parameter.projection or name.endswith("/ple/table")):
             continue
         if name.endswith("/ple/table"):
-            recipe.assign(name, format=FP8, method=import_encoded, source=parameter.source)
+            # FP8 codes are kept; a 16-bit table (a BF16 release) is quantized as qwen4_bf16 does.
+            if _encoded_format(parameter.source) is None:
+                recipe.assign(name, format=FP8, method=fp8_row_maxabs)
+            else:
+                recipe.assign(name, format=FP8, method=import_encoded, source=parameter.source)
             continue
         if name.endswith(("/moe/router", "/moe/shared_score")) or name in (
             "text/token_embedding",
@@ -268,16 +366,6 @@ def _flash_next(model, recipe, *, nvfp4_dense: bool, nvfp4_groups=None, nvfp4_he
         ):
             continue
         if "/moe/experts/" in name:
-            if name.startswith("text/"):
-                recipe.assign(
-                    name,
-                    format="nvfp4",
-                    method=import_encoded,
-                    source=parameter.source,
-                    activation_policy="AllowA4",
-                )
-            else:
-                recipe.assign(name, format="nvfp4", method=nvfp4_mse_stacked, activation_policy="A16Only")
             continue
         if bf16_suffixes and name.endswith(bf16_suffixes):
             _assign(recipe, name, "bf16")
@@ -286,16 +374,19 @@ def _flash_next(model, recipe, *, nvfp4_dense: bool, nvfp4_groups=None, nvfp4_he
             recipe.assign(name, format="nvfp4", method=nvfp4_mse, activation_policy="A16Only")
             continue
         _assign(recipe, name, Q8)
-    # Each layer's gate/up and down banks become one parent so an expert is a fixed row range of
-    # its bank, addressed by the expert cache as a few contiguous spans.
-    for names in model.packing_groups:
-        if all("/moe/experts/" in name for name in names):
-            recipe.group(names)
+    _routed_experts(model, recipe, a16_text=a16_experts)
 
 
 def qwen3_8_flash_next_nvfp4(model, recipe, sources):
     """Flash-Next, NVFP4 experts, Q8 dense projections, Q6 head (ninfer-ext's choices)."""
     _flash_next(model, recipe, nvfp4_dense=False)
+
+
+def qwen3_8_flash_next_nvfp4_a16(model, recipe, sources):
+    """qwen3_8_flash_next_nvfp4 with the routed Text experts stored for BF16 activations (A16Only, W4A16
+    on the resident expert backend); the MTP experts W4A4 as in qwen3_8_flash_next_nvfp4 from 16-bit
+    experts."""
+    _flash_next(model, recipe, nvfp4_dense=False, a16_experts=True)
 
 
 def qwen3_8_flash_next_nvfp4_dense(model, recipe, sources):
@@ -344,13 +435,37 @@ def qwen4_bf16(model, recipe, sources):
     hyper-connection down|inject, PLE key|value, MLP gate|up) become one parent each. The n-gram
     table, which the engine reads row-scaled FP8 from the file, keeps its FP8 codes when the
     checkpoint stores them (import_encoded) and is quantized by fp8_row_maxabs otherwise. Routed
-    experts are not covered: their banks have NVFP4 routes only (qwen3_8_flash_next_* recipes).
+    experts are not covered: their banks have NVFP4 routes only (qwen4_moe_nvfp4 and the
+    qwen3_8_flash_next_* recipes).
     Meant for correctness work on new geometries before their quantized routes exist."""
     if model.config.get("model_type") != "qwen4_exp_text":
         raise ValueError("this official recipe requires Qwen4Exp mathematics")
     if "num_experts" in model.config:
-        raise ValueError("the qwen4_* recipes convert dense Qwen4 FFNs; routed experts need an NVFP4 recipe")
+        raise ValueError("qwen4_bf16 converts dense Qwen4 FFNs; routed experts: qwen4_moe_nvfp4")
+    _qwen4_bf16_matrices(model, recipe)
+
+
+def qwen4_moe_nvfp4(model, recipe, sources):
+    """A Qwen4 MoE checkpoint (Qwen4Moe or Qwen4Exp classes) with the routed experts NVFP4 and every
+    other matrix as qwen4_bf16 stores it (BF16; the n-gram table row-scaled FP8).
+
+    The routed experts follow ``_routed_experts``: kept from a ModelOpt NVFP4 checkpoint, or
+    quantized from BF16 by nvfp4_mse_stacked with data-free activation divisors, Text and MTP alike.
+    Routers and shared-expert gates stay BF16. Any expert geometry the engine registers
+    (ops/moe_geometry.h): the BF16 linear accepts every dense shape, so this recipe serves a new
+    hidden width before its quantized dense routes exist."""
+    if model.config.get("model_type") != "qwen4_exp_text" or "num_experts" not in model.config:
+        raise ValueError("this official recipe requires Qwen4Exp MoE mathematics")
+    _qwen4_bf16_matrices(model, recipe)
+    _routed_experts(model, recipe)
+
+
+def _qwen4_bf16_matrices(model, recipe):
+    """qwen4_bf16's formats: every projection BF16 but the routed experts, the n-gram table
+    row-scaled FP8 (its FP8 codes kept when the checkpoint stores them)."""
     for name, parameter in model.parameters.items():
+        if "/moe/experts/" in name:
+            continue
         if name.endswith("/ple/table"):
             if _encoded_format(parameter.source) == FP8:
                 recipe.assign(name, format=FP8, method=import_encoded, source=parameter.source)
@@ -664,6 +779,7 @@ RECIPES = {
     "qwen3_8_27b_bf16_nvfp4_rtn": qwen3_8_27b_bf16_nvfp4_rtn,
     "qwen3_8_27b_bf16_nvfp4_rtn_all": qwen3_8_27b_bf16_nvfp4_rtn_all,
     "qwen3_8_flash_next_nvfp4": qwen3_8_flash_next_nvfp4,
+    "qwen3_8_flash_next_nvfp4_a16": qwen3_8_flash_next_nvfp4_a16,
     "qwen3_8_flash_next_nvfp4_dense": qwen3_8_flash_next_nvfp4_dense,
     "qwen3_8_flash_next_nvfp4_mix": qwen3_8_flash_next_nvfp4_mix,
     "qwen3_8_flash_next_nvfp4_gdn": qwen3_8_flash_next_nvfp4_gdn,
@@ -673,5 +789,6 @@ RECIPES = {
     "qwen4_bf16_hcq8": qwen4_bf16_hcq8,
     "qwen4_nvfp4": qwen4_nvfp4,
     "qwen4_nvfp4_rtn_all": qwen4_nvfp4_rtn_all,
+    "qwen4_moe_nvfp4": qwen4_moe_nvfp4,
     "inkling2_mini": inkling2_mini,
 }

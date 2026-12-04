@@ -130,16 +130,16 @@ struct Layer {
         kv.head_dim     = kHeadDim;
         kv.num_kv_heads = kv_heads;
         kv.storage      = storage;
-        records =
-            DeviceBuffer(static_cast<std::size_t>(ops::kQsaIndexRecordWords) * kPage * pages * 2);
+        records = DeviceBuffer(static_cast<std::size_t>(ops::qsa_index_record_words(128)) * kPage *
+                               pages * 2);
         records.fill(0);
-        block_keys =
-            DeviceBuffer(static_cast<std::size_t>(ops::kQsaBlockKeyWords) * kPage * pages * 2);
+        block_keys = DeviceBuffer(static_cast<std::size_t>(ops::qsa_block_key_words(128)) * kPage *
+                                  pages * 2);
         block_keys.fill(0);
         index.records =
-            Tensor(records.p, DType::BF16, {ops::kQsaIndexRecordWords, kPage, 1, pages});
+            Tensor(records.p, DType::BF16, {ops::qsa_index_record_words(128), kPage, 1, pages});
         index.block_keys =
-            Tensor(block_keys.p, DType::BF16, {ops::kQsaBlockKeyWords, kPage, 1, pages});
+            Tensor(block_keys.p, DType::BF16, {ops::qsa_block_key_words(128), kPage, 1, pages});
         index.block_tables = kv.block_tables;
     }
 

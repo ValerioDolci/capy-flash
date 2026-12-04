@@ -47,6 +47,10 @@ struct PeerRuntime {
     Tensor qwen4_expert_table;
     Tensor qwen4_decode_ple_rows;
     Tensor qwen4_ple_record; // MTP rounds: rank 1's PLE convolution inputs
+    // Resident experts: rank 1's pool and divisor copy (its table is qwen4_expert_table).
+    std::array<std::byte*, 4> qwen4_resident_pool{};
+    float* qwen4_resident_divisors = nullptr;
+    std::vector<std::byte*> qwen4_resident_a16; // one region per A16 layer
     // Offloaded experts: rank 1's slot pool, slot table and divisor copy.
     std::array<std::byte*, 4> qwen4_cache_pool{};
     std::int32_t* qwen4_cache_table   = nullptr;

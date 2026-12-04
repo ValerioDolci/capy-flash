@@ -14,6 +14,15 @@ namespace {
 using namespace ninfer;
 using namespace ninfer::test::linear;
 
+// A draft proposal head row block: rows of the K = 5120 head as a view or copied rows, so the
+// planes are not one stored payload (payload_bytes 0, as qwen4_draft_head.cpp builds them).
+test::quantized_weight::PackedWeight make_fp8_draft_rows(std::int32_t n, std::int32_t k,
+                                                         std::uint32_t seed) {
+    auto packed                 = make_fp8_weight(n, k, seed);
+    packed.weight.payload_bytes = 0;
+    return packed;
+}
+
 std::vector<Invocation> a16_capacity_calls() {
     std::vector<Invocation> calls;
     for (int t = 1; t <= 33; ++t) calls.push_back({t});
@@ -125,6 +134,24 @@ int run_fp8_a16() {
     failures +=
         run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
                   {124160, 5120, 853U, Comparison::Sampled, true, vocabulary_shard_invocations});
+
+    // Draft proposal head row blocks of the K = 5120 head (a tp 2 rank's half of a split
+    // shortlist and a gathered block: any row count in 16-row tiles, T = 1), admitted by their
+    // layout; the same shapes stored as matrices of their own stay unregistered.
+    const std::vector<Invocation> draft_invocations{
+        Invocation{1}, Invocation{1, CallForm::Policy, ops::LinearPolicy::AllowA8, true}};
+    failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_draft_rows,
+                          {58528, 5120, 857U, Comparison::Sampled, true, draft_invocations});
+    failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_draft_rows,
+                          {10544, 5120, 859U, Comparison::Full, true, draft_invocations});
+    for (const std::int32_t rows : {58528, 10544}) {
+        try {
+            (void)ops::linear_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16, rows, 5120,
+                                                       ops::LinearPolicy::A16Only, 1, 1);
+            std::cerr << "FP8 registry admitted the unnamed shape [" << rows << ",5120]\n";
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+    }
 
     auto packed = make_fp8_weight(14336, 5120, 831U);
     try {

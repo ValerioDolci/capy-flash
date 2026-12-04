@@ -13,7 +13,7 @@
 namespace ninfer::ops {
 
 // Routed-expert MoE over an expert slot pool for prefill-width calls (any T), on NVFP4 tensor
-// cores: the wide counterpart of moe_slots_nvfp4 (same geometry, slot table, divisors and W4A4
+// cores: the wide counterpart of moe_slots_nvfp4 (same geometries, slot table, divisors and W4A4
 // activation recipe), grouped by expert instead of by token.
 
 // Columns of one piece. A wider call quantizes and groups all its columns and runs gate/up once
@@ -23,24 +23,26 @@ namespace ninfer::ops {
 inline constexpr std::int32_t kMoeGroupedChunkColumns = 2048;
 
 /**
- * Workspace bytes of moe_grouped_nvfp4 for every T in [1, max_tokens].
+ * Workspace bytes of moe_grouped_nvfp4 at `geometry` for every T in [1, max_tokens].
  */
-[[nodiscard]] std::size_t moe_grouped_nvfp4_workspace_bytes(std::int32_t max_tokens);
+[[nodiscard]] std::size_t moe_grouped_nvfp4_workspace_bytes(const MoeGeometry& geometry,
+                                                            std::int32_t max_tokens);
 
 /**
  * Op: NVFP4 (W4A4) routed-expert MoE partial over the experts of a slot pool, grouped by expert
  *
  * Math / indexing: as moe_slots_nvfp4 with MoeSlotsOutput::Store, per token t < T and position
- * k < 10, with e = routed_ids[k,t]:
+ * k < K, with e = routed_ids[k,t]:
  *   s(k,t) = slot_table[e] if 0 <= e < E and 0 <= slot_table[e] < pool.slots, else none
  *   partial[:,t] = sum over k with s(k,t) of routed_weights[k,t] *
  *                  W_down(s) . ( silu(W_gate(s) x[:,t]) * (W_up(s) x[:,t]) )
  *   out[:,t] = partial[:,t]   (0 for a token without any resident expert)
  * Divisors by expert id: gate_up_divisors[2e] (gate), [2e+1] (up), down_divisors[e].
  *
- * Logical shapes: x BF16 [2560,T]; routed_ids I32 [10,T]; routed_weights FP32 [10,T];
- *   out FP32 [2560,T].
- * Supported domain: T >= 1; E == 512; 1 <= pool.slots and pool.slots * 2560 < 2^31; every plane's
+ * Logical shapes, with (H, I, E, K) = layer.geometry: x BF16 [H,T]; routed_ids I32 [K,T];
+ *   routed_weights FP32 [K,T]; out FP32 [H,T]; slot_table [E].
+ * Supported domain: layer.geometry in kMoeGeometries; T >= 1; 1 <= pool.slots and
+ *   pool.slots * H < 2^31; every plane's
  *   stride at least its per-expert bytes and a multiple of 16 (planar: one array per plane, the
  *   stride = the plane's bytes; slot-major: one contiguous slot of all four planes, every stride =
  *   the slot's bytes);
@@ -54,7 +56,8 @@ inline constexpr std::int32_t kMoeGroupedChunkColumns = 2048;
  *   in ties of the h quantization: the reciprocal here, a division there).
  *   FP64 oracle from represented inputs with unquantized activations.
  * Effects: writes `out` only; must not overlap any input or the workspace.
- * Workspace: moe_grouped_nvfp4_workspace_bytes(T) bytes of `workspace`, no state between calls.
+ * Workspace: moe_grouped_nvfp4_workspace_bytes(geometry, T) bytes of `workspace`, no state
+ *   between calls.
  * Execution: stream ordered, no host synchronization, CUDA Graph capturable (the grid is sized
  *   from T; the slot table is read at execution).
  */

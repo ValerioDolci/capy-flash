@@ -224,6 +224,27 @@ void Qwen4RoutedExpertRuntime::construct(ProgramImpl& program, const SequencePla
         experts            = std::move(offload);
         expert_slots       = static_cast<std::uint32_t>(q.expert_slots);
         expert_pool_bytes  = q.cache_pool_bytes;
+    } else if (plan.inputs.qwen4_experts.backend == RoutedExpertBackend::Resident) {
+        // Every expert of this rank's partition copied once into its planned pool.
+        if (q.resident_layers !=
+            static_cast<std::int32_t>(parameters.qwen4->layers.size()) + (mtp ? 1 : 0)) {
+            throw std::logic_error("Qwen4Exp resident experts are not planned");
+        }
+        std::vector<execution::Qwen4ExpertBank> banks;
+        for (const auto& layer : parameters.qwen4->layers) { banks.push_back(layer.moe().experts); }
+        if (mtp) { banks.push_back(*mtp_host_bank); }
+        execution::Qwen4ResidentExperts::DeviceMemory memory;
+        for (std::size_t plane = 0; plane < memory.pool.size(); ++plane) {
+            memory.pool[plane] = static_cast<std::byte*>(q.resident_pool[plane].bind(backing).data);
+        }
+        memory.divisors = static_cast<float*>(q.resident_divisors->bind(backing).data);
+        for (const LayoutRegion& region : q.resident_a16) {
+            memory.a16.push_back(static_cast<std::byte*>(region.bind(backing).data));
+        }
+        memory.table = table;
+        experts      = std::make_unique<execution::Qwen4ResidentExperts>(
+            execution::routed_expert_geometry(config), banks, memory, 0, ranks, device.stream);
+        resident_banks = std::move(banks);
     } else {
         // The mapped backend has every expert kernel read its bank in place: the pageable
         // fallback banks (--host-pinned-max-gib, or a refused page-locked allocation) cannot.
@@ -276,6 +297,16 @@ void Qwen4RoutedExpertRuntime::construct(ProgramImpl& program, const SequencePla
             peer_experts = std::make_unique<execution::Qwen4OffloadPeerExperts>(
                 q.cache_layers, q.expert_slots, *offload_peer,
                 static_cast<execution::Qwen4OffloadExperts*>(experts.get()), q.elastic_columns);
+        } else if (plan.inputs.qwen4_experts.backend == RoutedExpertBackend::Resident) {
+            // Rank 1 copies the odd expert IDs of the same stored banks.
+            execution::Qwen4ResidentExperts::DeviceMemory memory;
+            memory.pool     = peer->qwen4_resident_pool;
+            memory.divisors = peer->qwen4_resident_divisors;
+            memory.a16      = peer->qwen4_resident_a16;
+            memory.table    = peer->qwen4_expert_table;
+            peer_experts    = std::make_unique<execution::Qwen4ResidentExperts>(
+                execution::routed_expert_geometry(config), resident_banks, memory, 1, ranks,
+                peer->device.stream);
         } else {
             peer_experts =
                 std::make_unique<execution::Qwen4MappedExperts>(peer->qwen4_expert_table);
@@ -283,12 +314,14 @@ void Qwen4RoutedExpertRuntime::construct(ProgramImpl& program, const SequencePla
         peer_runtime.experts = peer_experts.get();
         if (mtp) {
             // MTP at tp 2: rank 1 runs the MTP layer's experts of its partition through its
-            // offload view (layer num_hidden_layers of the shared cache); the bank only supplies
-            // the activation divisors there.
-            if (!offload_peer || !peer_parameters->qwen4_mtp) {
+            // offload view (layer num_hidden_layers of the shared cache) or its resident pool;
+            // the bank only supplies the activation divisors there.
+            if (!(offload_peer ||
+                  plan.inputs.qwen4_experts.backend == RoutedExpertBackend::Resident) ||
+                !peer_parameters->qwen4_mtp) {
                 throw std::invalid_argument(
-                    "Qwen4Exp MTP at tp 2 requires the offload expert backend and both ranks' "
-                    "MTP layers");
+                    "Qwen4Exp MTP at tp 2 requires the offload or the resident expert backend and "
+                    "both ranks' MTP layers");
             }
             peer_mtp_bank                = peer_parameters->qwen4_mtp->layer.moe().experts;
             peer_runtime.mtp_experts     = peer_experts.get();

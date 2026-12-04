@@ -33,6 +33,24 @@ std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment, const char*
                        operation);
 }
 
+// The row-scaled FP8 metadata and plane alignment, without the plane placement.
+bool fp8_row_metadata(const Weight& weight) {
+    const std::int64_t scale_stride = static_cast<std::int64_t>(weight.n) * 2;
+    return weight.qtype == QType::FP8_E4M3FN_ROW_BF16 && weight.layout == QuantLayout::RowScale &&
+           weight.scale_dtype == DType::BF16 &&
+           weight.group_size == static_cast<std::uint32_t>(weight.k) && weight.group == weight.k &&
+           weight.ndim == 2 && weight.shape[0] == weight.n && weight.shape[1] == weight.k &&
+           weight.shape[2] == 1 && weight.shape[3] == 1 && weight.padded_shape[0] == weight.n &&
+           weight.padded_shape[1] == weight.k && weight.padded_shape[2] == 1 &&
+           weight.padded_shape[3] == 1 && weight.scale_ne[0] == weight.n &&
+           weight.scale_ne[1] == 1 && weight.scale_ne[2] == 1 && weight.scale_ne[3] == 1 &&
+           weight.scale_nb[0] == 2 && weight.scale_nb[1] == scale_stride &&
+           weight.scale_nb[2] == scale_stride && weight.scale_nb[3] == scale_stride &&
+           weight.qdata != nullptr && weight.scales != nullptr && weight.qhigh == nullptr &&
+           weight.high_plane_bytes == 0 && aligned_to(weight.qdata, 16) &&
+           aligned_to(weight.scales, 16);
+}
+
 } // namespace
 
 Fp8WeightGeometry validate_fp8_weight(const Weight& weight, const char* operation) {
@@ -48,20 +66,8 @@ Fp8WeightGeometry validate_fp8_weight(const Weight& weight, const char* operatio
     geometry.required_payload_bytes =
         checked_add(geometry.scale_plane_offset, geometry.scale_plane_bytes, operation);
 
-    const std::int64_t scale_stride = static_cast<std::int64_t>(weight.n) * 2;
-    if (weight.qtype != QType::FP8_E4M3FN_ROW_BF16 || weight.layout != QuantLayout::RowScale ||
-        weight.scale_dtype != DType::BF16 ||
-        weight.group_size != static_cast<std::uint32_t>(weight.k) || weight.group != weight.k ||
-        weight.ndim != 2 || weight.shape[0] != weight.n || weight.shape[1] != weight.k ||
-        weight.shape[2] != 1 || weight.shape[3] != 1 || weight.padded_shape[0] != weight.n ||
-        weight.padded_shape[1] != weight.k || weight.padded_shape[2] != 1 ||
-        weight.padded_shape[3] != 1 || weight.scale_ne[0] != weight.n || weight.scale_ne[1] != 1 ||
-        weight.scale_ne[2] != 1 || weight.scale_ne[3] != 1 || weight.scale_nb[0] != 2 ||
-        weight.scale_nb[1] != scale_stride || weight.scale_nb[2] != scale_stride ||
-        weight.scale_nb[3] != scale_stride || weight.payload == nullptr ||
-        weight.qdata == nullptr || weight.scales == nullptr || weight.qhigh != nullptr ||
-        weight.high_plane_bytes != 0 || weight.payload_bytes < geometry.required_payload_bytes ||
-        !aligned_to(weight.qdata, 16) || !aligned_to(weight.scales, 16)) {
+    if (!fp8_row_metadata(weight) || weight.payload == nullptr ||
+        weight.payload_bytes < geometry.required_payload_bytes) {
         throw std::invalid_argument(std::string(operation) + ": invalid FP8 weight");
     }
 
@@ -70,6 +76,12 @@ Fp8WeightGeometry validate_fp8_weight(const Weight& weight, const char* operatio
         throw std::invalid_argument(std::string(operation) + ": invalid FP8 plane geometry");
     }
     return geometry;
+}
+
+void validate_fp8_row_block(const Weight& weight, const char* operation) {
+    if (weight.n <= 0 || weight.k <= 0 || !fp8_row_metadata(weight)) {
+        throw std::invalid_argument(std::string(operation) + ": invalid FP8 row block");
+    }
 }
 
 } // namespace ninfer::ops::detail

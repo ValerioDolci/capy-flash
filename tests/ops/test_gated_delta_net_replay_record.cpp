@@ -298,6 +298,9 @@ int main() {
     failures += run_case(8, 24, 4, 1, {}, 1801U);
     failures += run_case(8, 24, 6, 8, {6, 5, 4, 3, 2, 1, 6, 2}, 1811U);
     failures += run_case(8, 24, 16, 3, {16, 9, 1}, 1821U);
+    // One rank's 8/16 shard of 16/32 (Qwen4-35B-A3B at tp 2).
+    failures += run_case(8, 16, 4, 1, {}, 1831U);
+    failures += run_case(8, 16, 6, 8, {6, 5, 4, 3, 2, 1, 6, 2}, 1841U);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_net_replay_record\n";
     return failures == 0 ? 0 : 1;
 }

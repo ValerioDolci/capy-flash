@@ -157,6 +157,11 @@ int main() {
     failures += run_case(4, 0x909u, false, 48, true);
     failures += run_case(17, 0xa0au, true, 48, true);
     failures += run_case(8, 0xb0bu, false, 24, true);
+    // The 16/32-head geometry's 32 value heads (Qwen4-35B-A3B) and one rank's 16.
+    failures += run_case(1, 0xc0cu, false, 32);
+    failures += run_case(17, 0xd0du, false, 32, true);
+    failures += run_case(4, 0xe0eu, false, 16);
+    failures += run_case(4096, 0xf0fu, false, 16, true);
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_gating correctness\n";
     return failures == 0 ? 0 : 1;

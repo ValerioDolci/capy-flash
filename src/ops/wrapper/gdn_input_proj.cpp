@@ -1030,11 +1030,14 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& query_key_value_z
 namespace {
 
 // Registered projected-convolution row profiles: the 16/48-head parent (Qwen3.5 27B and
-// Qwen3.8-Flash-Next) and one rank's 8/24-head half under two-device tensor parallelism.
+// Qwen3.8-Flash-Next), the 16/32-head parent (Qwen4-35B-A3B) and one rank's half of each under
+// two-device tensor parallelism.
 std::int32_t projected_conv_channels(const Tensor& query, const Tensor& key, const Tensor& value,
                                      const char* op) {
     if (query.ne[0] == 2048 && key.ne[0] == 2048 && value.ne[0] == 6144) { return 10240; }
     if (query.ne[0] == 1024 && key.ne[0] == 1024 && value.ne[0] == 3072) { return 5120; }
+    if (query.ne[0] == 2048 && key.ne[0] == 2048 && value.ne[0] == 4096) { return 8192; }
+    if (query.ne[0] == 1024 && key.ne[0] == 1024 && value.ne[0] == 2048) { return 4096; }
     throw std::invalid_argument(std::string(op) + ": unregistered query/key/value row profile");
 }
 

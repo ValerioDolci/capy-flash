@@ -252,7 +252,8 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& query_key_value_z
  * architectures whose input width has no fused projection route (Qwen3.8-Flash-Next, hidden
  * 2560): the Linear Op projects, this Op convolves. `projected` is contiguous BF16 [C,W,B] holding
  * the query, key and value projection rows in that order. Registered profiles are C=10240 with
- * query/key/value rows 2048/2048/6144 and its two-device half C=5120 with 1024/1024/3072. Every
+ * query/key/value rows 2048/2048/6144, C=8192 with 2048/2048/4096, and their two-device halves
+ * C=5120 with 1024/1024/3072 and C=4096 with 1024/1024/2048. Every
  * other operand, the B/W domain, the slot/snapshot contract, the FP64 oracle and the criterion are
  * those of gdn_input_proj_conv_snapshot with the projection removed: ideal outputs are
  * SiLU(conv4(history || projected)) evaluated in FP64 from the represented BF16 inputs. Every

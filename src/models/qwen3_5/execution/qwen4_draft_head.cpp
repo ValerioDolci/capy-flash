@@ -116,9 +116,27 @@ bool bf16_head(const Weight& head) noexcept {
            head.n > 0 && head.k > 0 && head.k % 8 == 0 && head.padded_shape[1] == head.k;
 }
 
+// Row-scaled FP8 [N, K] (codes row-major, one BF16 scale per row) with 16-byte aligned code rows.
+bool fp8_head(const Weight& head) noexcept {
+    return head.qtype == QType::FP8_E4M3FN_ROW_BF16 && head.layout == QuantLayout::RowScale &&
+           head.qdata != nullptr && head.scales != nullptr && head.n > 0 && head.k > 0 &&
+           head.k % 16 == 0 && head.padded_shape[1] == head.k;
+}
+
+// A block of `rows` rows keeps the head's per-row scale strides.
+void set_row_block_scales(Weight& w, std::int32_t rows) {
+    if (w.qtype != QType::FP8_E4M3FN_ROW_BF16) { return; }
+    w.scale_ne[0] = rows;
+    for (int i = 1; i < 4; ++i) { w.scale_nb[i] = static_cast<std::int64_t>(rows) * 2; }
+}
+
 } // namespace
 
-bool draft_head_supported(const Weight& head) noexcept { return q6_head(head) || bf16_head(head); }
+bool draft_head_supported(const Weight& head) noexcept {
+    return q6_head(head) || bf16_head(head) || fp8_head(head);
+}
+
+std::int32_t draft_row_multiple(const Weight& head) noexcept { return fp8_head(head) ? 16 : 8; }
 
 std::array<std::size_t, 3> draft_row_plane_bytes(const Weight& head) {
     if (q6_head(head)) {
@@ -126,8 +144,9 @@ std::array<std::size_t, 3> draft_row_plane_bytes(const Weight& head) {
         return {groups * 32, groups * 16, groups * 2};
     }
     if (bf16_head(head)) { return {static_cast<std::size_t>(head.k) * 2, 0, 0}; }
-    throw std::invalid_argument(
-        "draft head: the output head is neither Q6 RowSplit nor BF16 with aligned rows");
+    if (fp8_head(head)) { return {static_cast<std::size_t>(head.k), 0, 2}; }
+    throw std::invalid_argument("draft head: the output head is neither Q6 RowSplit, FP8 "
+                                "row-scaled nor BF16 with aligned rows");
 }
 
 LinearParameters draft_row_view(const LinearParameters& head, std::int32_t first,
@@ -149,6 +168,7 @@ LinearParameters draft_row_view(const LinearParameters& head, std::int32_t first
     w.padded_shape[0] = rows;
     w.payload         = w.qdata;
     w.payload_bytes   = 0; // a view: the planes are not one payload
+    set_row_block_scales(w, rows);
     return out;
 }
 
@@ -171,7 +191,8 @@ LinearParameters draft_rows_weight(const LinearParameters& head,
     w.shape[0]        = rows;
     w.padded_shape[0] = rows;
     w.payload         = planes[0];
-    w.payload_bytes   = 0;
+    w.payload_bytes   = 0; // copied rows: the planes are not one payload
+    set_row_block_scales(w, rows);
     return out;
 }
 

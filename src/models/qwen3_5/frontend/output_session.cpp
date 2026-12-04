@@ -117,18 +117,46 @@ consteval std::array<std::size_t, Size> make_prefix_failure_table(std::string_vi
     return failure;
 }
 
-struct PrefixExecutionTracker {
-    static constexpr std::string_view kBoundary = fi::kCanonicalReasoningCloseSerialization;
-    static constexpr auto kFailure = make_prefix_failure_table<kBoundary.size()>(kBoundary);
+// The canonical close of a chat format with its string-matching failure table.
+struct ExecutionBoundary {
+    static constexpr std::size_t kCapacity = 16;
+    std::string_view text;
+    std::array<std::size_t, kCapacity> failure{};
+};
 
+template <ChatFormat Format>
+consteval ExecutionBoundary make_execution_boundary() {
+    constexpr std::string_view text = fi::reasoning_serialization(Format).close;
+    static_assert(text.size() <= ExecutionBoundary::kCapacity);
+    ExecutionBoundary boundary{.text = text};
+    const auto failure = make_prefix_failure_table<text.size()>(text);
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        boundary.failure[index] = failure[index];
+    }
+    return boundary;
+}
+
+constexpr ExecutionBoundary kQwen35Boundary = make_execution_boundary<ChatFormat::Qwen3_5>();
+constexpr ExecutionBoundary kQwen4Boundary  = make_execution_boundary<ChatFormat::Qwen4>();
+
+const ExecutionBoundary& execution_boundary(std::string_view reasoning_close) {
+    if (reasoning_close == kQwen35Boundary.text) { return kQwen35Boundary; }
+    if (reasoning_close == kQwen4Boundary.text) { return kQwen4Boundary; }
+    throw std::invalid_argument("output session reasoning close is not a chat format's close");
+}
+
+struct PrefixExecutionTracker {
     // Returns the byte offset immediately after the first completed boundary in this token.
     [[nodiscard]] std::optional<std::size_t> feed(std::string_view bytes) noexcept {
         if (!tracking) { return std::nullopt; }
+        const std::string_view text = boundary->text;
         for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
             const char byte = bytes[offset];
-            while (matched != 0 && byte != kBoundary[matched]) { matched = kFailure[matched - 1U]; }
-            if (byte == kBoundary[matched]) { ++matched; }
-            if (matched != kBoundary.size()) { continue; }
+            while (matched != 0 && byte != text[matched]) {
+                matched = boundary->failure[matched - 1U];
+            }
+            if (byte == text[matched]) { ++matched; }
+            if (matched != text.size()) { continue; }
             tracking = false;
             matched  = 0;
             return offset + 1U;
@@ -136,8 +164,9 @@ struct PrefixExecutionTracker {
         return std::nullopt;
     }
 
-    std::size_t matched = 0;
-    bool tracking       = false;
+    const ExecutionBoundary* boundary = &kQwen35Boundary;
+    std::size_t matched               = 0;
+    bool tracking                     = false;
 };
 
 struct DecoderState {
@@ -146,9 +175,12 @@ struct DecoderState {
     std::array<std::string, 2> stop_pending;
     bool in_reasoning          = false;
     bool strip_content_leading = false;
-    // Constrained output: the reasoning channel closes only on the canonical serialization the
-    // grammar licenses ("\n</think>\n\n"), and content is published byte for byte.
-    bool exact_reasoning_framing   = false;
+    // Constrained output: the reasoning channel closes only on the chat format's canonical close,
+    // which the grammar licenses, and content is published byte for byte.
+    bool exact_reasoning_framing     = false;
+    std::string_view reasoning_close = kThinkClose;
+    // Unconstrained Qwen4: the tool-call tag also ends the reasoning (it stays in the content).
+    std::string_view tool_call;
     bool terminal                  = false;
     std::uint64_t decoded_bytes    = 0;
     std::uint32_t reasoning_tokens = 0;
@@ -163,7 +195,8 @@ struct SemanticThinkingState {
     bool in_reasoning                   = false;
     bool control_pending                = false;
     bool applied                        = false;
-    bool exact_reasoning_framing        = false;
+    std::string_view reasoning_close    = kThinkClose;
+    std::string_view tool_call;
     // Constrained output: the budget ran out while the model was writing the canonical close
     // ("\n</think>" or "\n</think>\n" pending). The control suffix would complete the close with
     // its first bytes and push the rest of its message into the constrained content; the model's
@@ -171,21 +204,21 @@ struct SemanticThinkingState {
     std::vector<TokenId> control_completion;
 };
 
-std::string_view reasoning_close(bool exact) noexcept {
-    return exact ? fi::kCanonicalReasoningCloseSerialization : kThinkClose;
-}
-
 void feed_semantic_thinking(SemanticThinkingState& state, std::string_view bytes) {
     if (!state.in_reasoning || bytes.empty()) { return; }
     state.close_pending.append(bytes);
-    const std::string_view close = reasoning_close(state.exact_reasoning_framing);
-    if (state.close_pending.find(close) != std::string::npos) {
+    const std::string_view close = state.reasoning_close;
+    if (state.close_pending.find(close) != std::string::npos ||
+        (!state.tool_call.empty() &&
+         state.close_pending.find(state.tool_call) != std::string::npos)) {
         state.close_pending.clear();
         state.in_reasoning    = false;
         state.control_pending = false;
         return;
     }
-    const std::size_t hold = longest_suffix_prefix(state.close_pending, close, true);
+    const std::size_t hold =
+        std::max(longest_suffix_prefix(state.close_pending, close, true),
+                 longest_suffix_prefix(state.close_pending, state.tool_call, true));
     state.close_pending.erase(0, state.close_pending.size() - hold);
 }
 
@@ -281,14 +314,23 @@ void feed_decoded_text(DecoderState& state, std::string_view text, const StopPol
     }
 
     state.think_marker_pending.append(text);
-    const std::string_view close = reasoning_close(state.exact_reasoning_framing);
-    const std::size_t marker     = state.think_marker_pending.find(close);
+    const std::string_view close = state.reasoning_close;
+    std::size_t marker           = state.think_marker_pending.find(close);
+    std::size_t marker_size      = close.size();
+    if (!state.tool_call.empty()) {
+        // The tool-call tag ends the reasoning and is the first byte of the content.
+        const std::size_t tool = state.think_marker_pending.find(state.tool_call);
+        if (tool < marker) {
+            marker      = tool;
+            marker_size = 0;
+        }
+    }
     if (marker != std::string::npos) {
         feed_channel(state, OutputChannel::Reasoning,
                      std::string_view(state.think_marker_pending).substr(0, marker), policy,
                      emitted, committed_tokens, best_match);
         close_channel(state, OutputChannel::Reasoning, emitted);
-        std::string content = state.think_marker_pending.substr(marker + close.size());
+        std::string content = state.think_marker_pending.substr(marker + marker_size);
         state.think_marker_pending.clear();
         state.in_reasoning          = false;
         state.strip_content_leading = !state.exact_reasoning_framing;
@@ -296,7 +338,9 @@ void feed_decoded_text(DecoderState& state, std::string_view text, const StopPol
         return;
     }
 
-    const std::size_t hold = longest_suffix_prefix(state.think_marker_pending, close, true);
+    const std::size_t hold =
+        std::max(longest_suffix_prefix(state.think_marker_pending, close, true),
+                 longest_suffix_prefix(state.think_marker_pending, state.tool_call, true));
     const std::size_t safe = state.think_marker_pending.size() - hold;
     feed_channel(state, OutputChannel::Reasoning,
                  std::string_view(state.think_marker_pending).substr(0, safe), policy, emitted,
@@ -346,12 +390,15 @@ DecoderState terminal_state(DecoderState state) {
 class OutputSession::Impl {
 public:
     Impl(std::shared_ptr<const fi::Tokenizer> tokenizer_, StopPolicy policy_, OutputOptions output,
-         bool starts_in_reasoning, ThinkingControlOptions thinking,
+         bool starts_in_reasoning, std::string_view canonical_close_, std::string_view tool_call,
+         std::vector<TokenId> format_specials_, ThinkingControlOptions thinking,
          std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens_,
          std::shared_ptr<const fi::ToolCallOutputContract> tool_call_output_,
          std::unique_ptr<text::GrammarSession> grammar_)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
+          canonical_close(canonical_close_),
           thinking_control_tokens(std::move(thinking_control_tokens_)),
+          format_specials(std::move(format_specials_)),
           preserve_special(output.raw || output.preserve_special_tokens),
           split_reasoning(starts_in_reasoning && !output.raw),
           tool_call_output(output.raw ? nullptr : std::move(tool_call_output_),
@@ -361,15 +408,19 @@ public:
             throw std::invalid_argument("thinking budget must be positive");
         }
         state.in_reasoning        = split_reasoning;
+        prefix_execution.boundary = &execution_boundary(canonical_close);
         prefix_execution.tracking = starts_in_reasoning;
         semantic.budget           = thinking.budget;
         // The semantic tracker counts model-origin thinking tokens whenever the response starts
         // in thinking, capped or not: the count is reported per request, and it must not depend
         // on the presentation decoder, which raw output disables. A budget additionally caps it.
         // Its per-token work is one bounded scan for the close marker.
-        semantic.in_reasoning            = starts_in_reasoning;
-        state.exact_reasoning_framing    = grammar != nullptr;
-        semantic.exact_reasoning_framing = grammar != nullptr;
+        semantic.in_reasoning         = starts_in_reasoning;
+        state.exact_reasoning_framing = grammar != nullptr;
+        state.reasoning_close         = grammar != nullptr ? canonical_close : kThinkClose;
+        state.tool_call               = grammar != nullptr ? std::string_view{} : tool_call;
+        semantic.reasoning_close      = state.reasoning_close;
+        semantic.tool_call            = state.tool_call;
     }
 
     // Constrained output only: the tokens that complete a canonical close the model left pending
@@ -380,12 +431,24 @@ public:
         for (const TokenId token : *thinking_control_tokens) {
             control.append(tokenizer->decoded_token(token).bytes);
         }
-        const std::string_view close = fi::kCanonicalReasoningCloseSerialization;
+        const std::string_view close = canonical_close;
         for (std::size_t held = std::min(pending.size(), close.size() - 1); held != 0; --held) {
             if (pending.substr(pending.size() - held) != close.substr(0, held)) { continue; }
             if (std::string_view(control).starts_with(close.substr(held))) {
                 return tokenizer->encode(close.substr(held));
             }
+        }
+        return {};
+    }
+
+    // The bytes a token adds to the presented output: special tokens are hidden unless the output
+    // preserves them or they are the format's tags, which the reading needs to see.
+    [[nodiscard]] std::string_view presented(TokenId token,
+                                             const fi::DecodedTokenView& decoded) const {
+        if (preserve_special || !decoded.special ||
+            std::find(format_specials.begin(), format_specials.end(), token) !=
+                format_specials.end()) {
+            return decoded.bytes;
         }
         return {};
     }
@@ -405,7 +468,9 @@ public:
 
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     StopPolicy policy;
+    std::string_view canonical_close;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
+    std::vector<TokenId> format_specials;
     bool preserve_special = false;
     bool split_reasoning  = false;
     DecoderState state;
@@ -456,13 +521,15 @@ OutputSession& OutputSession::operator=(OutputSession&&) noexcept = default;
 
 OutputSession::OutputSession(
     std::shared_ptr<const frontend::Tokenizer> tokenizer, StopPolicy policy, OutputOptions output,
-    bool starts_in_reasoning, ThinkingControlOptions thinking,
+    bool starts_in_reasoning, std::string_view reasoning_close, std::string_view tool_call,
+    std::vector<TokenId> format_specials, ThinkingControlOptions thinking,
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
     std::unique_ptr<text::GrammarSession> grammar)
     : impl_(std::make_unique<Impl>(
-          std::move(tokenizer), std::move(policy), output, starts_in_reasoning, thinking,
-          std::move(thinking_control_tokens), std::move(tool_call_output), std::move(grammar))) {}
+          std::move(tokenizer), std::move(policy), output, starts_in_reasoning, reasoning_close,
+          tool_call, std::move(format_specials), thinking, std::move(thinking_control_tokens),
+          std::move(tool_call_output), std::move(grammar))) {}
 
 bool OutputSession::constrained() const noexcept { return impl_ && impl_->grammar != nullptr; }
 
@@ -566,8 +633,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         }
 
         StopMatch match;
-        const std::string_view bytes =
-            !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
+        const std::string_view bytes = impl_->presented(token, decoded);
         feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output, count,
                          &match);
 
@@ -668,8 +734,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
         }
         if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
         feed_semantic_thinking(impl_->preview_semantic, decoded.bytes);
-        const std::string_view presentation_bytes =
-            !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
+        const std::string_view presentation_bytes = impl_->presented(token, decoded);
         feed_token_bytes(impl_->preview_state, presentation_bytes, impl_->policy,
                          impl_->preview_output, static_cast<std::uint32_t>(index + 1), nullptr);
     }

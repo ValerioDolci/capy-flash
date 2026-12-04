@@ -66,6 +66,7 @@ dense part; the published NVFP4 artifact uses `qwen3_8_flash_next_nvfp4_idxbf16_
 | Recipe | Dense part |
 |---|---|
 | `qwen3_8_flash_next_nvfp4` | Q8 dense projections, Q6 head (ninfer-ext's choices) |
+| `qwen3_8_flash_next_nvfp4_a16` | as `qwen3_8_flash_next_nvfp4`, with the routed Text experts stored for BF16 activations (`A16Only`: W4A16 on `--experts resident`, no activation divisor); the MTP experts W4A4 as from 16-bit experts |
 | `qwen3_8_flash_next_nvfp4_dense` | NVFP4 attention, GDN and shared-expert projections and head |
 | `qwen3_8_flash_next_nvfp4_mix` | NVFP4 attention/GDN projections and head, Q8 shared expert |
 | `qwen3_8_flash_next_nvfp4_gdn` | NVFP4 GDN projections (q/k/v/z/out), the rest as `qwen3_8_flash_next_nvfp4` |
@@ -99,6 +100,24 @@ Qwen3.8-27B projection set: at hidden 5120 it exercises the fused routes of the 
 `qwen4_nvfp4_rtn_all` is the layout of `qwen3_8_27b_bf16_nvfp4_rtn_all` for a dense Qwen4 checkpoint: FP8
 head and embedding, and the projections outside `qwen4_nvfp4`'s set as `qwen4_nvfp4` stores them
 ([quantizing from BF16](maintainer/qwen4-exp-model.md#quantizing-from-bf16)).
+
+A Qwen4 MoE checkpoint (`Qwen4MoeForConditionalGeneration`/`Qwen4MoeForCausalLM`, e.g. Qwen4-35B-A3B) converts
+with `qwen4_moe_nvfp4`: the routed experts NVFP4, every other matrix as `qwen4_bf16` stores it, at any expert
+geometry the engine registers. A ModelOpt NVFP4 checkpoint keeps the experts' codes and calibrated activation
+divisors; a BF16 one has its routed experts quantized (`nvfp4_mse_stacked`, Text and MTP) with activation
+divisors set from the weights alone, no calibration data
+([routed experts from BF16](maintainer/qwen4-exp-model.md#quantizing-from-bf16)). Serve it with
+`--experts resident`. The Flash-Next recipes quantize 16-bit routed experts the same way, and a 16-bit n-gram
+table to row-scaled FP8. The published Qwen4-35B-A3B artifact is the BF16 release with
+`qwen3_8_flash_next_nvfp4_a16` (routed Text experts NVFP4 for BF16 activations, the dense projections and
+hyper-connections Q8, a Q6 head, the MTP experts W4A4, the Vision tower Q8):
+```bash
+OMP_NUM_THREADS=16 python3 -m tools.convert --model /path/to/Qwen4-35B-A3B --recipe qwen3_8_flash_next_nvfp4_a16 \
+  --components text,mtp,vision --device cpu --name qwen4_35b_a3b_nvfp4_a16_vision --out qwen4_35b_a3b_nvfp4_a16_vision.ninfer
+```
+On a 12-core Ryzen 9 9900X the text and MTP layers take 26 minutes and the tower seconds; the artifact is 42.8 GB.
+Serve it with `serve-qwen4-35b.sh` (`--profile 35b-a3b`, `--vision` for images). The time follows the disk when the
+checkpoint is not in the page cache (45 minutes at ~100 MB/s on a synthetic checkpoint of the same size).
 
 Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`, text only) converts with `inkling2_mini`. The checkpoint's
 own formats are kept, nothing is requantized: NVFP4 and MXFP8 experts are imported as stored, dense
@@ -437,7 +456,11 @@ working set. `--rows-per-chunk` defaults to 512; custom methods own how they use
 
 Text includes `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja` and
 `generation_config.json`. Vision adds its image and video processor configs. Resources come from
-`--model`; `--resource ROLE=PATH` replaces a selected resource:
+`--model`; `--resource ROLE=PATH` replaces a selected resource. A checkpoint without
+`tokenizer.json` at its root that has one in `tokenizer-compat/` (Qwen4) takes `tokenizer.json` and
+`tokenizer_config.json` from there. The chat template is `chat_template.jinja` at the root, else beside
+the selected tokenizer, else the `chat_template` string of `tokenizer_config.json`; without any of them
+conversion stops and asks for one:
 
 ```text
 --resource chat_template.jinja=/path/to/chat_template.jinja
@@ -456,6 +479,7 @@ The official conversion examples select these maintained templates:
 |---|---|---|
 | Qwen3.6 | [qwen3_6.jinja](../tools/chat_templates/qwen3_6.jinja) | thinking on; closed-turn reasoning omitted |
 | Qwen3.8 | [qwen3_8.jinja](../tools/chat_templates/qwen3_8.jinja) | thinking on; effort `xhigh`; closed-turn reasoning retained |
+| Qwen4 | [qwen4.jinja](../tools/chat_templates/qwen4.jinja) (llama.cpp's, for a release without a template) | thinking on; effort `high`; closed-turn reasoning retained; compact `<think>…</think>` |
 
 Use your own Jinja file to change the artifact's default template. A startup
 [`--chat-template FILE`](cli.md#text-input) overrides the stored template.

@@ -43,10 +43,11 @@ struct GdnReplayFoldRow {
  *
  * The Op admits the registered all-layer geometries only: 48 layers of 16/48 heads (10240 conv
  * channels), 30 layers of 16/32 heads (8192), 36 layers of 16/48 heads (10240; Qwen3.8-Flash-Next),
- * 3 layers of 16/48 heads (its 4-layer synthetic checkpoints),
- * and the two-device shards 48 and 36 layers of 8/24 heads (5120). It owns no workspace or device
- * allocation, and does not read query or generate token output. The four record planes are
- * read-only, disjoint, and do not overlap either state region.
+ * 3 layers of 16/48 heads (its 4-layer synthetic checkpoints), 3 layers of 16/32 heads,
+ * the two-device shards 48, 36 and 3 layers of 8/24 heads (5120), and 30 and 3 layers of 8/16
+ * heads (4096). It owns no workspace or device allocation, and does not read query or generate
+ * token output. The four record planes are read-only, disjoint, and do not overlap either state
+ * region.
  */
 class GdnReplayFoldPlan {
 public:

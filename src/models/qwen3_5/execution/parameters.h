@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/weight_view.h"
 #include "models/qwen3_5/execution/ple_gather.h"
 #include "models/qwen3_5/model.h"
 #include "ninfer/ops/hyper_connection.h"
@@ -167,10 +168,16 @@ struct Qwen4FusedRoutes {
 // (e+1)*2560); no divisors, `bank` and the divisor fields stay empty.
 struct Qwen4ExpertBank {
     ops::MoeSlotPool bank; // slots = experts
-    const float* gate_up_divisors       = nullptr;
-    const float* down_divisors          = nullptr;
-    float gate_up_input_divisor         = 0.0F;
-    float down_input_divisor            = 0.0F;
+    const float* gate_up_divisors = nullptr;
+    const float* down_divisors    = nullptr;
+    float gate_up_input_divisor   = 0.0F;
+    float down_input_divisor      = 0.0F;
+    // A16 bank: every expert input is stored A16Only (no activation divisors), so the experts run
+    // with BF16 activations (ops::moe_bank_capped_swiglu; the resident backend only). The two
+    // stacked parents are kept for its device copy.
+    bool a16                            = false;
+    const WeightParent* gate_up_parent  = nullptr;
+    const WeightParent* down_parent     = nullptr;
     bool gguf                           = false;
     ops::MoeGgufFormat gguf_gate_up     = ops::MoeGgufFormat::IQ3_XXS;
     ops::MoeGgufFormat gguf_down        = ops::MoeGgufFormat::IQ4_NL;
@@ -190,6 +197,9 @@ struct Qwen4SharedExpertParameters {
     LinearParameters gate_up;
     LinearParameters down;
 };
+
+// The routed-expert geometry of a MoE configuration (std::bad_variant_access for a dense FFN).
+[[nodiscard]] ops::MoeGeometry routed_expert_geometry(const TextConfig& config);
 
 struct Qwen4MoeParameters {
     Tensor router; // BF16 [H, E+1]: the routed rows then the shared-expert score row

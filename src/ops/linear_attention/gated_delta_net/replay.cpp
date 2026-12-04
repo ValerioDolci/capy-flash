@@ -104,9 +104,9 @@ void validate_replay_record(const Tensor& q, const Tensor& k, const Tensor& v, c
     const std::int32_t value_heads = v.ne[1];
     const std::int32_t width       = q.ne[2];
     const std::int32_t rows        = q.ne[3];
-    // 8/24 is one rank's shard of 16/48 under two-device tensor parallelism.
+    // 8/24 and 8/16 are one rank's shard of 16/48 and 16/32 under two-device tensor parallelism.
     const bool registered_heads = (qk_heads == 16 && (value_heads == 48 || value_heads == 32)) ||
-                                  (qk_heads == 8 && value_heads == 24);
+                                  (qk_heads == 8 && (value_heads == 24 || value_heads == 16));
     if (!registered_heads || width < 2 || width > 16 || rows <= 0 || rows > kMaximumRows) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
     }
@@ -171,8 +171,17 @@ bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
                             spec.conv_channels == 10240;
     const bool geometry_3_shard = spec.layers == 3 && spec.qk_heads == 8 &&
                                   spec.value_heads == 24 && spec.conv_channels == 5120;
+    // One rank's shard of geometry_30 (FoldGeometry30x16), and the 4-layer synthetic checkpoints of
+    // the 16/32 head geometry (3 GDN layers) with their shard.
+    const bool geometry_30_shard = spec.layers == 30 && spec.qk_heads == 8 &&
+                                   spec.value_heads == 16 && spec.conv_channels == 4096;
+    const bool geometry_3_v32 = spec.layers == 3 && spec.qk_heads == 16 && spec.value_heads == 32 &&
+                                spec.conv_channels == 8192;
+    const bool geometry_3_v32_shard = spec.layers == 3 && spec.qk_heads == 8 &&
+                                      spec.value_heads == 16 && spec.conv_channels == 4096;
     return geometry_48 || geometry_30 || geometry_48_shard || geometry_36 || geometry_36_shard ||
-           geometry_3 || geometry_3_shard;
+           geometry_3 || geometry_3_shard || geometry_30_shard || geometry_3_v32 ||
+           geometry_3_v32_shard;
 }
 
 void validate_fold_records(const GdnReplayRecords& records) {

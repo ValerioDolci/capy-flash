@@ -48,20 +48,23 @@ template <class Arena>
 void TextForward<Arena>::moe(std::size_t layer, const RankTensors& x, RankTensors& y,
                              const RankTensors& staging) {
     const std::int32_t T = columns();
-    const auto shared_w =
-        dimension(std::get<MoeConfig>(config_.ffn).shared_expert_intermediate_size);
-    auto scope = scopes();
+    const auto& moe      = std::get<MoeConfig>(config_.ffn);
+    const auto shared_w  = dimension(moe.shared_expert_intermediate_size);
+    const auto top_k     = dimension(moe.num_experts_per_tok);
+    auto scope           = scopes();
     MoeBuffers b;
-    b.ids        = alloc(DType::I32, {ops::kMoeRouteTopK, T});
-    b.weights    = alloc(DType::FP32, {ops::kMoeRouteTopK, T});
+    b.ids        = alloc(DType::I32, {top_k, T});
+    b.weights    = alloc(DType::FP32, {top_k, T});
     b.gate       = alloc(DType::FP32, {T});
     b.gate_up    = alloc(DType::BF16, {2 * shared_w, T});
     b.activation = alloc(DType::BF16, {shared_w, T});
     b.shared     = alloc(DType::BF16, {hidden(), T});
     b.partial    = alloc(DType::FP32, {hidden(), T});
-    reserve(ops::moe_route_workspace_bytes(T));
+    reserve(ops::moe_route_workspace_bytes(dimension(moe.num_experts), T));
     moe_route_shared(layer, x, b);
-    reserve(Qwen4RoutedExperts::workspace_bytes(T));
+    bool a16 = false;
+    each([&](int r) { a16 = a16 || block(r, layer).moe().experts.a16; });
+    reserve(Qwen4RoutedExperts::workspace_bytes(routed_expert_geometry(config_), T, a16));
     if constexpr (kExecute) { moe_combine(layer, x, b, y, staging); }
 }
 
@@ -89,7 +92,8 @@ void TextForward<Arena>::moe_route_shared(std::size_t layer, const RankTensors& 
             routed_experts(r, layer)->routed(layer_index, expert_bank(r, layer), x[i], b.ids[i],
                                              b.weights[i], work(r), s(r));
         } else {
-            const std::size_t routed_bytes = Qwen4RoutedExperts::routed_workspace_bytes(T);
+            const std::size_t routed_bytes =
+                Qwen4RoutedExperts::routed_workspace_bytes(routed_expert_geometry(config_), T);
             if (routed_bytes != 0) { (void)work(r).alloc_bytes(routed_bytes); }
         }
         if (p.shared) {

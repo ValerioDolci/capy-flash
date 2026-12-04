@@ -30,10 +30,11 @@ struct DecoderStateSpec {
     std::int32_t kv_table_rows              = 1;
     std::uint32_t text_physical_page_groups = 0;
     std::uint32_t mtp_physical_page_groups  = 0;
-    // Qwen4Exp: every attention layer also keeps the QSA index planes (ops::QsaIndexPlanes:
-    // records BF16 [136,64,1,pages] and pooled block keys BF16 [32,64,1,pages]) in the same page
-    // pool, so they share the K/V frontier, paging, prefix reuse and page copies.
-    bool qsa_index = false;
+    // Qwen4Exp: the indexer head dimension, 0 without QSA. Every attention layer then also keeps
+    // the QSA index planes (ops::QsaIndexPlanes: records BF16 [dim+8,64,1,pages] and pooled block
+    // keys BF16 [dim/4,64,1,pages]) in the same page pool, so they share the K/V frontier, paging,
+    // prefix reuse and page copies.
+    std::int32_t qsa_index_dim = 0;
     // Active KV in RAM (--kv-ram-active, docs/maintainer/active-kv-in-ram.md): the K/V, scale and
     // QSA record planes of the text and MTP pools live in page-locked, device-mapped Host memory
     // whose RAM follows the pages in use (an ElasticMemory::Host arena per pool,
@@ -43,7 +44,7 @@ struct DecoderStateSpec {
     // `capacity`, at most `staging_region_tokens`, 0 = 262,144: longer prompt chunks stage the
     // union of their selections instead) plus an overflow area for `staging_window` columns of
     // each of the `kv_table_rows` lanes, of `staging_selection_groups` blocks each
-    // (ceil(max_selected / 4)). Requires qsa_index.
+    // (ceil(max_selected / 4)). Requires the QSA index planes.
     bool kv_ram_active                    = false;
     std::int32_t staging_window           = 1;
     std::int32_t staging_selection_groups = 0;

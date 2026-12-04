@@ -26,7 +26,7 @@ using namespace ninfer;
 
 namespace {
 
-constexpr int kH = ops::kMoeSlotsHidden, kK = ops::kMoeSlotsTopK, kE = 512;
+constexpr int kH = ops::kMoeFlashNext.hidden, kK = ops::kMoeFlashNext.top_k, kE = 512;
 constexpr double kExpertBytes = 2764800.0;
 
 struct Options {
@@ -150,9 +150,9 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
 
         // slot pool, one array per plane: random codes, scale words 0x38 (1.0)
-        const std::int64_t plane[4] = {ops::kMoeSlotsGateUpCodeBytes,
-                                       ops::kMoeSlotsGateUpScaleBytes, ops::kMoeSlotsDownCodeBytes,
-                                       ops::kMoeSlotsDownScaleBytes};
+        const std::int64_t plane[4] = {
+            ops::kMoeFlashNext.gate_up_code_bytes(), ops::kMoeFlashNext.gate_up_scale_bytes(),
+            ops::kMoeFlashNext.down_code_bytes(), ops::kMoeFlashNext.down_scale_bytes()};
         std::vector<DeviceBuffer> planes;
         for (int q = 0; q < 4; ++q) {
             const std::size_t bytes = static_cast<std::size_t>(plane[q]) * o.pool;
@@ -174,7 +174,8 @@ int main(int argc, char** argv) {
         DeviceBuffer x = bench::make_bf16(static_cast<std::size_t>(ops::kMoeSlotsMaxTokens) * kH,
                                           43U, -2.0F, 2.0F);
         DeviceBuffer out(static_cast<std::size_t>(ops::kMoeSlotsMaxTokens) * kH * sizeof(float));
-        WorkspaceArena workspace(ops::moe_slots_nvfp4_workspace_bytes(ops::kMoeSlotsMaxTokens));
+        WorkspaceArena workspace(
+            ops::moe_slots_nvfp4_workspace_bytes(ops::kMoeFlashNext, ops::kMoeSlotsMaxTokens));
         std::vector<float> weights(static_cast<std::size_t>(ops::kMoeSlotsMaxTokens) * kK, 0.1F);
         DeviceBuffer w(weights.size() * sizeof(float));
         w.copy_from_host(weights.data(), weights.size() * sizeof(float));
@@ -220,6 +221,8 @@ int main(int argc, char** argv) {
                     Tensor tw(w.p, DType::FP32, {kK, p.tokens});
                     Tensor to(out.p, DType::FP32, {kH, p.tokens});
                     ops::MoeSlotsLayer layer;
+                    layer.geometry              = ops::kMoeFlashNext;
+                    layer.geometry              = ops::kMoeFlashNext;
                     layer.slot_table            = Tensor(tables[c].p, DType::I32, {kE});
                     layer.gate_up_divisors      = Tensor(div13.p, DType::FP32, {2 * kE});
                     layer.down_divisors         = Tensor(div2.p, DType::FP32, {kE});

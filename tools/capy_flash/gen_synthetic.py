@@ -14,12 +14,30 @@ FP8 n-gram table, FP8_PB_WO MTP experts. --variant fp4_local follows Qwen3.8-Fla
 per 32 columns), NVFP4 routed experts with CSF-compressed scales, a row-scaled NVFP4 n-gram table
 (80 code bytes + 10 E4M3FN scales per row, one FP32 weight_scale_2), W4A16 NVFP4 MTP experts,
 F32 Text hyper-connection and PLE norms, BF16 elsewhere (embedding, head, router, MTP dense part).
+--variant bf16 writes every tensor BF16, as a BF16 release and transformers' save_pretrained do: routed
+and MTP experts per expert (experts.<e>.{gate,up,down}_proj.weight), the n-gram table in BF16 shards
+without a multiplier, no quantization_config.
 
 --ffn dense (capy-flash) writes a dense Qwen4 checkpoint instead: every
 tensor BF16 (no quantization_config), a SwiGLU MLP (mlp.{gate,up,down}_proj, --intermediate) in every
-Text block and in the MTP layer, no MoE field in the config. --hidden / --kv-heads / --hc-lowrank
-change the geometry (hidden 5120: --hidden 5120 --kv-heads 4 --intermediate 14336, the q4d-5120
-preset of tools/ref_q4/synthetic.sh), --no-ple drops the n-gram embedding (empty ple_layer_ids), --output-gate sets output_gate_type.
+Text block and in the MTP layer, no MoE field in the config.
+
+Geometry options (dense, --variant nvfp4 and bf16; each one overrides a text_config field of the source
+config, absent = the source's value): --hidden, --q-heads, --kv-heads, --linear-key-heads,
+--linear-value-heads (GDN), --indexer-heads, --indexer-head-dim, --indexer-budget (QSA indexer; a
+budget below the scored length makes the block selection matter), --hc-lowrank, --ple-embed-dim;
+MoE only: --experts, --top-k, --moe-intermediate, --shared-intermediate.
+--no-ple drops the n-gram embedding (empty ple_layer_ids), --output-gate sets output_gate_type.
+Hidden 5120: --hidden 5120 --kv-heads 4 --intermediate 14336, the q4d-5120 preset of
+tools/ref_q4/synthetic.sh. A changed hidden size also sets the vision tower's out_hidden_size.
+--official qwen4 | qwen4_moe names the config after the transformers class instead of the source's
+Qwen4Exp (Qwen4ForConditionalGeneration, model types qwen4/qwen4_text, without the PLE and n-gram
+fields: needs --ffn dense --no-ple; Qwen4MoeForConditionalGeneration, qwen4_moe/qwen4_moe_text).
+--config takes the whole config from a release's config.json instead (class names, Text geometry, layer types
+with the QSA blocks as full_attention, dense or MoE FFN): only the first --layers blocks (they must reach an attention block), the n-gram base and
+the quantization (BF16, or --variant for the experts) are the synthetic's; the tokenizer files still come
+from --source. It excludes the geometry options but --indexer-budget, and --ffn, --no-ple, --output-gate,
+--official.
 """
 
 from __future__ import annotations
@@ -98,6 +116,11 @@ def nvfp4_w4a16(rows, cols, gen, rng):
     return out
 
 
+def bf16_expert(rows, cols, gen, rng):
+    """A BF16 expert matrix of the scale of the NVFP4 ones."""
+    return {"weight": bf16((rows, cols), 0.02, gen)}
+
+
 def mxfp8(rows, cols, std, gen, rng):
     """E4M3FN codes of about N(0, 64^2) and UE8M0 scales near std / 64, one per 32 columns."""
     codes = (torch.randn(rows, cols, generator=gen) * 64).clamp(-448, 448).to(torch.float8_e4m3fn)
@@ -160,21 +183,71 @@ def main():
     p.add_argument("--lm-head-std", type=float, default=0.02)
     p.add_argument("--mtp", action="store_true", help="add the MTP head (FP8_PB_WO experts)")
     p.add_argument("--vision", action="store_true", help="add the (Qwen3.5-shaped) vision tower")
-    p.add_argument("--variant", choices=("nvfp4", "fp4_local"), default="nvfp4")
+    p.add_argument("--variant", choices=("nvfp4", "fp4_local", "bf16"), default="nvfp4")
     p.add_argument("--ffn", choices=("moe", "dense"), default="moe", help="dense: BF16 dense Qwen4 checkpoint")
     p.add_argument("--intermediate", type=int, default=6912, help="dense FFN width (--ffn dense)")
-    p.add_argument("--hidden", type=int, help="hidden_size (default: the source config's)")
-    p.add_argument("--kv-heads", type=int, help="num_key_value_heads (default: the source config's)")
-    p.add_argument("--hc-lowrank", type=int, help="hc_lowrank (default: the source config's)")
+    geometry = (
+        ("--hidden", "hidden_size"),
+        ("--q-heads", "num_attention_heads"),
+        ("--kv-heads", "num_key_value_heads"),
+        ("--linear-key-heads", "linear_num_key_heads"),
+        ("--linear-value-heads", "linear_num_value_heads"),
+        ("--indexer-heads", "indexer_n_heads"),
+        ("--indexer-head-dim", "indexer_head_dim"),
+        ("--indexer-budget", "indexer_budget"),
+        ("--hc-lowrank", "hc_lowrank"),
+        ("--ple-embed-dim", "ple_embed_dim"),
+    )
+    moe_geometry = (
+        ("--experts", "num_experts"),
+        ("--top-k", "num_experts_per_tok"),
+        ("--moe-intermediate", "moe_intermediate_size"),
+        ("--shared-intermediate", "shared_expert_intermediate_size"),
+    )
+    for flag, key in geometry + moe_geometry:
+        p.add_argument(flag, type=int, dest=key, help=f"{key} (default: the source config's)")
     p.add_argument("--no-ple", action="store_true", help="no n-gram embedding (empty ple_layer_ids)")
     p.add_argument("--output-gate", choices=("sigmoid", "silu"), help="output_gate_type (default: the source's)")
+    p.add_argument(
+        "--official", choices=("qwen4", "qwen4_moe"), help="config of the transformers Qwen4 / Qwen4Moe class"
+    )
+    p.add_argument("--config", help="a release's config.json: its class, geometry and layer types (see above)")
     args = p.parse_args()
     fp4_local = args.variant == "fp4_local"
+    bf16_moe = args.variant == "bf16"
+    overrides = {key: getattr(args, key) for _, key in geometry + moe_geometry if getattr(args, key) is not None}
+    if args.output_gate:
+        overrides["output_gate_type"] = args.output_gate
+    release = json.loads(Path(args.config).read_text()) if args.config else None
+    if release is not None:
+        if (
+            set(overrides) - {"indexer_budget"}
+            or args.no_ple
+            or args.official
+            or args.ffn != "moe"
+            or fp4_local
+            or args.vision
+        ):
+            p.error(
+                "--config sets the geometry: of the geometry options only --indexer-budget, and no --ffn,"
+                " --no-ple, --output-gate, --official, fp4_local or vision"
+            )
+        if not isinstance(release.get("text_config"), dict):
+            p.error("--config needs a ForConditionalGeneration config (text_config)")
+        args.ffn = "moe" if release["text_config"].get("num_experts") else "dense"
+        if args.ffn == "dense" and args.variant != "nvfp4":
+            p.error("a dense config writes BF16 (no --variant)")
     dense_ffn = args.ffn == "dense"
-    if dense_ffn and (fp4_local or args.vision):
-        p.error("--ffn dense writes a BF16 text+MTP checkpoint (no fp4_local variant, no vision)")
-    if not dense_ffn and (args.hidden or args.kv_heads or args.hc_lowrank or args.no_ple or args.output_gate):
-        p.error("geometry, PLE and output-gate options apply to --ffn dense only")
+    if dense_ffn and (args.variant != "nvfp4" or args.vision):
+        p.error("--ffn dense writes a BF16 text+MTP checkpoint (no --variant, no vision)")
+    if dense_ffn and any(getattr(args, key) is not None for _, key in moe_geometry):
+        p.error("expert options apply to the MoE FFN only")
+    if fp4_local and (overrides or args.no_ple):
+        p.error("geometry, PLE and output-gate options apply to --ffn dense and --variant nvfp4 only")
+    if args.official == "qwen4" and not (dense_ffn and args.no_ple):
+        p.error("--official qwen4 is the dense Qwen4 without PLE: needs --ffn dense --no-ple")
+    if args.official == "qwen4_moe" and dense_ffn:
+        p.error("--official qwen4_moe needs the MoE FFN")
     if fp4_local and args.vision:
         p.error("the fp4_local variant has no vision tower (served as text,mtp)")
     src, out = Path(args.source), Path(args.out)
@@ -191,7 +264,7 @@ def main():
     ):
         if (src / name).exists():
             shutil.copy(src / name, out / name)
-    config = json.loads((src / "config.json").read_text())
+    config = release or json.loads((src / "config.json").read_text())
     real_quantization = config.pop("quantization_config", None)
     if fp4_local:
         if not real_quantization or real_quantization.get("quant_algo") != "MIXED_PRECISION":
@@ -199,11 +272,24 @@ def main():
         config["quantization_config"] = quantization_config(real_quantization, args.layers, args.mtp)
     t = config["text_config"]
     n = args.layers
+    if release is not None:
+        interval = t.get("full_attention_interval", 4)
+        kinds = t.get("layer_types") or [
+            "linear_attention" if (i + 1) % interval else "full_attention" for i in range(t["num_hidden_layers"])
+        ]
+        # As the released checkpoints write them (transformers reads both; older readers only these).
+        t["layer_types"] = ["full_attention" if kind == "indexed_attention" else kind for kind in kinds[:n]]
+        if all(kind == "linear_attention" for kind in t["layer_types"]):
+            p.error(f"the first {n} blocks of the config have no attention block: raise --layers")
+        if t.get("ple_layer_ids"):
+            t["ngram_vocab_size_base"] = args.ngram_base
+        config.pop("vision_config", None)
+    else:
+        t["layer_types"] = ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(n)]
+        t["ngram_vocab_size_base"] = args.ngram_base
     t["num_hidden_layers"] = n
-    t["layer_types"] = ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(n)]
-    t["ngram_vocab_size_base"] = args.ngram_base
     t["mtp_num_hidden_layers"] = 1 if args.mtp else 0
-    if dense_ffn:
+    if dense_ffn and release is None:
         config.pop("quantization_config", None)
         config.pop("vision_config", None)
         for key in (
@@ -217,16 +303,34 @@ def main():
         ):
             t.pop(key, None)
         t["intermediate_size"] = args.intermediate
-        for key, value in (
-            ("hidden_size", args.hidden),
-            ("num_key_value_heads", args.kv_heads),
-            ("hc_lowrank", args.hc_lowrank),
-            ("output_gate_type", args.output_gate),
-        ):
-            if value:
-                t[key] = value
-        if args.no_ple:
-            t["ple_layer_ids"] = []
+    t.update(overrides)
+    if args.no_ple:
+        t["ple_layer_ids"] = []
+    if args.vision and "hidden_size" in overrides:
+        config["vision_config"]["out_hidden_size"] = t["hidden_size"]
+    if not dense_ffn and t["num_experts_per_tok"] > t["num_experts"]:
+        p.error(f"top-k {t['num_experts_per_tok']} > {t['num_experts']} experts")
+    if args.official:
+        family = {"qwen4": "Qwen4", "qwen4_moe": "Qwen4Moe"}[args.official]
+        config["architectures"] = [family + "ForConditionalGeneration"]
+        config["model_type"] = args.official
+        t["model_type"] = args.official + "_text"
+        if "vision_config" in config:
+            config["vision_config"]["model_type"] = args.official + "_vision"
+        if args.official == "qwen4":
+            for key in (
+                "ple_layer_ids",
+                "ple_embed_dim",
+                "ple_conv_kernel_size",
+                "ngram_size",
+                "heads_per_ngram",
+                "ngram_vocab_size_base",
+                "make_ngram_vocab_size_divisible_by",
+                "split_ngram_parts",
+                "seed",
+                "number_of_conv_states",
+            ):
+                t.pop(key, None)
     (out / "config.json").write_text(json.dumps(config, indent=2))
 
     gen = torch.Generator().manual_seed(args.seed)
@@ -280,9 +384,9 @@ def main():
 
     def mlp(m, fp8=False, quantized=False, experts=nvfp4):
         if dense_ffn:
-            dense(m + "gate_proj", (args.intermediate, H))
-            dense(m + "up_proj", (args.intermediate, H))
-            dense(m + "down_proj", (H, args.intermediate))
+            dense(m + "gate_proj", (t["intermediate_size"], H))
+            dense(m + "up_proj", (t["intermediate_size"], H))
+            dense(m + "down_proj", (H, t["intermediate_size"]))
             return
         tensors[m + "gate.weight"] = bf16((E, H), 0.05, gen)
         dense(m + "shared_expert.gate_proj", (Is, H), quantized=quantized)
@@ -301,7 +405,19 @@ def main():
                 for key, value in experts(rows, cols, gen, rng).items():
                     tensors[f"{m}experts.{e}.{proj}.{key}"] = value
 
-    shards = []
+    # Each file is written as soon as its tensors are complete: host memory holds one file's
+    # tensors at a time, which a full-size checkpoint needs.
+    files = n + int(bool(args.vision)) + int(bool(args.mtp))
+    weight_map = {}
+    written = 0
+
+    def write(shard):
+        nonlocal written
+        written += 1
+        name = f"model-{written:05d}-of-{files:05d}.safetensors"
+        save_file({key: v.contiguous() for key, v in shard.items()}, str(out / name))
+        weight_map.update({key: name for key in shard})
+
     for i in range(n):
         lp = f"{pre}layers.{i}."
         gated(lp + "attn_hyper_connection.", f32=fp4_local)
@@ -320,7 +436,7 @@ def main():
             dense(g + "out_proj", (H, nv * vd), quantized=fp4_local)
         else:
             attention(lp + "self_attn.", quantized=fp4_local)
-        mlp(lp + "mlp.", quantized=fp4_local, experts=nvfp4_csf if fp4_local else nvfp4)
+        mlp(lp + "mlp.", quantized=fp4_local, experts=nvfp4_csf if fp4_local else bf16_expert if bf16_moe else nvfp4)
         if i in ple_blocks:
             index = ple_blocks.index(i)
             mult, sizes, offsets, rows = ple_constants(t, index)
@@ -350,17 +466,22 @@ def main():
                     tensors[f"{emb}ngram_embedding.shard_{s}.weight_scale"] = (
                         scales[rows_s].clone().view(torch.float8_e4m3fn)
                     )
+            elif bf16_moe:
+                # Shard by shard: the same values as one (rows, width) draw (chunk * width is a
+                # multiple of 16), without a second copy of a table of tens of GB.
+                for s in range(parts):
+                    tensors[f"{emb}ngram_embedding.shard_{s}.weight"] = bf16((chunk, width), 0.015625, gen)
             else:
                 tensors[emb + "ngram_embedding.weight_scale"] = torch.tensor([0.015625], dtype=torch.bfloat16)
                 table = torch.randn(rows, width, generator=gen).clamp(-4, 4).to(torch.float8_e4m3fn)
                 for s in range(parts):
                     tensors[f"{emb}ngram_embedding.shard_{s}.weight"] = table[s * chunk : (s + 1) * chunk].clone()
-        # Spill a file per layer to bound host memory.
+        # A file per layer bounds host memory.
         if i != n - 1:
-            shards.append(dict(tensors))
+            write(tensors)
             tensors = {}
     if args.vision:
-        shards.append(tensors)
+        write(tensors)
         tensors = {}
         vc = config["vision_config"]
         vh, vi, depth = vc["hidden_size"], vc["intermediate_size"], vc["depth"]
@@ -390,7 +511,7 @@ def main():
         tensors[v + "merger.linear_fc2.weight"] = bf16((out_h, mh), 0.02, gen)
         tensors[v + "merger.linear_fc2.bias"] = bf16((out_h,), 0.02, gen)
     if args.mtp:
-        shards.append(tensors)
+        write(tensors)
         tensors = {}
         tensors["mtp.pre_fc_norm_embedding.weight"] = bf16((H,), 0.05, gen)
         tensors["mtp.pre_fc_norm_hidden.weight"] = bf16((S * H,), 0.05, gen)
@@ -402,16 +523,14 @@ def main():
         attention("mtp.layers.0.self_attn.")
         if fp4_local:
             mlp("mtp.layers.0.mlp.", experts=nvfp4_w4a16)
+        elif bf16_moe:
+            mlp("mtp.layers.0.mlp.", experts=bf16_expert)
         else:
             mlp("mtp.layers.0.mlp.", fp8=True)
-    shards.append(tensors)
-    weight_map = {}
-    for k, shard in enumerate(shards):
-        name = f"model-{k + 1:05d}-of-{len(shards):05d}.safetensors"
-        save_file({key: v.contiguous() for key, v in shard.items()}, str(out / name))
-        weight_map.update({key: name for key in shard})
+    write(tensors)
+    assert written == files, (written, files)
     (out / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": weight_map}, indent=1))
-    print(f"wrote {len(weight_map)} tensors in {len(shards)} files to {out}")
+    print(f"wrote {len(weight_map)} tensors in {files} files to {out}")
 
 
 if __name__ == "__main__":

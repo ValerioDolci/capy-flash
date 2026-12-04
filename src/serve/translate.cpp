@@ -1,5 +1,4 @@
 #include "serve/translate.h"
-#include "models/inkling2/config.h"
 #include "serve/request_json.h"
 
 #include <nlohmann/json.hpp>
@@ -134,6 +133,7 @@ std::string render_tool_definition(const ToolDefinition& tool) {
 ninfer::ReasoningEffort qwen_reasoning_effort(RequestedReasoningEffort effort) noexcept {
     switch (effort) {
     case RequestedReasoningEffort::None:
+    case RequestedReasoningEffort::Off:
         return ninfer::ReasoningEffort::None;
     case RequestedReasoningEffort::Minimal:
     case RequestedReasoningEffort::Low:
@@ -149,12 +149,35 @@ ninfer::ReasoningEffort qwen_reasoning_effort(RequestedReasoningEffort effort) n
     return ninfer::ReasoningEffort::XHigh;
 }
 
+// The Qwen4 template raises on every effort but xhigh, high, low and off (its default is high).
+// The protocol names fold onto those tiers upward, as for Qwen3.8: minimal renders as low, medium
+// and adaptive as high, max as xhigh; none and off disable thinking (the frontend renders off).
+ninfer::ReasoningEffort qwen4_reasoning_effort(RequestedReasoningEffort effort) noexcept {
+    switch (effort) {
+    case RequestedReasoningEffort::None:
+    case RequestedReasoningEffort::Off:
+        return ninfer::ReasoningEffort::None;
+    case RequestedReasoningEffort::Minimal:
+    case RequestedReasoningEffort::Low:
+        return ninfer::ReasoningEffort::Low;
+    case RequestedReasoningEffort::Medium:
+    case RequestedReasoningEffort::High:
+    case RequestedReasoningEffort::Adaptive:
+        return ninfer::ReasoningEffort::High;
+    case RequestedReasoningEffort::XHigh:
+    case RequestedReasoningEffort::Max:
+        break;
+    }
+    return ninfer::ReasoningEffort::XHigh;
+}
+
 // The Inkling 2 template maps every name to its own level, so the name passes as is. It has no
 // adaptive level: adaptive leaves the effort to the template's default (0.9) with thinking on.
 std::optional<ninfer::ReasoningEffort>
 inkling2_reasoning_effort(RequestedReasoningEffort effort) noexcept {
     switch (effort) {
     case RequestedReasoningEffort::None:
+    case RequestedReasoningEffort::Off:
         return ninfer::ReasoningEffort::None;
     case RequestedReasoningEffort::Minimal:
         return ninfer::ReasoningEffort::Minimal;
@@ -174,11 +197,31 @@ inkling2_reasoning_effort(RequestedReasoningEffort effort) noexcept {
     return std::nullopt;
 }
 
+std::optional<ninfer::ReasoningEffort>
+family_reasoning_effort(RequestedReasoningEffort effort, ReasoningEffortFamily family) noexcept {
+    switch (family) {
+    case ReasoningEffortFamily::Qwen:
+        break;
+    case ReasoningEffortFamily::Qwen4:
+        return qwen4_reasoning_effort(effort);
+    case ReasoningEffortFamily::Inkling2:
+        return inkling2_reasoning_effort(effort);
+    }
+    return qwen_reasoning_effort(effort);
+}
+
 } // namespace
 
-ReasoningEffortFamily reasoning_effort_family(std::string_view architecture) noexcept {
-    return architecture == models::inkling2::kTextArchitecture ? ReasoningEffortFamily::Inkling2
-                                                               : ReasoningEffortFamily::Qwen;
+ReasoningEffortFamily reasoning_effort_family(ninfer::ChatFormat format) noexcept {
+    switch (format) {
+    case ninfer::ChatFormat::Qwen3_5:
+        break;
+    case ninfer::ChatFormat::Qwen4:
+        return ReasoningEffortFamily::Qwen4;
+    case ninfer::ChatFormat::Inkling2:
+        return ReasoningEffortFamily::Inkling2;
+    }
+    return ReasoningEffortFamily::Qwen;
 }
 
 ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& request,
@@ -246,7 +289,9 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         .preserve_thinking = preserve ? preserve : server.preserve_thinking,
     };
     if (effort || level) {
-        const bool enables = effort ? *effort != RequestedReasoningEffort::None : *level != 0.0;
+        const bool enables = effort ? *effort != RequestedReasoningEffort::None &&
+                                          *effort != RequestedReasoningEffort::Off
+                                    : *level != 0.0;
         if (thinking && *thinking != enables)
             invalid_prompt_option("reasoning effort conflicts with enable_thinking",
                                   "reasoning_effort", "conflicting_template_option");
@@ -257,9 +302,7 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         result.reasoning_effort_level = level;
         kwargs["reasoning_effort"]    = *level;
     } else if (effort) {
-        result.reasoning_effort = family == ReasoningEffortFamily::Inkling2
-                                      ? inkling2_reasoning_effort(*effort)
-                                      : qwen_reasoning_effort(*effort);
+        result.reasoning_effort = family_reasoning_effort(*effort, family);
     }
     // --default-reasoning-effort, for a thinking request that names no effort (or Inkling 2's
     // adaptive, which leaves it to the default). It does not turn thinking on: enable_thinking
@@ -271,9 +314,7 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
             kwargs["reasoning_effort"]    = *server.default_reasoning_effort_level;
         } else if (server.default_reasoning_effort) {
             result.reasoning_effort =
-                family == ReasoningEffortFamily::Inkling2
-                    ? inkling2_reasoning_effort(*server.default_reasoning_effort)
-                    : qwen_reasoning_effort(*server.default_reasoning_effort);
+                family_reasoning_effort(*server.default_reasoning_effort, family);
         }
     }
     result.chat_template_kwargs_json = kwargs.dump();

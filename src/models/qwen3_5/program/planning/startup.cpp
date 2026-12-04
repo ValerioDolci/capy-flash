@@ -209,8 +209,11 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan, int rank_index)
             .kv_table_rows             = static_cast<std::int32_t>(plan.inputs.max_concurrency),
             .text_physical_page_groups = physical_pages,
             .mtp_physical_page_groups  = mtp_physical_pages,
-            .qsa_index                 = config.sparse_attention.has_value(),
-            .kv_ram_active             = plan.inputs.kv_ram_active && config.qwen4(),
+            .qsa_index_dim =
+                config.sparse_attention
+                    ? static_cast<std::int32_t>(config.sparse_attention->indexer_head_dim)
+                    : 0,
+            .kv_ram_active            = plan.inputs.kv_ram_active && config.qwen4(),
             .staging_window           = static_cast<std::int32_t>(plan.inputs.speculative_backend !=
                                                                           SpeculativeBackend::None
                                                                       ? plan.inputs.draft_window + 1U
@@ -389,6 +392,42 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan, int rank_index)
             // The offload backend serves the MTP layer as one more cache layer.
             q.cache_layers = layers + (mtp ? 1 : 0);
         }
+        if (routed && plan.inputs.qwen4_experts.backend == RoutedExpertBackend::Resident) {
+            // Every expert of this rank's ID parity, the MTP layer's after the Text layers': the
+            // W4A4 layers in the planar pool, each A16 layer as its own two parents.
+            const ops::MoeGeometry geometry = execution::routed_expert_geometry(config);
+            const auto ranks                = static_cast<std::int32_t>(plan.inputs.tp);
+            q.resident_layers               = layers + (mtp ? 1 : 0);
+            q.resident_slots = execution::Qwen4ResidentExperts::slots_per_layer(geometry, ranks);
+            std::int32_t pool_layers = 0;
+            for (std::int32_t l = 0; l < q.resident_layers; ++l) {
+                const bool a16 = (l < layers ? parameters.qwen4->layers[static_cast<std::size_t>(l)]
+                                             : parameters.qwen4_mtp->layer)
+                                     .moe()
+                                     .experts.a16;
+                if (!a16) {
+                    ++pool_layers;
+                    continue;
+                }
+                q.resident_a16.push_back(
+                    builder.add(static_cast<std::size_t>(
+                                    execution::Qwen4ResidentExperts::a16_bytes(geometry, ranks)),
+                                kArenaAlign, "Qwen4Exp resident A16 experts"));
+            }
+            const auto planes =
+                execution::Qwen4ResidentExperts::pool_plane_bytes(geometry, pool_layers, ranks);
+            // (One alignment unit when every layer is A16: the backend wants every plane bound.)
+            for (std::size_t plane = 0; plane < planes.size(); ++plane) {
+                q.resident_pool[plane] = builder.add(
+                    std::max(static_cast<std::size_t>(planes[plane]), std::size_t{kArenaAlign}),
+                    kArenaAlign, "Qwen4Exp resident experts");
+            }
+            q.resident_divisors = add_tensor(
+                builder, DType::FP32,
+                {checked_i32(std::uint64_t(q.resident_layers) * 3U * std::uint64_t(experts),
+                             "Qwen4Exp resident expert divisors exceed int32")},
+                "Qwen4Exp resident expert divisors");
+        }
         if (q.expert_slots > 0) {
             const auto cache_layers = q.cache_layers;
             q.cache_table =
@@ -402,9 +441,9 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan, int rank_index)
                                  std::uint64_t(execution::Qwen4OffloadExperts::kDivisorsPerLayer),
                              "Qwen4Exp expert divisors exceed int32")},
                 "Qwen4Exp expert divisors");
-            q.cache_reads =
-                add_tensor(builder, DType::I32, {ops::kMoeSlotsTopK * ops::kMoeSlotsMaxTokens},
-                           "Qwen4Exp expert device reads");
+            q.cache_reads = add_tensor(builder, DType::I32,
+                                       {ops::kMoeFlashNext.top_k * ops::kMoeSlotsMaxTokens},
+                                       "Qwen4Exp expert device reads");
             // Rank 0's residency mirror (the CPU path's publish) and rank 1's (its miss-split
             // share): ~100 KB each.
             if (plan.inputs.tp == 2) {
@@ -1329,11 +1368,31 @@ void validate_target_options(const execution::Parameters& parameters,
     }
     if (parameters.model.config().text.qwen4()) {
         // Qwen4Exp Text at one device or at tp 2, and MTP speculative decoding.
-        if (options.tp == 2 && options.speculative.backend == SpeculativeBackend::Mtp &&
-            parameters.model.config().text.qwen4_routed_experts() &&
-            options.routed_experts.backend != RoutedExpertBackend::Offload) {
+        const bool routed = parameters.model.config().text.qwen4_routed_experts();
+        if (options.tp == 2 && options.speculative.backend == SpeculativeBackend::Mtp && routed &&
+            options.routed_experts.backend == RoutedExpertBackend::Mapped) {
+            throw std::invalid_argument("Qwen4ExpForCausalLM: MTP at tp 2 runs with the offload or "
+                                        "the resident expert backend");
+        }
+        // The offload and mapped backends (expert cache, host executor, GGUF Ops) implement the
+        // Flash-Next expert geometry alone.
+        if (routed && options.routed_experts.backend != RoutedExpertBackend::Resident &&
+            execution::routed_expert_geometry(parameters.model.config().text) !=
+                ops::kMoeFlashNext) {
             throw std::invalid_argument(
-                "Qwen4ExpForCausalLM: MTP at tp 2 runs with the offload expert backend");
+                "Qwen4ExpForCausalLM: the offload and mapped expert backends implement the "
+                "Flash-Next expert geometry (hidden 2560, 512 experts of width 640, top-10); serve "
+                "this model with every expert resident on the GPUs (--experts resident)");
+        }
+        // A16 banks (BF16 expert activations, stored A16Only) run on the resident backend alone.
+        if (routed && options.routed_experts.backend != RoutedExpertBackend::Resident &&
+            std::any_of(parameters.qwen4->layers.begin(), parameters.qwen4->layers.end(),
+                        [](const execution::Qwen4BlockParameters& layer) {
+                            return layer.moe().experts.a16;
+                        })) {
+            throw std::invalid_argument(
+                "Qwen4ExpForCausalLM: the routed experts are stored for BF16 activations (A16), "
+                "which only the resident expert backend runs (--experts resident)");
         }
         // The load plan leaves the exclusive tails out of the page-locked banks: only the offload
         // backend knows where those experts live.
@@ -1739,17 +1798,20 @@ make_sequence_planner_impl(const execution::Parameters& parameters,
         }
         if (!execution::draft_head_supported(head)) {
             throw std::invalid_argument(
-                "a draft shortlist needs a Q6 RowSplit or BF16 output head");
+                "a draft shortlist needs a Q6 RowSplit, FP8 row-scaled or BF16 output head");
         }
         const auto ids = execution::read_draft_shortlist(shortlist_path.c_str(),
                                                          options.speculative.draft_shortlist_rows);
-        // tp 2: rows in a multiple of 16 so each rank's half is a multiple of 8; the shortlist is
+        // Every block is a multiple of the head's row multiple (8, or 16 for FP8); at tp 2 the
+        // rows are a multiple of twice that so each rank's half is one too. The shortlist is
         // split over the ranks when rank 0's half (rows [0, R)) lies in the prefix view. The split
         // head's log-probabilities combine both ranks' blocks (ops::argmax_split_logprob); a
         // calibration run (NINFER_QWEN4_MTP_CALIB) still keeps the head on rank 0.
-        const bool tp2 = options.tp == 2;
-        auto split     = execution::split_draft_shortlist(
-            ids, dimension(parameters.model.resources().public_token_count), head.n, tp2 ? 16 : 8);
+        const bool tp2              = options.tp == 2;
+        const std::int32_t multiple = execution::draft_row_multiple(head);
+        auto split                  = execution::split_draft_shortlist(
+            ids, dimension(parameters.model.resources().public_token_count), head.n,
+            tp2 ? 2 * multiple : multiple);
         const auto rows        = split.prefix + static_cast<std::int32_t>(split.extras.size());
         const char* calib      = std::getenv("NINFER_QWEN4_MTP_CALIB");
         const bool calibration = calib != nullptr && *calib != '\0';
@@ -1912,9 +1974,9 @@ std::uint64_t active_kv_host_pinned_bytes(const Config& config, const EngineOpti
         .kv_table_rows             = static_cast<std::int32_t>(lanes),
         .text_physical_page_groups = static_cast<std::uint32_t>(pages64),
         .mtp_physical_page_groups  = static_cast<std::uint32_t>(mtp_pages64),
-        .qsa_index                 = true,
-        .kv_ram_active             = true,
-        .staging_selection_groups  = detail::qsa_selection_groups(text),
+        .qsa_index_dim = static_cast<std::int32_t>(text.sparse_attention->indexer_head_dim),
+        .kv_ram_active = true,
+        .staging_selection_groups = detail::qsa_selection_groups(text),
     });
     return per_rank * static_cast<std::uint64_t>(options.tp);
 }

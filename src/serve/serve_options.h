@@ -80,8 +80,8 @@ struct ServeOptions {
     bool allow_prefix_reuse = true;
     // --reasoning-close-retry (on by default, every model; --no-reasoning-close-retry):
     // a reply that ends with the model's terminal token inside its thinking (or right after
-    // "</think>" with blank content and no tool call) is closed with "\n</think>\n\n" and continued
-    // once (serve/reasoning_retry.h).
+    // "</think>" with blank content and no tool call) is closed with the chat format's close
+    // ("\n</think>\n\n", Qwen4 "</think>") and continued once (serve/reasoning_retry.h).
     bool reasoning_close_retry = true;
     // --reasoning-eos-guard (on by default, every model; --no-reasoning-eos-guard): the
     // first token of a reply that starts in thinking is never a terminal token; a terminal draw is
@@ -108,6 +108,8 @@ struct ServeOptions {
     bool kv_ram_active = false;
     std::optional<MissSplitMode> miss_split;
     bool miss_split_calibrate = false; // --miss-split calibrate (MissSplitOptions::calibrate)
+    // --experts offload|resident (RoutedExpertOptions::backend); unset = offload.
+    std::optional<RoutedExpertBackend> experts;
     std::optional<std::uint32_t> stream_min_tokens;
     // RoutedExpertOptions::cpu_threads and gguf_cpu_threads (Qwen4Exp offload backend: the CPU
     // threads of the missing experts, pinned one per allowed physical core, spread over the L3

@@ -15,6 +15,8 @@ namespace ninfer::ops::detail {
 enum class CausalConvSplitGeometry {
     Rows1024x1024x3072,
     Rows2048x2048x6144,
+    Rows1024x1024x2048,
+    Rows2048x2048x4096,
 };
 
 inline constexpr std::int32_t kCausalConvParallelMaxTokens = 32;

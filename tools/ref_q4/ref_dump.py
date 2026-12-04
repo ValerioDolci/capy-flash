@@ -1,7 +1,7 @@
 # Copyright 2026 Valerio Dolci. Apache License 2.0.
 # The reference runner of the Qwen4 validation (synthetic.sh): this directory's FP64 oracle
-# (qwen4_reference.py) and HF reference (flashnext_ref.py), both with the dense FFN and PLE-less
-# configs; dense checkpoints are plain BF16.
+# (qwen4_reference.py), HF reference (flashnext_ref.py) and the transformers classes themselves
+# (--impl official), with the dense FFN and PLE-less configs; dense checkpoints are plain BF16.
 """Run a Qwen4Exp (Qwen3.8-Flash-Next) reference on a token sequence and write a tfdump/1 (see tfdump.py).
 
 Two independent references read the same NVIDIA ModelOpt NVFP4 checkpoint (real or synthetic):
@@ -11,8 +11,13 @@ Two independent references read the same NVIDIA ModelOpt NVFP4 checkpoint (real 
                dequantized NVFP4 -> BF16, PLE rows gathered from the FP8 shards, MTP after SGLang. Deviation from
                sybrix: lm_head is applied in FP32 (sybrix rounds logits to BF16, ~0.06 at |logit| 16).
   --impl fp64  ninfer-ext's FP64 NumPy oracle (qwen4_reference.py) fed by a lazy view of the
-               checkpoint: every weight is decoded exactly into FP64 (NVFP4 code*E4M3*FP32, FP8*BF16), layer by
-               layer, experts on demand (LRU). CPU only. QSA ties broken by lower block index.
+               checkpoint: every weight is decoded exactly into FP64 (NVFP4 code*E4M3*FP32, FP8*BF16, BF16), layer
+               by layer, experts on demand (LRU). CPU only. QSA ties broken by lower block index.
+  --impl official  the transformers class the config names (Qwen4, Qwen4Moe or Qwen4Exp, as ForCausalLM),
+               loaded by its own from_pretrained (its tensor-name mapping) with FP64 parameters (--dtype),
+               whole model on the CPU; the arithmetic is the class's own (its RMSNorm, GDN, softmax and QSA
+               scores run in FP32). BF16 checkpoints only (no ModelOpt codes); no MTP (transformers has none).
+               Every Text weight must load: a missing one is an error, the unexpected ones go to meta.json.
 
 Both stream the checkpoint one decoder layer at a time, so the real 130 GB checkpoint never has to be resident.
 Rows = all positions; hidden.L<i> = wide residual [T, hc_count*hidden] after decoder layer i; hidden.final = output mixer.
@@ -20,8 +25,9 @@ Rows = all positions; hidden.L<i> = wide residual [T, hc_count*hidden] after dec
   ref_dump.py --checkpoint DIR --impl fp64 --tokens toks.txt --out ref64.tfdump [--mtp] [--layers all|none|0,3]
   ref_dump.py --checkpoint DIR --impl hf --text-file pg19_4096.txt --max-tokens 64 --out hf.tfdump --device cpu
 
-Requires NumPy and safetensors; --impl hf also PyTorch and transformers with `qwen4_exp`; --text-file also
-tokenizers (versions in tools/README.md).
+Requires NumPy and safetensors; --impl hf also PyTorch and transformers with `qwen4_exp`; --impl official
+transformers with the Qwen4 classes (huggingface/transformers e5f7ee36 or later); --text-file also tokenizers
+(versions in tools/README.md).
 """
 
 from __future__ import annotations
@@ -152,9 +158,11 @@ class ExpertBank:
         self.cache = OrderedDict()
 
     def _dq(self, leaf):
-        return (
-            nvfp4_f64(self.store, leaf) if self.store.has(leaf + ".weight_scale_2") else fp8_block_f64(self.store, leaf)
-        )
+        if self.store.has(leaf + ".weight_scale_2"):
+            return nvfp4_f64(self.store, leaf)
+        if self.store.has(leaf + ".weight_scale_inv"):
+            return fp8_block_f64(self.store, leaf)
+        return self.store.f64(leaf + ".weight")
 
     def __getitem__(self, e):
         e = int(e)
@@ -173,7 +181,8 @@ class ExpertBank:
 
 
 class NgramTable:
-    """``table[rows]`` over the FP8 shards ``...ngram_embedding.shard_<i>.weight`` times the BF16 weight_scale."""
+    """``table[rows]`` over the shards ``...ngram_embedding.shard_<i>.weight``: FP8 times the BF16 weight_scale, or
+    BF16 without one."""
 
     def __init__(self, store, prefix):
         import torch
@@ -188,7 +197,8 @@ class NgramTable:
             i += 1
         self.rows = start
         self.shard_rows = store.slice(self.names[0]).get_shape()[0]
-        self.scale = float(store.raw(prefix + ".weight_scale").to(torch.float64).reshape(-1)[0])
+        scale = prefix + ".weight_scale"
+        self.scale = float(store.raw(scale).to(torch.float64).reshape(-1)[0]) if store.has(scale) else 1.0
 
     def __getitem__(self, ids):
         import torch
@@ -277,11 +287,17 @@ class LazyWeights:
         return v
 
 
+def text_config_json(root):
+    """The Text config, its QSA blocks named full_attention (transformers writes indexed_attention)."""
+    text = dict(json.loads((root / "config.json").read_text())["text_config"])
+    text["layer_types"] = ["full_attention" if k == "indexed_attention" else k for k in text["layer_types"]]
+    return text
+
+
 def run_fp64(root, ids, args):
     import qwen4_reference as ref
 
-    cfg_json = json.loads((root / "config.json").read_text())
-    cfg = ref.TextConfig.from_hf(cfg_json["text_config"])
+    cfg = ref.TextConfig.from_hf(text_config_json(root))
     store = Store(root)
     W = LazyWeights(store, args.expert_cache)
     toks = [int(t) for t in ids]
@@ -381,10 +397,74 @@ def run_hf(root, ids, args):
     return dump, logits
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# transformers' own class
+
+
+def run_official(root, ids, args):
+    import torch
+    import transformers
+
+    if args.threads:
+        torch.set_num_threads(args.threads)
+    architecture = json.loads((root / "config.json").read_text())["architectures"][0]
+    family = architecture.removesuffix("ForConditionalGeneration").removesuffix("ForCausalLM")
+    cls = getattr(transformers, family + "ForCausalLM")
+    dtype = getattr(torch, args.dtype)
+    # The class's own PyTorch arithmetic: no hub kernels, and the per-expert loop (grouped_mm has no FP64).
+    model, info = cls.from_pretrained(
+        root,
+        dtype=dtype,
+        attn_implementation="eager",
+        experts_implementation="eager",
+        use_kernels=False,
+        output_loading_info=True,
+    )
+    if info["missing_keys"] or info["mismatched_keys"]:
+        raise SystemExit(
+            f"{cls.__name__}: missing {sorted(info['missing_keys'])[:8]} mismatched {info['mismatched_keys'][:8]}"
+        )
+    model.eval()
+    text = model.config
+    dump = tfdump.Dump(ids)
+    # The wide residual after each decoder layer and the output mixer, as the layers return them
+    # (transformers' hidden_states hold the layers' inputs).
+    outputs = {}
+    hooks = [
+        layer.register_forward_hook(
+            lambda m, i, o, idx=idx: outputs.__setitem__(idx, o[0] if isinstance(o, tuple) else o)
+        )
+        for idx, layer in enumerate(model.model.layers)
+    ]
+    hooks.append(
+        model.model.hyper_connection_mixer.register_forward_hook(lambda m, i, o: outputs.__setitem__("final", o))
+    )
+    with torch.no_grad():
+        out = model(input_ids=torch.tensor(ids, dtype=torch.long)[None], use_cache=False)
+    for hook in hooks:
+        hook.remove()
+    for idx in range(text.num_hidden_layers):
+        if want_layer(args.layers, idx):
+            dump.put(f"hidden.L{idx:02d}", outputs[idx][0].double().numpy().astype(np.float32))
+    if args.layers != "none":
+        dump.put("hidden.final", outputs["final"][0].double().numpy().astype(np.float32))
+    dump.meta["official"] = {
+        "class": cls.__name__,
+        "transformers": transformers.__version__,
+        "dtype": args.dtype,
+        "unexpected_keys": sorted({k.split(".")[0] for k in info["unexpected_keys"]}),
+    }
+    print(
+        f"official {cls.__name__} transformers {transformers.__version__} {args.dtype}: "
+        f"unexpected {dump.meta['official']['unexpected_keys']}"
+    )
+    return dump, out.logits[0].double().numpy()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--checkpoint", required=True)
-    p.add_argument("--impl", choices=("hf", "fp64"), required=True)
+    p.add_argument("--impl", choices=("hf", "fp64", "official"), required=True)
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--tokens", help=".npy, text file of ids, or a comma/space list")
     src.add_argument("--text-file", help="UTF-8 text, tokenized with the checkpoint tokenizer.json, no specials")
@@ -394,7 +474,10 @@ def main():
     p.add_argument("--mtp", action="store_true", help="also the MTP head, teacher-forced")
     p.add_argument("--no-logits", action="store_true", help="keep only token_logprobs (long sequences)")
     p.add_argument("--device", default="cpu", help="hf only: cpu or cuda:N")
-    p.add_argument("--threads", type=int, default=0, help="hf only: torch CPU threads")
+    p.add_argument("--threads", type=int, default=0, help="hf and official: torch CPU threads")
+    p.add_argument(
+        "--dtype", choices=("float64", "float32", "bfloat16"), default="float64", help="official only: parameter dtype"
+    )
     p.add_argument("--expert-cache", type=int, default=96, help="fp64 only: dequantized experts kept per bank")
     p.add_argument(
         "--max-layers",
@@ -407,7 +490,7 @@ def main():
     root = Path(args.checkpoint)
     ids = read_tokens(args, root)
     t0 = time.time()
-    dump, logits = (run_fp64 if args.impl == "fp64" else run_hf)(root, ids, args)
+    dump, logits = {"fp64": run_fp64, "hf": run_hf, "official": run_official}[args.impl](root, ids, args)
     # per-token log-probs in FP64 from the full-precision logits
     lse = np.empty(logits.shape[0])
     for b in range(0, logits.shape[0], 256):  # chunked: no [T,V] FP64 temporaries

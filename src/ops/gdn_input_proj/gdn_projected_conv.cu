@@ -129,6 +129,19 @@ void dispatch(const Tensor& projected, const Tensor& conv_weight, const Tensor& 
                                        initial_state_slots, query, key, value, publish, stream);
         return;
     }
+    // The 16/32-head geometry (Qwen4-35B-A3B) and one rank's 8/16-head half.
+    if (projected.ne[0] == 8192 && query.ne[0] == 2048 && key.ne[0] == 2048 &&
+        value.ne[0] == 4096) {
+        launch<8192, 2048, 2048, 4096>(projected, conv_weight, state_read, valid_columns,
+                                       initial_state_slots, query, key, value, publish, stream);
+        return;
+    }
+    if (projected.ne[0] == 4096 && query.ne[0] == 1024 && key.ne[0] == 1024 &&
+        value.ne[0] == 2048) {
+        launch<4096, 1024, 1024, 2048>(projected, conv_weight, state_read, valid_columns,
+                                       initial_state_slots, query, key, value, publish, stream);
+        return;
+    }
     throw std::invalid_argument("GDN projected-conv received an unregistered geometry");
 }
 

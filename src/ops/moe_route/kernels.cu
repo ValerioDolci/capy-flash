@@ -8,6 +8,7 @@
 #include "core/device.h" // CUDA_CHECK
 #include "core/pdl.cuh"
 #include "ops/common/math.cuh"
+#include "ops/common/moe_geometry_dispatch.h"
 #include "ops/common/warp.cuh"
 
 #include <cuda_bf16.h>
@@ -15,16 +16,14 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 
 namespace ninfer::ops::detail {
 namespace {
 
-constexpr int H             = kMoeRouteHidden;
-constexpr int E             = kMoeRouteExperts;
-constexpr int K             = kMoeRouteTopK;
+// Every kernel is instantiated per registered geometry: hidden H, E experts, top-K.
 constexpr int kRouteWarps   = 4;
 constexpr int kRouteColumns = 64;
-constexpr int kRouteVectors = H / 8 / 32; // uint4 (8 x BF16) per lane
 
 __device__ __forceinline__ float dot_bf16x8(uint4 a, uint4 b) {
     const auto* x = reinterpret_cast<const __nv_bfloat162*>(&a);
@@ -39,10 +38,13 @@ __device__ __forceinline__ float dot_bf16x8(uint4 a, uint4 b) {
     return sum;
 }
 
+template <int H, int E>
 __global__ void __launch_bounds__(kRouteWarps * 32)
     moe_route_logits_kernel(const __nv_bfloat16* __restrict__ x,
                             const __nv_bfloat16* __restrict__ router, float* __restrict__ logits,
                             std::int32_t columns) {
+    constexpr int kRouteVectors = H / 8 / 32; // uint4 (8 x BF16) per lane
+    static_assert(H % 256 == 0);
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row  = static_cast<int>(blockIdx.x) * kRouteWarps + warp;
@@ -89,6 +91,7 @@ __device__ __forceinline__ void mma_bf16_16816(float (&c)[4], std::uint32_t a0, 
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+template <int H, int E>
 __global__ void __launch_bounds__(kMmaWarps * 32)
     moe_route_logits_mma_kernel(const __nv_bfloat16* __restrict__ x,
                                 const __nv_bfloat16* __restrict__ router,
@@ -164,12 +167,14 @@ __global__ void __launch_bounds__(kMmaWarps * 32)
     }
 }
 
+template <int E, int K>
 __global__ void __launch_bounds__(256)
     moe_route_topk_kernel(const float* __restrict__ logits, std::int32_t columns,
                           std::int32_t* __restrict__ ids, float* __restrict__ weights,
                           float* __restrict__ shared_gate, const std::int32_t* __restrict__ valid,
                           std::int32_t width, bool last_valid_only) {
     constexpr int kPerLane = E / 32;
+    static_assert(E % 32 == 0 && kPerLane <= 32);
     const int lane         = static_cast<int>(threadIdx.x) & 31;
     const std::int64_t col = static_cast<std::int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
     if (col >= columns) { return; }
@@ -244,9 +249,12 @@ __global__ void moe_accumulate_shared_kernel(const float* __restrict__ shared_ga
 
 } // namespace
 
-void moe_route_launch(const Tensor& x, const Tensor& router, float* logits, Tensor& ids,
-                      Tensor& weights, Tensor& shared_gate, const Tensor* valid_columns,
-                      bool last_valid_only, cudaStream_t stream) {
+namespace {
+
+template <int H, int E, int K>
+void route_launch(const Tensor& x, const Tensor& router, float* logits, Tensor& ids,
+                  Tensor& weights, Tensor& shared_gate, const Tensor* valid_columns,
+                  bool last_valid_only, cudaStream_t stream) {
     const int columns = x.ne[1];
     const int width   = valid_columns != nullptr ? columns / valid_columns->ne[0] : columns;
     // Both launches are programmatic dependents of their predecessor: each kernel waits
@@ -255,7 +263,7 @@ void moe_route_launch(const Tensor& x, const Tensor& router, float* logits, Tens
         const int warps = (E + 1 + kMmaRows - 1) / kMmaRows;
         const dim3 grid((warps + kMmaWarps - 1) / kMmaWarps, (columns + kMmaCols - 1) / kMmaCols);
         CUDA_CHECK(pdl::launch_dependent({grid, dim3(kMmaWarps * 32), 0, stream},
-                                         moe_route_logits_mma_kernel,
+                                         moe_route_logits_mma_kernel<H, E>,
                                          static_cast<const __nv_bfloat16*>(x.data),
                                          static_cast<const __nv_bfloat16*>(router.data), logits,
                                          static_cast<std::int32_t>(columns)));
@@ -263,18 +271,36 @@ void moe_route_launch(const Tensor& x, const Tensor& router, float* logits, Tens
         const dim3 grid((E + 1 + kRouteWarps - 1) / kRouteWarps,
                         (columns + kRouteColumns - 1) / kRouteColumns);
         CUDA_CHECK(pdl::launch_dependent({grid, dim3(kRouteWarps * 32), 0, stream},
-                                         moe_route_logits_kernel,
+                                         moe_route_logits_kernel<H, E>,
                                          static_cast<const __nv_bfloat16*>(x.data),
                                          static_cast<const __nv_bfloat16*>(router.data), logits,
                                          static_cast<std::int32_t>(columns)));
     }
     CUDA_CHECK(pdl::launch_dependent(
-        {dim3((columns + 7) / 8), dim3(256), 0, stream}, moe_route_topk_kernel,
+        {dim3((columns + 7) / 8), dim3(256), 0, stream}, moe_route_topk_kernel<E, K>,
         static_cast<const float*>(logits), static_cast<std::int32_t>(columns),
         static_cast<std::int32_t*>(ids.data), static_cast<float*>(weights.data),
         static_cast<float*>(shared_gate.data),
         valid_columns != nullptr ? static_cast<const std::int32_t*>(valid_columns->data) : nullptr,
         static_cast<std::int32_t>(width), last_valid_only));
+}
+
+} // namespace
+
+void moe_route_launch(const Tensor& x, const Tensor& router, float* logits, Tensor& ids,
+                      Tensor& weights, Tensor& shared_gate, const Tensor* valid_columns,
+                      bool last_valid_only, cudaStream_t stream) {
+    const std::int32_t hidden = x.ne[0], experts = router.ne[1] - 1, top_k = ids.ne[0];
+    const bool launched = visit_moe_geometry(
+        [&](const MoeGeometry& g) {
+            return g.hidden == hidden && g.experts == experts && g.top_k == top_k;
+        },
+        [&](auto index) {
+            constexpr MoeGeometry G = kMoeGeometries[decltype(index)::value];
+            route_launch<G.hidden, G.experts, G.top_k>(x, router, logits, ids, weights, shared_gate,
+                                                       valid_columns, last_valid_only, stream);
+        });
+    if (!launched) { throw std::invalid_argument("moe_route: unsupported router geometry"); }
 }
 
 void moe_combine_shared_launch(const Tensor& partial, const Tensor& shared_gate,

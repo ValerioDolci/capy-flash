@@ -49,16 +49,16 @@ void require_storage(const PagedKVBatchLayerView& kv, const char* op) {
             "block tables must be I32");
 }
 
-void require_index(const QsaIndexPlanes& index, const char* op) {
+void require_index(const QsaIndexPlanes& index, const QsaGeometry& g, const char* op) {
     require(index.records.dtype == DType::BF16 && index.records.data != nullptr &&
-                index.records.ne[0] == kQsaIndexRecordWords &&
+                index.records.ne[0] == qsa_index_record_words(g.index_dim) &&
                 index.records.ne[1] == kPagedKVPageSize && index.records.ne[2] == 1,
-            op, "index records must be BF16 [136,64,1,pages]");
+            op, "index records must be BF16 [index_dim+8,64,1,pages]");
     require(index.block_keys.dtype == DType::BF16 && index.block_keys.data != nullptr &&
-                index.block_keys.ne[0] == kQsaBlockKeyWords &&
+                index.block_keys.ne[0] == qsa_block_key_words(g.index_dim) &&
                 index.block_keys.ne[1] == kPagedKVPageSize && index.block_keys.ne[2] == 1 &&
                 index.block_keys.ne[3] == index.records.ne[3],
-            op, "block keys must be BF16 [32,64,1,pages] over the record pages");
+            op, "block keys must be BF16 [index_dim/4,64,1,pages] over the record pages");
     require(index.block_tables.dtype == DType::I32 && index.block_tables.data != nullptr, op,
             "index block tables must be I32");
 }
@@ -76,10 +76,11 @@ void require_index_geometry(const QsaGeometry& g, const char* op) {
     for (int i = 0; i < g.rotary_dim / 2 && rotary; ++i) {
         axes = axes && g.pair_axes[static_cast<std::size_t>(i)] < 3;
     }
-    require(g.index_dim == kQsaIndexKeyDim && g.index_heads >= 1 && g.index_heads <= 4 &&
-                g.ratio == 4 && g.budget > 0 && g.budget % g.ratio == 0 && rotary && axes &&
-                g.rope_theta > 0.0F && g.rms_norm_eps > 0.0F,
-            op, "unsupported indexer geometry");
+    require((g.index_dim == 128 || g.index_dim == 256) && g.index_heads >= 1 &&
+                g.index_heads <= kQsaMaxIndexHeads && g.ratio == 4 && g.budget > 0 &&
+                g.budget % g.ratio == 0 && rotary && axes && g.rope_theta > 0.0F &&
+                g.rms_norm_eps > 0.0F,
+            op, "unsupported indexer geometry (1-16 heads of 128 or 256, blocks of 4)");
 }
 
 } // namespace
@@ -90,7 +91,7 @@ QsaGeometry qwen3_8_flash_next_qsa_geometry() {
     g.kv_heads     = 2;
     g.head_dim     = 256;
     g.index_heads  = 4;
-    g.index_dim    = kQsaIndexKeyDim;
+    g.index_dim    = 128;
     g.budget       = 2048;
     g.ratio        = 4;
     g.rotary_dim   = 64;
@@ -110,8 +111,8 @@ void qsa_append(const Tensor& k, const Tensor& v, const Tensor& index_keys,
                 const QsaIndexPlanes& index, cudaStream_t stream) {
     constexpr const char* op = "qsa_append";
     require_storage(kv, op);
-    require_index(index, op);
     require_index_geometry(geometry, op);
+    require_index(index, geometry, op);
     require_dense(cache_positions, DType::I32, op, "cache positions");
     const std::int64_t tokens = cache_positions.numel();
     const std::int64_t lanes  = cache_positions.ne[1];
@@ -121,13 +122,14 @@ void qsa_append(const Tensor& k, const Tensor& v, const Tensor& index_keys,
                 k.ne[3] == lanes && v.numel() == k.numel(),
             op, "k/v must be [256,kv_heads,W,B]");
     require_dense(index_keys, DType::BF16, op, "index keys");
-    require(index_keys.numel() == tokens * kQsaIndexKeyDim, op, "index keys must be [128,W,B]");
+    require(index_keys.numel() == tokens * geometry.index_dim, op,
+            "index keys must be [index_dim,W,B]");
     require_positions(rope_positions, tokens, op);
     require_dense(table_rows, DType::I32, op, "table rows");
     require(table_rows.numel() == lanes, op, "one table row per lane");
     require_optional_lanes(valid_columns, lanes, op, "valid columns");
     require_dense(key_norm, DType::BF16, op, "key norm");
-    require(key_norm.numel() == kQsaIndexKeyDim, op, "key norm must be BF16 [128]");
+    require(key_norm.numel() == geometry.index_dim, op, "key norm must be BF16 [index_dim]");
     detail::qsa_append_launch(k, v, index_keys, rope_positions, cache_positions, valid_columns,
                               table_rows, key_norm, geometry, kv, index, stream);
 }
@@ -137,6 +139,7 @@ std::size_t qsa_select_workspace_bytes(const QsaGeometry& geometry, std::uint32_
     if (geometry.ratio <= 0 || width <= 0 || lanes <= 0 || max_visible_keys == 0) {
         throw std::invalid_argument("qsa_select_workspace_bytes: invalid geometry");
     }
+    require_index_geometry(geometry, "qsa_select_workspace_bytes");
     return detail::qsa_select_scratch_bytes(
                detail::qsa_select_plan(max_visible_keys, geometry.ratio, width, lanes)) +
            256;
@@ -149,7 +152,7 @@ void qsa_select(const Tensor& index_query, const Tensor& query_rope_positions,
                 WorkspaceArena& workspace, Tensor& selected, Tensor& counts, cudaStream_t stream) {
     constexpr const char* op = "qsa_select";
     require_index_geometry(geometry, op);
-    require_index(index, op);
+    require_index(index, geometry, op);
     require(max_visible_keys > 0, op, "the visibility envelope must be positive");
     require_dense(cache_positions, DType::I32, op, "cache positions");
     const std::int32_t width   = cache_positions.ne[0];
@@ -160,13 +163,13 @@ void qsa_select(const Tensor& index_query, const Tensor& query_rope_positions,
     require_dense(index_query, DType::BF16, op, "index query");
     require(index_query.ne[0] == geometry.index_heads * geometry.index_dim &&
                 index_query.ne[1] == width && index_query.ne[2] == lanes,
-            op, "index query must be [heads*128,W,B]");
+            op, "index query must be [heads*index_dim,W,B]");
     require_positions(query_rope_positions, columns, op);
     require_dense(table_rows, DType::I32, op, "table rows");
     require(table_rows.numel() == lanes, op, "one table row per lane");
     require_optional_lanes(valid_columns, lanes, op, "valid columns");
     require_dense(query_norm, DType::BF16, op, "query norm");
-    require(query_norm.numel() == kQsaIndexKeyDim, op, "query norm must be BF16 [128]");
+    require(query_norm.numel() == geometry.index_dim, op, "query norm must be BF16 [index_dim]");
     require_dense(selected, DType::I32, op, "selected");
     require(selected.ne[0] == geometry.max_selected() && selected.ne[1] == width &&
                 selected.ne[2] == lanes,

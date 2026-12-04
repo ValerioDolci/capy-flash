@@ -193,6 +193,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->materialization.host_pinned_limit_bytes = options.host_pinned_max_bytes;
     if (text.qwen4_routed_experts()) {
         rank_host_mapped(out->materialization, out->pending, text, options.exclusive_layers);
+        // Resident experts: the banks are only the source of the startup copy to the GPUs.
+        out->materialization.host_pageable_ranked = options.resident_experts;
     }
     out->info.name = reader.directory().metadata.value(
         "name", std::string(architecture_name(text.architecture)));

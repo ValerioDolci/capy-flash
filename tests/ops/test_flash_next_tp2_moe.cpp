@@ -59,9 +59,9 @@ namespace {
 
 constexpr int kH = 2560, kI = 640, kK = 10, kE = 512, kRows13 = 2 * kI;
 constexpr int kHB = kH / 16, kIB = kI / 16;
-constexpr std::int64_t kSlotBytes = ops::kMoeSlotsGateUpCodeBytes + ops::kMoeSlotsGateUpScaleBytes +
-                                    ops::kMoeSlotsDownCodeBytes +
-                                    ops::kMoeSlotsDownScaleBytes; // 2 764 800
+constexpr std::int64_t kSlotBytes =
+    ops::kMoeFlashNext.gate_up_code_bytes() + ops::kMoeFlashNext.gate_up_scale_bytes() +
+    ops::kMoeFlashNext.down_code_bytes() + ops::kMoeFlashNext.down_scale_bytes(); // 2 764 800
 
 // W4A4 vs the unquantized FP64 oracle. Two NVFP4 activation quantizations in series (x before
 // gemm1, h before gemm2); the single-quantization A4 allowance of the Linear suites is 0.16 and
@@ -187,9 +187,9 @@ struct DevicePool {
 
 DevicePool make_pool(const Model& m, const std::vector<std::vector<int>>& placement, int slots,
                      Layout layout, std::uint32_t seed) {
-    const std::int64_t plane_bytes[4] = {ops::kMoeSlotsGateUpCodeBytes,
-                                         ops::kMoeSlotsGateUpScaleBytes,
-                                         ops::kMoeSlotsDownCodeBytes, ops::kMoeSlotsDownScaleBytes};
+    const std::int64_t plane_bytes[4] = {
+        ops::kMoeFlashNext.gate_up_code_bytes(), ops::kMoeFlashNext.gate_up_scale_bytes(),
+        ops::kMoeFlashNext.down_code_bytes(), ops::kMoeFlashNext.down_scale_bytes()};
     std::int64_t base[4], stride[4];
     if (layout == Layout::Planar) {
         std::int64_t at = 0;
@@ -462,6 +462,8 @@ struct RankState {
 
     ops::MoeSlotsLayer layer(const DeviceBuffer& table, const Call& c) const {
         ops::MoeSlotsLayer l;
+        l.geometry              = ops::kMoeFlashNext;
+        l.geometry              = ops::kMoeFlashNext;
         l.slot_table            = Tensor(table.p, DType::I32, {kE});
         l.gate_up_divisors      = Tensor(div13.p, DType::FP32, {2 * kE});
         l.down_divisors         = Tensor(div2.p, DType::FP32, {kE});
@@ -476,7 +478,7 @@ std::unique_ptr<RankState> make_rank(const Model& m, int rank, bool whole) {
     s->div13     = to_device(m.div13);
     s->div2      = to_device(m.div2);
     s->workspace = std::make_unique<WorkspaceArena>(
-        ops::moe_slots_nvfp4_workspace_bytes(ops::kMoeSlotsMaxTokens));
+        ops::moe_slots_nvfp4_workspace_bytes(ops::kMoeFlashNext, ops::kMoeSlotsMaxTokens));
     std::vector<int> table_r, table_m;
     if (whole) {
         std::vector<std::vector<int>> all(m.ids.size());

@@ -20,8 +20,9 @@ namespace ninfer::ops {
  * The three Ops below are the persistent append, the selection and the selected-key attention.
  * Projections, Q/K norms, the attention RoPE and the output gate belong to the caller.
  *
- * Indexer geometry. The indexer has `index_heads` query heads of `index_dim`=128 and one key
- * head. The first `rotary_dim` features of indexer queries and pooled keys rotate with the
+ * Indexer geometry. The indexer has `index_heads` (1 to 16) query heads of `index_dim` (128 or
+ * 256) features and one key head. The first `rotary_dim` features of indexer queries and pooled
+ * keys rotate with the
  * rotate-half convention: frequency pair i (rotating features i and i+rotary_dim/2) uses
  * angle = FP32(FP32(position) * inv_freq_i) with inv_freq_i = FP32(1 /
  * FP32(theta^(2i/rotary_dim))), the Hugging Face FP32 table and FP32 product, where position is
@@ -30,11 +31,20 @@ namespace ninfer::ops {
  * rounding effects. Text tokens carry three equal positions. Qwen3.8-Flash-Next uses interleaved
  * MRoPE sections [11,11,10], i.e. pair_axes[i]=i%3.
  */
-inline constexpr std::int32_t kQsaIndexKeyDim = 128;
-/** Index record per cached token: 128 raw BF16 key words, three I32 positions, two pad words. */
-inline constexpr std::int32_t kQsaIndexRecordWords = 136;
-/** Pooled block-key plane: each of a block's `ratio`=4 token slots holds 32 of its 128 words. */
-inline constexpr std::int32_t kQsaBlockKeyWords = 32;
+inline constexpr std::int32_t kQsaMaxIndexHeads = 16;
+
+/** Index record per cached token: `index_dim` raw BF16 key words, three I32 positions, two pad
+ * words (136 words at 128, 264 at 256). */
+[[nodiscard]] constexpr std::int32_t qsa_index_record_words(std::int32_t index_dim) noexcept {
+    return index_dim + 8;
+}
+
+/** Pooled block-key plane: each of a block's `ratio`=4 token slots holds `index_dim`/4 of its
+ * words. */
+[[nodiscard]] constexpr std::int32_t qsa_block_key_words(std::int32_t index_dim) noexcept {
+    return index_dim / 4;
+}
+
 /**
  * Decode and verify top-k of qsa_select: a call whose envelope holds at most this many visible keys
  * (rows of at most kQsaSplitTopkMinKeys / 4 blocks, the one-CTA kernel's staging) runs only the
@@ -68,7 +78,8 @@ struct QsaGeometry {
 
 /**
  * Persistent QSA index planes of one attention layer, paged like the K/V planes (64 tokens per
- * page, page-major). `records` is BF16 [136,64,1,pages]; `block_keys` is BF16 [32,64,1,pages].
+ * page, page-major). `records` is BF16 [qsa_index_record_words(index_dim),64,1,pages];
+ * `block_keys` is BF16 [qsa_block_key_words(index_dim),64,1,pages].
  * `block_tables` is I32 [table_stride, rows]; it may be the K/V table itself. Both planes are
  * opaque Op state: only qsa_append writes them and only qsa_select reads them.
  */
@@ -82,11 +93,11 @@ struct QsaIndexPlanes {
  * Append attention K/V and indexer state for `W` columns of `B` lanes.
  *
  * `k`/`v` are contiguous BF16 [256, kv_heads, W, B] after the attention key norm and RoPE;
- * `index_keys` is contiguous BF16 [128, W, B] raw indexer keys (no norm, no RoPE);
+ * `index_keys` is contiguous BF16 [index_dim, W, B] raw indexer keys (no norm, no RoPE);
  * `rope_positions` is I32 [W*B, 1|3] axis-major (one column means all three axes are equal);
  * `cache_positions` is I32 [W, B]; `table_rows` I32 [B] selects each lane's block-table row and
  * `valid_columns` (empty or I32 [B]) limits each lane to its first columns. `key_norm` is the
- * BF16 [128] zero-centred indexer key norm weight.
+ * BF16 [index_dim] zero-centred indexer key norm weight.
  *
  * K/V storage is byte-identical to kv_cache_append for every cache profile (BF16 K and FP16 V;
  * FP8-row, INT8-G64, NVFP4-G16 and K8V4 with their Hadamard preparation). The raw index key and
@@ -111,7 +122,8 @@ void qsa_append(const Tensor& k, const Tensor& v, const Tensor& index_keys,
 
 /**
  * Transient capacity of qsa_select for every call of at most `columns` = W*B columns whose
- * visible extents do not exceed `max_visible_keys`.
+ * visible extents do not exceed `max_visible_keys`. Throws for an indexer geometry the Ops do not
+ * implement.
  */
 [[nodiscard]] std::size_t qsa_select_workspace_bytes(const QsaGeometry& geometry,
                                                      std::uint32_t max_visible_keys,
@@ -120,13 +132,14 @@ void qsa_append(const Tensor& k, const Tensor& v, const Tensor& index_keys,
 /**
  * Select the visible cache indices of every query column.
  *
- * `index_query` is contiguous BF16 [index_heads*128, W, B] raw indexer query rows,
- * `query_rope_positions` is I32 [W*B, 1|3] and `query_norm` the BF16 [128] zero-centred weight.
+ * `index_query` is contiguous BF16 [index_heads*index_dim, W, B] raw indexer query rows,
+ * `query_rope_positions` is I32 [W*B, 1|3] and `query_norm` the BF16 [index_dim] zero-centred
+ * weight.
  * Column (w,b) sees cache indices [0, n) with n = cache_positions[w,b] + 1 and m = floor(n/ratio)
  * complete blocks. With q_h = RoPE(offset_rmsnorm(index_query_h, query_norm), query position) and
  * kbar_b the published pooled key of qsa_append,
  *
- *   score_b = sum_h relu(q_h . kbar_b) / sqrt(128).
+ *   score_b = sum_h relu(q_h . kbar_b) / sqrt(index_dim).
  *
  * When m <= block_topk every visible index [0,n) is selected in order. Otherwise the block_topk
  * highest-scoring blocks (the lower block index wins an exact tie) are expanded to their tokens in

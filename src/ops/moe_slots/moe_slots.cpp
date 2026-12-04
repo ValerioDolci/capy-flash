@@ -42,25 +42,35 @@ void require_plane(const MoeSlotPlane& plane, std::int64_t bytes, std::int64_t a
     require(plane.stride >= bytes, std::string(label) + " plane stride must hold one expert");
 }
 
+void require_geometry(const MoeGeometry& g) {
+    require(moe_geometry_registered(g),
+            "unsupported expert geometry (hidden " + std::to_string(g.hidden) + ", width " +
+                std::to_string(g.intermediate) + ", " + std::to_string(g.experts) +
+                " experts, top-" + std::to_string(g.top_k) + ")");
+}
+
 } // namespace
 
-std::size_t moe_slots_nvfp4_workspace_bytes(std::int32_t max_tokens) {
+std::size_t moe_slots_nvfp4_workspace_bytes(const MoeGeometry& geometry, std::int32_t max_tokens) {
+    require_geometry(geometry);
     require(max_tokens >= 1 && max_tokens <= kMoeSlotsMaxTokens, "max_tokens must be in [1,8]");
     std::size_t offsets[4];
-    return detail::moe_slots_workspace_layout(max_tokens, offsets);
+    return detail::moe_slots_workspace_layout(geometry, max_tokens, offsets);
 }
 
 void moe_slots_nvfp4(const Tensor& x, const Tensor& routed_ids, const Tensor& routed_weights,
                      const MoeSlotsLayer& layer, const MoeSlotPool& pool, MoeSlotsOutput mode,
                      Tensor& out, WorkspaceArena& workspace, cudaStream_t stream) {
+    const MoeGeometry& g = layer.geometry;
+    require_geometry(g);
     require_dense(x, DType::BF16, "x");
     const std::int32_t tokens = x.ne[1];
     require(tokens >= 1 && tokens <= kMoeSlotsMaxTokens, "T must be in [1,8]");
-    require_columns(x, kMoeSlotsHidden, tokens, "x");
+    require_columns(x, g.hidden, tokens, "x");
     require_dense(routed_ids, DType::I32, "routed_ids");
-    require_columns(routed_ids, kMoeSlotsTopK, tokens, "routed_ids");
+    require_columns(routed_ids, g.top_k, tokens, "routed_ids");
     require_dense(routed_weights, DType::FP32, "routed_weights");
-    require_columns(routed_weights, kMoeSlotsTopK, tokens, "routed_weights");
+    require_columns(routed_weights, g.top_k, tokens, "routed_weights");
 
     require_dense(layer.slot_table, DType::I32, "slot_table");
     const std::int64_t experts = layer.slot_table.numel();
@@ -74,19 +84,19 @@ void moe_slots_nvfp4(const Tensor& x, const Tensor& routed_ids, const Tensor& ro
     }
 
     require(pool.slots >= 1, "pool must hold at least one slot");
-    require_plane(pool.gate_up_codes, kMoeSlotsGateUpCodeBytes, 16, "gate_up_codes");
-    require_plane(pool.gate_up_scales, kMoeSlotsGateUpScaleBytes, 4, "gate_up_scales");
-    require_plane(pool.down_codes, kMoeSlotsDownCodeBytes, 16, "down_codes");
-    require_plane(pool.down_scales, kMoeSlotsDownScaleBytes, 4, "down_scales");
+    require_plane(pool.gate_up_codes, g.gate_up_code_bytes(), 16, "gate_up_codes");
+    require_plane(pool.gate_up_scales, g.gate_up_scale_bytes(), 4, "gate_up_scales");
+    require_plane(pool.down_codes, g.down_code_bytes(), 16, "down_codes");
+    require_plane(pool.down_scales, g.down_scale_bytes(), 4, "down_scales");
 
     require(out.dtype == DType::FP32 || out.dtype == DType::BF16, "out must be FP32 or BF16");
     require_dense(out, out.dtype, "out");
-    require_columns(out, kMoeSlotsHidden, tokens, "out");
+    require_columns(out, g.hidden, tokens, "out");
     require(mode == MoeSlotsOutput::Store || out.dtype == DType::FP32,
             "Accumulate requires an FP32 out");
 
     std::size_t offsets[4];
-    const std::size_t required = detail::moe_slots_workspace_layout(tokens, offsets);
+    const std::size_t required = detail::moe_slots_workspace_layout(g, tokens, offsets);
     require(workspace.base() != nullptr && workspace.capacity() >= required &&
                 workspace.used() <= workspace.capacity() - required,
             "insufficient workspace capacity");

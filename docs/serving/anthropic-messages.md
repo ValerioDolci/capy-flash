@@ -56,7 +56,8 @@ trusted server, and the value is the same reasoning text `summarized` display sh
 ignores `display`. `preserve_thinking` remains a NInfer extension for closed-turn reasoning
 history. `output_config.effort` reaches the template as for Chat
 Completions: on Qwen3.8 `high` and `max` render as `xhigh`, `low` and `medium` pass through
-unchanged; on Inkling 2 every name passes as is.
+unchanged; on Qwen4 `medium` renders as `high` and `max` as `xhigh`; on Inkling 2 every name passes as
+is.
 
 User-defined, non-strict tools support `name`, `description`, object `input_schema`, and
 `input_examples`. `tool_choice:auto` and `none` are executable. Forced or named choice,

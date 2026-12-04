@@ -94,6 +94,12 @@ public:
         return backing_.release_host_weights();
     }
 
+    // Resident experts, once every rank holds its device copy: frees the host copy of the
+    // routed-expert banks (MaterializedArtifact::release_pageable_host_weights); their bytes.
+    std::uint64_t release_pageable_host_weights() {
+        return backing_.release_pageable_host_weights();
+    }
+
 private:
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
                                                     const StartupObserver*);

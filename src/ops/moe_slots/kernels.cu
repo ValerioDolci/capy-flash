@@ -1,4 +1,5 @@
-// Decode-size NVFP4 (W4A4) mixture-of-experts over expert-cache slots, Qwen3.8-Flash-Next geometry.
+// Decode-size NVFP4 (W4A4) mixture-of-experts over expert-cache slots, at the registered
+// geometries (moe_geometry.h).
 //
 // Derived from qf_moe.cu of https://github.com/SSHdotCodes/qwen-3.8-flash-next-pro6000
 // (commit 8e5be44, serve/qwenfast/qf_moe.cu), Copyright 2026 SSHdotCodes contributors,
@@ -28,6 +29,7 @@
 
 #include "core/device.h"
 #include "core/pdl.cuh"
+#include "ops/common/moe_geometry_dispatch.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -39,12 +41,11 @@
 namespace ninfer::ops::detail {
 namespace {
 
-constexpr int H = kMoeSlotsHidden, I = kMoeSlotsIntermediate, TOPK = kMoeSlotsTopK;
-constexpr int MAXT = kMoeSlotsMaxTokens, MAXSLOT = MAXT * TOPK;
-constexpr int HB = H / 16, IB = I / 16; // 160, 40 scale blocks per row
-constexpr int HQ = HB / 4, IQ = IB / 4; // 40, 10 quads (64 elements) per row
-constexpr int G1_THREADS = 128, G1_BLOCKS_PER_POS = I / 16;
-constexpr int G2_THREADS = 256, G2_ROWS = 128, G2_TILES = H / G2_ROWS;
+// Every kernel is instantiated per registered geometry, S = Shape<H, I, TOPK> (the expert count
+// is a launch parameter).
+constexpr int MAXT       = kMoeSlotsMaxTokens;
+constexpr int G1_THREADS = 128;
+constexpr int G2_THREADS = 256, G2_ROWS = 128;
 // Compacted kernels: register caps for 3 gemm1 / 2 gemm2 CTAs per SM (no spills at these caps),
 // persistent grids of G1_GRID_PER_SM / G2_GRID_PER_SM CTAs per SM (sweep on the RTX 5070 Ti:
 // 2/2 best at the decode window shapes; the free gemm1 capacity lets gemm2 CTAs start and
@@ -52,8 +53,20 @@ constexpr int G2_THREADS = 256, G2_ROWS = 128, G2_TILES = H / G2_ROWS;
 constexpr int G1_MIN_BLOCKS = 3, G2_MIN_BLOCKS = 2;
 constexpr int G1_GRID_PER_SM = 2, G2_GRID_PER_SM = 2;
 
-static_assert(MAXSLOT <= G1_THREADS && MAXSLOT <= G2_THREADS);
-static_assert(G2_TILES <= G1_THREADS);
+template <int Hidden, int Intermediate, int TopK>
+struct Shape {
+    static constexpr int H = Hidden, I = Intermediate, TOPK = TopK;
+    static constexpr int MAXSLOT = MAXT * TOPK;
+    static constexpr int HB = H / 16, IB = I / 16; // scale blocks per row
+    static constexpr int HQ = HB / 4, IQ = IB / 4; // quads (64 elements) per row
+    static constexpr int G1_BLOCKS_PER_POS = I / 16;
+    static constexpr int G2_TILES          = H / G2_ROWS;
+    // Quads per lane: gemm1 reads a row with four lanes, gemm2 with two.
+    static constexpr int G1_QUADS = HQ / 4, G2_QUADS = IQ / 2;
+    static_assert(HQ % 4 == 0 && IQ % 2 == 0 && H % G2_ROWS == 0);
+    static_assert(MAXSLOT <= G1_THREADS && MAXSLOT <= G2_THREADS);
+    static_assert(G2_TILES <= G1_THREADS);
+};
 
 struct PoolArgs {
     const std::uint8_t* w13;
@@ -176,6 +189,7 @@ __device__ __forceinline__ void quant_x_block(const __nv_bfloat16* __restrict__ 
 // Distinct resident slots of the call in first-position order: s_list[u] = first position of the
 // u-th distinct slot, s_rank[p] = u of position p's slot (or -1). Returns U. Positions >= n and
 // threads >= n contribute nothing. Requires s_slot filled and a barrier before the call.
+template <int MAXSLOT>
 __device__ __forceinline__ int distinct_slots(const int* s_slot, int n, int tid, int* s_list,
                                               int* s_rank, int* s_warp) {
     const int lane = tid & 31, warp = tid >> 5;
@@ -210,10 +224,14 @@ __device__ __forceinline__ int distinct_slots(const int* s_slot, int n, int tid,
     return total;
 }
 
+template <class S>
 __global__ void __launch_bounds__(G1_THREADS, G1_MIN_BLOCKS)
     moe_slots_gemm1_kernel(const __nv_bfloat16* __restrict__ x, int T, const int* __restrict__ ids,
                            LayerArgs layer, PoolArgs pool, std::uint32_t* __restrict__ hq,
                            float* __restrict__ hsf, std::uint32_t* __restrict__ done) {
+    constexpr int H = S::H, I = S::I, TOPK = S::TOPK, MAXSLOT = S::MAXSLOT;
+    constexpr int HB = S::HB, IB = S::IB, HQ = S::HQ, QUADS = S::G1_QUADS;
+    constexpr int G1_BLOCKS_PER_POS = S::G1_BLOCKS_PER_POS, G2_TILES = S::G2_TILES;
     extern __shared__ int2 s_x[]; // [T][H / 8] int8 x2 split, then [T][HB] floats
     __shared__ int s_slot[MAXSLOT], s_id[MAXSLOT], s_list[MAXSLOT], s_rank[MAXSLOT];
     __shared__ unsigned s_umask[MAXSLOT];
@@ -231,7 +249,7 @@ __global__ void __launch_bounds__(G1_THREADS, G1_MIN_BLOCKS)
     if (blockIdx.x == 0 && tid < G2_TILES) done[tid] = 0; // gemm2 counts after its own wait
     __syncthreads();
     pdl::trigger_dependents();
-    const int U = distinct_slots(s_slot, n, tid, s_list, s_rank, s_warp);
+    const int U = distinct_slots<MAXSLOT>(s_slot, n, tid, s_list, s_rank, s_warp);
     if (tid < n && s_rank[tid] >= 0) atomicOr(&s_umask[s_rank[tid]], 1u << (tid / TOPK));
     __syncthreads();
     float* s_xsf    = reinterpret_cast<float*>(s_x + T * (H / 8));
@@ -245,15 +263,15 @@ __global__ void __launch_bounds__(G1_THREADS, G1_MIN_BLOCKS)
         return (r < 16 ? I : 0) + (it % G1_BLOCKS_PER_POS) * 16 + (r & 15);
     };
     const auto slot_at = [&](int it) { return s_slot[s_list[it / G1_BLOCKS_PER_POS]]; };
-    uint4 wv[10][2];
-    std::uint32_t sv[10];
+    uint4 wv[QUADS][2];
+    std::uint32_t sv[QUADS];
     {
         const int s = slot_at(item), grow = row_of(item);
         const std::uint8_t* wrow = pool.w13 + static_cast<long long>(s) * pool.w13_stride +
                                    static_cast<long long>(grow) * (H / 2);
         const std::uint8_t* sfe = pool.w13_sf + static_cast<long long>(s) * pool.w13_sf_stride;
 #pragma unroll
-        for (int i = 0; i < 10; ++i) {
+        for (int i = 0; i < QUADS; ++i) {
             const int q    = q0 + 4 * i;
             const uint4* p = reinterpret_cast<const uint4*>(wrow + q * 32);
             wv[i][0]       = __ldcs(p);
@@ -293,7 +311,7 @@ __global__ void __launch_bounds__(G1_THREADS, G1_MIN_BLOCKS)
 #pragma unroll
         for (int t = 0; t < MAXT; ++t) acc[t] = 0.f;
 #pragma unroll
-        for (int i = 0; i < 10; ++i) {
+        for (int i = 0; i < QUADS; ++i) {
             const int q = q0 + 4 * i;
             int2 wi[8];
             const std::uint32_t* ww = reinterpret_cast<const std::uint32_t*>(&wv[i][0]);
@@ -363,12 +381,15 @@ __global__ void __launch_bounds__(G1_THREADS, G1_MIN_BLOCKS)
     }
 }
 
+template <class S>
 __global__ void __launch_bounds__(G2_THREADS, G2_MIN_BLOCKS)
     moe_slots_gemm2_kernel(int T, const int* __restrict__ ids, const float* __restrict__ tw,
                            LayerArgs layer, PoolArgs pool, const std::uint32_t* __restrict__ hq,
                            const float* __restrict__ hsf, float* __restrict__ part_out,
                            std::uint32_t* __restrict__ done, float* __restrict__ out_f32,
                            __nv_bfloat16* __restrict__ out_bf16, int accumulate) {
+    constexpr int H = S::H, I = S::I, TOPK = S::TOPK, MAXSLOT = S::MAXSLOT;
+    constexpr int IB = S::IB, IQ = S::IQ, QUADS = S::G2_QUADS, G2_TILES = S::G2_TILES;
     __shared__ int s_slot[MAXSLOT], s_id[MAXSLOT], s_list[MAXSLOT], s_rank[MAXSLOT];
     __shared__ unsigned char s_row_first[MAXSLOT];
     __shared__ int s_warp[(MAXSLOT + 31) / 32];
@@ -394,7 +415,7 @@ __global__ void __launch_bounds__(G2_THREADS, G2_MIN_BLOCKS)
             if (s_slot[k] == sl) row_first = false;
         s_row_first[tid] = row_first ? 1 : 0;
     }
-    const int U = distinct_slots(s_slot, n, tid, s_list, s_rank, s_warp);
+    const int U = distinct_slots<MAXSLOT>(s_slot, n, tid, s_list, s_rank, s_warp);
     if (U == 0) {
         // no resident expert in the call: define the output once
         pdl::wait_for_dependencies();
@@ -412,15 +433,15 @@ __global__ void __launch_bounds__(G2_THREADS, G2_MIN_BLOCKS)
     int item = blockIdx.x;
     if (item >= items) return;
     // Rolling prefetch of the next item's weights, as in gemm1.
-    uint4 wv[5][2];
-    std::uint32_t sv[5];
+    uint4 wv[QUADS][2];
+    std::uint32_t sv[QUADS];
     {
         const int s = s_slot[s_list[item / G2_TILES]], grow = (item % G2_TILES) * G2_ROWS + row;
         const std::uint8_t* wrow = pool.w2 + static_cast<long long>(s) * pool.w2_stride +
                                    static_cast<long long>(grow) * (I / 2);
         const std::uint8_t* sfe = pool.w2_sf + static_cast<long long>(s) * pool.w2_sf_stride;
 #pragma unroll
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < QUADS; ++i) {
             const int q    = q0 + 2 * i;
             const uint4* p = reinterpret_cast<const uint4*>(wrow + q * 32);
             wv[i][0]       = __ldcs(p);
@@ -476,7 +497,7 @@ __global__ void __launch_bounds__(G2_THREADS, G2_MIN_BLOCKS)
 #pragma unroll
         for (int rk = 0; rk < MAXT; ++rk) part[rk] = 0.f;
 #pragma unroll
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < QUADS; ++i) {
             const int q = q0 + 2 * i;
             int2 wi[8];
             const std::uint32_t* ww = reinterpret_cast<const std::uint32_t*>(&wv[i][0]);
@@ -571,6 +592,12 @@ struct Capacity {
     int g2           = 0;
 };
 
+template <class S>
+std::size_t gemm1_shared_bytes(int T) {
+    return static_cast<std::size_t>(T) * ((S::H / 8) * sizeof(int2) + S::HB * sizeof(float));
+}
+
+template <class S>
 const Capacity& capacity() {
     constexpr int kMaxDevices = 16;
     static Capacity table[kMaxDevices];
@@ -583,12 +610,10 @@ const Capacity& capacity() {
         Capacity c;
         CUDA_CHECK(cudaDeviceGetAttribute(&c.sms, cudaDevAttrMultiProcessorCount, device));
         for (int t = 1; t <= MAXT; ++t) {
-            const auto smem =
-                static_cast<std::size_t>(t) * ((H / 8) * sizeof(int2) + HB * sizeof(float));
             CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &c.g1[t], moe_slots_gemm1_kernel, G1_THREADS, smem));
+                &c.g1[t], moe_slots_gemm1_kernel<S>, G1_THREADS, gemm1_shared_bytes<S>(t)));
         }
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&c.g2, moe_slots_gemm2_kernel,
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&c.g2, moe_slots_gemm2_kernel<S>,
                                                                  G2_THREADS, 0));
         table[device] = c;
         known[device] = true;
@@ -598,26 +623,10 @@ const Capacity& capacity() {
 
 std::size_t align256(std::size_t v) { return (v + 255) / 256 * 256; }
 
-} // namespace
-
-std::size_t moe_slots_workspace_layout(std::int32_t tokens, std::size_t offsets[4]) {
-    const auto t            = static_cast<std::size_t>(tokens);
-    const std::size_t pairs = TOPK * t * t; // (first position, token)
-    std::size_t at          = 0;
-    offsets[0]              = at;
-    at += align256(pairs * (I / 8) * sizeof(std::uint32_t));
-    offsets[1] = at;
-    at += align256(pairs * IB * sizeof(float));
-    offsets[2] = at;
-    at += align256(t * TOPK * H * sizeof(float));
-    offsets[3] = at;
-    at += align256(G2_TILES * sizeof(std::uint32_t));
-    return at;
-}
-
-void moe_slots_launch(const Tensor& x, const Tensor& routed_ids, const Tensor& routed_weights,
-                      const MoeSlotsLayer& layer, const MoeSlotPool& pool, MoeSlotsOutput mode,
-                      Tensor& out, const MoeSlotsWorkspace& workspace, cudaStream_t stream) {
+template <class S>
+void launch(const Tensor& x, const Tensor& routed_ids, const Tensor& routed_weights,
+            const MoeSlotsLayer& layer, const MoeSlotPool& pool, MoeSlotsOutput mode, Tensor& out,
+            const MoeSlotsWorkspace& workspace, cudaStream_t stream) {
     const int T = x.ne[1];
     const PoolArgs p{static_cast<const std::uint8_t*>(pool.gate_up_codes.base),
                      static_cast<const std::uint8_t*>(pool.gate_up_scales.base),
@@ -634,25 +643,60 @@ void moe_slots_launch(const Tensor& x, const Tensor& routed_ids, const Tensor& r
                       static_cast<int>(layer.slot_table.numel()),
                       layer.gate_up_input_divisor,
                       layer.down_input_divisor};
-    const int* ids  = static_cast<const int*>(routed_ids.data);
-    const auto smem = static_cast<std::size_t>(T) * ((H / 8) * sizeof(int2) + HB * sizeof(float));
-    float* out_f32  = out.dtype == DType::FP32 ? static_cast<float*>(out.data) : nullptr;
+    const int* ids         = static_cast<const int*>(routed_ids.data);
+    const std::size_t smem = gemm1_shared_bytes<S>(T);
+    float* out_f32         = out.dtype == DType::FP32 ? static_cast<float*>(out.data) : nullptr;
     __nv_bfloat16* out_bf16 =
         out.dtype == DType::BF16 ? static_cast<__nv_bfloat16*>(out.data) : nullptr;
-    const Capacity& cap = capacity();
+    const Capacity& cap = capacity<S>();
     const int g1 =
-        std::min(T * TOPK * G1_BLOCKS_PER_POS, cap.sms * std::min(G1_GRID_PER_SM, cap.g1[T]));
-    const int g2 = std::min(T * TOPK * G2_TILES, cap.sms * std::min(G2_GRID_PER_SM, cap.g2));
+        std::min(T * S::TOPK * S::G1_BLOCKS_PER_POS, cap.sms * std::min(G1_GRID_PER_SM, cap.g1[T]));
+    const int g2 = std::min(T * S::TOPK * S::G2_TILES, cap.sms * std::min(G2_GRID_PER_SM, cap.g2));
     CUDA_CHECK(pdl::launch_dependent(pdl::LaunchConfig{dim3(g1), dim3(G1_THREADS), smem, stream},
-                                     moe_slots_gemm1_kernel,
+                                     moe_slots_gemm1_kernel<S>,
                                      static_cast<const __nv_bfloat16*>(x.data), T, ids, l, p,
                                      workspace.h_codes, workspace.h_scales, workspace.tile_done));
     CUDA_CHECK(pdl::launch_dependent(
-        pdl::LaunchConfig{dim3(g2), dim3(G2_THREADS), 0, stream}, moe_slots_gemm2_kernel, T, ids,
+        pdl::LaunchConfig{dim3(g2), dim3(G2_THREADS), 0, stream}, moe_slots_gemm2_kernel<S>, T, ids,
         static_cast<const float*>(routed_weights.data), l, p,
         static_cast<const std::uint32_t*>(workspace.h_codes),
         static_cast<const float*>(workspace.h_scales), workspace.partial, workspace.tile_done,
         out_f32, out_bf16, mode == MoeSlotsOutput::Accumulate ? 1 : 0));
+}
+
+} // namespace
+
+std::size_t moe_slots_workspace_layout(const MoeGeometry& g, std::int32_t tokens,
+                                       std::size_t offsets[4]) {
+    const auto t            = static_cast<std::size_t>(tokens);
+    const auto top_k        = static_cast<std::size_t>(g.top_k);
+    const std::size_t pairs = top_k * t * t; // (first position, token)
+    std::size_t at          = 0;
+    offsets[0]              = at;
+    at += align256(pairs * (g.intermediate / 8) * sizeof(std::uint32_t));
+    offsets[1] = at;
+    at += align256(pairs * (g.intermediate / 16) * sizeof(float));
+    offsets[2] = at;
+    at += align256(t * top_k * g.hidden * sizeof(float));
+    offsets[3] = at;
+    at += align256((g.hidden / G2_ROWS) * sizeof(std::uint32_t));
+    return at;
+}
+
+void moe_slots_launch(const Tensor& x, const Tensor& routed_ids, const Tensor& routed_weights,
+                      const MoeSlotsLayer& layer, const MoeSlotPool& pool, MoeSlotsOutput mode,
+                      Tensor& out, const MoeSlotsWorkspace& workspace, cudaStream_t stream) {
+    const MoeGeometry& g = layer.geometry;
+    const bool launched  = visit_moe_geometry(
+        [&](const MoeGeometry& r) {
+            return r.hidden == g.hidden && r.intermediate == g.intermediate && r.top_k == g.top_k;
+        },
+        [&](auto index) {
+            constexpr MoeGeometry G = kMoeGeometries[decltype(index)::value];
+            launch<Shape<G.hidden, G.intermediate, G.top_k>>(x, routed_ids, routed_weights, layer,
+                                                              pool, mode, out, workspace, stream);
+        });
+    if (!launched) { throw std::invalid_argument("moe_slots_nvfp4: unsupported expert geometry"); }
 }
 
 } // namespace ninfer::ops::detail

@@ -246,6 +246,10 @@ enum class RoutedExpertBackend : std::uint8_t {
     Offload,
     // Every expert read in place from host memory over PCIe by the GPU (reference route; slow).
     Mapped,
+    // Every routed expert of each GPU's partition (its expert ID parity at two GPUs) resident in
+    // device memory, copied once at startup: no CPU path, no cache policy. For models whose
+    // experts fit the GPUs (Qwen4-35B-A3B at two GPUs).
+    Resident,
 };
 
 inline constexpr std::size_t kDefaultExpertSlotHeadroomBytes = 512ULL * 1024ULL * 1024ULL;
@@ -763,6 +767,30 @@ enum class ReasoningEffort : std::uint8_t {
     return {};
 }
 
+// How the loaded model's chat template serializes a conversation. A Qwen artifact does not record
+// it: the frontend recognizes it from the template it renders with.
+enum class ChatFormat : std::uint8_t {
+    // "<think>\n" + reasoning + "\n</think>\n\n" + content; tool results inside user turns
+    // (Qwen3.5, Qwen3.6, Qwen3.8).
+    Qwen3_5,
+    // "<think>" + reasoning + "</think>" + content; tool results in their own "tool" turn; efforts
+    // xhigh, high, low and off.
+    Qwen4,
+    Inkling2,
+};
+
+[[nodiscard]] constexpr std::string_view chat_format_name(ChatFormat format) noexcept {
+    switch (format) {
+    case ChatFormat::Qwen3_5:
+        return "qwen3.5";
+    case ChatFormat::Qwen4:
+        return "qwen4";
+    case ChatFormat::Inkling2:
+        return "inkling2";
+    }
+    return {};
+}
+
 enum class PromptContinuationMode : std::uint8_t {
     NewAssistantTurn,
     ContinueFinalAssistant,
@@ -1100,13 +1128,15 @@ struct SpeculativeStats {
     std::vector<std::uint8_t> accepted_lengths;
 };
 
-// Tokenizer-derived tokens of the reasoning-close retry (serve --reasoning-close-retry): the
-// canonical suffix that closes the thinking phase ("\n</think>\n\n"), the model's default terminal
-// tokens, and the encoding of the bare "</think>" marker.
+// Tokenizer-derived tokens of the reasoning-close retry (serve --reasoning-close-retry) and the
+// reasoning EOS guard: the canonical suffix that closes the thinking phase in the model's chat
+// format ("\n</think>\n\n" or "</think>"), the model's default terminal tokens, the encoding of the
+// bare "</think>" marker, and the prompt suffix that opens thinking ("<think>\n" or "<think>").
 struct ReasoningGuardTokens {
     std::vector<TokenId> close_suffix;
     std::vector<TokenId> stop_token_ids;
     std::vector<TokenId> think_close;
+    std::vector<TokenId> think_open;
 };
 
 struct ThinkingBudgetStats {
@@ -1609,6 +1639,7 @@ struct LoadDeviceSummary {
 struct LoadSummary {
     std::string architecture;
     std::string model_name;
+    ChatFormat chat_format = ChatFormat::Qwen3_5;
     // The model's default private long-anchor count at tp 1 (serving's --turn-anchors); every
     // model serves 0 at tp 2.
     std::uint32_t turn_anchors = 1;
@@ -1632,6 +1663,9 @@ struct LoadSummary {
     std::size_t host_mapped_objects       = 0;
     std::uint64_t host_pinned_limit_bytes = 0;
     bool host_pinned_alloc_failed         = false;
+    // RoutedExpertBackend::Resident: the pageable host copy of the expert banks (in
+    // host_pageable_bytes), freed once every rank held its device copy; 0 otherwise.
+    std::uint64_t host_released_bytes = 0;
     std::vector<LoadDeviceSummary> devices; // One entry per tensor-parallel rank.
     // tp 2: the driver granted direct peer access between the two devices. When false every
     // cross-device transfer is staged through Host memory by CUDA. Always false at tp 1.

@@ -11,7 +11,10 @@
 // once (ops::moe_combine_shared).
 //
 // Backends:
-//   * Qwen4OffloadExperts (default) - the engine route. Per layer, inside the round's CUDA Graph:
+//   * Qwen4ResidentExperts - every routed expert of the GPU's partition resident in device memory
+//     (models whose experts fit the GPUs: Qwen4-35B-A3B at tp 2), any registered expert geometry.
+//   * Qwen4OffloadExperts (default) - the engine route of Qwen3.8-Flash-Next. Per layer, inside the
+//   round's CUDA Graph:
 //     right after the router the layer's routing and input go to the CPU through
 //     ops::host::HostMoeMailbox (stream memory operations, no SM held); the GPU runs
 //     ops::moe_slots_nvfp4 over the experts resident in a device slot cache (ExpertCache,
@@ -25,6 +28,8 @@
 //     first window that begins after its copy.
 //   * Qwen4MappedExperts - every expert read in place from its host-mapped bank over PCIe
 //     (zero-copy, slot table = identity, all W4A4 on the GPU): the reference route, slow.
+// The offload and mapped backends (with the host executor, the mailbox, the expert cache and the
+// GGUF Ops) implement the Flash-Next expert geometry (ops::kMoeFlashNext) alone.
 //
 // Window protocol (Program, execution thread): every execution that runs the experts is one
 // window: begin_window(stream, kind) before anything of it is enqueued, observe_window(stream)
@@ -111,8 +116,8 @@ class Qwen4RoutedExperts {
 public:
     virtual ~Qwen4RoutedExperts() = default;
 
-    // Called right after the router of `layer`, before the shared expert: x BF16 [2560,T],
-    // ids I32 [10,T], weights FP32 [10,T] (the same tensors run() receives). Allocations from
+    // Called right after the router of `layer`, before the shared expert: x BF16 [H,T],
+    // ids I32 [K,T], weights FP32 [K,T] (the same tensors run() receives). Allocations from
     // `work` (at most routed_workspace_bytes(T)) live until the caller's scope ends, after run().
     virtual void routed(std::int32_t layer, const Qwen4ExpertBank& bank, const Tensor& x,
                         const Tensor& ids, const Tensor& weights, WorkspaceArena& work,
@@ -120,8 +125,9 @@ public:
         (void)layer, (void)bank, (void)x, (void)ids, (void)weights, (void)work, (void)stream;
     }
 
-    // x BF16 [2560,T], ids I32 [10,T], weights FP32 [10,T], partial FP32 [2560,T] (written whole);
-    // `layer` is the Text layer index (0..47) and `bank` its stored experts. Any T >= 1.
+    // x BF16 [H,T], ids I32 [K,T], weights FP32 [K,T], partial FP32 [H,T] (written whole);
+    // `layer` is the Text layer index (the MTP layer: num_hidden_layers) and `bank` its stored
+    // experts. Any T >= 1.
     virtual void run(std::int32_t layer, const Qwen4ExpertBank& bank, const Tensor& x,
                      const Tensor& ids, const Tensor& weights, Tensor& partial,
                      WorkspaceArena& work, cudaStream_t stream) = 0;
@@ -181,10 +187,14 @@ public:
     // Closes an open window after a failed execution (the device is idle), ignoring errors.
     virtual void abandon_window(cudaStream_t stream) noexcept { (void)stream; }
 
-    // Workspace of one run() over at most `tokens` columns, for any backend (moe_slots scratch of
-    // one call on each of two streams and one FP32 partial of 8 columns), and of one routed().
-    [[nodiscard]] static std::size_t workspace_bytes(std::int32_t tokens);
-    [[nodiscard]] static std::size_t routed_workspace_bytes(std::int32_t tokens);
+    // Workspace of one run() over at most `tokens` columns at `geometry`, for any backend
+    // (moe_slots scratch of one call on each of two streams and one FP32 partial of 8 columns,
+    // or one grouped call; `a16`: the layer's bank is A16, one moe_bank_capped_swiglu call),
+    // and of one routed().
+    [[nodiscard]] static std::size_t workspace_bytes(const ops::MoeGeometry& geometry,
+                                                     std::int32_t tokens, bool a16 = false);
+    [[nodiscard]] static std::size_t routed_workspace_bytes(const ops::MoeGeometry& geometry,
+                                                            std::int32_t tokens);
 };
 
 class Qwen4MappedExperts final : public Qwen4RoutedExperts {
@@ -204,6 +214,77 @@ public:
 
 private:
     Tensor table_;
+};
+
+// Calls of at least this many columns run grouped by expert (moe_grouped_nvfp4): prompt chunks
+// only, since a decode or verification window has at most 8 lanes x 6 columns. Narrower calls run
+// moe_slots_nvfp4 in slices of kMoeSlotsMaxTokens columns, whose per-column bits do not depend on
+// the other columns of the call, so a decode column computes the same bits beside any lanes. The
+// two routes keep the same W4A4 recipe and differ in a column's bits only by the FP32 summation
+// order.
+inline constexpr std::int32_t kQwen4ResidentGroupedColumns = 64;
+
+// A16 banks (Qwen4ExpertBank::a16) run ops::moe_bank_capped_swiglu, whose activation is
+// softcap(g) * sigmoid(g) * softcap(a) with softcap(v, c) = c * tanh(v / c): at this cap, a power
+// of two, v / c and the product are exact and tanh(v / c) = v / c in FP32 for every |v| >= 2^-26
+// (below it v / c is subnormal), so the activation is SwiGLU's silu(g) * a.
+inline constexpr float kQwen4SwigluCap = 0x1p100F;
+
+class Qwen4ResidentExperts final : public Qwen4RoutedExperts {
+public:
+    // Program-owned device memory of one rank: four planar slot arrays (plane q of slot s at
+    // pool[q] + s * the plane's bytes per expert) holding the W4A4 layers' slots one after the
+    // other (the i-th W4A4 layer at slots [i * slots_per_layer, (i + 1) * slots_per_layer)); the
+    // FP32 weight divisors, per layer gate|up [2E] then down [E]; the I32 [E] expert -> slot table
+    // of every W4A4 layer; and one region of a16_bytes() per A16 layer, in layer order.
+    struct DeviceMemory {
+        std::array<std::byte*, 4> pool{};
+        float* divisors = nullptr;
+        Tensor table;
+        std::vector<std::byte*> a16;
+    };
+
+    // Slots of one layer on each of `ranks` GPUs: the larger ID-parity partition, ceil(E / ranks).
+    [[nodiscard]] static std::int32_t slots_per_layer(const ops::MoeGeometry& geometry,
+                                                      std::int32_t ranks);
+    // Bytes of each planar array for `layers` W4A4 layers.
+    [[nodiscard]] static std::array<std::int64_t, 4>
+    pool_plane_bytes(const ops::MoeGeometry& geometry, std::int32_t layers, std::int32_t ranks);
+    // Bytes of the region of one A16 layer: this rank's contiguous E / ranks experts as two
+    // stacked NVFP4 parents (gate|up, then down at a 256-byte aligned offset).
+    [[nodiscard]] static std::uint64_t a16_bytes(const ops::MoeGeometry& geometry,
+                                                 std::int32_t ranks);
+
+    // `banks`: the Text layers, then the MTP layer. In a W4A4 layer rank `rank` of `ranks` holds
+    // the experts with e % ranks == rank, expert e in slot e / ranks; in an A16 layer the
+    // contiguous experts [rank * E / ranks, (rank + 1) * E / ranks) (E divisible by ranks). Copies
+    // them and their divisors from the stored banks into `memory` and writes the table, on
+    // `stream`, and synchronizes it: nothing reads the stored banks afterwards.
+    Qwen4ResidentExperts(const ops::MoeGeometry& geometry, std::span<const Qwen4ExpertBank> banks,
+                         DeviceMemory memory, std::int32_t rank, std::int32_t ranks,
+                         cudaStream_t stream);
+
+    void run(std::int32_t layer, const Qwen4ExpertBank& bank, const Tensor& x, const Tensor& ids,
+             const Tensor& weights, Tensor& partial, WorkspaceArena& work,
+             cudaStream_t stream) override;
+
+    [[nodiscard]] bool graph_capturable() const noexcept override { return true; }
+
+private:
+    // The device copy of one A16 layer and the views moe_bank_capped_swiglu reads.
+    struct A16Layer {
+        WeightParent gate_up, down;
+        WeightView gate_up_view, down_view;
+        std::int32_t first_expert = 0;
+    };
+
+    ops::MoeGeometry geometry_;
+    DeviceMemory memory_;
+    std::int32_t layers_ = 0;
+    std::int32_t slots_  = 0;
+    // Per layer: its slot block in the planar pool (W4A4) or -1, and its A16 copy or null.
+    std::vector<std::int32_t> pool_index_;
+    std::vector<std::unique_ptr<A16Layer>> a16_;
 };
 
 struct Qwen4OffloadOptions {
@@ -593,8 +674,8 @@ public:
     // (pool_strides()). A run of slots is then one region of all their bytes, which a prompt can
     // borrow whole.
     static constexpr std::int64_t kSlotBytes =
-        ops::kMoeSlotsGateUpCodeBytes + ops::kMoeSlotsGateUpScaleBytes +
-        ops::kMoeSlotsDownCodeBytes + ops::kMoeSlotsDownScaleBytes;
+        ops::kMoeFlashNext.gate_up_code_bytes() + ops::kMoeFlashNext.gate_up_scale_bytes() +
+        ops::kMoeFlashNext.down_code_bytes() + ops::kMoeFlashNext.down_scale_bytes();
     [[nodiscard]] static std::array<std::int64_t, 4> slot_plane_offsets() noexcept;
     [[nodiscard]] static std::array<std::int64_t, 4> pool_strides() noexcept;
     // Bytes of one slot in the pool's region of plane q (the planner's cache_pool[q]): the whole

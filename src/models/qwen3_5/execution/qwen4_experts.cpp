@@ -6,6 +6,7 @@
 
 #include "core/device.h"
 #include "core/device_scope.h"
+#include "ninfer/ops/moe_bank.h"
 #include "ninfer/ops/moe_grouped.h"
 #include "ninfer/ops/moe_slots.h"
 #include "ops/moe_slots_gguf/launch.h"
@@ -31,9 +32,9 @@ namespace ninfer::models::qwen3_5::execution {
 namespace {
 
 constexpr std::int32_t kExperts        = 512;
-constexpr std::int32_t kTopK           = ops::kMoeSlotsTopK;
-constexpr std::int32_t kHidden         = ops::kMoeSlotsHidden;
-constexpr std::int32_t kInter          = ops::kMoeSlotsIntermediate;
+constexpr std::int32_t kTopK           = ops::kMoeFlashNext.top_k;
+constexpr std::int32_t kHidden         = ops::kMoeFlashNext.hidden;
+constexpr std::int32_t kInter          = ops::kMoeFlashNext.intermediate;
 constexpr std::int32_t kGateUpDivisors = 2 * kExperts;
 // Routing-log room of a later (MTP) layer beyond one call of the widest kind: a prompt window logs
 // its chunk's call (<= prompt_tokens columns) and then one column per draft (<= 5); a decode window
@@ -55,7 +56,8 @@ Tensor divisor_tensor(const float* data, std::int32_t count) {
 
 ops::MoeSlotsLayer slots_layer(const Qwen4ExpertBank& bank, const float* gate_up_divisors,
                                const float* down_divisors, const Tensor& table) {
-    return ops::MoeSlotsLayer{.slot_table       = table,
+    return ops::MoeSlotsLayer{.geometry         = ops::kMoeFlashNext,
+                              .slot_table       = table,
                               .gate_up_divisors = divisor_tensor(gate_up_divisors, kGateUpDivisors),
                               .down_divisors    = divisor_tensor(down_divisors, kExperts),
                               .gate_up_input_divisor = bank.gate_up_input_divisor,
@@ -79,10 +81,10 @@ void require_operands(const Tensor& x, const Tensor& ids, const Tensor& weights,
 // must equal the expert plane sizes).
 ops::host::HostExpertLayer host_layer(const Qwen4ExpertBank& bank) {
     const ops::MoeSlotPool& b = bank.bank;
-    if (b.gate_up_codes.stride != ops::kMoeSlotsGateUpCodeBytes ||
-        b.gate_up_scales.stride != ops::kMoeSlotsGateUpScaleBytes ||
-        b.down_codes.stride != ops::kMoeSlotsDownCodeBytes ||
-        b.down_scales.stride != ops::kMoeSlotsDownScaleBytes || b.slots != kExperts) {
+    if (b.gate_up_codes.stride != ops::kMoeFlashNext.gate_up_code_bytes() ||
+        b.gate_up_scales.stride != ops::kMoeFlashNext.gate_up_scale_bytes() ||
+        b.down_codes.stride != ops::kMoeFlashNext.down_code_bytes() ||
+        b.down_scales.stride != ops::kMoeFlashNext.down_scale_bytes() || b.slots != kExperts) {
         throw std::invalid_argument("Qwen4Exp expert bank is not a contiguous stacked bank");
     }
     ops::host::HostExpertLayer layer;
@@ -256,30 +258,41 @@ namespace {
 // Arena allocations round up to this (core/arena.h kArenaAlign is 256).
 constexpr std::size_t kAllocSlack = 256;
 
-std::size_t partial_bytes(std::int32_t columns) {
-    return static_cast<std::size_t>(kHidden) * static_cast<std::size_t>(columns) * sizeof(float) +
+std::size_t partial_bytes(const ops::MoeGeometry& g, std::int32_t columns) {
+    return static_cast<std::size_t>(g.hidden) * static_cast<std::size_t>(columns) * sizeof(float) +
            kAllocSlack;
 }
 } // namespace
 
-std::size_t Qwen4RoutedExperts::workspace_bytes(std::int32_t tokens) {
+std::size_t Qwen4RoutedExperts::workspace_bytes(const ops::MoeGeometry& g, std::int32_t tokens,
+                                                bool a16) {
+    if (a16) {
+        return ops::moe_bank_capped_swiglu_workspace_bytes(g.top_k, g.intermediate, g.hidden,
+                                                           std::max<std::int32_t>(tokens, 1)) +
+               kAllocSlack;
+    }
     const std::int32_t T = std::clamp<std::int32_t>(tokens, 1, ops::kMoeSlotsMaxTokens);
     const std::size_t slots =
-        2 * (ops::moe_slots_nvfp4_workspace_bytes(T) + kAllocSlack) + partial_bytes(T);
-    // ggml block banks: the GGUF Ops of the same widths.
+        2 * (ops::moe_slots_nvfp4_workspace_bytes(g, T) + kAllocSlack) + partial_bytes(g, T);
+    // Wider calls may run grouped (Qwen4OffloadExperts::stream_call, Qwen4ResidentExperts).
+    const std::size_t grouped =
+        tokens > ops::kMoeSlotsMaxTokens
+            ? ops::moe_grouped_nvfp4_workspace_bytes(g, tokens) + kAllocSlack
+            : 0;
+    if (g != ops::kMoeFlashNext) { return std::max(slots, grouped); }
+    // ggml block banks (Flash-Next only): the GGUF Ops of the same widths.
     const std::size_t gguf_slots =
-        ops::moe_slots_gguf_workspace_bytes(T) + kAllocSlack + partial_bytes(T);
-    // Wider calls may stream the layer and run it grouped (Qwen4OffloadExperts::stream_call).
+        ops::moe_slots_gguf_workspace_bytes(T) + kAllocSlack + partial_bytes(g, T);
     if (tokens <= ops::kMoeSlotsMaxTokens) { return std::max(slots, gguf_slots); }
-    return std::max({slots, gguf_slots,
-                     ops::moe_grouped_nvfp4_workspace_bytes(tokens) + kAllocSlack,
-                     ops::moe_grouped_gguf_workspace_bytes(tokens) + kAllocSlack});
+    return std::max(
+        {slots, gguf_slots, grouped, ops::moe_grouped_gguf_workspace_bytes(tokens) + kAllocSlack});
 }
 
-std::size_t Qwen4RoutedExperts::routed_workspace_bytes(std::int32_t tokens) {
+std::size_t Qwen4RoutedExperts::routed_workspace_bytes(const ops::MoeGeometry& g,
+                                                       std::int32_t tokens) {
     if (tokens > ops::kMoeSlotsMaxTokens) { return 0; }
     const std::int32_t T = std::max<std::int32_t>(tokens, 1);
-    return ops::moe_slots_nvfp4_workspace_bytes(T) + kAllocSlack + partial_bytes(T);
+    return ops::moe_slots_nvfp4_workspace_bytes(g, T) + kAllocSlack + partial_bytes(g, T);
 }
 
 // ---- miss split options ------------------------------------------------------------------------
@@ -339,7 +352,7 @@ void Qwen4MappedExperts::run(std::int32_t, const Qwen4ExpertBank& bank, const Te
     const std::int32_t T = x.ne[1];
     // The expert Op's scratch is a sub-arena: its output (in `work`) must not overlap it.
     auto scope = work.scope();
-    WorkspaceArena scratch(work.alloc_bytes(workspace_bytes(T)));
+    WorkspaceArena scratch(work.alloc_bytes(workspace_bytes(ops::kMoeFlashNext, T)));
     for (std::int32_t begin = 0; begin < T; begin += ops::kMoeSlotsMaxTokens) {
         const std::int32_t count = std::min(ops::kMoeSlotsMaxTokens, T - begin);
         Tensor out               = partial.slice(1, begin, count);
@@ -349,13 +362,260 @@ void Qwen4MappedExperts::run(std::int32_t, const Qwen4ExpertBank& bank, const Te
     }
 }
 
+// ---- Qwen4ResidentExperts ----------------------------------------------------------------------
+
+namespace {
+
+std::array<std::int64_t, 4> plane_bytes(const ops::MoeGeometry& g) {
+    return {g.gate_up_code_bytes(), g.gate_up_scale_bytes(), g.down_code_bytes(),
+            g.down_scale_bytes()};
+}
+
+constexpr std::uint64_t align256(std::uint64_t value) { return (value + 255) / 256 * 256; }
+
+// The stacked NVFP4 parents of `held` experts: gate|up [held * 2I, H] with one divisor per gate and
+// per up, down [held * H, I] with one per expert (the bank layout of the converter's recipes).
+std::array<WeightGeometry, 2> a16_geometries(const ops::MoeGeometry& g, std::uint64_t held) {
+    const std::uint64_t h = static_cast<std::uint64_t>(g.hidden);
+    const std::uint64_t i = static_cast<std::uint64_t>(g.intermediate);
+    const std::array<std::uint64_t, 2> gate_up{held * 2 * i, h}, down{held * h, i};
+    return {weight_geometry(QType::NVFP4, QuantLayout::BlockScaleK16M128x4, gate_up, 2 * held),
+            weight_geometry(QType::NVFP4, QuantLayout::BlockScaleK16M128x4, down, held)};
+}
+
+// Copies rows [first_row, first_row + rows) of the stacked parent `from` (their codes, swizzled
+// scales and divisor words) into the complete parent `to` of `rows` rows, on `stream`.
+void copy_row_block(const WeightParent& from, std::uint64_t first_row, const WeightParent& to,
+                    cudaStream_t stream) {
+    const WeightGeometry& a  = from.geometry;
+    const WeightGeometry& b  = to.geometry;
+    const std::uint64_t rows = b.shape.front();
+    if (a.format != QType::NVFP4 || a.layout != QuantLayout::BlockScaleK16M128x4 ||
+        a.shape.size() != 2 || a.shape[1] != b.shape[1] ||
+        a.rows_per_divisor() != b.rows_per_divisor() || first_row + rows > a.shape.front() ||
+        a.code_bytes_per_row != b.code_bytes_per_row ||
+        a.scale_bytes_per_row != b.scale_bytes_per_row || first_row % 128 ||
+        first_row % a.rows_per_divisor()) {
+        throw std::invalid_argument(
+            "Qwen4Exp resident experts: an A16 bank is not a stacked NVFP4 parent of the geometry");
+    }
+    const auto copy = [&](std::uint64_t to_offset, std::uint64_t from_offset, std::uint64_t bytes) {
+        CUDA_CHECK(cudaMemcpyAsync(const_cast<std::byte*>(to.data) + to_offset,
+                                   from.data + from_offset, bytes, cudaMemcpyDefault, stream));
+    };
+    copy(0, first_row * a.code_bytes_per_row, rows * a.code_bytes_per_row);
+    copy(b.scale_offset, a.scale_offset + first_row * a.scale_bytes_per_row,
+         rows * a.scale_bytes_per_row);
+    copy(b.divisor_offset, a.divisor_offset + first_row / a.rows_per_divisor() * 4,
+         rows / a.rows_per_divisor() * 4);
+}
+
+} // namespace
+
+std::uint64_t Qwen4ResidentExperts::a16_bytes(const ops::MoeGeometry& geometry,
+                                              std::int32_t ranks) {
+    if (ranks < 1 || geometry.experts % ranks != 0) {
+        throw std::invalid_argument(
+            "Qwen4Exp resident experts: A16 banks split the experts evenly between the GPUs");
+    }
+    const auto parents =
+        a16_geometries(geometry, static_cast<std::uint64_t>(geometry.experts / ranks));
+    return align256(parents[0].bytes) + parents[1].bytes;
+}
+
+std::int32_t Qwen4ResidentExperts::slots_per_layer(const ops::MoeGeometry& geometry,
+                                                   std::int32_t ranks) {
+    if (ranks < 1) { throw std::invalid_argument("Qwen4Exp resident experts: ranks < 1"); }
+    return (geometry.experts + ranks - 1) / ranks;
+}
+
+std::array<std::int64_t, 4> Qwen4ResidentExperts::pool_plane_bytes(const ops::MoeGeometry& geometry,
+                                                                   std::int32_t layers,
+                                                                   std::int32_t ranks) {
+    const std::int64_t slots = static_cast<std::int64_t>(layers) * slots_per_layer(geometry, ranks);
+    std::array<std::int64_t, 4> out = plane_bytes(geometry);
+    for (auto& bytes : out) { bytes *= slots; }
+    return out;
+}
+
+Qwen4ResidentExperts::Qwen4ResidentExperts(const ops::MoeGeometry& geometry,
+                                           std::span<const Qwen4ExpertBank> banks,
+                                           DeviceMemory memory, std::int32_t rank,
+                                           std::int32_t ranks, cudaStream_t stream)
+    : geometry_(geometry), memory_(memory), layers_(static_cast<std::int32_t>(banks.size())),
+      slots_(slots_per_layer(geometry, ranks)) {
+    if (!ops::moe_geometry_registered(geometry)) {
+        throw std::invalid_argument("Qwen4Exp resident experts: unregistered expert geometry");
+    }
+    if (rank < 0 || rank >= ranks || layers_ < 1 || memory_.divisors == nullptr ||
+        memory_.table.dtype != DType::I32 || memory_.table.numel() != geometry.experts ||
+        std::any_of(
+            memory_.pool.begin(), memory_.pool.end(),
+            [](const std::byte* p) { return p == nullptr; })) {
+        throw std::invalid_argument("Qwen4Exp resident experts: device memory is missing");
+    }
+    const std::array<std::int64_t, 4> bytes = plane_bytes(geometry);
+    const std::int32_t E                    = geometry.experts;
+    // This rank's experts e = rank, rank + ranks, ...: one strided copy per plane and layer.
+    const auto held          = static_cast<std::size_t>((E - rank + ranks - 1) / ranks);
+    std::int32_t pool_layers = 0;
+    pool_index_.assign(static_cast<std::size_t>(layers_), -1);
+    a16_.resize(static_cast<std::size_t>(layers_));
+    for (std::int32_t l = 0; l < layers_; ++l) {
+        const Qwen4ExpertBank& bank = banks[static_cast<std::size_t>(l)];
+        if (bank.a16) {
+            // This rank's contiguous experts as two complete parents in the layer's region.
+            const std::size_t index = static_cast<std::size_t>(std::count_if(
+                banks.begin(), banks.begin() + l, [](const Qwen4ExpertBank& b) { return b.a16; }));
+            if (bank.gguf || bank.gate_up_parent == nullptr || bank.down_parent == nullptr ||
+                index >= memory_.a16.size() || memory_.a16[index] == nullptr) {
+                throw std::invalid_argument("Qwen4Exp resident experts: A16 layer " +
+                                            std::to_string(l) + " has no bank or device region");
+            }
+            const std::uint64_t share = static_cast<std::uint64_t>(E / ranks);
+            (void)a16_bytes(geometry, ranks); // E divisible by ranks
+            const auto parents  = a16_geometries(geometry, share);
+            auto layer          = std::make_unique<A16Layer>();
+            layer->gate_up      = WeightParent{.geometry = parents[0], .data = memory_.a16[index]};
+            layer->down         = WeightParent{.geometry = parents[1],
+                                               .data     = memory_.a16[index] + align256(parents[0].bytes)};
+            layer->first_expert = rank * (E / ranks);
+            const auto first    = static_cast<std::uint64_t>(layer->first_expert);
+            copy_row_block(*bank.gate_up_parent,
+                           first * 2 * static_cast<std::uint64_t>(geometry.intermediate),
+                           layer->gate_up, stream);
+            copy_row_block(*bank.down_parent, first * static_cast<std::uint64_t>(geometry.hidden),
+                           layer->down, stream);
+            const auto view = [](const WeightParent& parent) {
+                const auto& shape = parent.geometry.shape;
+                return WeightView{shape, {WeightRegion{&parent, 0, shape[0] * shape[1]}}};
+            };
+            layer->gate_up_view               = view(layer->gate_up);
+            layer->down_view                  = view(layer->down);
+            a16_[static_cast<std::size_t>(l)] = std::move(layer);
+            continue;
+        }
+        pool_index_[static_cast<std::size_t>(l)] = pool_layers;
+        const ops::MoeSlotPool& b                = bank.bank;
+        const std::array<const ops::MoeSlotPlane*, 4> source{&b.gate_up_codes, &b.gate_up_scales,
+                                                             &b.down_codes, &b.down_scales};
+        if (bank.gguf || b.slots != E || bank.gate_up_divisors == nullptr ||
+            bank.down_divisors == nullptr) {
+            throw std::invalid_argument("Qwen4Exp resident experts: layer " + std::to_string(l) +
+                                        " is not an NVFP4 bank of " + std::to_string(E) +
+                                        " experts with weight divisors");
+        }
+        for (std::size_t q = 0; q < 4; ++q) {
+            const auto width = static_cast<std::size_t>(bytes[q]);
+            if (source[q]->stride != bytes[q]) {
+                throw std::invalid_argument("Qwen4Exp resident experts: layer " +
+                                            std::to_string(l) + " bank is not expert-contiguous");
+            }
+            std::byte* destination = memory_.pool[q] + static_cast<std::size_t>(pool_layers) *
+                                                           static_cast<std::size_t>(slots_) * width;
+            const auto* from = static_cast<const std::byte*>(source[q]->base) +
+                               static_cast<std::size_t>(rank) * width;
+            CUDA_CHECK(cudaMemcpy2DAsync(destination, width, from,
+                                         static_cast<std::size_t>(ranks) * width, width, held,
+                                         cudaMemcpyDefault, stream));
+        }
+        float* divisors = memory_.divisors + static_cast<std::size_t>(l) * 3 * E;
+        CUDA_CHECK(cudaMemcpyAsync(divisors, bank.gate_up_divisors, sizeof(float) * 2 * E,
+                                   cudaMemcpyDefault, stream));
+        CUDA_CHECK(cudaMemcpyAsync(divisors + 2 * E, bank.down_divisors, sizeof(float) * E,
+                                   cudaMemcpyDefault, stream));
+        ++pool_layers;
+    }
+    std::vector<std::int32_t> table(static_cast<std::size_t>(E));
+    for (std::int32_t e = 0; e < E; ++e) {
+        table[static_cast<std::size_t>(e)] = e % ranks == rank ? e / ranks : -1;
+    }
+    CUDA_CHECK(cudaMemcpyAsync(memory_.table.data, table.data(), memory_.table.bytes(),
+                               cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+void Qwen4ResidentExperts::run(std::int32_t layer, const Qwen4ExpertBank& bank, const Tensor& x,
+                               const Tensor& ids, const Tensor& weights, Tensor& partial,
+                               WorkspaceArena& work, cudaStream_t stream) {
+    const ops::MoeGeometry& g = geometry_;
+    const std::int32_t T      = x.ne[1];
+    if (x.dtype != DType::BF16 || x.ne[0] != g.hidden || ids.ne[0] != g.top_k || ids.ne[1] != T ||
+        weights.ne[0] != g.top_k || weights.ne[1] != T || partial.dtype != DType::FP32 ||
+        partial.ne[0] != g.hidden || partial.ne[1] != T || T <= 0) {
+        throw std::invalid_argument("Qwen4Exp resident experts: operands must be x [H,T], "
+                                    "ids/weights [K,T] and an FP32 [H,T] partial");
+    }
+    if (layer < 0 || layer >= layers_) {
+        throw std::out_of_range("Qwen4Exp resident experts: layer out of range");
+    }
+    if (const A16Layer* a16 = a16_[static_cast<std::size_t>(layer)].get()) {
+        auto scope = work.scope();
+        WorkspaceArena scratch(work.alloc_bytes(
+            ops::moe_bank_capped_swiglu_workspace_bytes(g.top_k, g.intermediate, g.hidden, T)));
+        ops::moe_bank_capped_swiglu(
+            x, ids, weights, ops::MoeBank{a16->gate_up_view, a16->down_view, a16->first_expert},
+            ops::CappedSwiglu{kQwen4SwigluCap, kQwen4SwigluCap}, ops::MoeBankOutput::Store, partial,
+            scratch, stream);
+        return;
+    }
+    const std::array<std::int64_t, 4> bytes = plane_bytes(g);
+    const auto first =
+        static_cast<std::int64_t>(pool_index_[static_cast<std::size_t>(layer)]) * slots_;
+    const ops::MoeSlotPool pool{
+        .gate_up_codes  = {memory_.pool[0] + first * bytes[0], bytes[0]},
+        .gate_up_scales = {memory_.pool[1] + first * bytes[1], bytes[1]},
+        .down_codes     = {memory_.pool[2] + first * bytes[2], bytes[2]},
+        .down_scales    = {memory_.pool[3] + first * bytes[3], bytes[3]},
+        .slots          = slots_,
+    };
+    float* divisors = memory_.divisors + static_cast<std::size_t>(layer) * 3 * g.experts;
+    const ops::MoeSlotsLayer view{.geometry         = g,
+                                  .slot_table       = memory_.table,
+                                  .gate_up_divisors = divisor_tensor(divisors, 2 * g.experts),
+                                  .down_divisors =
+                                      divisor_tensor(divisors + 2 * g.experts, g.experts),
+                                  .gate_up_input_divisor = bank.gate_up_input_divisor,
+                                  .down_input_divisor    = bank.down_input_divisor};
+    auto scope = work.scope();
+    if (T < kQwen4ResidentGroupedColumns) {
+        WorkspaceArena scratch(work.alloc_bytes(
+            ops::moe_slots_nvfp4_workspace_bytes(g, std::min(T, ops::kMoeSlotsMaxTokens))));
+        for (std::int32_t begin = 0; begin < T; begin += ops::kMoeSlotsMaxTokens) {
+            const std::int32_t count = std::min(ops::kMoeSlotsMaxTokens, T - begin);
+            Tensor out               = partial.slice(1, begin, count);
+            ops::moe_slots_nvfp4(x.slice(1, begin, count), ids.slice(1, begin, count),
+                                 weights.slice(1, begin, count), view, pool,
+                                 ops::MoeSlotsOutput::Store, out, scratch, stream);
+        }
+        return;
+    }
+    WorkspaceArena scratch(work.alloc_bytes(ops::moe_grouped_nvfp4_workspace_bytes(g, T)));
+    Qwen4ColumnGroups* groups = qwen4_column_groups;
+    const std::int32_t G      = groups != nullptr ? groups->group_columns : 0;
+    if (G > 0 && T > G && groups->done == 0) {
+        // In column groups, each reported as soon as its last piece is enqueued (its exchange
+        // overlaps the later pieces); groups are whole pieces: the same bits as one call.
+        ops::moe_grouped_nvfp4(x, ids, weights, view, pool, partial, scratch, stream,
+                               [&](std::int32_t begin, std::int32_t n) {
+                                   const std::int32_t end = begin + n;
+                                   if (end < T && end % G == 0) {
+                                       groups->ready(groups->done, end - groups->done);
+                                       groups->done = end;
+                                   }
+                               });
+        return;
+    }
+    ops::moe_grouped_nvfp4(x, ids, weights, view, pool, partial, scratch, stream);
+}
+
 // ---- Qwen4OffloadExperts -----------------------------------------------------------------------
 
 namespace {
 
 std::array<std::int64_t, 4> planar_strides() {
-    return {ops::kMoeSlotsGateUpCodeBytes, ops::kMoeSlotsGateUpScaleBytes,
-            ops::kMoeSlotsDownCodeBytes, ops::kMoeSlotsDownScaleBytes};
+    return {ops::kMoeFlashNext.gate_up_code_bytes(), ops::kMoeFlashNext.gate_up_scale_bytes(),
+            ops::kMoeFlashNext.down_code_bytes(), ops::kMoeFlashNext.down_scale_bytes()};
 }
 
 ops::MoeSlotPool slot_pool(const std::array<std::byte*, 4>& base,
@@ -412,8 +672,10 @@ void cpu_share(std::span<const std::int32_t> counts, std::int32_t previous, bool
 std::array<std::int64_t, 4> Qwen4OffloadExperts::pool_plane_bytes(std::int32_t layers,
                                                                   std::int32_t slots_per_layer) {
     const std::int64_t slots = static_cast<std::int64_t>(layers) * slots_per_layer;
-    return {slots * ops::kMoeSlotsGateUpCodeBytes, slots * ops::kMoeSlotsGateUpScaleBytes,
-            slots * ops::kMoeSlotsDownCodeBytes, slots * ops::kMoeSlotsDownScaleBytes};
+    return {slots * ops::kMoeFlashNext.gate_up_code_bytes(),
+            slots * ops::kMoeFlashNext.gate_up_scale_bytes(),
+            slots * ops::kMoeFlashNext.down_code_bytes(),
+            slots * ops::kMoeFlashNext.down_scale_bytes()};
 }
 
 std::array<std::int64_t, 4> Qwen4OffloadExperts::slot_plane_offsets() noexcept {
@@ -837,8 +1099,9 @@ Qwen4OffloadExperts::Qwen4OffloadExperts(std::span<const Qwen4ExpertBank> banks,
         }
     } else {
         layout.planes      = 4;
-        layout.plane_bytes = {ops::kMoeSlotsGateUpCodeBytes, ops::kMoeSlotsGateUpScaleBytes,
-                              ops::kMoeSlotsDownCodeBytes, ops::kMoeSlotsDownScaleBytes};
+        layout.plane_bytes = {
+            ops::kMoeFlashNext.gate_up_code_bytes(), ops::kMoeFlashNext.gate_up_scale_bytes(),
+            ops::kMoeFlashNext.down_code_bytes(), ops::kMoeFlashNext.down_scale_bytes()};
         layout.bank_stride = layout.plane_bytes;
         const auto strides = pool_strides();
         std::copy(strides.begin(), strides.end(), layout.pool_stride.begin());
@@ -1481,7 +1744,8 @@ void Qwen4OffloadExperts::fork_device_reads(std::int32_t layer, const Qwen4Exper
     const Tensor table(memory_.stage_table, DType::I32, {kExperts});
     const ops::MoeSlotsLayer view = slots_layer(bank, divisors, divisors + kGateUpDivisors, table);
     const Tensor reads(memory_.reads, DType::I32, {kTopK, T});
-    WorkspaceArena scratch(work.alloc_bytes(ops::moe_slots_nvfp4_workspace_bytes(T)));
+    WorkspaceArena scratch(
+        work.alloc_bytes(ops::moe_slots_nvfp4_workspace_bytes(ops::kMoeFlashNext, T)));
     Tensor partial = out;
     CUDA_CHECK(cudaEventRecord(fork_, stream));
     CUDA_CHECK(cudaStreamWaitEvent(side_, fork_, 0));
@@ -1565,8 +1829,8 @@ void Qwen4OffloadExperts::run(std::int32_t layer, const Qwen4ExpertBank& bank, c
         slot_pool(memory_.pool, pool_strides(),
                   layers_ * (options_.slots_per_layer + options_.elastic_columns));
     auto scope = work.scope();
-    WorkspaceArena scratch(work.alloc_bytes(
-        ops::moe_slots_nvfp4_workspace_bytes(std::min<std::int32_t>(T, ops::kMoeSlotsMaxTokens))));
+    WorkspaceArena scratch(work.alloc_bytes(ops::moe_slots_nvfp4_workspace_bytes(
+        ops::kMoeFlashNext, std::min<std::int32_t>(T, ops::kMoeSlotsMaxTokens))));
     if (T <= ops::kMoeSlotsMaxTokens) {
         if (published_layer_ != layer) {
             throw std::logic_error("Qwen4Exp offload experts: run() without routed() of the layer");
@@ -1909,7 +2173,8 @@ void Qwen4OffloadExperts::stream_call(int rank, std::int32_t layer, const Qwen4E
         }
     }
     auto scope = work.scope();
-    WorkspaceArena scratch(work.alloc_bytes(ops::moe_grouped_nvfp4_workspace_bytes(T)));
+    WorkspaceArena scratch(
+        work.alloc_bytes(ops::moe_grouped_nvfp4_workspace_bytes(ops::kMoeFlashNext, T)));
     Qwen4ColumnGroups* groups = qwen4_column_groups;
     const std::int32_t G      = groups != nullptr ? groups->group_columns : 0;
     if (G > 0 && !host_experts && T > G && groups->done == 0) {
@@ -2922,7 +3187,8 @@ void Qwen4OffloadExperts::run_peer_share(std::int32_t layer, const Tensor& x, co
     const ops::MoeSlotPool pool =
         slot_pool(peer_.staging, planar_strides(), ops::host::HostMoeSplit::kMaxReads);
     auto scope = work.scope();
-    WorkspaceArena scratch(work.alloc_bytes(ops::moe_slots_nvfp4_workspace_bytes(T)));
+    WorkspaceArena scratch(
+        work.alloc_bytes(ops::moe_slots_nvfp4_workspace_bytes(ops::kMoeFlashNext, T)));
     ops::moe_slots_nvfp4(x, reads, weights, view, pool, ops::MoeSlotsOutput::Accumulate, partial,
                          scratch, stream);
 }
@@ -2970,8 +3236,8 @@ void Qwen4OffloadPeerExperts::run(std::int32_t layer, const Qwen4ExpertBank& ban
     const ops::MoeSlotPool pool =
         slot_pool(memory_.pool, Qwen4OffloadExperts::pool_strides(), layers_ * slots_per_layer_);
     auto scope = work.scope();
-    WorkspaceArena scratch(work.alloc_bytes(
-        ops::moe_slots_nvfp4_workspace_bytes(std::min<std::int32_t>(T, ops::kMoeSlotsMaxTokens))));
+    WorkspaceArena scratch(work.alloc_bytes(ops::moe_slots_nvfp4_workspace_bytes(
+        ops::kMoeFlashNext, std::min<std::int32_t>(T, ops::kMoeSlotsMaxTokens))));
     for (std::int32_t begin = 0; begin < T; begin += ops::kMoeSlotsMaxTokens) {
         const std::int32_t count = std::min(ops::kMoeSlotsMaxTokens, T - begin);
         Tensor out               = partial.slice(1, begin, count);

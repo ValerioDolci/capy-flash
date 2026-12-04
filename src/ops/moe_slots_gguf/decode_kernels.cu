@@ -1,4 +1,5 @@
-// Modified for capy-flash from fngine:src/kernels/moe/moe_decode.cu @ c20a885 (satellitedown/fngine, Apache License 2.0). See NOTICE.
+// Modified for capy-flash from fngine:src/kernels/moe/moe_decode.cu @ c20a885
+// (satellitedown/fngine, Apache License 2.0). See NOTICE.
 //
 // Implements: include/ninfer/ops/moe_slots_gguf.h (moe_slots_gguf)
 //
@@ -45,12 +46,12 @@ using gguf_device::quantize_q8_lane;
 using gguf_device::Sub32;
 using gguf_device::sub32_dot;
 
-constexpr int kHidden       = kMoeSlotsHidden;       // 2560
-constexpr int kInter        = kMoeSlotsIntermediate; // 640
-constexpr int kTopK         = kMoeSlotsTopK;         // 10
-constexpr int kMaxPairs     = kGgufMaxPairs;         // 80
-constexpr int kHiddenBlocks = kHidden / 32;          // 80 q8 blocks of x
-constexpr int kInterBlocks  = kInter / 32;           // 20 q8 blocks of h
+constexpr int kHidden       = kMoeFlashNext.hidden;       // 2560
+constexpr int kInter        = kMoeFlashNext.intermediate; // 640
+constexpr int kTopK         = kMoeFlashNext.top_k;        // 10
+constexpr int kMaxPairs     = kGgufMaxPairs;              // 80
+constexpr int kHiddenBlocks = kHidden / 32;               // 80 q8 blocks of x
+constexpr int kInterBlocks  = kInter / 32;                // 20 q8 blocks of h
 
 // PDL (fngine pdl.cuh): a const __restrict__ pointer compiles to ld.global.nc, which ptxas may
 // schedule above griddepcontrol.wait. Producer-written data is read through coherent(pointer)
@@ -94,12 +95,12 @@ __global__ void __launch_bounds__(kPlanThreads)
     pdl::wait_for_dependencies();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     if (blockIdx.x > 0) {
-        const int t                 = blockIdx.x - 1;
+        const int t                   = blockIdx.x - 1;
         const __nv_bfloat16* const xs = coherent(x) + std::size_t(t) * kHidden;
         for (int b = warp; b < kHiddenBlocks; b += kPlanThreads / 32) {
             const float v = __bfloat162float(xs[b * 32 + lane]);
             float d;
-            const std::int8_t q                            = quantize_q8_lane(v, &d);
+            const std::int8_t q                          = quantize_q8_lane(v, &d);
             xq[std::size_t(t) * kHidden + b * 32 + lane] = q;
             if (lane == 0) xd[t * kHiddenBlocks + b] = d;
         }
@@ -187,16 +188,18 @@ __global__ void __launch_bounds__(kPlanThreads)
 }
 
 // ------------------------------------------------------------------------------- gate/up
-constexpr int kGuThreads      = 128;                         // 4 warps x 2 rows
-constexpr int kGuRowsPerTile  = kGuThreads / 32 * 2;         // 8
-constexpr int kGuTilesPerItem = kInter / kGuRowsPerTile;     // 80
+constexpr int kGuThreads      = 128;                     // 4 warps x 2 rows
+constexpr int kGuRowsPerTile  = kGuThreads / 32 * 2;     // 8
+constexpr int kGuTilesPerItem = kInter / kGuRowsPerTile; // 80
 // A gate/up row is staged in kGuSlices K slices: slice i is row bytes [i * Row / 5, (i + 1) *
 // Row / 5), whole quantization blocks holding sub-blocks [16 i, 16 i + 16), which is what a lane
 // decodes in iteration i of the tile loop.
 constexpr int kGuSlices = 5;
 static_assert(kHiddenBlocks == 16 * kGuSlices, "one slice per 16 sub-blocks of a hidden row");
 
-__host__ __device__ constexpr std::size_t align16(std::size_t v) { return (v + 15) & ~std::size_t{15}; }
+__host__ __device__ constexpr std::size_t align16(std::size_t v) {
+    return (v + 15) & ~std::size_t{15};
+}
 
 // Shared-memory stride for one staged weight row of `bytes` (copied from the 16-byte aligned
 // address at or below its start).
@@ -231,7 +234,8 @@ __device__ __forceinline__ void warp_stage_slice(std::uint8_t* dst, const std::u
                                                  const std::uint8_t* limit, int i, int lane) {
     constexpr int kSliceBytes = Row / kGuSlices;
     static_assert(Row % kGuSlices == 0, "slices hold whole quantization blocks");
-    static_assert(kSliceBytes >= 46, "a refilled slice i must end before the chunks of slice i + 2");
+    static_assert(kSliceBytes >= 46,
+                  "a refilled slice i must end before the chunks of slice i + 2");
     const int off            = staged_offset(row);
     const std::uint8_t* base = row - off;
     const int lo             = i == 0 ? 0 : (i * kSliceBytes + off + 15) / 16;
@@ -246,7 +250,7 @@ __device__ __forceinline__ void warp_stage_slice(std::uint8_t* dst, const std::u
 
 // q8 activation sub-block (32 int8 as 8 words) of token t.
 __device__ __forceinline__ void load_q8(const std::int8_t* xq, int t, int sub, int K, int (&u)[8]) {
-    const int4* p  = reinterpret_cast<const int4*>(xq + std::size_t(t) * K + sub * 32);
+    const int4* p = reinterpret_cast<const int4*>(xq + std::size_t(t) * K + sub * 32);
     const int4 u0 = p[0], u1 = p[1];
     u[0] = u0.x;
     u[1] = u0.y;
@@ -316,7 +320,8 @@ __global__ void __launch_bounds__(kGuThreads)
     // tile's slices are groups in order.
     auto stage_slice = [&](int t, int i) {
         if (t < n_tiles) {
-            const std::uint8_t* limit = s_rows[t / kGuTilesPerItem] + std::int64_t(2 * kInter) * kRow;
+            const std::uint8_t* limit =
+                s_rows[t / kGuTilesPerItem] + std::int64_t(2 * kInter) * kRow;
 #pragma unroll
             for (int s = 0; s < 4; ++s)
                 warp_stage_slice<kRow>(s_raw[warp][s], row_of(t, s), limit, i, lane);
@@ -330,10 +335,10 @@ __global__ void __launch_bounds__(kGuThreads)
     const std::int8_t* const xqs = coherent(xq);
     const float* const xds       = coherent(xd);
     for (bool first = true; t < n_tiles; first = false, t += stride) {
-        const int item = t / kGuTilesPerItem;
-        const int pb   = s_begin[item];
-        const int n    = s_begin[item + 1] - pb;
-        const int r    = (t % kGuTilesPerItem) * kGuRowsPerTile + warp * 2 + half;
+        const int item           = t / kGuTilesPerItem;
+        const int pb             = s_begin[item];
+        const int n              = s_begin[item + 1] - pb;
+        const int r              = (t % kGuTilesPerItem) * kGuRowsPerTile + warp * 2 + half;
         const std::uint8_t* grow = s_raw[warp][2 * half] + staged_offset(row_of(t, 2 * half));
         const std::uint8_t* urow =
             s_raw[warp][2 * half + 1] + staged_offset(row_of(t, 2 * half + 1));
@@ -344,10 +349,14 @@ __global__ void __launch_bounds__(kGuThreads)
         for (int i = 0; i < kGuSlices; ++i) {
             // Groups committed after slice i of this tile: its later slices, plus slices
             // 0..i - 2 of the next tile requested so far.
-            if (i == 0) cp_wait<kGuSlices - 1>();
-            else cp_wait<kGuSlices - 2>();
-            if (first && i == 0) __syncthreads(); // the codebook was staged by the whole CTA
-            else __syncwarp();                    // otherwise a warp reads only the rows it staged
+            if (i == 0)
+                cp_wait<kGuSlices - 1>();
+            else
+                cp_wait<kGuSlices - 2>();
+            if (first && i == 0)
+                __syncthreads(); // the codebook was staged by the whole CTA
+            else
+                __syncwarp(); // otherwise a warp reads only the rows it staged
             const int sub = l16 + 16 * i;
             Sub32 sg, su;
             decode_sub32<F>(grow, sub, sg, s_grid);
@@ -392,20 +401,20 @@ __global__ void __launch_bounds__(kGuThreads)
 // decoded. A tile's arithmetic, and therefore every FP32 summation order, is the same as with one
 // tile per CTA.
 constexpr int kStages           = 2;
-constexpr int kDownThreads      = 128;                          // 4 warps x 8 rows
-constexpr int kDownRowsPerTile  = kDownThreads / 32 * 8;        // 32
-constexpr int kDownTilesPerItem = kHidden / kDownRowsPerTile;   // 80
+constexpr int kDownThreads      = 128;                        // 4 warps x 8 rows
+constexpr int kDownRowsPerTile  = kDownThreads / 32 * 8;      // 32
+constexpr int kDownTilesPerItem = kHidden / kDownRowsPerTile; // 80
 
 // Dynamic shared memory of hot_down_kernel<F, TMAX>: kStages x [4 warps] staged 8-row ranges, the
 // q8 h blocks of one item's pairs, and the work list's item rows and pair ranges.
 template <Format F, int TMAX>
 struct DownSmem {
-    static constexpr int kItems      = TMAX * kTopK;
-    static constexpr int kStride     = staged_stride(8 * kRowBytes<F, kInter>);
-    static constexpr std::size_t kRaw = std::size_t(kStages) * (kDownThreads / 32) * kStride;
-    static constexpr std::size_t kQ   = std::size_t(TMAX) * kInterBlocks * 32; // int8 blocks
-    static constexpr std::size_t kD   = align16(sizeof(float) * TMAX * kInterBlocks);
-    static constexpr std::size_t kP   = align16(sizeof(void*) * kItems);
+    static constexpr int kItems         = TMAX * kTopK;
+    static constexpr int kStride        = staged_stride(8 * kRowBytes<F, kInter>);
+    static constexpr std::size_t kRaw   = std::size_t(kStages) * (kDownThreads / 32) * kStride;
+    static constexpr std::size_t kQ     = std::size_t(TMAX) * kInterBlocks * 32; // int8 blocks
+    static constexpr std::size_t kD     = align16(sizeof(float) * TMAX * kInterBlocks);
+    static constexpr std::size_t kP     = align16(sizeof(void*) * kItems);
     static constexpr std::size_t kBytes = kRaw + kQ + kD + kP + align16(sizeof(int) * (kItems + 1));
 };
 
@@ -423,8 +432,8 @@ __global__ void __launch_bounds__(kDownThreads)
     using S            = DownSmem<F, TMAX>;
     constexpr int kRow = kRowBytes<F, kInter>;
     extern __shared__ __align__(16) std::uint8_t smem[];
-    std::int8_t* const s_q = reinterpret_cast<std::int8_t*>(smem + S::kRaw);     // [TMAX][20][32]
-    float* const s_d       = reinterpret_cast<float*>(smem + S::kRaw + S::kQ);   // [TMAX][20]
+    std::int8_t* const s_q = reinterpret_cast<std::int8_t*>(smem + S::kRaw);   // [TMAX][20][32]
+    float* const s_d       = reinterpret_cast<float*>(smem + S::kRaw + S::kQ); // [TMAX][20]
     const std::uint8_t** const s_mat =
         reinterpret_cast<const std::uint8_t**>(smem + S::kRaw + S::kQ + S::kD);
     int* const s_begin = reinterpret_cast<int*>(smem + S::kRaw + S::kQ + S::kD + S::kP);
@@ -453,12 +462,12 @@ __global__ void __launch_bounds__(kDownThreads)
     for (int i = 0; i < kStages; ++i) stage_tile(t_begin + i, i);
     pdl::wait_for_dependencies();
 
-    const float* const hs = coherent(h); // hot_gate_up's output
-    constexpr int kWarps  = kDownThreads / 32;
+    const float* const hs       = coherent(h); // hot_gate_up's output
+    constexpr int kWarps        = kDownThreads / 32;
     constexpr int kTasksPerWarp = (TMAX * kInterBlocks + kWarps - 1) / kWarps;
     constexpr int kBatch        = kTasksPerWarp < 8 ? kTasksPerWarp : 8;
     const int g4 = lane >> 2, l4 = lane & 3;
-    int q_item   = -1; // item whose q8 h blocks are in s_q / s_d
+    int q_item = -1; // item whose q8 h blocks are in s_q / s_d
     for (int t = t_begin, k = 0; t < t_end; ++t, ++k) {
         const int stage = k % kStages; // the loop refills the stage it just consumed
         const int item  = t / kDownTilesPerItem;
@@ -564,8 +573,8 @@ __global__ void __launch_bounds__(kMergeThreads)
     if (out_f32 != nullptr) {
         float* const dst = coherent(out_f32) + o;
         if (accumulate) {
-            const float4 a = *reinterpret_cast<const float4*>(dst);
-            const float4 b = *reinterpret_cast<const float4*>(dst + 4);
+            const float4 a   = *reinterpret_cast<const float4*>(dst);
+            const float4 b   = *reinterpret_cast<const float4*>(dst + 4);
             const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
 #pragma unroll
             for (int i = 0; i < 8; ++i) sum[i] = v[i] + sum[i];
@@ -574,10 +583,10 @@ __global__ void __launch_bounds__(kMergeThreads)
         *reinterpret_cast<float4*>(dst + 4) = make_float4(sum[4], sum[5], sum[6], sum[7]);
     } else {
         uint4 packed;
-        packed.x = pack_bf16x2(sum[0], sum[1]);
-        packed.y = pack_bf16x2(sum[2], sum[3]);
-        packed.z = pack_bf16x2(sum[4], sum[5]);
-        packed.w = pack_bf16x2(sum[6], sum[7]);
+        packed.x                                = pack_bf16x2(sum[0], sum[1]);
+        packed.y                                = pack_bf16x2(sum[2], sum[3]);
+        packed.z                                = pack_bf16x2(sum[4], sum[5]);
+        packed.w                                = pack_bf16x2(sum[6], sum[7]);
         *reinterpret_cast<uint4*>(out_bf16 + o) = packed;
     }
 }
@@ -631,29 +640,38 @@ void launch_down(int tokens, const GgufDecodeWorkspace& ws, cudaStream_t stream)
     constexpr std::size_t smem = DownSmem<F, TMAX>::kBytes;
     const int ctas =
         std::min(resident_ctas<kernel>(kDownThreads, smem), tokens * kTopK * kDownTilesPerItem);
-    CUDA_CHECK(pdl::launch_dependent(pdl::LaunchConfig{dim3(ctas), dim3(kDownThreads), smem, stream},
-                                     kernel, static_cast<const GgufDecodeWork*>(ws.work),
-                                     static_cast<const float*>(ws.h), ws.partial));
+    CUDA_CHECK(pdl::launch_dependent(
+        pdl::LaunchConfig{dim3(ctas), dim3(kDownThreads), smem, stream}, kernel,
+        static_cast<const GgufDecodeWork*>(ws.work), static_cast<const float*>(ws.h), ws.partial));
 }
 
 template <int TMAX>
 void gate_up_for(Format format, int tokens, const GgufDecodeWorkspace& ws, cudaStream_t stream) {
     switch (format) {
-    case Format::IQ2_S: return launch_gate_up<Format::IQ2_S, TMAX>(tokens, ws, stream);
-    case Format::IQ3_XXS: return launch_gate_up<Format::IQ3_XXS, TMAX>(tokens, ws, stream);
-    case Format::IQ3_S: return launch_gate_up<Format::IQ3_S, TMAX>(tokens, ws, stream);
-    case Format::IQ4_XS: return launch_gate_up<Format::IQ4_XS, TMAX>(tokens, ws, stream);
-    case Format::IQ4_NL: return launch_gate_up<Format::IQ4_NL, TMAX>(tokens, ws, stream);
-    default: throw std::invalid_argument("moe_slots_gguf: unsupported gate/up format");
+    case Format::IQ2_S:
+        return launch_gate_up<Format::IQ2_S, TMAX>(tokens, ws, stream);
+    case Format::IQ3_XXS:
+        return launch_gate_up<Format::IQ3_XXS, TMAX>(tokens, ws, stream);
+    case Format::IQ3_S:
+        return launch_gate_up<Format::IQ3_S, TMAX>(tokens, ws, stream);
+    case Format::IQ4_XS:
+        return launch_gate_up<Format::IQ4_XS, TMAX>(tokens, ws, stream);
+    case Format::IQ4_NL:
+        return launch_gate_up<Format::IQ4_NL, TMAX>(tokens, ws, stream);
+    default:
+        throw std::invalid_argument("moe_slots_gguf: unsupported gate/up format");
     }
 }
 
 template <int TMAX>
 void down_for(Format format, int tokens, const GgufDecodeWorkspace& ws, cudaStream_t stream) {
     switch (format) {
-    case Format::IQ4_NL: return launch_down<Format::IQ4_NL, TMAX>(tokens, ws, stream);
-    case Format::Q2_0: return launch_down<Format::Q2_0, TMAX>(tokens, ws, stream);
-    default: throw std::invalid_argument("moe_slots_gguf: unsupported down format");
+    case Format::IQ4_NL:
+        return launch_down<Format::IQ4_NL, TMAX>(tokens, ws, stream);
+    case Format::Q2_0:
+        return launch_down<Format::Q2_0, TMAX>(tokens, ws, stream);
+    default:
+        throw std::invalid_argument("moe_slots_gguf: unsupported down format");
     }
 }
 
@@ -682,25 +700,41 @@ void gguf_decode_launch(const GgufDecodeCall& c, const GgufDecodeWorkspace& ws,
                         cudaStream_t stream) {
     const int T    = c.tokens;
     const int tmax = tmax_for(T);
-    CUDA_CHECK(pdl::launch_dependent(
-        pdl::LaunchConfig{dim3(1 + T), dim3(kPlanThreads), 0, stream}, plan_kernel, c.x, c.ids, T,
-        tmax, c.experts, ws.work, ws.xq, ws.xd));
+    CUDA_CHECK(pdl::launch_dependent(pdl::LaunchConfig{dim3(1 + T), dim3(kPlanThreads), 0, stream},
+                                     plan_kernel, c.x, c.ids, T, tmax, c.experts, ws.work, ws.xq,
+                                     ws.xd));
     switch (tmax) {
-    case 1: gate_up_for<1>(c.experts.gate_up_format, T, ws, stream); break;
-    case 2: gate_up_for<2>(c.experts.gate_up_format, T, ws, stream); break;
-    case 4: gate_up_for<4>(c.experts.gate_up_format, T, ws, stream); break;
-    default: gate_up_for<8>(c.experts.gate_up_format, T, ws, stream); break;
+    case 1:
+        gate_up_for<1>(c.experts.gate_up_format, T, ws, stream);
+        break;
+    case 2:
+        gate_up_for<2>(c.experts.gate_up_format, T, ws, stream);
+        break;
+    case 4:
+        gate_up_for<4>(c.experts.gate_up_format, T, ws, stream);
+        break;
+    default:
+        gate_up_for<8>(c.experts.gate_up_format, T, ws, stream);
+        break;
     }
     switch (tmax) {
-    case 1: down_for<1>(c.experts.down_format, T, ws, stream); break;
-    case 2: down_for<2>(c.experts.down_format, T, ws, stream); break;
-    case 4: down_for<4>(c.experts.down_format, T, ws, stream); break;
-    default: down_for<8>(c.experts.down_format, T, ws, stream); break;
+    case 1:
+        down_for<1>(c.experts.down_format, T, ws, stream);
+        break;
+    case 2:
+        down_for<2>(c.experts.down_format, T, ws, stream);
+        break;
+    case 4:
+        down_for<4>(c.experts.down_format, T, ws, stream);
+        break;
+    default:
+        down_for<8>(c.experts.down_format, T, ws, stream);
+        break;
     }
-    CUDA_CHECK(pdl::launch_dependent(
-        pdl::LaunchConfig{dim3(T), dim3(kMergeThreads), 0, stream}, merge_kernel,
-        static_cast<const GgufDecodeWork*>(ws.work), c.weights,
-        static_cast<const float*>(ws.partial), c.accumulate ? 1 : 0, c.out_f32, c.out_bf16));
+    CUDA_CHECK(pdl::launch_dependent(pdl::LaunchConfig{dim3(T), dim3(kMergeThreads), 0, stream},
+                                     merge_kernel, static_cast<const GgufDecodeWork*>(ws.work),
+                                     c.weights, static_cast<const float*>(ws.partial),
+                                     c.accumulate ? 1 : 0, c.out_f32, c.out_bf16));
 }
 
 } // namespace ninfer::ops::detail

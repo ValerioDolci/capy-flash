@@ -104,9 +104,10 @@ struct HyperConnectionWeights {
  * Supported domain:
  *   S = 4; eps > 0 and finite. residual, norm, mixed BF16; inject FP32; weights as
  *   HyperConnectionWeights. `inject` must be non-null exactly when `down` has R + S rows. By weight
- *   format: Q8 H in {2560, 5120} and R in {320, 640} (the Q8 Linear shapes registered for the
- *   general route); BF16 H and R positive multiples of 8; NVFP4 H = 2560, R = 320, T <= 8. A call
- *   outside the domain throws std::invalid_argument before anything is enqueued.
+ *   format: Q8 H in {2560, 5120} and R in {320, 640}, or H = 2048 and R = 256 (the Q8 Linear
+ *   shapes registered for the general route); BF16 H and R positive multiples of 8; NVFP4
+ *   H = 2560, R = 320, T <= 8. A call outside the domain throws std::invalid_argument before
+ *   anything is enqueued.
  *
  * Numeric:
  *   FP32 accumulation of both projections over exactly decoded weights. Implementations may stage
@@ -122,14 +123,17 @@ struct HyperConnectionWeights {
  *   hyper_connection_mix_workspace_bytes(min_tokens, max_tokens, inject, H, R).
  *
  * Execution:
- *   Stream ordered, no host synchronization, CUDA Graph capturable for every T. For T <= 8 and
- *   R = 320 on a device with thread block clusters (sm_90+), at H = 2560 (any weight format) or at
- *   H = 5120 with Q8 weights, the Op is two launches and needs no particular SM count or
- *   co-residency: a Down launch of thread block clusters, then an Up launch that is its
- *   programmatic dependent. Other geometries of the domain take the general route at every T. The
- *   Down launch is itself a programmatic dependent of the preceding kernel in the stream: it
- *   requests `norm` and the weights before that kernel completes, so these must not be written by
- *   it. The Op's tensor maps are encoded on the host at each call.
+ *   Stream ordered, no host synchronization, CUDA Graph capturable for every T. For T <= 8 on a
+ *   device with thread block clusters (sm_90+), at H = 2560 and R = 320 (any weight format), at
+ *   H = 5120 and R in {320, 640} or at H = 2048 and R = 256 with Q8 weights, the Op is two
+ *   launches (three at R = 640) and
+ *   needs no particular SM count or co-residency: a Down launch of thread block clusters (at
+ *   R = 640 one per half of the Down rows, the second a programmatic dependent of the first), then
+ *   an Up launch that is a programmatic dependent of the last. Other geometries of the domain take
+ *   the general route at every T. The first Down launch is itself a programmatic dependent of the
+ *   preceding kernel in the stream: it requests `norm` and the weights before that kernel
+ *   completes, so these must not be written by it. The Op's tensor maps are encoded on the host at
+ *   each call.
  */
 void hyper_connection_mix(const Tensor& residual, const HyperConnectionWeights& weights, float eps,
                           Tensor& mixed, Tensor* inject, WorkspaceArena& workspace,

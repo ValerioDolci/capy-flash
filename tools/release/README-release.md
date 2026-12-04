@@ -2,7 +2,8 @@
 
 capy-flash (formerly ninfer-tp2) serves **Qwen3.8-Flash-Next** (MoE, NVFP4 experts, CPU offload) and **Qwen3.8-27B**
 on two 16 GB Blackwell GeForce boards; since v0.7 also Flash-Next on 64 GB of RAM and the 27B (3-bit) on one board;
-since v0.16 also **Inkling 2 Mini** (text only) on two 16 GB boards. Source and documentation: https://github.com/ValerioDolci/capy-flash.
+since v0.16 also **Inkling 2 Mini** (text only) on two 16 GB boards; since v0.17 also **Qwen4-35B-A3B** on two 16 GB
+boards. Source and documentation: https://github.com/ValerioDolci/capy-flash.
 `COMMIT` records the exact commit.
 
 ## Contents
@@ -17,6 +18,7 @@ since v0.16 also **Inkling 2 Mini** (text only) on two 16 GB boards. Source and 
 | `serve-flash-next.sh` | launcher with the Qwen3.8-Flash-Next profile |
 | `serve-tp2.sh` | launcher with the Qwen3.8-27B two-GPU production profile (as in ninfer-tp2) |
 | `serve-27b-16gb.sh` | launcher for the 3-bit Qwen3.8-27B on one 16 GB board (`--profile 27b-16gb`) |
+| `serve-qwen4-35b.sh` | launcher for Qwen4-35B-A3B on two 16 GB boards (`--profile 35b-a3b`: every routed expert resident on the GPUs) |
 | `capy-serve-inkling2-mini.sh` | launcher for Inkling 2 Mini on two 16 GB boards (text only, one request at a time, 253,952-token context with 4096-token prefill blocks, both of its drafters (`--spec auto`); `NINFER_DRAFTER=1` uses the DSpark drafter alone; `NINFER_LOOPCD=1` adds LoopCD) |
 | `chat_templates/` | `qwen3_8.jinja` (NInfer's Qwen3.8 chat template, which the launchers pass with `--chat-template`; it accepts the `developer` role and Responses `instructions`, needed by Codex CLI) and its `LICENSE` |
 | `SHA256SUMS` | digests of every file above; check with `sha256sum -c SHA256SUMS` |
@@ -48,6 +50,7 @@ sha256sum -c SHA256SUMS
 NINFER_DEVICES=0 ./serve-flash-next.sh /path/to/qwen3_8_flash_next_gsqrco_mtpB.ninfer                           # 64 GB edition, one GPU
 ./serve-tp2.sh /path/to/qwen3_8_27b_quasar_nvfp4_dflash2.ninfer                   # Qwen3.8-27B
 ./serve-27b-16gb.sh /path/to/qwen3_8_27b_gsq3.ninfer                              # Qwen3.8-27B 3-bit, one GPU
+./serve-qwen4-35b.sh /path/to/qwen4_35b_a3b_nvfp4_a16_vision.ninfer               # Qwen4-35B-A3B, two GPUs (images: add --vision --vision-device 1)
 ./capy-serve-inkling2-mini.sh /path/to/capy-flash-inkling2-mini-nvfp4.ninfer       # Inkling 2 Mini, two GPUs
 NINFER_DRAFTER=1 ./capy-serve-inkling2-mini.sh /path/to/capy-flash-inkling2-mini-nvfp4.ninfer                 # the DSpark drafter alone
 NINFER_DRAFTER=0 ./capy-serve-inkling2-mini.sh /path/to/capy-flash-inkling2-mini-nvfp4.ninfer                 # without a drafter
@@ -55,7 +58,8 @@ NINFER_LOOPCD=1 ./capy-serve-inkling2-mini.sh /path/to/capy-flash-inkling2-mini-
 NINFER_PORT=8099 ./serve-flash-next.sh /path/to/model.ninfer --api-key secret      # extra flags are appended
 ```
 The launchers add `--chat-template chat_templates/qwen3_8.jinja`, the model id and the profile; extra flags win
-over the profile (the Inkling launcher passes no template or profile: its artifact carries its own template). The
+over the profile (the Inkling launcher passes no template or profile: its artifact carries its own template; the
+Qwen4-35B-A3B launcher passes its profile and the artifact's template unless `NINFER_CHAT_TEMPLATE` names a file). The
 Inkling launcher passes `--spec auto --draft-tokens 3`: both drafters of the published artifact
 (`--components text,mtp,dflash2`) and, at every step, the one that proposes or none, with the same text as without a
 drafter; faster than the DSpark drafter alone on prose, code and long writing, up to 4 % slower on some answers about

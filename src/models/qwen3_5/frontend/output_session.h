@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::text {
@@ -102,8 +103,15 @@ public:
 
 private:
     class Impl;
+    // `reasoning_close` is the chat format's canonical close ("\n</think>\n\n" or "</think>"): the
+    // constrained reasoning frame ends there, and so does the execution frontier of a reply.
+    // `tool_call` (empty, or "<tool_call>" for Qwen4) also ends unconstrained reasoning and opens
+    // the content. `format_specials` are special tokens whose text the reading still sees (the
+    // format's reasoning and tool-call tags when the tokenizer marks them special, as Qwen4's).
     OutputSession(std::shared_ptr<const frontend::Tokenizer> tokenizer, StopPolicy policy,
-                  OutputOptions output, bool starts_in_reasoning, ThinkingControlOptions thinking,
+                  OutputOptions output, bool starts_in_reasoning, std::string_view reasoning_close,
+                  std::string_view tool_call, std::vector<TokenId> format_specials,
+                  ThinkingControlOptions thinking,
                   std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
                   std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
                   std::unique_ptr<text::GrammarSession> grammar = {});

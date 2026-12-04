@@ -28,7 +28,10 @@ Python tools are independent of CMake; there is no `NINFER_BUILD_TOOLS` option.
 | Validate the Qwen4 forward end to end on synthetic checkpoints: generate (dense FFN, PLE or not, hidden 2560 and 5120, Q8 hyper-connections, NVFP4 snapped), convert, FP64 oracle and floor, then the engine against it on every route | [`ref_q4/synthetic.sh`](ref_q4/synthetic.sh); [Qwen4Exp model](../docs/maintainer/qwen4-exp-model.md) |
 | Compare one synthetic Qwen4 artifact's engine forward with the FP64 oracle (scoring, chunked prefill, MTP teacher forcing, forced ordinary and MTP decode, tp 1 and 2) | [`ref_q4/engine_check.sh`](ref_q4/engine_check.sh) |
 | Snap a synthetic dense Qwen4 checkpoint's projections onto an exact NVFP4 grid, so that the FP64 oracle sees the weights a `qwen4_nvfp4` artifact decodes | [`ref_q4/snap_nvfp4.py`](ref_q4/snap_nvfp4.py); [fused routes](../docs/maintainer/qwen4-exp-model.md#the-text-forwards-options) |
-| Run a Qwen4 reference on a token sequence and write its teacher-forcing dump: the FP64 NumPy oracle (`--impl fp64`, [`ref_q4/qwen4_reference.py`](ref_q4/qwen4_reference.py)) or the layer-streaming transformers reference (`--impl hf`, [`ref_q4/flashnext_ref.py`](ref_q4/flashnext_ref.py)) | [`ref_q4/ref_dump.py`](ref_q4/ref_dump.py) |
+| Snap a synthetic Qwen4 checkpoint's dense projections, embedding and head onto the Q8/Q6 grids of `qwen3_8_flash_next_nvfp4`, so that the FP64 oracle sees the weights its artifact decodes (`day0.sh`, MoE) | [`ref_q4/snap_q8.py`](ref_q4/snap_q8.py) |
+| Run a Qwen4 reference on a token sequence and write its teacher-forcing dump: the FP64 NumPy oracle (`--impl fp64`, [`ref_q4/qwen4_reference.py`](ref_q4/qwen4_reference.py)), the layer-streaming transformers reference (`--impl hf`, [`ref_q4/flashnext_ref.py`](ref_q4/flashnext_ref.py)) or the transformers class the config names, Qwen4, Qwen4Moe or Qwen4Exp, with FP64 parameters (`--impl official`) | [`ref_q4/ref_dump.py`](ref_q4/ref_dump.py) |
+| Check a Qwen4 release before downloading its weights: the converter against its config and safetensors headers (range requests), then a synthetic checkpoint of its exact geometry converted, run by the engine and compared with the FP64 oracle and the transformers class; PASS or the rejections | [`ref_q4/day0.sh`](ref_q4/day0.sh), [`ref_q4/release_probe.py`](ref_q4/release_probe.py) |
+| Compare a Qwen release's tokenizer and chat template with Hugging Face: `tokenizers` ids on a corpus (with every vocabulary word `ignore_merges` changes) and `apply_chat_template` bytes on a set of conversations, against the frontend; with `--official` (a copy of a Qwen4 release's `encoding_qwen4.py`, its `tiktoken.model` and root `tokenizer_config.json`) the release tokenizer's ids, the reference encoder's prompt ids and `parse_assistant_response_ids` on replies | [`ref_q4/frontend_oracle.py`](ref_q4/frontend_oracle.py) |
 | Compare an engine dump with a reference dump (KL, top-1, NLL, per-layer hidden error) against a threshold profile; exit 0 pass, 1 a threshold failed, 2 bad or incomparable input | [`ref_q4/tf_compare.py`](ref_q4/tf_compare.py) |
 | Read and write the teacher-forcing dump format (`tfdump/1`) shared by the references and the engine | [`ref_q4/tfdump.py`](ref_q4/tfdump.py) |
 | Greedy token identity of two `ninfer` runs: a build against a release binary, or one binary under two environments, with flags for one arm only | [`greedy_ab.sh`](greedy_ab.sh) |
@@ -37,10 +40,13 @@ Python tools are independent of CMake; there is no `NINFER_BUILD_TOOLS` option.
 
 The validation scripts run on Python 3.11 or newer with: NumPy (every script); safetensors
 (checkpoints, and `.safetensors` dumps); PyTorch and transformers with the `qwen4_exp` models
-(`flashnext_ref.py`, `ref_dump.py --impl hf`, `snap_nvfp4.py`, and the synthetic checkpoints of
+(`flashnext_ref.py`, `ref_dump.py --impl hf`, `snap_nvfp4.py`, `snap_q8.py`, and the synthetic checkpoints of
 `synthetic.sh`); tokenizers (`ref_dump.py --text-file`). They were validated with NumPy 2.5.3,
 safetensors 0.8.0, PyTorch 2.14.0, transformers 5.16.1 and tokenizers 0.23.2. `synthetic.sh` and
-`engine_check.sh` take the interpreter from `PYTHON`.
+`engine_check.sh` take the interpreter from `PYTHON`. `ref_dump.py --impl official` needs transformers
+with the Qwen4 classes (huggingface/transformers e5f7ee36, 5.26.0.dev0, with huggingface-hub 2.5.0);
+`day0.sh` takes that interpreter from `OFFICIAL_PYTHON`. `frontend_oracle.py` needs tokenizers (and tiktoken with `--official`) and
+transformers (validated with that transformers, tokenizers 0.23.2 and Jinja2 3.1.6).
 
 ## Standalone HBM probe
 

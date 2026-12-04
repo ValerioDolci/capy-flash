@@ -112,7 +112,7 @@ QsaStagingLayout plan_qsa_staging(LayoutBuilder& builder, std::uint32_t layers,
 PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std::uint32_t capacity,
                               std::int32_t kv_heads, std::int32_t head_dim, KvCacheStorage storage,
                               std::int32_t table_rows, std::uint32_t physical_page_groups,
-                              bool qsa_index, LayoutBuilder* pages_builder,
+                              std::int32_t qsa_index_dim, LayoutBuilder* pages_builder,
                               const DecoderStateSpec* host_kv = nullptr,
                               std::uint32_t region_layers     = 0) {
     if (layers == 0 ||
@@ -127,6 +127,7 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
         throw std::invalid_argument("Paged KV physical pages are below logical capacity");
     }
 
+    const bool qsa_index = qsa_index_dim != 0;
     if (host_kv != nullptr && !qsa_index) {
         throw std::invalid_argument("active KV in RAM needs the QSA index planes");
     }
@@ -152,8 +153,9 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
     }
     // QSA index planes follow every layer's K/V planes, so K/V plane ordinals are unchanged.
     for (std::uint32_t layer = 0; qsa_index && layer < layers; ++layer) {
-        geometry.planes.push_back({DType::BF16, ops::kQsaIndexRecordWords, 1, 256, host});
-        geometry.planes.push_back({DType::BF16, ops::kQsaBlockKeyWords, 1, 256});
+        geometry.planes.push_back(
+            {DType::BF16, ops::qsa_index_record_words(qsa_index_dim), 1, 256, host});
+        geometry.planes.push_back({DType::BF16, ops::qsa_block_key_words(qsa_index_dim), 1, 256});
     }
     LayoutBuilder host_builder;
     DeviceKVPagePoolLayout pages =
@@ -239,13 +241,13 @@ DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderState
     const DecoderStateSpec* host = spec.kv_ram_active ? &spec : nullptr;
     layout.text_kv               = plan_cache(
         builder, spec.full_attention_layers, spec.capacity, spec.kv_heads, spec.attention_head_dim,
-        spec.kv_storage, spec.kv_table_rows, spec.text_physical_page_groups, spec.qsa_index,
+        spec.kv_storage, spec.kv_table_rows, spec.text_physical_page_groups, spec.qsa_index_dim,
         pages_builder, host, spec.full_attention_layers + (spec.enable_mtp ? spec.mtp_layers : 0U));
     if (spec.enable_mtp) {
         layout.mtp_kv =
             plan_cache(builder, spec.mtp_layers, spec.capacity, spec.kv_heads,
                        spec.attention_head_dim, spec.kv_storage, spec.kv_table_rows,
-                       spec.mtp_physical_page_groups, spec.qsa_index, pages_builder, host);
+                       spec.mtp_physical_page_groups, spec.qsa_index_dim, pages_builder, host);
     }
     return layout;
 }

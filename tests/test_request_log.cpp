@@ -154,6 +154,7 @@ int main() {
     ninfer::LoadSummary load;
     load.architecture         = "Qwen3_5ForCausalLM";
     load.model_name           = "qwen3.6-27b";
+    load.chat_format          = ninfer::ChatFormat::Qwen4;
     load.weight_formats       = {"q4_g64_fp16", "q8_g32_fp16"};
     load.load_seconds         = 1.234567890123;
     load.upload_seconds       = 0.345678901234;
@@ -253,8 +254,9 @@ int main() {
     failures +=
         check(default_effort(effort_options) == "high" && default_effort(level_options) == 0.7,
               "the default reasoning effort is missing from the server record");
-    failures += check(server.at("artifact").at("architecture") == "Qwen3_5ForCausalLM",
-                      "server target missing");
+    failures += check(server.at("artifact").at("architecture") == "Qwen3_5ForCausalLM" &&
+                          server.at("artifact").at("chat_format") == "qwen4",
+                      "server target or its chat format missing");
     failures +=
         check(server.at("artifact").at("formats") == Json::array({"q4_g64_fp16", "q8_g32_fp16"}),
               "server weights id missing");

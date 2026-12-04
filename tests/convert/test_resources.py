@@ -124,3 +124,50 @@ def test_special_tokens_merge_both_resources_with_consistent_flags():
     config["added_tokens_decoder"]["1"] = {"content": "<start>", "special": False}
     with pytest.raises(ValueError, match="special flag"):
         token_domain(tokenizer, config, 4)
+
+
+def _minimal_tokenizer(path, eos=2):
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "tokenizer.json").write_text(json.dumps({"model": {"type": "BPE", "vocab": {"a": 0, "b": 1}}}))
+    (path / "tokenizer_config.json").write_text(
+        json.dumps({"added_tokens_decoder": {str(eos): {"content": "<end>", "special": True}}})
+    )
+
+
+def test_tokenizer_compat_directory_when_the_root_has_no_tokenizer_json(tmp_path):
+    # Qwen4: the root tokenizer is not a Hugging Face tokenizer.json; tokenizer-compat/ holds one,
+    # and both tokenizer files come from there (a root tokenizer_config.json is not mixed in).
+    compat = tmp_path / "tokenizer-compat"
+    _minimal_tokenizer(compat)
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "Custom"}))
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id":2}')
+    (compat / "chat_template.jinja").write_text("compat {{ messages }}")
+    references, payloads, count, special = load_resources(tmp_path, vocab_size=4)
+    assert count == 3 and special == (2,)
+    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        assert payloads[references["text"][name]] == (compat / name).read_bytes()
+    # A root template wins over the one beside the tokenizer.
+    (tmp_path / "chat_template.jinja").write_text("root {{ messages }}")
+    references, payloads, _, _ = load_resources(tmp_path, vocab_size=4)
+    assert payloads[references["text"]["chat_template.jinja"]] == b"root {{ messages }}"
+    # A root tokenizer.json keeps every tokenizer file at the root.
+    _minimal_tokenizer(tmp_path)
+    references, payloads, _, _ = load_resources(tmp_path, vocab_size=4)
+    assert payloads[references["text"]["tokenizer.json"]] == (tmp_path / "tokenizer.json").read_bytes()
+
+
+def test_chat_template_from_tokenizer_config_then_an_error_naming_the_override(tmp_path):
+    _minimal_tokenizer(tmp_path)
+    (tmp_path / "generation_config.json").write_text('{"eos_token_id":2}')
+    with pytest.raises(ValueError, match="--resource chat_template.jinja=") as error:
+        load_resources(tmp_path, vocab_size=4)
+    assert "tools/chat_templates/qwen4.jinja" in str(error.value)
+    config = json.loads((tmp_path / "tokenizer_config.json").read_text())
+    config["chat_template"] = "field {{ messages }}"
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(config))
+    references, payloads, _, _ = load_resources(tmp_path, vocab_size=4)
+    assert payloads[references["text"]["chat_template.jinja"]] == b"field {{ messages }}"
+    config["chat_template"] = [{"name": "tool_use", "template": "tools"}, {"name": "default", "template": "named"}]
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(config))
+    references, payloads, _, _ = load_resources(tmp_path, vocab_size=4)
+    assert payloads[references["text"]["chat_template.jinja"]] == b"named"

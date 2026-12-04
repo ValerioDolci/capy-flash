@@ -312,7 +312,16 @@ void StartupLogRenderer::engine_ready(const LoadSummary& load) {
                             format_pretty_bytes(load.host_mapped_bytes), load.devices.size(),
                             load.devices.size() == 1 ? "" : "s");
     }
-    if (load.host_pageable_bytes != 0) {
+    if (load.host_released_bytes != 0) {
+        // Resident experts: the banks were read only to be copied to the GPUs.
+        const std::string pinned =
+            load.host_mapped_bytes != 0
+                ? " | " + format_pretty_bytes(load.host_mapped_bytes) + " pinned, read in place"
+                : std::string();
+        impl_->logger->info("host-mapped weights | expert banks {} read into pageable memory, "
+                            "copied to the GPUs and released{}",
+                            format_pretty_bytes(load.host_released_bytes), pinned);
+    } else if (load.host_pageable_bytes != 0) {
         // Pinned fallback: part of the expert banks beyond the page-locked limit.
         const std::string why =
             load.host_pinned_alloc_failed

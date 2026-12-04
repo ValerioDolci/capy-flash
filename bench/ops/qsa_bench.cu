@@ -45,7 +45,7 @@ constexpr int kPage     = kPagedKVPageSize;
 // ninfer-ext selection reference (verbatim arithmetic; Host arm removed).
 namespace ext {
 
-constexpr int kRecord       = ops::kQsaIndexRecordWords;
+constexpr int kRecord       = ops::qsa_index_record_words(kIndexDim);
 constexpr int kMaxIndexHead = 8;
 
 struct KernelGeometry {
@@ -434,15 +434,17 @@ int run(const Options& o) {
             kv.head_dim     = kHeadDim;
             kv.num_kv_heads = g.kv_heads;
             kv.storage      = storage;
-            DeviceBuffer records(static_cast<std::size_t>(ops::kQsaIndexRecordWords) * kPage *
-                                 pages * 2);
-            DeviceBuffer blocks(static_cast<std::size_t>(ops::kQsaBlockKeyWords) * kPage * pages *
-                                2);
+            DeviceBuffer records(static_cast<std::size_t>(ops::qsa_index_record_words(kIndexDim)) *
+                                 kPage * pages * 2);
+            DeviceBuffer blocks(static_cast<std::size_t>(ops::qsa_block_key_words(kIndexDim)) *
+                                kPage * pages * 2);
             records.fill(0);
             blocks.fill(0);
             const ops::QsaIndexPlanes index{
-                Tensor(records.p, DType::BF16, {ops::kQsaIndexRecordWords, kPage, 1, pages}),
-                Tensor(blocks.p, DType::BF16, {ops::kQsaBlockKeyWords, kPage, 1, pages}),
+                Tensor(records.p, DType::BF16,
+                       {ops::qsa_index_record_words(kIndexDim), kPage, 1, pages}),
+                Tensor(blocks.p, DType::BF16,
+                       {ops::qsa_block_key_words(kIndexDim), kPage, 1, pages}),
                 kv.block_tables};
             DeviceBuffer key_norm   = bench::make_bf16(kIndexDim, 3, -0.3F, 0.3F);
             DeviceBuffer query_norm = bench::make_bf16(kIndexDim, 4, -0.3F, 0.3F);
@@ -590,7 +592,8 @@ int run(const Options& o) {
                     // semantics), to tell which route departs from it and by how much.
                     const auto rec = [&] {
                         std::vector<std::uint16_t> h(
-                            static_cast<std::size_t>(ops::kQsaIndexRecordWords) * kPage * pages);
+                            static_cast<std::size_t>(ops::qsa_index_record_words(kIndexDim)) *
+                            kPage * pages);
                         CUDA_CHECK(
                             cudaMemcpy(h.data(), records.p, h.size() * 2, cudaMemcpyDeviceToHost));
                         return h;
@@ -653,7 +656,7 @@ int run(const Options& o) {
                                 const std::size_t base =
                                     (static_cast<std::size_t>(table[tok / kPage]) * kPage +
                                      tok % kPage) *
-                                    ops::kQsaIndexRecordWords;
+                                    ops::qsa_index_record_words(kIndexDim);
                                 for (int d = 0; d < 128; ++d) {
                                     std::uint32_t u = static_cast<std::uint32_t>(rec[base + d])
                                                       << 16;

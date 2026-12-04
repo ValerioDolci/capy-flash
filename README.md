@@ -4,15 +4,19 @@
   <img alt="capy-flash" src="docs/logo/capy-flash-lockup.svg" width="560">
 </picture></h1>
 
-**Qwen3.8-Flash-Next (125B MoE), Qwen3.8-27B and Inkling 2 Mini on one or two 16 GB RTX 50-series GPUs, built for agents.**
+**Qwen3.8-Flash-Next (125B MoE), Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini on one or two 16 GB RTX 50-series GPUs, built for agents.**
 
-capy-flash is an inference server. It runs three models on consumer GPUs with 16 GB of VRAM and exposes an OpenAI- and
+capy-flash is an inference server. It runs four models on consumer GPUs with 16 GB of VRAM and exposes an OpenAI- and
 Anthropic-compatible HTTP API, so agent tools such as Claude Code, Codex CLI and OpenCode can use it like a hosted model.
 
 - **Qwen3.8-Flash-Next** is a mixture-of-experts model too large for the GPUs. capy-flash keeps the experts that do
   not fit in VRAM in host RAM and computes them on the CPU; everything else runs on the GPU (split over two GPUs when
   there are two). That is why Flash-Next needs a lot of RAM and a CPU with AVX2 or AVX-512.
 - **Qwen3.8-27B** is a dense model that runs entirely on the GPUs.
+- **Qwen4-35B-A3B** is a mixture-of-experts model of the same architecture as Flash-Next whose experts fit two GPUs:
+  every routed expert is resident on the two 16 GB cards, its 20.8 GB n-gram table is read in place from the artifact
+  file, and with the KV cache in RAM it takes its native 1,048,576 tokens of context. It reads images too
+  ([what it does and does not do](#qwen4-35b-a3b)). Support for the dense Qwen4 architecture ships ready for the 27B.
 - **Inkling 2 Mini** is a mixture-of-experts model whose weights fit two GPUs: it runs entirely on them, split over
   two 16 GB cards, with the checkpoint's own weights and nothing requantized, and two drafters for speculative
   decoding (a fine-tuned DSpark drafter and Inco's DFlash2; its launcher's `--spec auto` picks one, or none, at every
@@ -25,7 +29,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.16.11**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.0**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -39,11 +43,13 @@ NVIDIA or Thinking Machines.
 | Qwen3.8-27B, NVFP4 | two with 16 GB | nothing special (8 GiB of context cache) | 169.2 tok/s | 19.2 GB / 22 GB | `--model 27b` |
 | Flash-Next, 64 GB edition | **one** or two with 16 GB | a **64 GB** machine (~56 GiB free) | 112.2 tok/s on one, 197.5 on two | 108.9 GB / 118 GB | `--model flash-next-64gb` |
 | Flash-Next, NVIDIA NVFP4 (default) | two with 16 GB | a **96 GB** machine (~75 GiB free) | 158.8 tok/s | 126.6 GB / 135 GB | (default) |
+| Qwen4-35B-A3B, NVFP4 experts | **two** with 16 GB | ~28 GB free at startup, ~10 GB after; the artifact on an SSD | 362 tok/s (below) | 42.8 GB / 47 GB | `--model qwen4-35b` |
 | Inkling 2 Mini, NVFP4 + MXFP8 (the checkpoint's own) | **two** with 16 GB | nothing special | 255.1 tok/s (205.0 with the DSpark drafter alone) | 20.3 GB / 23 GB | `--model inkling2-mini` |
 
 Decode on RTX 5070 Ti cards, as many as the GPUs column says, measured on v0.16.6 with the launchers' defaults
 (Inkling 2 Mini with `--spec auto`, its launcher's default since v0.16.7): 8 prose prompts, 256-token answers,
-temperature 0 ([benchmarks](#benchmarks)).
+temperature 0 ([benchmarks](#benchmarks)). Qwen4-35B-A3B, measured on v0.17.0 with its launcher's profile in another
+way: the 60 short prompts of our greedy gate, 128-token answers, temperature 0 ([its section](#qwen4-35b-a3b)).
 
 - **One GPU, little RAM:** the 3-bit 27B. It costs quality: GSM8K on par with the NVFP4 27B, MMLU-Pro about 0.72
   against 0.78 ([benchmarks](#benchmarks)).
@@ -53,6 +59,9 @@ temperature 0 ([benchmarks](#benchmarks)).
   For the 27B on two cards, the NVFP4 27B is the better choice than the 3-bit one.
 - **Inkling 2 Mini** needs two 16 GB cards: its weights take about 10 GB per card. It does not run on one 16 GB
   card. One 32 GB card (RTX 5090) is expected to hold it at `--tp 1` but has **not been verified**.
+- **Qwen4-35B-A3B** needs two 16 GB cards and runs only at `--tp 2`: each card holds half of the routed experts
+  (8.65 GiB). Its quantized experts and Q8 projections reduce precision against the BF16 release: KL divergence
+  0.095 ([its section](#qwen4-35b-a3b)).
 
 ## What you need
 
@@ -82,7 +91,9 @@ curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/instal
 curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"inkling-2-mini","messages":[{"role":"user","content":"What is 17*23?"}],"max_tokens":512}'   # from another shell
 ```
-One card: `--model 27b-16gb`. The installer's default, without `--model`, is Flash-Next NVFP4 (126.6 GB, a 96 GB
+One card: `--model 27b-16gb`; Qwen4-35B-A3B, two cards: `--model qwen4-35b`, then
+`~/capy-flash/current/serve-qwen4-35b.sh ~/capy-flash/models/qwen4-35b/qwen4_35b_a3b_nvfp4_a16_vision.ninfer` (model id
+`qwen4-35b-a3b`). The installer's default, without `--model`, is Flash-Next NVFP4 (126.6 GB, a 96 GB
 machine):
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/install.sh | bash               # release + model into ~/capy-flash
@@ -99,13 +110,15 @@ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   `qwen3.8-27b`, the `model` name requests must use) and the chat template. `capy-serve-inkling2-mini.sh` (Inkling 2
   Mini, two GPUs, model id `inkling-2-mini`) passes its flags without a profile or template and uses both
   drafters (`--spec auto --draft-tokens 3`; `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none;
-  `NINFER_LOOPCD=1` turns on [LoopCD](#inkling-2-mini)). `NINFER_PORT=9000` changes the port;
+  `NINFER_LOOPCD=1` turns on [LoopCD](#inkling-2-mini)). `serve-qwen4-35b.sh` (Qwen4-35B-A3B, two GPUs, model id
+  `qwen4-35b-a3b`) runs `--profile 35b-a3b` with the artifact's chat template. `NINFER_PORT=9000` changes the port;
   extra `ninfer-serve` flags go after the model path and win over the profile.
 - **Vision.** The two 27B artifacts include the vision tower and their launchers load it (it takes VRAM from the
   context); `NINFER_VISION=0` before the launcher, or `--no-vision` after the model path, turns it off. The Flash-Next
   downloads are text only: images on Flash-Next need the separate
   [Vision artifact](https://huggingface.co/Feyd89/Qwen3.8-Flash-Next-NVFP4-Vision-capy-flash), which `install.sh` does
-  not fetch, and `--vision`. For the 64 GB edition, `python tools/capy_flash/add_vision.py --text <GSQ-RCO dir> --out
+  not fetch, and `--vision`. The Qwen4-35B-A3B artifact includes its tower; its launcher loads it with `--vision
+  --vision-device 1 --max-vision-tokens 4096` after the artifact. For the 64 GB edition, `python tools/capy_flash/add_vision.py --text <GSQ-RCO dir> --out
   <dir>` copies that tower into a new artifact beside it (it fetches only the tower's 0.45 GiB). Inkling 2 Mini is
   text only: `--vision` is refused at startup.
 - **Keep it running.** `ninfer-serve` exits with status 2 when the Engine fails, so run it under a supervisor that
@@ -144,6 +157,93 @@ Schemas and grammars come from the client, so they are bounded: size, nesting an
 compilation timeout, and a time and memory budget while generating (`--constraint-*` flags). A request over a limit
 fails alone with a 400 that names the flag; the other requests keep their speed. Fields, errors, limits and cost:
 [docs/serving/structured-output.md](docs/serving/structured-output.md).
+
+## Qwen4-35B-A3B
+
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen, Apache-2.0) is a mixture-of-experts model with 256
+routed experts (8 routed and 1 shared expert per token, about 3B active parameters) and the Qwen4 architecture of
+Qwen3.8-Flash-Next: Gated DeltaNet and Qwen Sparse Attention layers, hyper-connections, an n-gram embedding, an MTP
+layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs it on two 16 GB GPUs, images included.
+
+- **What you need:** two `sm_120` GPUs with 16 GB, as for the other models; about 28 GB of free RAM
+  while it starts and 10 GB once it runs; the artifact on an SSD (below). No expert runs on the CPU, so
+  there is no CPU requirement.
+- **Weights**, two ways (42.8 GB of artifact either way):
+  - ready to serve, on Hugging Face:
+    [`Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash`](https://huggingface.co/Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash);
+    `install.sh --model qwen4-35b` downloads it with the release;
+  - converted by you from the official weights,
+    [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (BF16, 113.7 GB), on the CPU (26 minutes for the
+    text and MTP layers on a Ryzen 9 9900X; 43 GB of disk for the artifact), with Python 3.11, PyTorch and NumPy, from
+    the repository root ([weight conversion](docs/weight-conversion.md)):
+    ```bash
+    hf download Qwen/Qwen4-35B-A3B --local-dir /path/to/Qwen4-35B-A3B
+    OMP_NUM_THREADS=16 python3 -m tools.convert --model /path/to/Qwen4-35B-A3B --recipe qwen3_8_flash_next_nvfp4_a16 \
+      --components text,mtp,vision --device cpu --name qwen4_35b_a3b_nvfp4_a16_vision \
+      --out /path/to/qwen4_35b_a3b_nvfp4_a16_vision.ninfer
+    ```
+
+  The recipe is `qwen3_8_flash_next_nvfp4_a16`, Flash-Next's with the routed experts kept for 16-bit activations:
+  - routed experts of the 40 layers NVFP4 weights with BF16 activations (W4A16), no calibration data;
+  - the other projections (attention, DeltaNet, shared expert, hyper-connections, indexer) and the token embedding
+    Q8, the output head Q6, routers and norms BF16;
+  - the n-gram table FP8 with one scale per row (20.8 GB);
+  - the MTP layer as the text layers, its experts NVFP4 with 4-bit activations scaled from the weights alone;
+  - the vision tower Q8 (0.46 GiB).
+- **Launch:**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/install.sh | bash -s -- --model qwen4-35b
+  ~/capy-flash/current/serve-qwen4-35b.sh ~/capy-flash/models/qwen4-35b/qwen4_35b_a3b_nvfp4_a16_vision.ninfer   # or the artifact you converted
+  curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+    -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"What is 17*23?"}]}'
+  ```
+  The launcher runs `--profile 35b-a3b`: `--tp 2`, every routed expert resident on the GPUs (`--experts resident`:
+  each card holds the half with its expert ID parity, 8.65 GiB), INT8 KV, 262,144 tokens of context in VRAM, MTP with 3
+  draft tokens, one request at a time, the token embedding and 4 GiB of idle conversations in RAM: 13,329 MiB per
+  card, ready in about 8 s with the artifact in the page cache. The expert banks pass through RAM while
+  loading and are freed once both cards hold them. The n-gram table is not loaded: it stays in the artifact file
+  and its rows are read in place, so keep the artifact on an SSD; free RAM lets the page cache hold the rows in use.
+  `NINFER_PORT`, `NINFER_DEVICES`, `NINFER_MAX_CONTEXT`, `NINFER_MODEL_ID` and `NINFER_CHAT_TEMPLATE` (a template file
+  instead of the artifact's) change the launcher's flags; extra flags after the artifact win over the profile.
+- **Images:** add `--vision --vision-device 1 --max-vision-tokens 4096` after the artifact. The tower and its
+  workspace go on the second card (13,349 / 13,833 MiB per card); the text of a request without images is the same as
+  without `--vision`.
+  ```bash
+  ~/capy-flash/current/serve-qwen4-35b.sh ~/capy-flash/models/qwen4-35b/qwen4_35b_a3b_nvfp4_a16_vision.ninfer \
+    --vision --vision-device 1 --max-vision-tokens 4096
+  ```
+- **Up to 1,048,576 tokens:** add `--kv-ram-active` and the KV cache stays in pinned RAM, taken as the conversation
+  grows ([active KV in RAM](docs/maintainer/active-kv-in-ram.md)), with the same tokens as with the KV in VRAM:
+  ```bash
+  NINFER_MAX_CONTEXT=1048576 ~/capy-flash/current/serve-qwen4-35b.sh ~/capy-flash/models/qwen4-35b/qwen4_35b_a3b_nvfp4_a16_vision.ninfer \
+    --kv-capacity 1048576 --kv-ram-active
+  ```
+  11,983 MiB per card.
+- **Chat format:** the artifact carries the release's tokenizer and chat template (from its `tokenizer-compat/`
+  folder), and the server recognizes the Qwen4 format from that template: compact `<think>…</think>` reasoning, tool
+  calls, the `developer` role. Prompts are tokenized as the release's reference encoder (`encoding_qwen4.py`) does,
+  segment by segment, with the same token ids. Reasoning effort (`reasoning_effort`, `reasoning.effort`,
+  `output_config.effort`): `xhigh`, `high` (the default), `low` and `off` or `none`; `minimal` gives `low`, `medium` and
+  `adaptive` give `high`, `max` gives `xhigh`; a number is refused.
+- **Speed** (2 × RTX 5070 Ti, the launcher's profile, one request): decode 362 tok/s, 7.14 ms per decode
+  round (the 60 short prompts of our greedy gate, 128-token answers, temperature 0); prefill of a 52,206-token prompt
+  8,255 tok/s.
+- **Quality:** KL divergence against the BF16 release run by the official transformers implementation in FP32
+  arithmetic: mean 0.095, median 0.010, same top token at 91.6 % of positions, perplexity ×1.011 (teacher-forced,
+  texts of 1,024 tokens in English, Italian, code, math and Qwen4-format chats). On the subsets of
+  GSM8K and MMLU-Pro we use to compare Flash-Next builds (questions chosen where builds differ, so the scores do not
+  stand for the full benchmarks), with reasoning on: GSM8K 0.932 (of 161), MMLU-Pro 0.697 (of 228).
+- **What it does not do (yet):** one GPU, or the routed experts on the CPU (`--experts offload`, which implements
+  Flash-Next's expert geometry only); more than one request at a time is not part of the profile and was not measured
+  on this model; images together with `--kv-ram-active` were not tried.
+
+Support for the dense Qwen4 architecture (`Qwen4ForConditionalGeneration`) ships ready for the 27B: at hidden size
+5120 with an indexer of 4 × 128, 4 × 256 or 16 × 256 and rank-640 hyper-connections (with a fused Q8 decode route),
+the engine is checked on synthetic checkpoints against the official transformers implementation and an FP64
+reference, at tp 1 and tp 2, with MTP.
+`tools/ref_q4/day0.sh` checks a Qwen4 release before its weights are downloaded: it reads the configuration and the
+tensor headers, converts and runs a synthetic checkpoint of the exact geometry and compares it with the reference
+([tools](tools/README.md)).
 
 ## Inkling 2 Mini
 
@@ -330,7 +430,7 @@ build/apps/ninfer-serve <dir>/qwen3_8_flash_next_nvfp4_idxgdnq8.ninfer --profile
   --chat-template tools/chat_templates/qwen3_8.jinja
 ```
 Or take the prebuilt tarball of a [release](https://github.com/ValerioDolci/capy-flash/releases) (Ubuntu, `sm_120a`),
-which has the three launchers ([tools/release](tools/release/README-release.md)).
+which has the launchers ([tools/release](tools/release/README-release.md)).
 
 ### Profiles
 `--profile NAME` applies the tested configuration of a model; flags given on the command line override it, in any
@@ -343,11 +443,13 @@ order. `ninfer-serve --help` and [docs/serving/capy-flash.md](docs/serving/capy-
 | `flash-next-1gpu` | the 64 GB edition on one GPU (`NINFER_DEVICES=0`) | the same on one device, 1 GiB of idle KV and 8 states in RAM |
 | `27b` | Qwen3.8-27B NVFP4 on two GPUs | `--tp 2`, INT8 KV, 196,608 tokens, DFlash2 7 (MTP 3 with an artifact without the DFlash2 drafter), Vision, 8 GiB of context cache in RAM |
 | `27b-16gb` | Qwen3.8-27B 3-bit on one GPU | INT8 KV, 65,536 tokens, MTP 3 with prompt lookup, Vision, embedding in RAM (13.9 GB of VRAM) |
+| `35b-a3b` | Qwen4-35B-A3B on two GPUs | `--tp 2`, every routed expert resident on the GPUs, INT8 KV, 262,144 tokens, MTP 3, 4 GiB of idle KV and 8 conversation states in RAM, embedding in RAM |
 
 For the 64 GB edition on two GPUs add `--host-kv-mib 1024 --host-state-slots 2` to `--profile flash-next` (smaller RAM
 caches); `install.sh --model flash-next-64gb` prints that command.
 
-For long contexts on Flash-Next, add `--kv-ram-active` to either Flash-Next profile: the KV cache stays in pinned RAM,
+For long contexts on Flash-Next, add `--kv-ram-active` to either Flash-Next profile (on Qwen4-35B-A3B it takes the
+context to 1,048,576 tokens: [its section](#qwen4-35b-a3b)): the KV cache stays in pinned RAM,
 taken as the conversations grow (about 2.5 GiB per GPU for 262k tokens, 4.2 GiB on one GPU), and the VRAM it frees
 goes to expert slots. Same tokens; within a few per cent of the default speed
 ([costs](docs/maintainer/active-kv-in-ram.md#cost)). For several long conversations at once add
@@ -392,6 +494,11 @@ Ready to serve on Hugging Face, all in the [capy-flash collection](https://huggi
 - [`Feyd89/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer`](https://huggingface.co/Feyd89/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer)
   (19.2 GB, the 27B for two GPUs with the DFlash2 drafter, `qwen3_8_27b_quasar_nvfp4_dflash2.ninfer`; the earlier 17.4 GB file
   without it stays there and decodes with MTP; [model card](model-cards/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer/README.md)).
+- [`Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash`](https://huggingface.co/Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash)
+  (42.8 GB, Qwen4-35B-A3B for two GPUs, with its vision tower): [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+  (Apache-2.0) converted from BF16 with the recipe `qwen3_8_flash_next_nvfp4_a16` (`--components text,mtp,vision`):
+  routed experts NVFP4 weights with BF16 activations, the rest Q8 with a Q6 head, the n-gram table FP8
+  ([above](#qwen4-35b-a3b)).
 - [`Feyd89/Inkling-2-Mini-NVFP4-capy-flash`](https://huggingface.co/Feyd89/Inkling-2-Mini-NVFP4-capy-flash)
   (20.3 GB, Inkling 2 Mini with two drafters, for two GPUs): the released weights of
   [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Apache-2.0)
@@ -499,6 +606,9 @@ run (the GB300 reference: 26.5k), no malformed tool call in 1,124. The 9-task co
   accepted; `--spec auto`, the launcher's default, stays a few per cent below the better of the two drafters on
   answers about long documents (at worst 11 %); with LoopCD both drafters fit 229,376 tokens of context, not 253,952;
   the full list is in [its section](#inkling-2-mini).
+- Qwen4-35B-A3B: two 16 GB GPUs only, one request at a time in its profile; its experts and projections are
+  quantized from the BF16 release (KL divergence 0.095); the routed experts cannot run on the CPU, so it does not
+  start on one 16 GB card.
 
 ## Tests
 `ctest --test-dir build` runs the unit tests. The Engine integration tests run when their artifacts are set:
@@ -513,6 +623,25 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.17.0** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.0)): Qwen4-35B-A3B on two
+16 GB GPUs, images included; dense Qwen4 ready for the 27B
+- Qwen4-35B-A3B runs with every routed expert resident on the two GPUs (`--profile 35b-a3b`, `serve-qwen4-35b.sh`,
+  `install.sh --model qwen4-35b`), from the artifact
+  [`Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash`](https://huggingface.co/Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash) (42.8 GB), or
+  the official BF16 weights converted on the CPU with the recipe `qwen3_8_flash_next_nvfp4_a16` (routed experts NVFP4
+  with BF16 activations): 362 tok/s decode, KL divergence against BF16 0.095, images with `--vision`, up to
+  1,048,576 tokens of context with `--kv-ram-active` ([details](#qwen4-35b-a3b)).
+- The converter takes transformers' Qwen4 classes (dense and MoE); the frontend reads the Qwen4 release's tokenizer
+  (`ignore_merges`, no normalizer) and its chat format (compact reasoning, tool calls, effort `xhigh`/`high`/`low`/`off`),
+  with the prompt token ids of the release's reference encoder.
+- The resident expert backend runs NVFP4 experts with BF16 activations (W4A16); the Vision tower runs at hidden size
+  2048.
+- Dense Qwen4, ready for the 27B: a QSA indexer of 1 to 16 heads of 128 or 256, rank-640 hyper-connections with a fused
+  Q8 decode route, checked against the transformers implementation on synthetic checkpoints. `tools/ref_q4/day0.sh`
+  checks a Qwen4 release before its weights are downloaded.
+- `reasoning_effort: "off"` means `none` on every model. Qwen3.8-27B, Flash-Next and Inkling 2 Mini run the same
+  machine code as v0.16.11, at the same speed.
 
 **v0.16.11** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.16.11)): live statistics,
 a context cache that keeps the active agent, reasoning effort per model, Flash-Next expert slots by measured demand

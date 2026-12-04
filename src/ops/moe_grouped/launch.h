@@ -17,8 +17,9 @@ namespace ninfer::ops::detail {
 inline constexpr std::int32_t kMoeGroupedJobColumns = 64;
 
 // Jobs of `columns` tokens: whole tiles of every assignment plus one partial tile per expert.
-[[nodiscard]] constexpr std::int32_t moe_grouped_max_jobs(std::int32_t columns) {
-    return columns * kMoeSlotsTopK / kMoeGroupedJobColumns + 512;
+[[nodiscard]] constexpr std::int32_t moe_grouped_max_jobs(const MoeGeometry& g,
+                                                          std::int32_t columns) {
+    return columns * g.top_k / kMoeGroupedJobColumns + g.experts;
 }
 
 struct MoeGroupedLayout {
@@ -26,10 +27,11 @@ struct MoeGroupedLayout {
         job_experts, job_columns, job_slots, job_count, middle_codes, middle_scales, grouped, total;
 };
 
-[[nodiscard]] MoeGroupedLayout moe_grouped_layout(std::int32_t columns);
+[[nodiscard]] MoeGroupedLayout moe_grouped_layout(const MoeGeometry& g, std::int32_t columns);
 
 // One piece of <= kMoeGroupedChunkColumns columns with its workspace carved out.
 struct MoeGroupedPiece {
+    MoeGeometry geometry;    // (H, I, E, K)
     const __nv_bfloat16* x;  // [columns, H]
     const std::int32_t* ids; // [columns, K]
     const float* weights;    // [columns, K]
@@ -73,7 +75,8 @@ struct MoeGroupedWideLayout {
         piece_job_columns, piece_job_slots, piece_job_count, grouped, total;
 };
 
-[[nodiscard]] MoeGroupedWideLayout moe_grouped_wide_layout(std::int32_t columns);
+[[nodiscard]] MoeGroupedWideLayout moe_grouped_wide_layout(const MoeGeometry& g,
+                                                           std::int32_t columns);
 
 struct MoeGroupedWide {
     MoeGroupedPiece call;           // the whole call: x/ids/weights/out of all columns, the global

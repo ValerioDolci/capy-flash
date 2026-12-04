@@ -1,5 +1,6 @@
-// moe_slots_nvfp4 against FP64 oracles at the Qwen3.8-Flash-Next geometry (hidden 2560, expert
-// intermediate 640, top-10, T = 1..8), with experts read from cache slots through a slot table.
+// moe_slots_nvfp4 against FP64 oracles at every registered MoE geometry (moe_test_geometry.h:
+// Qwen3.8-Flash-Next 2560/640/top-10 of 512, Qwen4-35B-A3B 2048/512/top-8 of 256; T = 1..8), with
+// experts read from cache slots through a slot table.
 //
 // Oracles (both evaluated in FP64 from the represented inputs: BF16 x, exact NVFP4 decode of
 // codes, E4M3FN block scales and FP32 divisors):
@@ -16,6 +17,7 @@
 #include "ninfer/ops/moe_slots.h"
 
 #include "core/arena.h"
+#include "ops/moe_test_geometry.h"
 #include "ops/nvfp4_test_codec.h"
 #include "ops/op_tester.h"
 
@@ -37,16 +39,28 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr int kH = 2560, kI = 640, kK = 10, kE = 512, kRows13 = 2 * kI;
-constexpr int kHB = kH / 16, kIB = kI / 16;
-constexpr std::int64_t kSlotBytes = ops::kMoeSlotsGateUpCodeBytes + ops::kMoeSlotsGateUpScaleBytes +
-                                    ops::kMoeSlotsDownCodeBytes +
-                                    ops::kMoeSlotsDownScaleBytes; // 2 764 800
+// The geometry under test (use_geometry): hidden, expert width, top-k, experts, gate|up rows,
+// scale blocks per row of x and h, bytes of one slot.
+ops::MoeGeometry kGeometry;
+int kH = 0, kI = 0, kK = 0, kE = 0, kRows13 = 0, kHB = 0, kIB = 0;
+std::int64_t kSlotBytes = 0;
+
+void use_geometry(const ops::MoeGeometry& g) {
+    kGeometry  = g;
+    kH         = g.hidden;
+    kI         = g.intermediate;
+    kK         = g.top_k;
+    kE         = g.experts;
+    kRows13    = 2 * kI;
+    kHB        = kH / 16;
+    kIB        = kI / 16;
+    kSlotBytes = g.expert_bytes();
+}
 
 // W4A4 vs the unquantized FP64 oracle. Two NVFP4 activation quantizations in series (x before
 // gemm1, h before gemm2); the single-quantization A4 allowance of the Linear suites is 0.16 and
 // F0-A measured 0.157-0.164 for this recipe (author's kernel, same data model). 0.18 covers the
-// two stages with ~10 % margin over F0-A. Gross cap: the largest error of a 2560*T Gaussian-like
+// two stages with ~10 % margin over F0-A. Gross cap: the largest error of an H*T Gaussian-like
 // error field relative to the largest reference value is ~ the relative L2 (both extremes
 // ~4 sigma), so 0.30 is ~2x.
 constexpr ReductionCriterion kW4A4{0.18, 0.0, 0.30};
@@ -93,8 +107,8 @@ void parallel_for(int n, const std::function<void(int)>& fn) {
         if (e) std::rethrow_exception(e);
 }
 
-// One routed expert in the bank's row order: gate|up [1280,2560] (gate rows first), down
-// [2560,640]; natural (row-major) scale words.
+// One routed expert in the bank's row order: gate|up [2I,H] (gate rows first), down [H,I];
+// natural (row-major) scale words.
 struct Expert {
     std::vector<std::uint8_t> w13, s13, w2, s2;
 };
@@ -131,7 +145,7 @@ void decode(const std::vector<std::uint8_t>& codes, const std::vector<std::uint8
 
 struct Model {
     std::vector<int> ids;      // materialized expert ids
-    std::vector<int> index_of; // [512] -> index in experts or -1
+    std::vector<int> index_of; // [E] -> index in experts or -1
     std::vector<Expert> experts;
     std::vector<float> div13, div2; // [2E], [E]
 };
@@ -167,9 +181,9 @@ struct DevicePool {
 
 DevicePool make_pool(const Model& m, const std::vector<std::vector<int>>& placement, int slots,
                      Layout layout, std::uint32_t seed) {
-    const std::int64_t plane_bytes[4] = {ops::kMoeSlotsGateUpCodeBytes,
-                                         ops::kMoeSlotsGateUpScaleBytes,
-                                         ops::kMoeSlotsDownCodeBytes, ops::kMoeSlotsDownScaleBytes};
+    const std::int64_t plane_bytes[4] = {kGeometry.gate_up_code_bytes(),
+                                         kGeometry.gate_up_scale_bytes(),
+                                         kGeometry.down_code_bytes(), kGeometry.down_scale_bytes()};
     std::int64_t base[4], stride[4];
     if (layout == Layout::Planar) {
         std::int64_t at = 0;
@@ -239,7 +253,7 @@ struct Call {
     float a1 = 0.F, a2 = 0.F;
 };
 
-// Each row: 10 distinct ids from the materialized set; weights = softmax of random logits.
+// Each row: K distinct ids from the materialized set; weights = softmax of random logits.
 Call make_call(const Model& m, int tokens, std::uint32_t seed) {
     std::mt19937 rng(seed);
     Call c;
@@ -406,7 +420,7 @@ double relative_l2(const std::vector<double>& got, const std::vector<double>& re
 class Runner {
 public:
     explicit Runner(const Model& m)
-        : workspace_(ops::moe_slots_nvfp4_workspace_bytes(ops::kMoeSlotsMaxTokens)),
+        : workspace_(ops::moe_slots_nvfp4_workspace_bytes(kGeometry, ops::kMoeSlotsMaxTokens)),
           div13_(to_device(m.div13)), div2_(to_device(m.div2)), table_(kE * sizeof(int)) {
         cuda_check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream");
     }
@@ -419,6 +433,7 @@ public:
 
     ops::MoeSlotsLayer layer(const Call& c, void* table_device) const {
         ops::MoeSlotsLayer l;
+        l.geometry              = kGeometry;
         l.slot_table            = Tensor(table_device, DType::I32, {kE});
         l.gate_up_divisors      = Tensor(div13_.p, DType::FP32, {2 * kE});
         l.down_divisors         = Tensor(div2_.p, DType::FP32, {kE});
@@ -602,19 +617,19 @@ int missing_cases(const Model& m, Runner& runner, const DevicePool& pool) {
 // (4) A repeated expert in one token row counts with each weight: equals one position with the
 // summed weight (summed in top-k order, as the Op does), and meets the oracles.
 int duplicate_case(const Model& m, Runner& runner, const DevicePool& pool) {
-    int failures        = 0;
-    Call c              = make_call(m, 4, 700U);
-    c.table             = table_from(m, identity_placement(m));
-    c.ids[1 * kK + 6]   = c.ids[1 * kK + 1]; // token 1: positions 1 and 6
-    c.ids[3 * kK + 9]   = c.ids[3 * kK + 0]; // token 3: positions 0 and 9
-    const Reference ref = reference(m, c, true);
-    const auto got      = runner.run(c, pool.pool, failures, "duplicate");
+    int failures           = 0;
+    Call c                 = make_call(m, 4, 700U);
+    c.table                = table_from(m, identity_placement(m));
+    c.ids[1 * kK + kK - 4] = c.ids[1 * kK + 1]; // token 1: positions 1 and K-4
+    c.ids[3 * kK + kK - 1] = c.ids[3 * kK + 0]; // token 3: positions 0 and K-1
+    const Reference ref    = reference(m, c, true);
+    const auto got         = runner.run(c, pool.pool, failures, "duplicate");
     failures += check_oracles("duplicate", got, ref);
-    Call merged            = c;
-    merged.w[1 * kK + 1]   = (0.0F + c.w[1 * kK + 1]) + c.w[1 * kK + 6];
-    merged.ids[1 * kK + 6] = -1;
-    merged.w[3 * kK + 0]   = (0.0F + c.w[3 * kK + 0]) + c.w[3 * kK + 9];
-    merged.ids[3 * kK + 9] = -1;
+    Call merged                 = c;
+    merged.w[1 * kK + 1]        = (0.0F + c.w[1 * kK + 1]) + c.w[1 * kK + kK - 4];
+    merged.ids[1 * kK + kK - 4] = -1;
+    merged.w[3 * kK + 0]        = (0.0F + c.w[3 * kK + 0]) + c.w[3 * kK + kK - 1];
+    merged.ids[3 * kK + kK - 1] = -1;
     failures +=
         verify_exact("duplicate == merged weight",
                      as_float(runner.run(merged, pool.pool, failures, "merged")), as_float(got));
@@ -788,6 +803,13 @@ int validation_cases(const Model& m, Runner& runner, const DevicePool& pool) {
         ops::moe_slots_nvfp4(x9, i9, w9, layer, pool.pool, ops::MoeSlotsOutput::Store, o9,
                              runner.workspace(), runner.stream());
     });
+    expect_throw("unregistered geometry", [&] {
+        auto l = layer;
+        l.geometry.intermediate += 128;
+        Tensor o(dout.p, DType::FP32, {kH, 2});
+        ops::moe_slots_nvfp4(tx, ti, tw, l, pool.pool, ops::MoeSlotsOutput::Store, o,
+                             runner.workspace(), runner.stream());
+    });
     expect_throw("accumulate into BF16", [&] {
         Tensor o(dout.p, DType::BF16, {kH, 2});
         ops::moe_slots_nvfp4(tx, ti, tw, layer, pool.pool, ops::MoeSlotsOutput::Accumulate, o,
@@ -801,7 +823,7 @@ int validation_cases(const Model& m, Runner& runner, const DevicePool& pool) {
                              runner.workspace(), runner.stream());
     });
     expect_throw("workspace too small", [&] {
-        WorkspaceArena small(ops::moe_slots_nvfp4_workspace_bytes(2) - 256);
+        WorkspaceArena small(ops::moe_slots_nvfp4_workspace_bytes(kGeometry, 2) - 256);
         Tensor o(dout.p, DType::FP32, {kH, 2});
         ops::moe_slots_nvfp4(tx, ti, tw, layer, pool.pool, ops::MoeSlotsOutput::Store, o, small,
                              runner.stream());
@@ -811,24 +833,36 @@ int validation_cases(const Model& m, Runner& runner, const DevicePool& pool) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         if (cuda_unavailable()) {
             std::cout << "SKIP: no CUDA device\n";
             return 77;
         }
-        const Model m = make_model(24, 11U);
-        Runner runner(m);
-        const DevicePool identity = make_pool(m, identity_placement(m),
-                                              static_cast<int>(m.ids.size()), Layout::Planar, 12U);
-        int failures              = 0;
-        failures += oracle_cases(m, runner, identity);
-        failures += permutation_cases(m, runner, identity);
-        failures += missing_cases(m, runner, identity);
-        failures += duplicate_case(m, runner, identity);
-        failures += mode_cases(m, runner, identity);
-        failures += graph_case(m, runner);
-        failures += validation_cases(m, runner, identity);
+        int failures = 0;
+        for (const ops::MoeGeometry& geometry : moe_test_geometries(argc, argv)) {
+            use_geometry(geometry);
+            const std::string name = moe_geometry_name(geometry);
+            int fails              = 0;
+            try {
+                const Model m = make_model(24, 11U);
+                Runner runner(m);
+                const DevicePool identity = make_pool(
+                    m, identity_placement(m), static_cast<int>(m.ids.size()), Layout::Planar, 12U);
+                fails += oracle_cases(m, runner, identity);
+                fails += permutation_cases(m, runner, identity);
+                fails += missing_cases(m, runner, identity);
+                fails += duplicate_case(m, runner, identity);
+                fails += mode_cases(m, runner, identity);
+                fails += graph_case(m, runner);
+                fails += validation_cases(m, runner, identity);
+            } catch (const std::exception& e) {
+                std::cerr << name << " moe_slots_nvfp4: " << e.what() << '\n';
+                ++fails;
+            }
+            std::cout << (fails == 0 ? "OK " : "FAIL ") << name << " moe_slots_nvfp4\n";
+            failures += fails;
+        }
         if (failures != 0) {
             std::cerr << "moe_slots_nvfp4: " << failures << " failure(s)\n";
             return 1;

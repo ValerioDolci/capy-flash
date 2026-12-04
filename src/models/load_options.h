@@ -26,6 +26,9 @@ struct LoadOptions {
     std::uint64_t host_pinned_max_bytes = 0;
     // RoutedExpertOptions::exclusive_layers (models/qwen3_5/qwen4_layer_profile.h).
     std::optional<std::uint32_t> exclusive_layers;
+    // RoutedExpertBackend::Resident: the routed-expert banks are read into pageable host memory,
+    // copied to the GPUs once and freed (MaterializationPlan::host_pageable_ranked).
+    bool resident_experts = false;
     // EngineOptions::loop_contrast (Inkling 2 only).
     LoopContrastOptions loop_contrast;
 
@@ -80,7 +83,8 @@ struct LoadOptions {
             .embedding_host        = options.embedding_host,
             .host_pinned_max_bytes = options.host_pinned_max_bytes,
             .exclusive_layers      = options.routed_experts.exclusive_layers,
-            .loop_contrast         = options.loop_contrast};
+            .resident_experts = options.routed_experts.backend == RoutedExpertBackend::Resident,
+            .loop_contrast    = options.loop_contrast};
 }
 
 } // namespace ninfer::models

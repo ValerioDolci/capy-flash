@@ -23,4 +23,9 @@ extern const Fp8LinearShape kFp8N17408K5120;
 extern const Fp8LinearShape kFp8N124160K5120;
 extern const Fp8LinearShape kFp8N5120K3072;
 extern const Fp8LinearShape kFp8N5120K8704;
+
+// Row blocks of the K = 5120 output head at T = 1 (shapes/draft_head.cu): the GEMV of the
+// attention q|k|gate|v family, any row count in 16-row tiles.
+void launch_fp8_draft_head_rows(const Tensor& x, const Weight& weight, Tensor& out,
+                                cudaStream_t stream);
 } // namespace ninfer::ops::detail

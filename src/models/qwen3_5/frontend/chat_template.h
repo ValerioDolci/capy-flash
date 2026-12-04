@@ -16,7 +16,20 @@
 
 namespace ninfer::models::qwen3_5::frontend {
 
-inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "\n</think>\n\n";
+// The bytes the chat format writes around reasoning: `open` ends the prompt of a reply that starts
+// in thinking, `close` (canonical) separates the reasoning from the content. A reply's reasoning
+// also ends where it opens `tool_call` (Qwen4, as in llama.cpp): the tag starts the content.
+struct ReasoningSerialization {
+    std::string_view open;
+    std::string_view close;
+    std::string_view tool_call;
+};
+
+[[nodiscard]] constexpr ReasoningSerialization reasoning_serialization(ChatFormat format) noexcept {
+    return format == ChatFormat::Qwen4
+               ? ReasoningSerialization{"<think>", "</think>", "<tool_call>"}
+               : ReasoningSerialization{"<think>\n", "\n</think>\n\n", {}};
+}
 
 struct ToolCall {
     std::string id;
@@ -124,10 +137,17 @@ struct RenderedChat {
     std::vector<std::optional<std::size_t>> message_boundaries;
     // One rendered byte boundary per requested cache marker.
     std::vector<std::optional<std::size_t>> cache_boundaries;
+    // Qwen4: ascending byte offsets where the encoder's segments meet (role headers, message
+    // content and its parts, tool definitions); tokenization does not join runs across them.
+    std::vector<std::size_t> run_breaks;
 };
 
 class CompiledChatTemplate {
 public:
+    // Compiles the template and recognizes its chat format from two probe renders: thinking off at
+    // the generation prompt, and a closed assistant turn with reasoning. Qwen4 when both show the
+    // compact layout ("<think></think>" and "<think>r</think>y"); otherwise, including a template
+    // that rejects the probes, Qwen3_5.
     [[nodiscard]] static CompiledChatTemplate
     resolve(std::string_view source, std::string source_name = "chat_template.jinja",
             nlohmann::ordered_json special_tokens = nlohmann::ordered_json::object());
@@ -135,12 +155,17 @@ public:
                                       ChatRenderOptions options         = {},
                                       const PreparationControl& control = {}) const;
 
+    [[nodiscard]] ChatFormat format() const noexcept { return format_; }
+
 private:
-    CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens)
-        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)) {}
+    CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens,
+                         ChatFormat format)
+        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)),
+          format_(format) {}
 
     text::JinjaTemplate compiled_;
     nlohmann::ordered_json special_tokens_;
+    ChatFormat format_ = ChatFormat::Qwen3_5;
 };
 
 } // namespace ninfer::models::qwen3_5::frontend

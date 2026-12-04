@@ -36,12 +36,8 @@
 namespace ninfer::ops::detail {
 namespace {
 
-constexpr int kHeadDim      = 256;
-constexpr int kIndexDim     = kQsaIndexKeyDim;
-constexpr int kRecord       = kQsaIndexRecordWords;
-constexpr int kBlockWords   = kQsaBlockKeyWords;
-constexpr int kMaxIndexHead = 4; // registered indexer: 4 heads
-constexpr int kMaxPairs     = kIndexDim / 2;
+constexpr int kHeadDim  = 256;
+constexpr int kMaxPairs = 64; // rotary dimensions: at most 128
 
 __device__ __forceinline__ std::int32_t lane_valid(const std::int32_t* valid, std::int32_t lane,
                                                    std::int32_t width) {
@@ -83,42 +79,50 @@ IndexGeometry index_geometry(const QsaGeometry& g, const TextRopeYarn* yarn) {
     return out;
 }
 
+// Index records and block keys of an indexer of `Dim` (128 or 256) features.
+template <int Dim>
+constexpr int kRecordWords = qsa_index_record_words(Dim);
+template <int Dim>
+constexpr int kBlockKeyWords = qsa_block_key_words(Dim);
+
+template <int Dim>
 __device__ __forceinline__ std::int32_t read_record_position(const __nv_bfloat16* record,
                                                              int axis) {
-    const auto* words = reinterpret_cast<const std::uint16_t*>(record + kIndexDim);
+    const auto* words = reinterpret_cast<const std::uint16_t*>(record + Dim);
     return static_cast<std::int32_t>(static_cast<std::uint32_t>(words[2 * axis]) |
                                      (static_cast<std::uint32_t>(words[2 * axis + 1]) << 16));
 }
 
-template <typename T>
+template <int Dim, typename T>
 __device__ __forceinline__ T* record_at(T* records, const std::int32_t* table, std::int32_t token) {
     const std::int64_t page = paged_kv_physical_page(table, token);
-    return records + (page * kPagedKVPageSize + (token & kPagedKVPageMask)) * kRecord;
+    return records + (page * kPagedKVPageSize + (token & kPagedKVPageMask)) * kRecordWords<Dim>;
 }
 
-// The 128 words of block b live in the four token slots of the block (ratio 4, 32 words each);
-// a block never straddles a page.
+// The Dim words of block b live in the four token slots of the block (ratio 4, Dim / 4 words
+// each); a block never straddles a page.
+template <int Dim>
 __device__ __forceinline__ std::int64_t block_key_offset(const std::int32_t* table,
                                                          std::int32_t block, std::int32_t ratio) {
     const std::int32_t token = block * ratio;
     const std::int64_t page  = paged_kv_physical_page(table, token);
-    return (page * kPagedKVPageSize + (token & kPagedKVPageMask)) * kBlockWords;
+    return (page * kPagedKVPageSize + (token & kPagedKVPageMask)) * kBlockKeyWords<Dim>;
 }
 
-// Rotates the warp-held 128-feature row (lane owns features 4*lane .. 4*lane+3) in place.
+// Rotates the warp-held row of 32 F features (lane owns features F*lane .. F*lane+F-1) in place.
 // Pair i rotates features (i, i + rotary/2) with angle positions[axis_i] * inv_freq_i; Yarn
 // multiplies cos and sin by the YaRN attention factor.
-template <bool Yarn>
-__device__ __forceinline__ void rope_row(float (&x)[4], const IndexGeometry& g,
+template <bool Yarn, int F>
+__device__ __forceinline__ void rope_row(float (&x)[F], const IndexGeometry& g,
                                          const std::int32_t (&positions)[3], int lane) {
     const int half  = g.rotary_dim / 2;
-    const int shift = half / 4; // lanes between pair members
-    float other[4];
+    const int shift = half / F; // lanes between pair members
+    float other[F];
 #pragma unroll
-    for (int r = 0; r < 4; ++r) { other[r] = __shfl_xor_sync(0xffffffffu, x[r], shift); }
+    for (int r = 0; r < F; ++r) { other[r] = __shfl_xor_sync(0xffffffffu, x[r], shift); }
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const int d = 4 * lane + r;
+    for (int r = 0; r < F; ++r) {
+        const int d = F * lane + r;
         if (d < g.rotary_dim) {
             const int pair    = d < half ? d : d - half;
             const float angle = static_cast<float>(positions[g.pair_axes[pair]]) * g.inv_freq[pair];
@@ -133,14 +137,15 @@ __device__ __forceinline__ void rope_row(float (&x)[4], const IndexGeometry& g,
     }
 }
 
-__device__ __forceinline__ void offset_rmsnorm_row(float (&x)[4], const __nv_bfloat16* weight,
+template <int F>
+__device__ __forceinline__ void offset_rmsnorm_row(float (&x)[F], const __nv_bfloat16* weight,
                                                    float eps, int lane) {
     float sum = 0.0F;
 #pragma unroll
-    for (int r = 0; r < 4; ++r) { sum += x[r] * x[r]; }
-    const float inv = rsqrtf(warp_sum(sum) / static_cast<float>(kIndexDim) + eps);
+    for (int r = 0; r < F; ++r) { sum += x[r] * x[r]; }
+    const float inv = rsqrtf(warp_sum(sum) / static_cast<float>(32 * F) + eps);
 #pragma unroll
-    for (int r = 0; r < 4; ++r) { x[r] *= inv * (1.0F + __bfloat162float(weight[4 * lane + r])); }
+    for (int r = 0; r < F; ++r) { x[r] *= inv * (1.0F + __bfloat162float(weight[F * lane + r])); }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -248,14 +253,24 @@ struct AppendArgs {
     std::int32_t lanes;
 };
 
-// One warp per (column, lane, kv head) plus one warp per (column, lane) for the index record.
 template <KvCacheStorage Storage>
-__global__ void __launch_bounds__(kAppendThreads) qsa_append_kernel(AppendArgs a) {
-    constexpr bool kNvfp4 =
-        Storage == KvCacheStorage::Nvfp4Group16 || Storage == KvCacheStorage::Fp8KeyNvfp4Value;
-    __shared__ float scratch[kNvfp4 ? kAppendThreads / 32 : 1][kNvfp4 ? kHeadDim : 1];
-    const int warp_global = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
-    const int lane_id     = static_cast<int>(threadIdx.x) & 31;
+constexpr bool kNvfp4Storage =
+    Storage == KvCacheStorage::Nvfp4Group16 || Storage == KvCacheStorage::Fp8KeyNvfp4Value;
+
+// NVFP4 codecs gather each warp's row through 256 floats of shared memory.
+template <KvCacheStorage Storage>
+using AppendScratch =
+    float[kNvfp4Storage<Storage> ? kAppendThreads / 32 : 1][kNvfp4Storage<Storage> ? kHeadDim : 1];
+
+// One warp per (column, lane, kv head) plus one warp per (column, lane) for the index record of
+// an indexer of `Dim` features. The kernel passes its global and block thread indices, read where
+// its launch bounds limit their range.
+template <KvCacheStorage Storage, int Dim>
+__device__ __forceinline__ void append_warp(const AppendArgs& a, AppendScratch<Storage>& scratch,
+                                            unsigned global_thread, unsigned thread) {
+    constexpr bool kNvfp4 = kNvfp4Storage<Storage>;
+    const int warp_global = static_cast<int>(global_thread >> 5);
+    const int lane_id     = static_cast<int>(thread) & 31;
     const int units       = a.width * a.lanes * (a.kv_heads + 1);
     if (warp_global >= units) { return; }
     const int head   = warp_global % (a.kv_heads + 1);
@@ -268,11 +283,9 @@ __global__ void __launch_bounds__(kAppendThreads) qsa_append_kernel(AppendArgs a
     if (head == a.kv_heads) {
         const std::int32_t* table =
             a.index_tables + static_cast<std::int64_t>(a.table_rows[lane]) * a.index_table_stride;
-        __nv_bfloat16* record = record_at(a.records, table, position);
-        for (int d = lane_id; d < kIndexDim; d += 32) {
-            record[d] = a.index_keys[token * kIndexDim + d];
-        }
-        auto* words = reinterpret_cast<std::uint16_t*>(record + kIndexDim);
+        __nv_bfloat16* record = record_at<Dim>(a.records, table, position);
+        for (int d = lane_id; d < Dim; d += 32) { record[d] = a.index_keys[token * Dim + d]; }
+        auto* words = reinterpret_cast<std::uint16_t*>(record + Dim);
         if (lane_id < 3) {
             const std::int64_t tokens = static_cast<std::int64_t>(a.width) * a.lanes;
             const std::int32_t p =
@@ -302,7 +315,7 @@ __global__ void __launch_bounds__(kAppendThreads) qsa_append_kernel(AppendArgs a
         }
     } else {
         constexpr ProfileCodecs codecs = profile_codecs(Storage);
-        float* warp_scratch            = scratch[kNvfp4 ? static_cast<int>(threadIdx.x) >> 5 : 0];
+        float* warp_scratch            = scratch[kNvfp4 ? static_cast<int>(thread) >> 5 : 0];
         float values[8];
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
@@ -319,11 +332,26 @@ __global__ void __launch_bounds__(kAppendThreads) qsa_append_kernel(AppendArgs a
     }
 }
 
-// One warp per column that completes a block: pool, normalize, rotate and publish its key.
-template <bool Yarn>
-__global__ void __launch_bounds__(32) qsa_publish_block_kernel(AppendArgs a, IndexGeometry g) {
+template <KvCacheStorage Storage>
+__global__ void __launch_bounds__(kAppendThreads) qsa_append_kernel(AppendArgs a) {
+    __shared__ AppendScratch<Storage> scratch;
+    append_warp<Storage, 128>(a, scratch, blockIdx.x * blockDim.x + threadIdx.x, threadIdx.x);
+}
+
+template <KvCacheStorage Storage>
+__global__ void __launch_bounds__(kAppendThreads) qsa_append_d256_kernel(AppendArgs a) {
+    __shared__ AppendScratch<Storage> scratch;
+    append_warp<Storage, 256>(a, scratch, blockIdx.x * blockDim.x + threadIdx.x, threadIdx.x);
+}
+
+// One warp per column that completes a block: pool, normalize, rotate and publish its key. Lane l
+// holds features F*l .. F*l+F-1 of the Dim-feature key. `thread` is the kernel's threadIdx.x.
+template <bool Yarn, int Dim>
+__device__ __forceinline__ void publish_block(const AppendArgs& a, const IndexGeometry& g,
+                                              unsigned thread) {
+    constexpr int F   = Dim / 32;
     const int column  = static_cast<int>(blockIdx.x);
-    const int lane_id = static_cast<int>(threadIdx.x);
+    const int lane_id = static_cast<int>(thread);
     const int lane    = column / a.width;
     if (column % a.width >= lane_valid(a.valid, lane, a.width)) { return; }
     const std::int32_t position = a.cache[column];
@@ -332,54 +360,105 @@ __global__ void __launch_bounds__(32) qsa_publish_block_kernel(AppendArgs a, Ind
     const std::int32_t* table =
         a.index_tables + static_cast<std::int64_t>(a.table_rows[lane]) * a.index_table_stride;
 
-    float x[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+    float x[F] = {};
     std::int32_t first_position[3];
     for (int t = 0; t < g.ratio; ++t) {
-        const __nv_bfloat16* record =
-            record_at(static_cast<const __nv_bfloat16*>(a.records), table, block * g.ratio + t);
-        const uint2 raw         = *reinterpret_cast<const uint2*>(record + 4 * lane_id);
-        const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
-        const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
-        x[0] += __low2float(lo);
-        x[1] += __high2float(lo);
-        x[2] += __low2float(hi);
-        x[3] += __high2float(hi);
+        const __nv_bfloat16* record = record_at<Dim>(static_cast<const __nv_bfloat16*>(a.records),
+                                                     table, block * g.ratio + t);
+        if constexpr (F == 4) {
+            const uint2 raw         = *reinterpret_cast<const uint2*>(record + 4 * lane_id);
+            const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
+            const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162*>(&raw.y);
+            x[0] += __low2float(lo);
+            x[1] += __high2float(lo);
+            x[2] += __low2float(hi);
+            x[3] += __high2float(hi);
+        } else {
+            static_assert(F == 8);
+            const uint4 raw         = *reinterpret_cast<const uint4*>(record + 8 * lane_id);
+            const unsigned pairs[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const __nv_bfloat162 pair = *reinterpret_cast<const __nv_bfloat162*>(&pairs[i]);
+                x[2 * i] += __low2float(pair);
+                x[2 * i + 1] += __high2float(pair);
+            }
+        }
         if (t == 0) {
 #pragma unroll
             for (int axis = 0; axis < 3; ++axis) {
-                first_position[axis] = read_record_position(record, axis);
+                first_position[axis] = read_record_position<Dim>(record, axis);
             }
         }
     }
     const float inv_ratio = 1.0F / static_cast<float>(g.ratio);
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < F; ++r) {
         // Upstream rounds the pooled mean to the activation dtype before normalizing.
         x[r] = __bfloat162float(__float2bfloat16_rn(x[r] * inv_ratio));
     }
     offset_rmsnorm_row(x, a.key_norm, g.rms_norm_eps, lane_id);
     rope_row<Yarn>(x, g, first_position, lane_id);
-    const __nv_bfloat162 lo = __floats2bfloat162_rn(x[0], x[1]);
-    const __nv_bfloat162 hi = __floats2bfloat162_rn(x[2], x[3]);
-    uint2 packed;
-    packed.x                               = *reinterpret_cast<const unsigned*>(&lo);
-    packed.y                               = *reinterpret_cast<const unsigned*>(&hi);
-    *reinterpret_cast<uint2*>(a.block_keys + block_key_offset(table, block, g.ratio) +
-                              4 * lane_id) = packed;
+    if constexpr (F == 4) {
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(x[0], x[1]);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(x[2], x[3]);
+        uint2 packed;
+        packed.x                               = *reinterpret_cast<const unsigned*>(&lo);
+        packed.y                               = *reinterpret_cast<const unsigned*>(&hi);
+        *reinterpret_cast<uint2*>(a.block_keys + block_key_offset<Dim>(table, block, g.ratio) +
+                                  4 * lane_id) = packed;
+    } else {
+        unsigned pairs[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __nv_bfloat162 pair = __floats2bfloat162_rn(x[2 * i], x[2 * i + 1]);
+            pairs[i]                  = *reinterpret_cast<const unsigned*>(&pair);
+        }
+        *reinterpret_cast<uint4*>(a.block_keys + block_key_offset<Dim>(table, block, g.ratio) +
+                                  8 * lane_id) = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
+    }
+}
+
+template <bool Yarn>
+__global__ void __launch_bounds__(32) qsa_publish_block_kernel(AppendArgs a, IndexGeometry g) {
+    publish_block<Yarn, 128>(a, g, threadIdx.x);
+}
+
+template <bool Yarn>
+__global__ void __launch_bounds__(32) qsa_publish_block_d256_kernel(AppendArgs a, IndexGeometry g) {
+    publish_block<Yarn, 256>(a, g, threadIdx.x);
 }
 
 // ---------------------------------------------------------------------------------------------
 // Selection: score kernel
 
-constexpr int kTileColumns = 8; // maximum columns of one lane per score CTA
-// A score CTA: kScoreWarps warps, warp w scoring blocks [16 w, 16 w + 16) of each kScoreBlocks
-// staged blocks for every column of its tile.
-constexpr int kScoreWarps     = 4;
-constexpr int kScoreThreads   = kScoreWarps * 32;
-constexpr int kScoreBlocks    = kScoreWarps * 16;
-constexpr int kScoreRowWords  = kIndexDim / 2 + 4; // 16-bit pairs per staged row, padded
-constexpr int kScoreQueryRows = kTileColumns * kMaxIndexHead;
-static_assert(kIndexDim % 16 == 0 && kScoreQueryRows % 8 == 0);
+constexpr int kTileColumns = 8; // maximum columns of one lane per pass tile
+// A score CTA: kScoreWarps warps over kScoreRows prepared query rows (four MMA n-tiles) of the
+// columns it scores and the blocks it stages.
+constexpr int kScoreWarps   = 4;
+constexpr int kScoreThreads = kScoreWarps * 32;
+constexpr int kScoreRows    = 32;
+
+// The score kernel of an indexer of `Dim` features whose columns hold `Heads` query rows (the
+// index heads, the rest zero rows): kColumns columns per CTA (kGroups CTAs cover a tile), kBlocks
+// blocks staged per iteration in rows of kRowWords 16-bit pairs (padded). Warp w scores blocks
+// [16 (w % kBlockWarps), +16) of each stage against kWarpTiles n-tiles from n-tile
+// (w / kBlockWarps) * kWarpTiles. At Dim 128 the stage holds 64 blocks and every warp takes all
+// four n-tiles; at Dim 256 it holds 32 and two warps share a block tile, so a stage of either
+// dimension is the same 34 KiB.
+template <int Dim, int Heads>
+struct ScoreShape {
+    static_assert((Dim == 128 || Dim == 256) && (Heads == 4 || Heads == 16));
+    static constexpr int kRowWords   = Dim / 2 + 4;
+    static constexpr int kBlocks     = Dim == 128 ? 64 : 32;
+    static constexpr int kKeyWords   = kBlocks * kRowWords;
+    static constexpr int kColumns    = kScoreRows / Heads;
+    static constexpr int kGroups     = kTileColumns / kColumns;
+    static constexpr int kBlockWarps = kBlocks / 16;
+    static constexpr int kWarpTiles  = (kScoreRows / 8) * kBlockWarps / kScoreWarps;
+    static_assert(kScoreRows * kRowWords <= kKeyWords); // the prepared queries fit a key buffer
+    static_assert(Heads == 4 || kWarpTiles % 2 == 0);   // a warp holds both n-tiles of a column
+};
 
 constexpr int kScoreTargetCtas = 512;
 constexpr int kPassTiles       = 32;
@@ -432,7 +511,7 @@ __device__ __forceinline__ TileColumn tile_column(const SelectArgs& a, std::int3
 }
 
 // mma.m16n8k16 with FP32 accumulation: A = 16 staged block keys x 16 features, B = 16 features x 8
-// query rows (n = column * kMaxIndexHead + head), over the 128 features in k order. Queries are
+// query rows (n = column * Heads + head), over the index features in k order. Queries are
 // prepared in FP32 (offset RMSNorm, RoPE) and rounded to FP16; BF16 keys convert to FP16 exactly
 // within its normal range. A score depends only on its column's query and its block's key, so a
 // column gets the same bits at any tile width (prefill, verification, decode).
@@ -458,49 +537,58 @@ __device__ __forceinline__ void cp_async_16(std::uint32_t* dst, const void* src,
                  "r"(bytes));
 }
 
-// CTA (x, y): pass tile y, blocks [x * chunk_blocks, +chunk_blocks). The keys of the next
-// kScoreBlocks blocks load (cp.async) while the current ones are scored. A thread's accumulators
-// hold heads (0, 1) or (2, 3) of one column for two blocks; one shuffle adds the four ReLU terms.
-template <bool Yarn>
-__global__ void __launch_bounds__(kScoreThreads) qsa_score_kernel(SelectArgs a, IndexGeometry g) {
-    __shared__ __align__(16) std::uint32_t keys[2][kScoreBlocks * kScoreRowWords];
-    __shared__ __align__(16) std::uint32_t queries[kScoreQueryRows * kScoreRowWords];
-    __shared__ std::int32_t block_count[kTileColumns];
-
-    const int tid           = static_cast<int>(threadIdx.x);
+// CTA (x, y, z): pass tile y, columns [z * kColumns, +kColumns) of the tile, blocks
+// [x * chunk_blocks, +chunk_blocks). The keys of the next kBlocks blocks load (cp.async) while the
+// current ones are scored. With 4 heads per column a thread's accumulators hold heads (0, 1) or
+// (2, 3) of one column for two blocks and one shuffle adds the four ReLU terms; with 16, a column
+// spans two n-tiles and two shuffles add its sixteen. With QueriesInKeys the prepared queries are
+// staged in the second key buffer, free until the first iteration stages the next keys. `thread`
+// is the kernel's threadIdx.x, read where its launch bounds limit its range.
+template <bool Yarn, int Dim, int Heads, bool QueriesInKeys>
+__device__ __forceinline__ void
+score_blocks(const SelectArgs& a, const IndexGeometry& g,
+             std::uint32_t (&keys)[2][ScoreShape<Dim, Heads>::kKeyWords], std::uint32_t* queries,
+             std::int32_t (&block_count)[ScoreShape<Dim, Heads>::kColumns], unsigned thread) {
+    using S                 = ScoreShape<Dim, Heads>;
+    constexpr int F         = Dim / 32; // features per lane of a prepared row
+    const int tid           = static_cast<int>(thread);
     const int warp          = tid >> 5;
     const int lane_id       = tid & 31;
     const std::int32_t tile = a.tile_begin + static_cast<std::int32_t>(blockIdx.y);
     const int lane          = tile / a.tiles_per_lane;
     const std::int32_t* table =
         a.tables + static_cast<std::int64_t>(a.table_rows[lane]) * a.table_stride;
+    const int first_column = S::kGroups > 1 ? static_cast<int>(blockIdx.z) * S::kColumns : 0;
+    const int block_warp   = S::kBlockWarps == kScoreWarps ? warp : warp % S::kBlockWarps;
+    const int first_tile =
+        S::kBlockWarps == kScoreWarps ? 0 : warp / S::kBlockWarps * S::kWarpTiles;
 
-    if (tid < kTileColumns) {
-        const TileColumn col = tile_column(a, tile, tid, g.ratio);
+    if (tid < S::kColumns) {
+        const TileColumn col = tile_column(a, tile, first_column + tid, g.ratio);
         // Only columns that must choose among their blocks are scored.
         block_count[tid] = col.blocks > g.block_topk ? col.blocks : 0;
     }
     __syncthreads();
     std::int32_t tile_blocks = 0;
-    for (int c = 0; c < kTileColumns; ++c) { tile_blocks = max(tile_blocks, block_count[c]); }
+    for (int c = 0; c < S::kColumns; ++c) { tile_blocks = max(tile_blocks, block_count[c]); }
     const std::int32_t first = static_cast<std::int32_t>(blockIdx.x) * a.chunk_blocks;
     const std::int32_t last  = min(tile_blocks, first + a.chunk_blocks);
     if (first >= last) { return; }
 
-    constexpr int kKeyVectors = kIndexDim * 2 / 16;
+    constexpr int kKeyVectors = Dim * 2 / 16;
     const auto stage          = [&](int buffer, std::int32_t base) {
 #pragma unroll
-        for (int item = tid; item < kScoreBlocks * kKeyVectors; item += kScoreThreads) {
+        for (int item = tid; item < S::kBlocks * kKeyVectors; item += kScoreThreads) {
             const int b      = item / kKeyVectors;
             const int v      = item % kKeyVectors;
             const bool valid = base + b < last;
             const uint4* src = reinterpret_cast<const uint4*>(a.block_keys);
             if (valid) {
-                src = reinterpret_cast<const uint4*>(a.block_keys +
-                                                     block_key_offset(table, base + b, g.ratio)) +
+                src = reinterpret_cast<const uint4*>(
+                          a.block_keys + block_key_offset<Dim>(table, base + b, g.ratio)) +
                       v;
             }
-            cp_async_16(keys[buffer] + b * kScoreRowWords + 4 * v, src, valid);
+            cp_async_16(keys[buffer] + b * S::kRowWords + 4 * v, src, valid);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
@@ -508,12 +596,12 @@ __global__ void __launch_bounds__(kScoreThreads) qsa_score_kernel(SelectArgs a, 
 
     // Prepared queries: offset RMSNorm then RoPE at the query position, one warp per (c, head);
     // absent heads and unscored columns are zero rows.
-    for (int item = warp; item < kScoreQueryRows; item += kScoreWarps) {
-        const int c = item / kMaxIndexHead;
-        const int h = item % kMaxIndexHead;
-        float x[4]  = {0.0F, 0.0F, 0.0F, 0.0F};
+    for (int item = warp; item < kScoreRows; item += kScoreWarps) {
+        const int c = item / Heads;
+        const int h = item % Heads;
+        float x[F]  = {};
         if (h < g.index_heads && block_count[c] != 0) {
-            const TileColumn col      = tile_column(a, tile, c, g.ratio);
+            const TileColumn col      = tile_column(a, tile, first_column + c, g.ratio);
             const std::int64_t tokens = static_cast<std::int64_t>(a.width) * a.lanes;
             std::int32_t qpos[3];
 #pragma unroll
@@ -522,87 +610,134 @@ __global__ void __launch_bounds__(kScoreThreads) qsa_score_kernel(SelectArgs a, 
                     a.query_positions[(a.query_axes == 3 ? axis : 0) * tokens + col.column];
             }
             const __nv_bfloat16* raw =
-                a.index_query +
-                (static_cast<std::int64_t>(col.column) * g.index_heads + h) * kIndexDim;
+                a.index_query + (static_cast<std::int64_t>(col.column) * g.index_heads + h) * Dim;
 #pragma unroll
-            for (int r = 0; r < 4; ++r) { x[r] = __bfloat162float(raw[4 * lane_id + r]); }
+            for (int r = 0; r < F; ++r) { x[r] = __bfloat162float(raw[F * lane_id + r]); }
             offset_rmsnorm_row(x, a.query_norm, g.rms_norm_eps, lane_id);
             rope_row<Yarn>(x, g, qpos, lane_id);
         }
-        const __half2 lo   = __floats2half2_rn(x[0], x[1]);
-        const __half2 hi   = __floats2half2_rn(x[2], x[3]);
-        std::uint32_t* out = queries + item * kScoreRowWords + 2 * lane_id;
-        out[0]             = *reinterpret_cast<const std::uint32_t*>(&lo);
-        out[1]             = *reinterpret_cast<const std::uint32_t*>(&hi);
+        __half2 pairs[F / 2];
+#pragma unroll
+        for (int i = 0; i < F / 2; ++i) { pairs[i] = __floats2half2_rn(x[2 * i], x[2 * i + 1]); }
+        std::uint32_t* out = queries + item * S::kRowWords + F / 2 * lane_id;
+#pragma unroll
+        for (int i = 0; i < F / 2; ++i) {
+            out[i] = *reinterpret_cast<const std::uint32_t*>(&pairs[i]);
+        }
     }
     __syncthreads();
 
     const int gq = lane_id >> 2; // A row / B column of this thread
     const int tq = lane_id & 3;
-    std::uint32_t bf[kIndexDim / 16][kScoreQueryRows / 8][2];
+    std::uint32_t bf[Dim / 16][S::kWarpTiles][2];
 #pragma unroll
-    for (int ks = 0; ks < kIndexDim / 16; ++ks)
+    for (int ks = 0; ks < Dim / 16; ++ks)
 #pragma unroll
-        for (int nt = 0; nt < kScoreQueryRows / 8; ++nt) {
-            const std::uint32_t* row = queries + (nt * 8 + gq) * kScoreRowWords + ks * 8;
-            bf[ks][nt][0]            = row[tq];
-            bf[ks][nt][1]            = row[tq + 4];
+        for (int nt = 0; nt < S::kWarpTiles; ++nt) {
+            const std::uint32_t* row =
+                queries + ((first_tile + nt) * 8 + gq) * S::kRowWords + ks * 8;
+            bf[ks][nt][0] = row[tq];
+            bf[ks][nt][1] = row[tq + 4];
         }
-    // The column a thread writes for n-tile nt (even tq): nt * 2 + tq / 2.
-    std::int32_t limit[kScoreQueryRows / 8];
+    if constexpr (QueriesInKeys) {
+        __syncthreads(); // every warp holds its query fragments before keys[1] is staged
+    }
+    // The CTA column a thread writes for n-tile nt: with 4 heads (even tq) (first_tile + nt) * 2 +
+    // tq / 2, with 16 (tq == 0, even nt) (first_tile + nt) / 2.
+    const auto tile_column_of = [&](int nt) {
+        return Heads == 4 ? (first_tile + nt) * 2 + (tq >> 1) : (first_tile + nt) / 2;
+    };
+    std::int32_t limit[S::kWarpTiles];
 #pragma unroll
-    for (int nt = 0; nt < kScoreQueryRows / 8; ++nt) {
-        limit[nt] = min(last, block_count[nt * 2 + (tq >> 1)]);
+    for (int nt = 0; nt < S::kWarpTiles; ++nt) {
+        limit[nt] = min(last, block_count[tile_column_of(nt)]);
     }
 
-    const float scale = rsqrtf(static_cast<float>(kIndexDim));
+    const float scale = rsqrtf(static_cast<float>(Dim));
     float* scores_tile =
         a.scores + static_cast<std::int64_t>(blockIdx.y) * kTileColumns * a.max_blocks;
     int buffer = 0;
-    for (std::int32_t base = first; base < last; base += kScoreBlocks, buffer ^= 1) {
-        if (base + kScoreBlocks < last) {
-            stage(buffer ^ 1, base + kScoreBlocks);
+    for (std::int32_t base = first; base < last; base += S::kBlocks, buffer ^= 1) {
+        if (base + S::kBlocks < last) {
+            stage(buffer ^ 1, base + S::kBlocks);
             asm volatile("cp.async.wait_group 1;\n" ::);
         } else {
             asm volatile("cp.async.wait_group 0;\n" ::);
         }
         __syncthreads(); // this iteration's keys are visible to every warp
-        const std::int32_t row_block = base + warp * 16;
+        const std::int32_t row_block = base + block_warp * 16;
         if (row_block < last) {
-            float acc[kScoreQueryRows / 8][4];
+            float acc[S::kWarpTiles][4];
 #pragma unroll
-            for (int nt = 0; nt < kScoreQueryRows / 8; ++nt)
+            for (int nt = 0; nt < S::kWarpTiles; ++nt)
 #pragma unroll
                 for (int i = 0; i < 4; ++i) { acc[nt][i] = 0.0F; }
-            const std::uint32_t* k0 = keys[buffer] + (warp * 16 + gq) * kScoreRowWords;
-            const std::uint32_t* k8 = k0 + 8 * kScoreRowWords;
+            const std::uint32_t* k0 = keys[buffer] + (block_warp * 16 + gq) * S::kRowWords;
+            const std::uint32_t* k8 = k0 + 8 * S::kRowWords;
 #pragma unroll
-            for (int ks = 0; ks < kIndexDim / 16; ++ks) {
+            for (int ks = 0; ks < Dim / 16; ++ks) {
                 const std::uint32_t af[4] = {
                     bf16x2_to_f16x2(k0[ks * 8 + tq]), bf16x2_to_f16x2(k8[ks * 8 + tq]),
                     bf16x2_to_f16x2(k0[ks * 8 + tq + 4]), bf16x2_to_f16x2(k8[ks * 8 + tq + 4])};
 #pragma unroll
-                for (int nt = 0; nt < kScoreQueryRows / 8; ++nt) {
+                for (int nt = 0; nt < S::kWarpTiles; ++nt) {
                     mma_f16_16816(acc[nt], af, bf[ks][nt][0], bf[ks][nt][1]);
                 }
             }
+            const auto store = [&](int nt, float s0, float s8) {
+                float* row =
+                    scores_tile +
+                    static_cast<std::int64_t>(first_column + tile_column_of(nt)) * a.max_blocks;
+                const std::int32_t b0 = row_block + gq;
+                if (b0 < limit[nt]) { row[b0] = s0 * scale; }
+                if (b0 + 8 < limit[nt]) { row[b0 + 8] = s8 * scale; }
+            };
+            if constexpr (Heads == 4) {
 #pragma unroll
-            for (int nt = 0; nt < kScoreQueryRows / 8; ++nt) {
-                float s0 = fmaxf(acc[nt][0], 0.0F) + fmaxf(acc[nt][1], 0.0F);
-                float s8 = fmaxf(acc[nt][2], 0.0F) + fmaxf(acc[nt][3], 0.0F);
-                s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
-                s8 += __shfl_xor_sync(0xffffffffu, s8, 1);
-                if ((tq & 1) == 0) {
-                    float* row =
-                        scores_tile + static_cast<std::int64_t>(nt * 2 + (tq >> 1)) * a.max_blocks;
-                    const std::int32_t b0 = row_block + gq;
-                    if (b0 < limit[nt]) { row[b0] = s0 * scale; }
-                    if (b0 + 8 < limit[nt]) { row[b0 + 8] = s8 * scale; }
+                for (int nt = 0; nt < S::kWarpTiles; ++nt) {
+                    float s0 = fmaxf(acc[nt][0], 0.0F) + fmaxf(acc[nt][1], 0.0F);
+                    float s8 = fmaxf(acc[nt][2], 0.0F) + fmaxf(acc[nt][3], 0.0F);
+                    s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+                    s8 += __shfl_xor_sync(0xffffffffu, s8, 1);
+                    if ((tq & 1) == 0) { store(nt, s0, s8); }
+                }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < S::kWarpTiles; nt += 2) {
+                    float s0 = (fmaxf(acc[nt][0], 0.0F) + fmaxf(acc[nt][1], 0.0F)) +
+                               (fmaxf(acc[nt + 1][0], 0.0F) + fmaxf(acc[nt + 1][1], 0.0F));
+                    float s8 = (fmaxf(acc[nt][2], 0.0F) + fmaxf(acc[nt][3], 0.0F)) +
+                               (fmaxf(acc[nt + 1][2], 0.0F) + fmaxf(acc[nt + 1][3], 0.0F));
+                    s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+                    s8 += __shfl_xor_sync(0xffffffffu, s8, 1);
+                    s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+                    s8 += __shfl_xor_sync(0xffffffffu, s8, 2);
+                    if (tq == 0) { store(nt, s0, s8); }
                 }
             }
         }
         __syncthreads(); // every warp is done with keys[buffer] before it is staged again
     }
+}
+
+// Flash-Next's indexer, 4 heads of 128.
+template <bool Yarn>
+__global__ void __launch_bounds__(kScoreThreads) qsa_score_kernel(SelectArgs a, IndexGeometry g) {
+    using S = ScoreShape<128, 4>;
+    __shared__ __align__(16) std::uint32_t keys[2][S::kKeyWords];
+    __shared__ __align__(16) std::uint32_t queries[kScoreRows * S::kRowWords];
+    __shared__ std::int32_t block_count[S::kColumns];
+    score_blocks<Yarn, 128, 4, false>(a, g, keys, queries, block_count, threadIdx.x);
+}
+
+// Every other indexer: up to Heads (4 or 16) heads of Dim (128 or 256).
+template <bool Yarn, int Dim, int Heads>
+__global__ void __launch_bounds__(kScoreThreads)
+    qsa_score_wide_kernel(SelectArgs a, IndexGeometry g) {
+    using S = ScoreShape<Dim, Heads>;
+    __shared__ __align__(16) std::uint32_t keys[2][S::kKeyWords];
+    __shared__ std::int32_t block_count[S::kColumns];
+    score_blocks<Yarn, Dim, Heads, true>(a, g, keys, keys[1], block_count, threadIdx.x);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1889,13 +2024,17 @@ void qsa_append_launch(const Tensor& k, const Tensor& v, const Tensor& index_key
     const std::int64_t warps =
         static_cast<std::int64_t>(args.width) * args.lanes * (args.kv_heads + 1);
     const int blocks = static_cast<int>((warps * 32 + kAppendThreads - 1) / kAppendThreads);
+    const bool d256  = geometry.index_dim == 256;
     dispatch_storage(kv.storage, [&]<KvCacheStorage Storage>() {
-        qsa_append_kernel<Storage><<<blocks, kAppendThreads, 0, stream>>>(args);
+        auto* append = d256 ? qsa_append_d256_kernel<Storage> : qsa_append_kernel<Storage>;
+        append<<<blocks, kAppendThreads, 0, stream>>>(args);
     });
     CUDA_CHECK(cudaGetLastError());
     const TextRopeYarn* yarn = text_rope_yarn(geometry.rotary_dim, geometry.rope_theta);
     auto* publish =
-        yarn != nullptr ? qsa_publish_block_kernel<true> : qsa_publish_block_kernel<false>;
+        d256 ? (yarn != nullptr ? qsa_publish_block_d256_kernel<true>
+                                : qsa_publish_block_d256_kernel<false>)
+             : (yarn != nullptr ? qsa_publish_block_kernel<true> : qsa_publish_block_kernel<false>);
     publish<<<args.width * args.lanes, 32, 0, stream>>>(args, index_geometry(geometry, yarn));
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1925,6 +2064,39 @@ static void topk_stage(SelectArgs args, const IndexGeometry& g, const QsaSelectP
         args, g);
     CUDA_CHECK(cudaGetLastError());
 }
+
+namespace {
+
+// The score kernel of an indexer geometry: Flash-Next's 4x128 kernel, else the instance of its
+// dimension and head group (4 or 16 heads per column).
+struct ScoreRoute {
+    void (*kernel)(SelectArgs, IndexGeometry);
+    std::int32_t columns; // columns per CTA
+    std::int32_t blocks;  // blocks per stage
+};
+
+template <int Dim, int Heads>
+ScoreRoute score_route(bool yarn) {
+    using S = ScoreShape<Dim, Heads>;
+    return {yarn ? qsa_score_wide_kernel<true, Dim, Heads>
+                 : qsa_score_wide_kernel<false, Dim, Heads>,
+            S::kColumns, S::kBlocks};
+}
+
+ScoreRoute score_route(const QsaGeometry& geometry, bool yarn) {
+    const bool four = geometry.index_heads <= 4;
+    if (geometry.index_dim == 128) {
+        if (four) {
+            using S = ScoreShape<128, 4>;
+            return {yarn ? qsa_score_kernel<true> : qsa_score_kernel<false>, S::kColumns,
+                    S::kBlocks};
+        }
+        return score_route<128, 16>(yarn);
+    }
+    return four ? score_route<256, 4>(yarn) : score_route<256, 16>(yarn);
+}
+
+} // namespace
 
 QsaSelectPlan qsa_select_plan(std::uint32_t max_visible_keys, std::int32_t ratio,
                               std::int32_t width, std::int32_t lanes) {
@@ -1980,7 +2152,9 @@ void qsa_select_launch(const Tensor& index_query, const Tensor& query_rope_posit
     args.max_blocks          = plan.max_blocks;
     const TextRopeYarn* yarn = text_rope_yarn(geometry.rotary_dim, geometry.rope_theta);
     const IndexGeometry g    = index_geometry(geometry, yarn);
-    auto* score              = yarn != nullptr ? qsa_score_kernel<true> : qsa_score_kernel<false>;
+    const ScoreRoute route   = score_route(geometry, yarn != nullptr);
+    // CTAs per tile along its columns.
+    const std::int32_t groups = (plan.tile_columns + route.columns - 1) / route.columns;
 
     const std::int32_t tiles = plan.tiles_per_lane * args.lanes;
     for (std::int32_t begin = 0; begin < tiles; begin += plan.pass_tiles) {
@@ -1988,13 +2162,14 @@ void qsa_select_launch(const Tensor& index_query, const Tensor& query_rope_posit
         args.tile_begin         = begin;
         args.pass_tiles         = pass;
         // Spread each tile's blocks over about kScoreTargetCtas CTAs, whole iterations apiece.
-        const std::int32_t iterations = (plan.max_blocks + kScoreBlocks - 1) / kScoreBlocks;
-        const std::int32_t wanted     = std::max(1, kScoreTargetCtas / pass);
+        const std::int32_t iterations = (plan.max_blocks + route.blocks - 1) / route.blocks;
+        const std::int32_t wanted     = std::max(1, kScoreTargetCtas / (pass * groups));
         const std::int32_t per_cta    = std::max(1, (iterations + wanted - 1) / wanted);
-        args.chunk_blocks             = per_cta * kScoreBlocks;
+        args.chunk_blocks             = per_cta * route.blocks;
         const std::int32_t chunks = (plan.max_blocks + args.chunk_blocks - 1) / args.chunk_blocks;
-        const dim3 score_grid(static_cast<unsigned>(chunks), static_cast<unsigned>(pass));
-        score<<<score_grid, kScoreThreads, 0, stream>>>(args, g);
+        const dim3 score_grid(static_cast<unsigned>(chunks), static_cast<unsigned>(pass),
+                              static_cast<unsigned>(groups));
+        route.kernel<<<score_grid, kScoreThreads, 0, stream>>>(args, g);
         CUDA_CHECK(cudaGetLastError());
         topk_stage(args, g, plan, pass, scores, stream);
     }

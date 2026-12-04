@@ -152,11 +152,14 @@ enum class RequestedReasoningEffort : std::uint8_t {
     XHigh,
     Max,
     Adaptive,
+    // Disabled thinking, as none (the Qwen4 template's name for it).
+    Off,
 };
 
 [[nodiscard]] constexpr std::optional<RequestedReasoningEffort>
 parse_requested_reasoning_effort(std::string_view value) noexcept {
     if (value == "none") { return RequestedReasoningEffort::None; }
+    if (value == "off") { return RequestedReasoningEffort::Off; }
     if (value == "minimal") { return RequestedReasoningEffort::Minimal; }
     if (value == "low") { return RequestedReasoningEffort::Low; }
     if (value == "medium") { return RequestedReasoningEffort::Medium; }
@@ -186,6 +189,8 @@ requested_reasoning_effort_name(RequestedReasoningEffort effort) noexcept {
         return "max";
     case RequestedReasoningEffort::Adaptive:
         return "adaptive";
+    case RequestedReasoningEffort::Off:
+        return "off";
     }
     return {};
 }

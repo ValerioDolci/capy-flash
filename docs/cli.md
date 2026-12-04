@@ -215,7 +215,7 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--chat-template FILE` | use a local Jinja template | artifact template |
 | `--no-thinking` | disable thinking | template default |
 | `--thinking-budget N` | positive model-origin thinking-token cap; omitted means unlimited | unset |
-| `--reasoning-effort none\|minimal\|low\|medium\|high\|xhigh\|max` | pass an effort value to the selected template | template default |
+| `--reasoning-effort none\|minimal\|low\|medium\|high\|xhigh\|max` | pass an effort value to the selected template (`none` disables thinking; a Qwen4 template receives it as `off`) | template default |
 | `--greedy` | exact argmax decoding | off |
 | `--temperature F` | sampling temperature override | prompt-mode default |
 | `--top-p F` | nucleus-threshold override | prompt-mode default |

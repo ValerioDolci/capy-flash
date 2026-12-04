@@ -13,6 +13,10 @@ TEXT_RESOURCES = (
     "generation_config.json",
 )
 VISION_RESOURCES = ("preprocessor_config.json", "video_preprocessor_config.json")
+# A release whose root tokenizer is not a Hugging Face tokenizer.json (Qwen4) keeps one, with its
+# tokenizer_config.json, in this directory.
+TOKENIZER_COMPAT_DIR = "tokenizer-compat"
+_TOKENIZER_ROLES = ("tokenizer.json", "tokenizer_config.json")
 
 _QWEN35_SPLIT_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|"
@@ -90,6 +94,41 @@ def _validate_qwen_split(tokenizer: dict, config: dict) -> None:
             )
 
 
+def tokenizer_dir(model_dir: Path) -> Path:
+    """The root, or tokenizer-compat/ when only it has a tokenizer.json (both tokenizer files come
+    from the same directory, so their added tokens agree)."""
+    compat = model_dir / TOKENIZER_COMPAT_DIR
+    if not (model_dir / "tokenizer.json").is_file() and (compat / "tokenizer.json").is_file():
+        return compat
+    return model_dir
+
+
+def chat_template_path(model_dir: Path, tokenizer_dir: Path) -> Path | None:
+    """chat_template.jinja at the root, then beside the selected tokenizer; None selects the
+    chat_template field of tokenizer_config.json."""
+    for directory in (model_dir, tokenizer_dir):
+        if (directory / "chat_template.jinja").is_file():
+            return directory / "chat_template.jinja"
+    return None
+
+
+def _tokenizer_config_template(config: dict) -> bytes:
+    template = config.get("chat_template")
+    if isinstance(template, list):
+        template = next(
+            (item.get("template") for item in template if isinstance(item, dict) and item.get("name") == "default"),
+            None,
+        )
+    if not isinstance(template, str) or not template:
+        raise ValueError(
+            "the checkpoint has no chat template (chat_template.jinja at its root or in "
+            f"{TOKENIZER_COMPAT_DIR}/, or a chat_template string in tokenizer_config.json); select one "
+            "with --resource chat_template.jinja=/path/to/template.jinja (Qwen4: "
+            "tools/chat_templates/qwen4.jinja)"
+        )
+    return template.encode("utf-8")
+
+
 def load_resources(
     model_dir: Path,
     *,
@@ -107,11 +146,22 @@ def load_resources(
     references: dict[str, dict[str, str]] = {}
     payloads: dict[str, bytes] = {}
     parsed: dict[str, dict] = {}
+    tokenizer_root = tokenizer_dir(model_dir)
     for component, names in roles.items():
         references[component] = {}
         for role in names:
-            path = Path(overrides[role]) if role in overrides else model_dir / role
-            data = path.read_bytes()
+            if role in overrides:
+                path = Path(overrides[role])
+            elif role in _TOKENIZER_ROLES:
+                path = tokenizer_root / role
+            elif role == "chat_template.jinja":
+                path = chat_template_path(model_dir, tokenizer_root)
+            else:
+                path = model_dir / role
+            if path is None:
+                data = _tokenizer_config_template(parsed["tokenizer_config.json"])
+            else:
+                data = path.read_bytes()
             if not data:
                 raise ValueError(f"{path}: resource is empty")
             text = data.decode("utf-8")

@@ -51,7 +51,8 @@ void require_q8(const Weight& w, std::int32_t n, std::int32_t k, const char* op,
 // linear(): with BF16 weights any hidden and rank that are whole numbers of 8-element chunks, with
 // Q8 weights only the registered Q8 Linear shapes (validate_mix refuses the others before any
 // launch). The small-T route is compiled for rank == kHcRank and hidden == kHcHidden (every
-// format; the NVFP4 option has no other route) or, with Q8 weights, hidden == 2 kHcHidden
+// format; the NVFP4 option has no other route) and, with Q8 weights, for hidden == 2 kHcHidden at
+// rank kHcRank or 2 kHcRank and for hidden 2048 at rank 256
 // (detail::hyper_connection_fused_compiled).
 struct MixGeometry {
     std::int32_t hidden = 0;
@@ -106,9 +107,12 @@ MixGeometry validate_mix(const Tensor& residual, const HyperConnectionWeights& w
         require_q8(weights.down, rows, g.wide, op, "down");
         require_q8(weights.up, g.wide, g.rank, op, "up");
         // Every T may take the general route, whose Q8 Linears serve registered shapes only.
-        require(detail::q8_shape_registered(rows, g.wide) &&
-                    detail::q8_shape_registered(g.wide, g.rank),
-                op, "Q8 hyper-connection weights need H in {2560, 5120} and R in {320, 640}");
+        require(
+            detail::q8_shape_registered(rows, g.wide) &&
+                detail::q8_shape_registered(g.wide, g.rank),
+            op,
+            "Q8 hyper-connection weights need H in {2560, 5120} and R in {320, 640}, or H = 2048 "
+            "and R = 256");
     }
     if (inject != nullptr) {
         require_matrix(*inject, DType::FP32, op, "inject");
@@ -145,8 +149,8 @@ bool general_route_forced() {
 
 bool fused_route(std::int32_t tokens, const HyperConnectionWeights& weights,
                  const MixGeometry& geometry) {
-    return !general_route_forced() && geometry.rank == kHcRank &&
-           detail::hyper_connection_fused_compiled(geometry.hidden,
+    return !general_route_forced() &&
+           detail::hyper_connection_fused_compiled(geometry.hidden, geometry.rank,
                                                    weights.down.qtype == QType::NVFP4,
                                                    weights.down.qtype == QType::BF16) &&
            tokens <= kHcFusedMaxT && aligned16(weights.down.qdata) && aligned16(weights.up.qdata) &&
@@ -159,7 +163,7 @@ void run_fused(Tensor& residual, const Tensor* previous_y, const Tensor* previou
                const MixGeometry& geometry, WorkspaceArena& workspace, cudaStream_t stream) {
     const std::int32_t tokens = residual.ne[1];
     Tensor squares            = workspace.alloc(DType::FP32, {kHcStreams, tokens});
-    Tensor low                = workspace.alloc(DType::FP16, {kHcRank, tokens});
+    Tensor low                = workspace.alloc(DType::FP16, {geometry.rank, tokens});
     detail::HcFusedMix params;
     params.residual = static_cast<__nv_bfloat16*>(residual.data);
     if (previous_y != nullptr) {
@@ -190,7 +194,7 @@ void run_fused(Tensor& residual, const Tensor* previous_y, const Tensor* previou
     params.tokens      = tokens;
     params.hidden      = geometry.hidden;
     params.eps         = eps;
-    detail::hyper_connection_fused_mix_launch(params, stream);
+    detail::hyper_connection_fused_mix_launch(params, geometry.rank, stream);
 }
 
 void run_general(const Tensor& residual, const HyperConnectionWeights& weights, float eps,
@@ -312,11 +316,12 @@ std::size_t hyper_connection_mix_workspace_bytes(std::int32_t min_tokens, std::i
         throw std::invalid_argument("hyper_connection_mix_workspace_bytes: invalid low rank");
     }
     std::size_t bytes = general_bytes(max_tokens, inject, hidden, rank);
-    // The small-T workspace does not depend on H or on the format.
-    if (rank == kHcRank && detail::hyper_connection_fused_compiled(hidden, false, false) &&
+    // The small-T workspace depends on the rank only (not on H or the format); every rank it
+    // serves has a Q8 route.
+    if (detail::hyper_connection_fused_compiled(hidden, rank, false, false) &&
         min_tokens <= kHcFusedMaxT) {
         bytes = std::max(bytes, detail::hyper_connection_fused_workspace_bytes(
-                                    std::min(max_tokens, kHcFusedMaxT)));
+                                    std::min(max_tokens, kHcFusedMaxT), rank));
     }
     return bytes;
 }

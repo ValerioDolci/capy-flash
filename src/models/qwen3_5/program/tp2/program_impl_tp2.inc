@@ -90,6 +90,17 @@ ProgramImpl::PeerRuntime::PeerRuntime(DeviceContext& peer_device, const Sequence
         if (own.qwen4->expert_table) {
             qwen4_expert_table = own.qwen4->expert_table->bind(backing);
         }
+        if (own.qwen4->resident_layers > 0) {
+            for (std::size_t plane = 0; plane < qwen4_resident_pool.size(); ++plane) {
+                qwen4_resident_pool[plane] =
+                    static_cast<std::byte*>(own.qwen4->resident_pool[plane].bind(backing).data);
+            }
+            qwen4_resident_divisors =
+                static_cast<float*>(own.qwen4->resident_divisors->bind(backing).data);
+            for (const LayoutRegion& region : own.qwen4->resident_a16) {
+                qwen4_resident_a16.push_back(static_cast<std::byte*>(region.bind(backing).data));
+            }
+        }
         if (own.qwen4->expert_slots > 0) {
             qwen4_cache_pool =
                 own.qwen4->bind_pool(elastic_arena ? elastic_arena->span() : backing);

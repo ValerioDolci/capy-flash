@@ -21,6 +21,12 @@
 // memory (the Down kernel is a template on Parts = H / 2560; Parts = 1 is the H = 2560 code). Its
 // Up launch has H / 16 = 320 CTAs, which load their operands straight into registers (staged, they
 // would need 1.5 waves). NVFP4 and BF16 run at H = 2560 only.
+// Q8 at H = 5120 also runs at low rank 640 (hyper_connection_fused_mix_launch): three launches, the
+// H = 5120 Down kernel on Down rows [0, 320) and then on rows [320, 644) (the second 320 low-rank
+// rows and the inject rows: a rank-320 Down of its own), and an Up + mix over K = 640
+// (up_rank640.cu).
+// Q8 at H = 2048 / low rank 256 has the same two launches at its own lane, rank and Up K_pad
+// (mix_h2048.cu).
 // The decomposition (Down split by lane, MMA with the tokens as N, exact magic-number widening of
 // Q8 codes to FP16) comes from the fused BF16/FP8 hyper-connection kernel of ninfer6000
 // (src/ops/launcher/hyperconnection.cu, Copyright Lars Karlslund, Apache-2.0).
@@ -1175,18 +1181,62 @@ bool hyper_connection_fused_supported() {
     return support[device] == 1;
 }
 
-std::size_t hyper_connection_fused_workspace_bytes(std::int32_t tokens) {
+std::size_t hyper_connection_fused_workspace_bytes(std::int32_t tokens, std::int32_t rank) {
     const auto t = static_cast<std::size_t>(tokens);
-    return (t * kS * 4 + 255) / 256 * 256 + t * kR * 2; // square sums FP32 [T,S], low FP16 [T,R]
+    // square sums FP32 [T,S], low FP16 [T,R]
+    return (t * kS * 4 + 255) / 256 * 256 + t * static_cast<std::size_t>(rank) * 2;
 }
 
-bool hyper_connection_fused_compiled(std::int32_t hidden, bool fp4, bool bf16) {
-    return hidden == kH || (hidden == 2 * kH && !fp4 && !bf16);
+bool hyper_connection_fused_compiled(std::int32_t hidden, std::int32_t rank, bool fp4, bool bf16) {
+    const bool q8_wide = hidden == 2 * kH && !fp4 && !bf16;
+    const bool q8_2048 = hidden == 2048 && rank == 256 && !fp4 && !bf16; // mix_h2048.cu
+    return (rank == kR && (hidden == kH || q8_wide)) || (rank == 2 * kR && q8_wide) || q8_2048;
 }
 
-void hyper_connection_fused_mix_launch(const HcFusedMix& params, cudaStream_t stream) {
-    if (!hyper_connection_fused_compiled(params.hidden, params.fp4, params.bf16))
-        throw std::invalid_argument("hyper_connection small-T route: unsupported hidden width");
+namespace {
+
+// Q8 at H = 2 kH, low rank 2 kR: the rank-kR Down kernel of H = 2 kH (unchanged) over rows
+// [0, kR) of the low-rank projection, then over rows [kR, 2 kR + kS) (the second kR low-rank rows
+// and the inject rows), each launch writing its kR rows of low into its own half, low = [2][T][kR],
+// and both the same square sums; then the Up + mix over K = 2 kR (up_rank640.cu). The second Down
+// launch is a programmatic dependent of the first, which it waits for, so the Up launch's
+// dependency wait also covers the first.
+void launch_rank640(const HcFusedMix& params, cudaStream_t stream) {
+    const auto wide           = static_cast<std::int64_t>(kS) * params.hidden;
+    const std::int32_t tokens = params.tokens;
+    const auto& down          = kDownKernelsWide[tokens - 1];
+    for (int half = 0; half < 2; ++half) {
+        HcFusedMix p = params;
+        // Rows [kR h, kR h + kR) of the low-rank projection; the second half also has the inject
+        // rows past them (params.rows - 2 kR of them).
+        p.rows          = half == 0 ? kR : params.rows - kR;
+        p.down_codes    = params.down_codes + kR * half * wide;
+        p.down_scales   = params.down_scales + kR * half * (wide / 32);
+        p.low           = params.low + static_cast<std::int64_t>(kR) * tokens * half;
+        p.inject        = half == 0 ? nullptr : params.inject;
+        const int tiles = (p.rows + kTile - 1) / kTile;
+        CUDA_CHECK(pdl::launch_dependent(
+            pdl::LaunchConfig{dim3(tiles * 2 * kS), dim3(kThreads), 0, stream}, down, make_maps(p),
+            p));
+    }
+    hc_up_mix_rank640_launch(params, stream);
+}
+
+} // namespace
+
+void hyper_connection_fused_mix_launch(const HcFusedMix& params, std::int32_t rank,
+                                       cudaStream_t stream) {
+    if (!hyper_connection_fused_compiled(params.hidden, rank, params.fp4, params.bf16))
+        throw std::invalid_argument(
+            "hyper_connection small-T route: unsupported hidden width or low rank");
+    if (params.hidden == 2048) {
+        hc_fused_mix_h2048_launch(params, stream);
+        return;
+    }
+    if (rank != kR) {
+        launch_rank640(params, stream);
+        return;
+    }
     const bool wide        = params.hidden != kH; // Q8 at 2 kH
     const int tiles        = (params.rows + kTile - 1) / kTile;
     const HcFusedMaps maps = make_maps(params);

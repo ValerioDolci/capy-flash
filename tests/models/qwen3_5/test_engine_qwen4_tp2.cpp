@@ -16,6 +16,8 @@
 //      forms give identical bits, so any difference is a capture or ordering bug.
 //   3. YaRN x4 (rope_yarn_factor 4, the table installed by the Engine on each rank), mapped
 //      experts: tp 2 scores within the same tp 1 envelope, and different from the plain RoPE ones.
+// 1 and 2 run with each routed-expert backend: mapped, offload and resident (every expert of the
+// rank's partition copied to its GPU).
 #include "ninfer/engine.h"
 
 #include <cuda_runtime.h>
@@ -143,7 +145,8 @@ int main() {
         setenv("NINFER_QWEN4_EXPERT_FREEZE", "1", 1);
         for (const auto [experts, label] :
              {std::pair{ninfer::RoutedExpertBackend::Mapped, "mapped"},
-              std::pair{ninfer::RoutedExpertBackend::Offload, "offload"}}) {
+              std::pair{ninfer::RoutedExpertBackend::Offload, "offload"},
+              std::pair{ninfer::RoutedExpertBackend::Resident, "resident"}}) {
             const std::vector<float> tp1 = score(artifact, 1, ids, experts);
             const std::vector<float> tp2 = score(artifact, 2, ids, experts);
             failures += compare_scores(label, tp1, tp2, ids.size() - 1);

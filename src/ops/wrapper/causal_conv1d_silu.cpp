@@ -83,6 +83,13 @@ detail::CausalConvSplitGeometry resolve_split_geometry(const Tensor& x, const Te
     if (x.ne[0] == 10240 && out0.ne[0] == 2048 && out1.ne[0] == 2048 && out2.ne[0] == 6144) {
         return detail::CausalConvSplitGeometry::Rows2048x2048x6144;
     }
+    // The 16/32-head GDN geometry (Qwen4-35B-A3B) and one rank's 8/16-head half.
+    if (x.ne[0] == 8192 && out0.ne[0] == 2048 && out1.ne[0] == 2048 && out2.ne[0] == 4096) {
+        return detail::CausalConvSplitGeometry::Rows2048x2048x4096;
+    }
+    if (x.ne[0] == 4096 && out0.ne[0] == 1024 && out1.ne[0] == 1024 && out2.ne[0] == 2048) {
+        return detail::CausalConvSplitGeometry::Rows1024x1024x2048;
+    }
     throw std::invalid_argument("causal_conv1d: split received an unregistered row profile");
 }
 

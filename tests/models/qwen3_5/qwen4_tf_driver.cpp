@@ -188,8 +188,10 @@ int main(int argc, char** argv) {
                     options.routed_experts.backend = ninfer::RoutedExpertBackend::Offload;
                 } else if (v == "mapped") {
                     options.routed_experts.backend = ninfer::RoutedExpertBackend::Mapped;
+                } else if (v == "resident") {
+                    options.routed_experts.backend = ninfer::RoutedExpertBackend::Resident;
                 } else {
-                    throw std::invalid_argument("--experts offload|mapped");
+                    throw std::invalid_argument("--experts offload|mapped|resident");
                 }
             } else if (arg == "--slots") {
                 options.routed_experts.slots_per_layer =

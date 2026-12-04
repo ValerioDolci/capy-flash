@@ -23,6 +23,10 @@ void launch_q8_a16_warp_row_r4_p3(const Tensor&, const Weight&, Tensor&, cudaStr
 void launch_q8_a16_warp_row_r2_w2_p5(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_warp_row_r4_p10_t8(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_warp_row_r4_p3_t8(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void launch_q8_a16_warp_row_r4_p8(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void launch_q8_a16_warp_row_r4_p8_t8(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void launch_q8_a16_warp_row_r4_p2(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void launch_q8_a16_warp_row_r4_p2_t8(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 
 void launch_q8_a16_simt_r4_t4_w2_g16_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_q8_a16_sliced_r16_t16_w8_s2(const Tensor&, const Weight&, Tensor&, cudaStream_t);

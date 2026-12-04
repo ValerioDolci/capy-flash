@@ -75,9 +75,11 @@ constexpr std::array kShapes{
     ShapeEntry{20480, 640, select_q8_generic},
     // Qwen4Exp MTP stem: fc_embedding and fc_hidden (the latter over S columns per token).
     ShapeEntry{2560, 2560, select_q8_qwen4_rows_k2560},
-    // Qwen4Exp Vision merger output (the Qwen3.5 tower's [4608 -> H] projection at H = 2560): the
-    // 27B merger's K and T selection (its MMA and SIMT routes are generic over 64-row multiples).
+    // Qwen4Exp Vision merger output (the Qwen3.5 tower's [4608 -> H] projection at H = 2560 and at
+    // H = 2048): the 27B merger's K and T selection (its MMA and SIMT routes are generic over
+    // 64-row multiples).
     ShapeEntry{2560, 4608, select_q8_n5120_k4608},
+    ShapeEntry{2048, 4608, select_q8_n5120_k4608},
     // Qwen3.5 Vision tower stored Q8 (a Flash-Next tower recipe): q|k|v, attention output, MLP
     // fc1/fc2 and the patch embedding, on the generic routes (K 4304 is padded to whole groups).
     ShapeEntry{3456, 1152, select_q8_generic},
@@ -99,6 +101,30 @@ constexpr std::array kShapes{
     ShapeEntry{2304, 2048, select_q8_generic},
     ShapeEntry{6912, 2304, select_q8_generic},
     ShapeEntry{2304, 3456, select_q8_generic},
+    // Qwen4Exp at hidden 2048 (Qwen4-35B-A3B), the dense projections of the Q8 recipe on the
+    // generic routes: QSA q|k|gate|v (16 query + 2 KV heads) and output, GDN q|k|v|z (16 key + 32
+    // value heads), a|b and output, indexer q|k (4 heads of 128 or 256), PLE key|value,
+    // hyper-connection Down(+inject) and Up at low rank 256; at tp 2 one rank's QSA q|k|gate|v
+    // (8 + 1 heads) and GDN a|b. The shared-expert gate|up and down, the tp 2 row halves of the
+    // attention and GDN output (the [2048, 2048] of the MTP stem) and one rank's GDN q|k|v|z
+    // (8 + 16 heads) take the warp-row decode routes of the Flash-Next decode rows and shared
+    // expert.
+    ShapeEntry{9216, 2048, select_q8_generic},
+    ShapeEntry{2048, 4096, select_q8_generic},
+    ShapeEntry{12288, 2048, select_q8_generic},
+    ShapeEntry{64, 2048, select_q8_few_rows_wide_k},
+    ShapeEntry{640, 2048, select_q8_generic},
+    ShapeEntry{1280, 2048, select_q8_generic},
+    ShapeEntry{1024, 2048, select_q8_qwen4_rows_k2048},
+    ShapeEntry{2048, 512, select_q8_qwen4_n2048_k512},
+    ShapeEntry{10240, 2048, select_q8_generic},
+    ShapeEntry{2048, 2048, select_q8_qwen4_rows_k2048},
+    ShapeEntry{260, 8192, select_q8_few_rows_wide_k},
+    ShapeEntry{256, 8192, select_q8_few_rows_wide_k},
+    ShapeEntry{8192, 256, select_q8_generic},
+    ShapeEntry{4608, 2048, select_q8_generic},
+    ShapeEntry{6144, 2048, select_q8_qwen4_rows_k2048},
+    ShapeEntry{32, 2048, select_q8_few_rows_wide_k},
 };
 } // namespace
 

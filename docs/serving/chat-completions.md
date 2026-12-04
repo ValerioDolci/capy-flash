@@ -178,13 +178,18 @@ post-close model token, preparation is rejected with HTTP 400 code
 `thinking_budget_capacity_insufficient` rather than partially inserting control. The server does
 not promise that the model will emit nonempty content or a tool call after the marker.
 
-For Chat Completions, `reasoning_effort: "none"` requests disabled thinking. How the other
-values reach the template depends on the model:
+For Chat Completions, `reasoning_effort: "none"` (or its synonym `"off"`, the Qwen4 template's name)
+requests disabled thinking on every model. How the other
+values reach the template depends on the model's chat format, which the server reads from the
+template it renders with:
 
 - Qwen3.8: the server folds them onto the tiers the template distinguishes before rendering:
   `high`, `max`, and `adaptive` render as `xhigh`; `minimal` renders as `low`; `low`, `medium`, and
   `xhigh` pass through unchanged. This works with published artifacts because the template they
   embed is left untouched. A number is rejected with HTTP 400.
+- Qwen4 (template with compact `<think>…</think>` reasoning): the template knows `xhigh`, `high`
+  (its default), `low` and `off`; `minimal` renders as `low`, `medium` and `adaptive` as `high`, `max`
+  as `xhigh`. A number is rejected with HTTP 400.
 - Inkling 2: every name passes as is and the template maps it (`minimal` 0.1, `low` 0.2, `medium`
   0.7, `high` 0.9, `xhigh` and `max` 0.99); `adaptive` keeps the template's default effort with
   thinking on. A number in [0, 0.99] is the effort itself (`reasoning_effort: 0.5`, or the same in

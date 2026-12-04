@@ -95,6 +95,8 @@ public:
                         const ToolChoice& tool_choice                     = {}) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;
+    // The chat format recognized from the template in use (CompiledChatTemplate::resolve).
+    [[nodiscard]] ChatFormat chat_format() const noexcept;
 
 private:
     class Impl;

@@ -33,8 +33,8 @@ constexpr std::array kGeometries{
     Geometry{13312, 2560, 359U}, Geometry{640, 2560, 367U}, Geometry{2560, 6144, 373U},
     Geometry{16384, 2560, 379U}, Geometry{96, 2560, 383U}, Geometry{1280, 2560, 389U},
     Geometry{2560, 640, 397U}, Geometry{2560, 2560, 401U},
-    // Qwen4Exp Vision merger output [2560, 4608].
-    Geometry{2560, 4608, 443U},
+    // Qwen4Exp Vision merger output [H, 4608] at H = 2560 and 2048.
+    Geometry{2560, 4608, 443U}, Geometry{2048, 4608, 647U},
     // Qwen3.5 Vision tower stored Q8.
     Geometry{3456, 1152, 449U}, Geometry{1152, 1152, 457U}, Geometry{4304, 1152, 461U},
     Geometry{1152, 4304, 463U}, Geometry{1152, 1536, 467U},
@@ -43,7 +43,19 @@ constexpr std::array kGeometries{
     // ... and of the GDN q|k|v|z and a|b projections (warp-row decode routes).
     Geometry{8192, 2560, 433U}, Geometry{48, 2560, 439U},
     // Two-device vocabulary-row half of a Q8 output head.
-    Geometry{124160, 5120, 421U}};
+    Geometry{124160, 5120, 421U},
+    // The dense projections of the Q8 recipe at hidden 2048 (Qwen4-35B-A3B): QSA q|k|gate|v (16
+    // query
+    // + 2 KV heads) and its tp 2 shard, attention and GDN output and their tp 2 row halves (also
+    // the MTP stem), GDN q|k|v|z (16 key + 32 value heads) and a|b with their tp 2 shards, indexer
+    // q|k (4 heads of 128 and of 256), shared-expert gate|up and down, PLE key|value, and the
+    // hyper-connection Down(+inject) and Up at low rank 256.
+    Geometry{9216, 2048, 557U}, Geometry{4608, 2048, 563U}, Geometry{2048, 4096, 569U},
+    Geometry{2048, 2048, 571U}, Geometry{12288, 2048, 577U}, Geometry{6144, 2048, 587U},
+    Geometry{64, 2048, 593U}, Geometry{32, 2048, 599U}, Geometry{640, 2048, 601U},
+    Geometry{1280, 2048, 607U}, Geometry{1024, 2048, 613U}, Geometry{2048, 512, 617U},
+    Geometry{10240, 2048, 619U}, Geometry{260, 8192, 631U}, Geometry{256, 8192, 641U},
+    Geometry{8192, 256, 643U}};
 
 int q8_a16_conformance() {
     int failures = 0;

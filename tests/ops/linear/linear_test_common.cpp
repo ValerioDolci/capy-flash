@@ -4,6 +4,7 @@
 #include "core/arena.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
+#include "ops/linear/fp8/fp8_dispatch.h"
 #include "ops/op_tester.h"
 
 #include <cuda_runtime.h>
@@ -336,8 +337,13 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
         GuardedOutput output(checked_elements(shape.n, invocation.t, "guarded output"));
         Tensor input(device_activation.p, DType::BF16, {shape.k, invocation.t});
         Tensor destination(output.data(), DType::BF16, {shape.n, invocation.t});
-        const std::size_t capacity = ops::linear_workspace_capacity_bytes(
-            weight.qtype, shape.n, shape.k, invocation.policy, invocation.t, invocation.t);
+        // A draft-head row block is admitted by its layout, which the shape registry cannot see.
+        const std::size_t capacity =
+            ops::detail::fp8_draft_row_block(weight)
+                ? ops::detail::fp8_draft_row_block_workspace_bytes(invocation.t)
+                : ops::linear_workspace_capacity_bytes(weight.qtype, shape.n, shape.k,
+                                                       invocation.policy, invocation.t,
+                                                       invocation.t);
         DeviceArena workspace(std::max<std::size_t>(capacity, 256));
         std::unique_ptr<DeviceContext> graph_context;
         DecodeGraphDefinition graph_definition;

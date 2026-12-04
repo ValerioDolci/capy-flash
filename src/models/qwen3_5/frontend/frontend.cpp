@@ -40,10 +40,26 @@ using Clock  = std::chrono::steady_clock;
 namespace fi = frontend;
 
 constexpr std::string_view kThinkClose = "</think>";
-constexpr std::string_view kThinkingControl =
+// The format's tags. A tokenizer may mark them special (Qwen4's does): the output reading and the
+// grammar still see their text, which closes the reasoning and delimits tool calls.
+constexpr std::array<std::string_view, 4> kFormatTags = {"<think>", "</think>", "<tool_call>",
+                                                         "</tool_call>"};
+
+std::vector<TokenId> format_special_tokens(const fi::Tokenizer& tokenizer) {
+    std::vector<TokenId> result;
+    for (const std::string_view tag : kFormatTags) {
+        const std::vector<TokenId> ids = tokenizer.encode(tag);
+        if (ids.size() == 1 && tokenizer.is_special_token(ids.front())) {
+            result.push_back(ids.front());
+        }
+    }
+    return result;
+}
+
+// The thinking-budget control: this guidance, then the chat format's canonical close.
+constexpr std::string_view kThinkingGuidance =
     "\n\n Considering the limited time by the user, I have to give the solution based on the "
-    "thinking directly now.\n</think>\n\n";
-static_assert(kThinkingControl.ends_with(fi::kCanonicalReasoningCloseSerialization));
+    "thinking directly now.";
 static_assert(kMaximumVisionItemTokens == kMaximumMaxVisionTokens);
 constexpr double kRescaleFactor = 1.0 / 255.0;
 constexpr double kVideoFps      = 2.0;
@@ -343,7 +359,7 @@ void assign_text_positions(PreparedPromptData& prompt) {
 // Appends text tokens to a prompt with Vision items. The M-RoPE positions are axis-major
 // ([3][length]); a text token after the media sits at index + rope_delta on every axis, exactly
 // where decoding would place a generated token, so the continuation reads the same positions the
-// first reply was sampled at. The prompt must end with text (the chat template's "<think>\n").
+// first reply was sampled at. The prompt must end with text (the chat template's thinking opener).
 void append_text_positions(PreparedPromptData& prompt, std::span<const TokenId> appended) {
     const std::size_t old_count = prompt.token_ids.size();
     if (old_count == 0 || prompt.positions.size() != old_count * 3 ||
@@ -644,6 +660,7 @@ class Frontend::Impl {
 public:
     Impl(const FrontendResources& resources, FrontendOptions options)
         : chat_template(compile_chat_template(resources, options.chat_template_path)),
+          reasoning(fi::reasoning_serialization(chat_template.format())),
           tokenizer(resources.tokenizer),
           processor(options.vision_enabled ? processor_options(resources) : fi::ProcessorOptions{}),
           vision_enabled(options.vision_enabled), max_context(options.max_context) {
@@ -685,16 +702,24 @@ public:
             }
             defaults.token_ids.push_back(token);
         }
-        std::vector<TokenId> encoded = tokenizer->encode(kThinkingControl);
+        const std::string control = std::string(kThinkingGuidance) + std::string(reasoning.close);
+        std::vector<TokenId> encoded = tokenizer->encode(control);
         if (encoded.empty()) {
             throw std::invalid_argument(
                 "Qwen tokenizer cannot encode the canonical thinking control suffix");
         }
+        format_specials = format_special_tokens(*tokenizer);
         const std::string exact =
             tokenizer->decode(encoded, fi::DecodeOptions{.skip_special_tokens = false});
-        const std::string presented =
-            tokenizer->decode(encoded, fi::DecodeOptions{.skip_special_tokens = true});
-        if (exact != kThinkingControl || presented.find(kThinkClose) == std::string::npos) {
+        std::string presented;
+        for (const TokenId token : encoded) {
+            const fi::DecodedTokenView decoded = tokenizer->decoded_token(token);
+            if (!decoded.special || std::find(format_specials.begin(), format_specials.end(),
+                                              token) != format_specials.end()) {
+                presented += decoded.bytes;
+            }
+        }
+        if (exact != control || presented.find(kThinkClose) == std::string::npos) {
             throw std::invalid_argument(
                 "Qwen tokenizer cannot present the canonical thinking control suffix");
         }
@@ -707,16 +732,19 @@ public:
         }
         thinking_control_tokens = std::make_shared<const std::vector<TokenId>>(std::move(encoded));
         constraints             = std::make_shared<fi::ConstraintCompiler>(
-            tokenizer, defaults.token_ids, options.grammar_cache_bytes, options.constraint_limits);
+            tokenizer, defaults.token_ids, format_specials, options.grammar_cache_bytes,
+            options.constraint_limits);
     }
 
     fi::CompiledChatTemplate chat_template;
+    fi::ReasoningSerialization reasoning;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     fi::ProcessorOptions processor;
     std::shared_ptr<fi::MediaPreprocessCache> media_cache;
     StopPolicy defaults;
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
+    std::vector<TokenId> format_specials;
     // Structured output: built lazily on the first constrained request (output_constraint.h).
     std::shared_ptr<fi::ConstraintCompiler> constraints;
     bool vision_enabled       = true;
@@ -1052,9 +1080,10 @@ ReasoningGuardTokens Frontend::reasoning_guard_tokens() const {
     ReasoningGuardTokens tokens;
     // The bare canonical close, not the thinking-budget message: the reply chose to stop, it was
     // not cut short.
-    tokens.close_suffix   = impl_->tokenizer->encode(fi::kCanonicalReasoningCloseSerialization);
+    tokens.close_suffix   = impl_->tokenizer->encode(impl_->reasoning.close);
     tokens.stop_token_ids = impl_->defaults.token_ids;
     tokens.think_close    = impl_->tokenizer->encode(kThinkClose);
+    tokens.think_open     = impl_->tokenizer->encode(impl_->reasoning.open);
     return tokens;
 }
 
@@ -1079,15 +1108,18 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     std::unique_ptr<text::GrammarSession> grammar;
     if (constraint) {
         grammar = fi::make_constraint_session(*impl_->constraints, *prompt.data_, *constraint,
-                                              caller_stop, output);
+                                              caller_stop, output, impl_->reasoning.close);
     }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     if (output.raw) { policy.publish_stop_token = true; }
     return OutputSession(
-        impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
+        impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning,
+        impl_->reasoning.close, impl_->reasoning.tool_call, impl_->format_specials, thinking,
         impl_->thinking_control_tokens, prompt.data_->tool_call_output, std::move(grammar));
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }
+
+ChatFormat Frontend::chat_format() const noexcept { return impl_->chat_template.format(); }
 
 } // namespace ninfer::models::qwen3_5

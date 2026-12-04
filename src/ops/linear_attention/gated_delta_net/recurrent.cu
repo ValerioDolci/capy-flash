@@ -215,7 +215,8 @@ void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAll
                         cudaStream_t stream) {
     if (launch_registered_fold<FoldGeometry48x48, FoldGeometry30x32, FoldGeometry48x24,
                                FoldGeometry36x48, FoldGeometry36x24, FoldGeometry3x48,
-                               FoldGeometry3x24>(records, states, rows, active_rows, stream)) {
+                               FoldGeometry3x24, FoldGeometry30x16, FoldGeometry3x32,
+                               FoldGeometry3x16>(records, states, rows, active_rows, stream)) {
         return;
     }
     throw std::invalid_argument("GDN replay fold launcher received an unregistered geometry");

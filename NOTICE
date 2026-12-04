@@ -259,3 +259,10 @@ Neroued/ninfer (commit 77c2e5e2); its README.ninfer.md lists the adaptations:
 The grammar, JSON Schema, regex and choice front end (src/text/grammar,
 json_schema, schema_composition, json_input) and its tests come
 from Neroued/ninfer at the same commit.
+
+Qwen4 chat template
+-------------------
+tools/chat_templates/qwen4.jinja is llama.cpp's models/templates/Qwen4-35B-A3B.jinja (commit
+74e7f44650e264c311e777cd894e24f9847dc050), unchanged below an attribution header:
+  * The ggml authors -- https://github.com/ggml-org/llama.cpp
+    Copyright (c) 2023-2026 The ggml authors. MIT License (third_party/ggml-iq/LICENSE).

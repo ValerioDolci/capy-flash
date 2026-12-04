@@ -79,6 +79,17 @@ struct Qwen4PersistentLayout {
     std::array<std::size_t, 4> elastic_first{};
     std::array<std::size_t, 4> elastic_bytes{};
 
+    // Resident experts (Qwen4ResidentExperts), when resident_layers > 0: every routed expert of
+    // this rank's ID parity of the Text layers, then of the MTP layer under MTP, resident_slots
+    // per layer in four planar arrays, and the FP32 weight divisors [resident_layers * 3E].
+    std::int32_t resident_layers = 0;
+    std::int32_t resident_slots  = 0;
+    std::array<LayoutRegion, 4> resident_pool{};
+    std::optional<TensorLayout> resident_divisors;
+    // One region per A16 layer (Qwen4ResidentExperts::a16_bytes), in layer order; the planar
+    // pool then holds the W4A4 layers alone.
+    std::vector<LayoutRegion> resident_a16;
+
     // `backing`: the persistent arena, or the elastic arena when PersistentLayout::elastic_bytes.
     [[nodiscard]] std::array<std::byte*, 4> bind_pool(DeviceSpan backing) const;
     // Draft shortlist head (rank 0, Qwen4Exp MTP): I32 [draft_prefix + draft_extra] shortlist

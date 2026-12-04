@@ -49,9 +49,9 @@ using Format = MoeGgufFormat;
 using gguf_device::dequant8;
 using gguf_device::kRowBytes;
 
-constexpr int kHidden       = kMoeSlotsHidden;       // 2560
-constexpr int kInter        = kMoeSlotsIntermediate; // 640
-constexpr int kTopK         = kMoeSlotsTopK;         // 10
+constexpr int kHidden       = kMoeFlashNext.hidden;       // 2560
+constexpr int kInter        = kMoeFlashNext.intermediate; // 640
+constexpr int kTopK         = kMoeFlashNext.top_k;        // 10
 constexpr int kThreads      = 256;
 constexpr int kBK           = 64;                     // K elements per pipeline step
 constexpr int kChunksPerRow = kBK / 8;                // 16-byte chunks per smem row

@@ -32,13 +32,15 @@ std::int64_t numel_allow_zero(const Tensor& t, const char* label) {
     return total;
 }
 
-// Registered value-head counts: 48, and 24 for one rank of a two-device split.
-bool registered_heads(std::int32_t heads) { return heads == 48 || heads == 24; }
+// Registered value-head counts: 48 and 32, and 24 and 16 for one rank of a two-device split.
+bool registered_heads(std::int32_t heads) {
+    return heads == 48 || heads == 32 || heads == 24 || heads == 16;
+}
 
 void require_gate_shape(const Tensor& t, const char* label) {
     if (!registered_heads(t.ne[0]) || t.ne[2] != 1 || t.ne[3] != 1) {
         throw std::invalid_argument(std::string("gdn_gating: ") + label +
-                                    " must have shape [48|24,T]");
+                                    " must have shape [48|32|24|16,T]");
     }
 }
 

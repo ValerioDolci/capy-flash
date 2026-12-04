@@ -1,9 +1,12 @@
-// Hyper-connection Ops against FP64 oracles: 4 streams of H = 2560 and 5120, low rank 320 and 640;
-// Q8_G32_FP16 and BF16 Down/Up, and the NVFP4 option.
+// Hyper-connection Ops against FP64 oracles: 4 streams of H = 2560 and 5120, low rank 320 and 640,
+// and of H = 2048 at low rank 256; Q8_G32_FP16 and BF16 Down/Up, and the NVFP4 option. The small-T
+// route (T <= 8) runs at H = 2560 / R = 320 in every format, in Q8 at H = 5120 / R = 320 and 640
+// and in Q8 at H = 2048 / R = 256.
 //
-// --bench [H]: us per mixer of combine_mix (Q8, BF16) at T = 1, 2, 4, 8 in one CUDA Graph of 12
-// mixers over distinct device copies of the weights (they stream from DRAM, as in a forward). Run
-// it again with NINFER_QWEN4_HC_GENERAL=1 to time the general route.
+// --bench [H [R]]: us per mixer of combine_mix (Q8, BF16) at hidden width H and low rank R (default
+// 2560 and 320) for T = 1, 2, 4, 8, in one CUDA Graph of 12 mixers over distinct device copies of
+// the weights (they stream from DRAM, as in a forward). Run it again with
+// NINFER_QWEN4_HC_GENERAL=1 to time the general route.
 //
 // The mix oracle evaluates the complete formula of include/ninfer/ops/hyper_connection.h from the
 // represented BF16 inputs and the independently decoded Q8 weights. It ports the fused oracle of
@@ -753,10 +756,11 @@ int route_parity_case(const MixFixture& f, std::int32_t tokens, bool combine, st
     }
     const std::size_t used_narrow = static_cast<std::size_t>(kHidden) * tokens;
     const std::size_t used_wide   = static_cast<std::size_t>(kWide) * tokens;
-    const std::string label =
-        std::string("route parity ") + (f.weight_format == Format::Bf16 ? "bf16 " : "q8 ") +
-        "H=" + std::to_string(kHidden) + " " + (combine ? "combine_mix" : "mix") +
-        (f.inject ? " inject" : " head") + " T=" + std::to_string(tokens);
+    const std::string label       = std::string("route parity ") +
+                              (f.weight_format == Format::Bf16 ? "bf16 " : "q8 ") +
+                              "H=" + std::to_string(kHidden) + " R=" + std::to_string(kRank) + " " +
+                              (combine ? "combine_mix" : "mix") + (f.inject ? " inject" : " head") +
+                              " T=" + std::to_string(tokens);
     int failures = verify_reduction(label + " mixed", from_device_bf16(d_mixed[0].p, used_narrow),
                                     from_device_bf16(d_mixed[1].p, used_narrow), kMixed);
     if (f.inject) {
@@ -773,8 +777,9 @@ int route_parity_case(const MixFixture& f, std::int32_t tokens, bool combine, st
 
 // Kernel launches of one mix / combine_mix call, counted on its captured CUDA Graph. The count is
 // the Op's documented execution contract (hyper_connection.h, Execution: the small-T geometries
-// are exactly two launches, Down then Up + mix), not a transport probe; the general route is at
-// least five (norm, Down linear, gates, Up linear, collapse, plus the combine).
+// are exactly two launches, Down then Up + mix, three at R = 640), not a transport probe; the
+// general route is at least five (norm, Down linear, gates, Up linear, collapse, plus the
+// combine).
 std::size_t route_launches(const MixFixture& f, std::int32_t tokens, bool combine) {
     const std::size_t wide = static_cast<std::size_t>(kWide) * tokens;
     DeviceBuffer d_residual(wide * 2);
@@ -808,7 +813,9 @@ int expect_route(const MixFixture& f, std::int32_t tokens, bool combine, bool sm
     const char* forced = std::getenv("NINFER_QWEN4_HC_GENERAL");
     if (forced != nullptr && std::string(forced) == "1") small_t = false;
     const std::size_t launches = route_launches(f, tokens, combine);
-    if ((launches == 2) == small_t) return 0;
+    // The small-T route: Down then Up + mix; at R = 640, Down on each half of the Down rows.
+    const std::size_t small_t_launches = kRank == 640 ? 3 : 2;
+    if ((launches == small_t_launches) == small_t) return 0;
     std::cerr << "FAIL route H=" << kHidden << (f.weight_format == Format::Bf16 ? " bf16" : " q8")
               << (combine ? " combine_mix" : " mix") << " T=" << tokens << ": " << launches
               << " launches, expected the " << (small_t ? "small-T" : "general") << " route\n";
@@ -863,9 +870,10 @@ void bench(const MixFixture& f, const char* name) {
             per_mixer.push_back(elapsed.count() / (kReplays * kMixers));
         }
         std::sort(per_mixer.begin(), per_mixer.end());
-        std::printf("BENCH format=%s T=%d general_forced=%s us_per_mixer=%.2f (min %.2f)\n", name,
-                    T, forced != nullptr ? forced : "0", per_mixer[per_mixer.size() / 2],
-                    per_mixer.front());
+        std::printf(
+            "BENCH H=%d R=%d format=%s T=%d general_forced=%s us_per_mixer=%.2f (min %.2f)\n",
+            kHidden, kRank, name, T, forced != nullptr ? forced : "0",
+            per_mixer[per_mixer.size() / 2], per_mixer.front());
     }
 }
 
@@ -919,10 +927,11 @@ int main(int argc, char** argv) {
     }
     try {
         if (argc > 1 && std::string(argv[1]) == "--bench") {
-            if (argc > 2) { // --bench H: time the mixers at hidden width H (e.g. 5120)
+            if (argc > 2) { // --bench H [R]: time the mixers at hidden width H and low rank R
                 kHidden = std::stoi(argv[2]);
                 kWide   = kStreams * kHidden;
             }
+            if (argc > 3) kRank = std::stoi(argv[3]);
             bench(MixFixture(true, 0x9000U), "q8");
             bench(MixFixture(true, 0x9000U, Format::Bf16), "bf16");
             return 0;
@@ -1113,30 +1122,106 @@ int main(int argc, char** argv) {
                 ++failures;
             }
         }
-        // Low rank 640 at H = 5120 and 2560: the
-        // general route at every T (the small-T route is compiled for rank 320), Q8 and BF16.
+        // Low rank 640. At H = 5120, Q8 takes the small-T route for T <= 8 (the rank-320 Down on
+        // each half of the Down rows, Up over two 320-K halves) and the general route past it,
+        // BF16 the general route;
+        // at H = 2560 both take the general route at every T. The same oracle and criteria; the
+        // route is asserted and, at H = 5120, the two Q8 routes compared.
         kRank = 640;
         for (const std::int32_t hidden : {5120, 2560}) {
-            kHidden = hidden;
-            kWide   = kStreams * kHidden;
+            kHidden            = hidden;
+            kWide              = kStreams * kHidden;
+            const bool small_t = hidden == 5120;
             const MixFixture q8_r(true, 0x9500U + hidden);
             const MixFixture q8_r_head(false, 0xA500U + hidden);
             const MixFixture bf16_r(true, 0x9500U + hidden, Format::Bf16);
-            for (const std::int32_t tokens : {1, 4, 8, 9, 64}) {
+            for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 64}) {
                 failures += mix_case(q8_r, tokens, false, Execution::Eager, 0x25000U + tokens);
                 failures += mix_case(q8_r, tokens, true, Execution::Eager, 0x26000U + tokens);
-                failures += mix_case(bf16_r, tokens, true, Execution::Eager, 0x2F100U + tokens);
             }
-            failures += mix_case(q8_r_head, 8, false, Execution::Eager, 0x27008U);
+            for (const std::int32_t tokens : {1, 4, 8, 9, 64})
+                failures += mix_case(bf16_r, tokens, true, Execution::Eager, 0x2F100U + tokens);
+            for (const std::int32_t tokens : {1, 8, 9}) {
+                failures += mix_case(q8_r_head, tokens, false, Execution::Eager, 0x27000U + tokens);
+                failures += mix_case(q8_r_head, tokens, true, Execution::Eager, 0x27100U + tokens);
+            }
             failures += mix_case(q8_r, 4, true, Execution::Graph, 0x28004U);
-            failures += expect_route(q8_r, 4, true, false);
+            failures += mix_case(q8_r_head, 8, false, Execution::Graph, 0x28108U);
+            for (const bool combine : {false, true}) {
+                for (const std::int32_t tokens : {1, 4, 8})
+                    failures += expect_route(q8_r, tokens, combine, small_t);
+                failures += expect_route(q8_r_head, 8, combine, small_t);
+                failures += expect_route(q8_r, 9, combine, false);
+                failures += expect_route(bf16_r, 4, combine, false);
+            }
             const MixFixture q8_r_second(true, 0x9600U + hidden);
-            failures += chain_case(q8_r, q8_r_second, 4, Execution::Graph, 0x2D004U);
+            for (const std::int32_t tokens : {1, 4, 8}) {
+                failures +=
+                    chain_case(q8_r, q8_r_second, tokens, Execution::Eager, 0x2D000U + tokens);
+                failures +=
+                    chain_case(q8_r, q8_r_second, tokens, Execution::Graph, 0x2D100U + tokens);
+            }
+            if (small_t) {
+                for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8}) {
+                    failures += route_parity_case(q8_r, tokens, true, 0x2E000U + tokens);
+                    failures += route_parity_case(q8_r, tokens, false, 0x2E100U + tokens);
+                }
+                failures += route_parity_case(q8_r_head, 8, false, 0x2E200U);
+                failures += route_parity_case(q8_r_head, 1, true, 0x2E300U);
+            }
         }
         if (ops::hyper_connection_mix_workspace_bytes(4, 4, true, 5120, 640) <=
             ops::hyper_connection_mix_workspace_bytes(4, 4, true, 5120, 320)) {
             std::cerr << "FAIL workspace at rank 640 is not larger than at 320\n";
             ++failures;
+        }
+        // H = 2048 / low rank 256: Q8 on the small-T route for T <= 8 and the general route past
+        // it, BF16 on the general route at every T. The same oracle and criteria; the route is
+        // asserted and the two Q8 routes compared.
+        kHidden = 2048;
+        kWide   = kStreams * kHidden;
+        kRank   = 256;
+        {
+            for (const std::int32_t tokens : {1, 72}) {
+                failures += grouped_norm_case(tokens, 0x3100U + tokens);
+                failures += combine_expand_case(tokens, 0x3400U + tokens);
+            }
+            const MixFixture q8_s(true, 0x9810U);
+            const MixFixture q8_s_head(false, 0xA810U);
+            const MixFixture bf16_s(true, 0x9810U, Format::Bf16);
+            for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 64}) {
+                failures += mix_case(q8_s, tokens, false, Execution::Eager, 0x35000U + tokens);
+                failures += mix_case(q8_s, tokens, true, Execution::Eager, 0x36000U + tokens);
+            }
+            for (const std::int32_t tokens : {1, 4, 8, 9, 64})
+                failures += mix_case(bf16_s, tokens, true, Execution::Eager, 0x3F100U + tokens);
+            for (const std::int32_t tokens : {1, 8, 9}) {
+                failures += mix_case(q8_s_head, tokens, false, Execution::Eager, 0x37000U + tokens);
+                failures += mix_case(q8_s_head, tokens, true, Execution::Eager, 0x37100U + tokens);
+            }
+            failures += mix_case(q8_s, 4, true, Execution::Graph, 0x38004U);
+            failures += mix_case(q8_s_head, 8, false, Execution::Graph, 0x38108U);
+            const MixFixture q8_s_second(true, 0x9910U);
+            for (const std::int32_t tokens : {1, 4, 8}) {
+                failures +=
+                    chain_case(q8_s, q8_s_second, tokens, Execution::Eager, 0x3D000U + tokens);
+                failures +=
+                    chain_case(q8_s, q8_s_second, tokens, Execution::Graph, 0x3D100U + tokens);
+            }
+            for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8}) {
+                failures += route_parity_case(q8_s, tokens, true, 0x3E000U + tokens);
+                failures += route_parity_case(q8_s, tokens, false, 0x3E100U + tokens);
+            }
+            failures += route_parity_case(q8_s_head, 8, false, 0x3E200U);
+            failures += route_parity_case(q8_s_head, 1, true, 0x3E300U);
+            for (const bool combine : {false, true}) {
+                for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8})
+                    failures += expect_route(q8_s, tokens, combine, true);
+                failures += expect_route(q8_s_head, 1, combine, true);
+                failures += expect_route(q8_s_head, 8, combine, true);
+                failures += expect_route(q8_s, 9, combine, false);
+                failures += expect_route(bf16_s, 4, combine, false);
+            }
         }
         kRank   = 320;
         kHidden = 2560;

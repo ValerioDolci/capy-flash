@@ -49,6 +49,8 @@ public:
     // offload backend (CPU path, device divisor table); empty for per-expert banks.
     std::vector<float> mtp_host_divisors;
     std::optional<execution::Qwen4ExpertBank> peer_mtp_bank; // tp 2: rank 1's MTP bank
+    // Resident backend: the banks both ranks copied their experts from (Text layers, then MTP).
+    std::vector<execution::Qwen4ExpertBank> resident_banks;
     std::unique_ptr<execution::Qwen4MoeProbe> mtp_probe;
     // tp 2: rank 1's expert backend (the odd expert IDs).
     std::unique_ptr<execution::Qwen4RoutedExperts> peer_experts;

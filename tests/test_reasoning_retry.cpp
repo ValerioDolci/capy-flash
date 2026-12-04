@@ -127,6 +127,24 @@ int main() {
                           "a caller stop token was treated as the model's end of turn");
     }
 
+    // Qwen4 (compact reasoning): the close suffix is the bare </think>.
+    {
+        ninfer::ReasoningGuardTokens qwen4 = tokens;
+        qwen4.close_suffix                 = {248069};
+        const std::vector<TokenId> open{100, 101, 248046};
+        const auto closed = plan_reasoning_retry(stopped(open), qwen4);
+        failures += check(closed.trigger == ReasoningRetryTrigger::StopInReasoning &&
+                              closed.appended == std::vector<TokenId>({100, 101, 248069}) &&
+                              closed.injected_tokens == 1,
+                          "a Qwen4 stop inside the reasoning is not closed with the bare </think>");
+        const std::vector<TokenId> empty{100, 248069, 248046};
+        const auto resumed = plan_reasoning_retry(stopped(empty), qwen4);
+        failures += check(resumed.trigger == ReasoningRetryTrigger::EmptyAfterClose &&
+                              resumed.appended == std::vector<TokenId>({100, 248069}) &&
+                              resumed.injected_tokens == 0,
+                          "an empty Qwen4 reply after </think> is not resumed from the same point");
+    }
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

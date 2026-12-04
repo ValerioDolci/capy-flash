@@ -8,7 +8,9 @@ each dense projection group and the output head have N % 128 == 0 and K % 64 == 
 NVFP4-dense recipe applies too. Adapted from sybrix's flash-next-reference/gen_synthetic.py.
 ``dense=True`` writes a dense Qwen4 checkpoint instead (BF16 SwiGLU MLP of width DENSE_IR in every
 block and in the MTP layer, no MoE field), ``ple=False`` one without the n-gram embedding (empty
-ple_layer_ids).
+ple_layer_ids), ``bf16_experts=True`` every routed expert (Text and MTP) as one BF16 matrix per
+projection (the layout of a BF16 release saved by the Transformers classes), ``bf16_table=True`` the
+n-gram table as BF16 row shards without a multiplier (the same release's table).
 """
 
 from __future__ import annotations
@@ -179,7 +181,19 @@ def _block_fp8(tensors: dict, prefix: str, shape, generator: torch.Generator) ->
     tensors[prefix + ".weight_scale_inv"] = (torch.rand(tiles, generator=generator) * 4e-4 + 2e-4).to(torch.bfloat16)
 
 
-def write_checkpoint(path: Path, *, seed: int = 0, dense: bool = False, ple: bool = True) -> dict:
+def _bf16_expert(tensors: dict, prefix: str, shape, generator: torch.Generator) -> None:
+    tensors[prefix + ".weight"] = (torch.randn(shape, generator=generator) * 0.05).to(torch.bfloat16)
+
+
+def write_checkpoint(
+    path: Path,
+    *,
+    seed: int = 0,
+    dense: bool = False,
+    ple: bool = True,
+    bf16_experts: bool = False,
+    bf16_table: bool = False,
+) -> dict:
     """Write config, safetensors (two shards + index) and tokenizer files; return the tensors."""
     cfg = config(dense=dense, ple=ple)
     text = cfg["text_config"]
@@ -241,7 +255,9 @@ def write_checkpoint(path: Path, *, seed: int = 0, dense: bool = False, ple: boo
     mixer(lm + "hyper_connection_mixer.", inject=False)
     constants = ple_constants(text)
     table = torch.randn(constants["rows"], PLE_DIM // ((NGRAM - 1) * HEADS_PER_NGRAM), generator=g)
-    table = table.clamp(-4, 4).to(torch.float8_e4m3fn)
+    table = (
+        (table.clamp(-4, 4) * 0.015625).to(torch.bfloat16) if bf16_table else table.clamp(-4, 4).to(torch.float8_e4m3fn)
+    )
     for i, kind in enumerate(LAYER_TYPES):
         p = f"{lm}layers.{i}."
         mixer(p + "attn_hyper_connection.")
@@ -250,14 +266,15 @@ def write_checkpoint(path: Path, *, seed: int = 0, dense: bool = False, ple: boo
             gdn(p)
         else:
             attention(p)
-        moe(p, _nvfp4_expert)
+        moe(p, _bf16_expert if bf16_experts else _nvfp4_expert)
         if i + 1 in text["ple_layer_ids"]:
             e = p + "ple."
             emb = e + "ple_embedding."
             half = constants["rows"] // 2
             tensors[emb + "ngram_embedding.shard_0.weight"] = table[:half].clone()
             tensors[emb + "ngram_embedding.shard_1.weight"] = table[half:].clone()
-            tensors[emb + "ngram_embedding.weight_scale"] = torch.tensor([0.015625], dtype=torch.bfloat16)
+            if not bf16_table:
+                tensors[emb + "ngram_embedding.weight_scale"] = torch.tensor([0.015625], dtype=torch.bfloat16)
             tensors[emb + "layer_multipliers"] = torch.tensor(
                 [m - (1 << 64) if m >= 1 << 63 else m for m in constants["multipliers"]],
                 dtype=torch.int64,
@@ -277,7 +294,7 @@ def write_checkpoint(path: Path, *, seed: int = 0, dense: bool = False, ple: boo
     mixer("mtp.layers.0.attn_hyper_connection.")
     mixer("mtp.layers.0.mlp_hyper_connection.")
     attention("mtp.layers.0.")
-    moe("mtp.layers.0.", _block_fp8)
+    moe("mtp.layers.0.", _bf16_expert if bf16_experts else _block_fp8)
 
     path.mkdir(parents=True, exist_ok=True)
     (path / "config.json").write_text(json.dumps(cfg, indent=1))

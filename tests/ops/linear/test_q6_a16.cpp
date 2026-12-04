@@ -48,6 +48,16 @@ int q6_a16_conformance() {
     failures += run_shape("Q6_A16", ActivationCompute::A16, make_q6_g64_fp16_weight,
                           {248320, 2560, 199U, Comparison::Sampled, false, kN248320K2560});
 
+    // The output head at hidden 2048 (Qwen4-35B-A3B) and its tp 2 vocabulary half.
+    constexpr std::array kHeadK2048{
+        a16(1),  a16(2),  a16(3),  a16(4),  a16(8),   a16(9),   a16(16),  a16(17),
+        a16(32), a16(33), a16(64), a16(65), a16(128), a16(512), graph(1), graph(4),
+    };
+    failures += run_shape("Q6_A16", ActivationCompute::A16, make_q6_g64_fp16_weight,
+                          {248320, 2048, 227U, Comparison::Sampled, false, kHeadK2048});
+    failures += run_shape("Q6_A16", ActivationCompute::A16, make_q6_g64_fp16_weight,
+                          {124160, 2048, 229U, Comparison::Sampled, false, kHeadK2048});
+
     // Draft proposal head row blocks of the K = 2560 head (prefix views and gathered shortlist
     // rows: any row count, T = 1).
     constexpr std::array kDraftRows{a16(1), graph(1)};
@@ -55,6 +65,12 @@ int q6_a16_conformance() {
                           {98304, 2560, 211U, Comparison::Sampled, false, kDraftRows});
     failures += run_shape("Q6_A16", ActivationCompute::A16, make_q6_g64_fp16_weight,
                           {10536, 2560, 223U, Comparison::Full, false, kDraftRows});
+    // ... and of the hidden-2048 head (Qwen4-35B-A3B): a tp 2 rank's half of a split shortlist
+    // and gathered rows.
+    failures += run_shape("Q6_A16", ActivationCompute::A16, make_q6_g64_fp16_weight,
+                          {58528, 2048, 233U, Comparison::Sampled, false, kDraftRows});
+    failures += run_shape("Q6_A16", ActivationCompute::A16, make_q6_g64_fp16_weight,
+                          {10536, 2048, 239U, Comparison::Full, false, kDraftRows});
 
     constexpr std::array kVisionFull{
         convenience(4), a16(8),  a16(16),  a16(20),   a16(24),   a16(28),

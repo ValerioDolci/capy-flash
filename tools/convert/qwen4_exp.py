@@ -1,6 +1,8 @@
-"""Qwen4Exp architecture adapter (Qwen3.8-Flash-Next): config, logical parameters, groups.
+"""Qwen4Exp architecture adapter (Qwen3.8-Flash-Next, Qwen4, Qwen4Moe): config, logical parameters, groups.
 
-The mathematics is defined in docs/maintainer/qwen4-exp-model.md. Shared pieces (gated
+The mathematics is defined in docs/maintainer/qwen4-exp-model.md. The transformers classes Qwen4 (dense
+FFN, no PLE) and Qwen4Moe compute it too and save the same tensor names; their configs name the QSA blocks
+``indexed_attention``. Shared pieces (gated
 attention, GDN, a dense SwiGLU FFN, Vision) reuse the Qwen3.5 source mapping; hyper-connections,
 the QSA indexer, the n-gram PLE embedding and the expert banks are mapped here.
 
@@ -42,9 +44,12 @@ from .sources.modelopt import (
 )
 from .sources.safetensors import SafetensorsSource, tensor_source
 
-# Source architectures of the Qwen4Exp mathematics (Qwen3.8-Flash-Next); the artifact's Text is
-# Qwen4ExpForCausalLM (qwen4_exp_text) and its MTP layer Qwen4ExpMTP.
-ARCHITECTURES = ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+# Source architectures of the Qwen4Exp mathematics: Qwen4Exp (Qwen3.8-Flash-Next), dense or MoE, and
+# the transformers Qwen4 (dense FFN, no PLE) and Qwen4Moe classes built on it. The artifact's Text is
+# Qwen4ExpForCausalLM (qwen4_exp_text) and its MTP layer Qwen4ExpMTP whatever the source class.
+_QWEN4_DENSE = ("Qwen4ForConditionalGeneration", "Qwen4ForCausalLM")
+_QWEN4_MOE = ("Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")
+ARCHITECTURES = ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM") + _QWEN4_DENSE + _QWEN4_MOE
 
 _QWEN4_FIELDS = (
     "hc_count",
@@ -85,7 +90,18 @@ def text_config(source: dict, *, mtp: bool) -> dict:
     if not isinstance(architectures, list) or len(architectures) != 1 or not is_qwen4_exp(source):
         raise ValueError(f"unsupported Qwen4Exp architecture {architectures!r}")
     raw = source.get("text_config", source)
+    layer_types = raw.get("layer_types")
+    if isinstance(layer_types, list):
+        # transformers names the QSA blocks indexed_attention; the checkpoints and the artifact full_attention.
+        raw = {**raw, "layer_types": ["full_attention" if k == "indexed_attention" else k for k in layer_types]}
     dense = is_dense(raw)
+    if architectures[0] in _QWEN4_DENSE:
+        if not dense:
+            raise ValueError(f"{architectures[0]} is the dense Qwen4: the config must not name routed experts")
+        if raw.get("ple_layer_ids"):
+            raise ValueError(f"{architectures[0]} has no PLE, but the config names PLE layers")
+    elif architectures[0] in _QWEN4_MOE and dense:
+        raise ValueError(f"{architectures[0]} is the routed-expert Qwen4: the config needs num_experts")
     # The shared fields follow the Qwen3.5 normalization (dense, or the routed-expert fields). A dense
     # config may carry the HF MoE defaults: only intermediate_size is read.
     base_raw = {k: v for k, v in raw.items() if k not in _MOE_FIELDS} if dense else raw

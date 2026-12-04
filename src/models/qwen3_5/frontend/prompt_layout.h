@@ -21,7 +21,8 @@ struct PromptLayout {
 };
 
 [[nodiscard]] PromptLayout inspect_prompt_layout(const text::TemplateOutput& rendered,
-                                                 std::span<const Modality> media);
+                                                 std::span<const Modality> media,
+                                                 ChatFormat format);
 [[nodiscard]] std::optional<text::ByteSpan>
 unique_output_region(const text::TemplateOutput& rendered, std::uint32_t tag);
 [[nodiscard]] std::optional<std::size_t> source_boundary(const text::TemplateOutput& rendered,
