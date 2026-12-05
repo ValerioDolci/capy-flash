@@ -95,6 +95,9 @@ Json tool_call_parse_json(const ninfer::ToolCallParseDiagnostics& diagnostics) {
                 {"empty_arguments_omitted", diagnostics.empty_arguments_omitted},
                 {"schema_mismatch_arguments", diagnostics.schema_mismatch_arguments},
                 {"structural_salvage_count", diagnostics.structural_salvage_count},
+                {"discarded_bytes", diagnostics.discarded_bytes},
+                {"discarded_call_count", diagnostics.discarded_call_count},
+                {"overwritten_parameter_count", diagnostics.overwritten_parameter_count},
                 {"fallback_reason",
                  ninfer::tool_call_parse_fallback_reason_name(diagnostics.fallback_reason)}};
 }

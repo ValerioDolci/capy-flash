@@ -665,10 +665,21 @@ int test_structure_failures_and_name_salvage() {
                   "salvaged trailing content still counted as fallback");
     }
 
+    // A repeated parameter keeps its last value, as the official Qwen detectors read it.
     const std::string duplicate = tool_call("configure", {{"value", "first"}, {"value", "second"}});
-    failures +=
-        check_rejected(duplicate, contract, ninfer::ToolCallParseFallbackReason::DuplicateParameter,
-                       "duplicate parameter was silently overwritten");
+    {
+        const auto parsed = fi::parse_qwen_tool_call_output(duplicate, 64, contract);
+        failures += check(parsed.is_tool_call_response && parsed.tool_calls.size() == 1 &&
+                              parsed.diagnostics.overwritten_parameter_count == 1 &&
+                              parsed.diagnostics.fallback_reason ==
+                                  ninfer::ToolCallParseFallbackReason::None,
+                          "a repeated parameter did not keep the call");
+        if (parsed.tool_calls.size() == 1) {
+            failures += check(parsed.tool_calls.front().arguments_json == "{\"value\":\"second\"}",
+                              "a repeated parameter did not keep its last value: " +
+                                  parsed.tool_calls.front().arguments_json);
+        }
+    }
 
     const std::string unknown_tool = tool_call("other", {{"value", "x"}});
     {
@@ -964,24 +975,32 @@ int test_end_repairs_need_model_stop() {
     return failures;
 }
 
-// Prose after complete calls returns as content; prose that carries more call markup is a call the
-// parser could not read, so the whole region stays text instead of running only the first calls.
+// Prose after complete calls returns as content. Text after them that carries call markup is a call
+// the parser could not read: the complete calls are kept and that text is dropped, as the official
+// Qwen detectors do, and no call markup reaches the content.
 int test_trailing_prose_and_markup() {
-    const auto contract     = contract_for("configure", Json{{"value", Json{{"type", "string"}}}});
-    int failures            = 0;
-    const std::string first = tool_call("configure", {{"value", "x"}});
-    failures += check_rejected(first + "\nThen: <tool_call>\n<function=configure>\nbroken",
-                               contract, ninfer::ToolCallParseFallbackReason::TrailingContent,
-                               "calls before unreadable call markup were committed");
-    failures += check_rejected(first + "\nI will call <function=configure> next", contract,
-                               ninfer::ToolCallParseFallbackReason::TrailingContent,
-                               "calls before function markup in trailing text were committed");
-    // Every call tag counts, closers included: such prose holds a call the parser did not read.
+    const auto contract      = contract_for("configure", Json{{"value", Json{{"type", "string"}}}});
+    int failures             = 0;
+    const std::string first  = tool_call("configure", {{"value", "x"}});
+    const auto kept_dropping = [&](const std::string& tail, std::string_view message) {
+        const auto parsed = fi::parse_qwen_tool_call_output(first + tail, 64, contract);
+        return check(parsed.is_tool_call_response && parsed.tool_calls.size() == 1 &&
+                         parsed.content.empty() && parsed.trailing_content.empty() &&
+                         parsed.diagnostics.discarded_bytes ==
+                             tail.size() - tail.find_first_not_of(" \t\r\n") &&
+                         parsed.diagnostics.fallback_reason ==
+                             ninfer::ToolCallParseFallbackReason::None,
+                     std::string(message) + ": " + tail);
+    };
+    failures += kept_dropping("\nThen: <tool_call>\n<function=configure>\nbroken",
+                              "the call before unreadable call markup was not kept");
+    failures += kept_dropping("\nI will call <function=configure> next",
+                              "the call before function markup in trailing text was not kept");
+    // Every call tag counts, closers included: such text is not returned as prose.
     for (const std::string tag :
          {"</function>", "<parameter=value>", "</parameter>", "</tool_call>"}) {
-        failures += check_rejected(first + "\nDone, then " + tag + " more", contract,
-                                   ninfer::ToolCallParseFallbackReason::TrailingContent,
-                                   "calls before " + tag + " in trailing text were committed");
+        failures += kept_dropping("\nDone, then " + tag + " more",
+                                  "the call before " + tag + " in trailing text was not kept");
     }
 
     // Streaming: the prose before the calls was published rounds earlier; the trailing prose
@@ -1086,6 +1105,99 @@ int test_stray_tool_call_closer_after_calls() {
     return failures;
 }
 
+// Complete calls beside damaged markup: stray closers in any order and number, text glued to
+// closers, a call that does not parse, a call cut short. The official Qwen detectors (qwen3_coder,
+// qwen4) extract every complete call and ignore the rest; a region without a complete call stays
+// text, and names the request parsers or allowed_tools refuse keep the whole region text.
+int test_complete_calls_beside_damaged_markup() {
+    const auto contract      = contract_for("bash", Json{{"command", Json{{"type", "string"}}}});
+    const std::string ls     = tool_call("bash", {{"command", "ls"}});
+    const std::string pwd    = tool_call("bash", {{"command", "pwd"}});
+    const std::string broken = "<tool_call>bash>\n<parameter=command>\nwhoami\n</parameter>\n"
+                               "</function>\n</tool_call>";
+    const auto parse         = [&](const std::string& text,
+                           fi::ToolCallRegionEnd end = fi::ToolCallRegionEnd::ModelStop) {
+        return fi::parse_qwen_tool_call_output(text, 64, contract, end);
+    };
+    const auto commands = [](const fi::ParsedToolCallOutput& parsed) {
+        std::string joined;
+        for (const auto& call : parsed.tool_calls) {
+            joined += Json::parse(call.arguments_json).at("command").get<std::string>();
+            joined += ';';
+        }
+        return joined;
+    };
+    int failures = 0;
+
+    for (const std::string closers : {"</function></tool_call>", "</parameter></tool_call>",
+                                      "</function>\n</parameter>\n</tool_call>\n</tool_call>"}) {
+        const auto parsed = parse(ls + "\n" + pwd + "\n" + closers);
+        failures += check(parsed.is_tool_call_response && commands(parsed) == "ls;pwd;" &&
+                              parsed.trailing_content.empty() &&
+                              parsed.diagnostics.structural_salvage_count == 1 &&
+                              parsed.diagnostics.discarded_bytes == 0,
+                          "stray closers after complete calls lost the calls: " + closers);
+    }
+    {
+        const auto parsed = parse(ls + "\n</function>\n</parameter>\n" + pwd);
+        failures +=
+            check(commands(parsed) == "ls;pwd;" && parsed.diagnostics.structural_salvage_count == 1,
+                  "stray closers between two calls lost a call");
+    }
+    {
+        const std::string tail = "functionresults</parameter></function></tool_call>";
+        const auto parsed      = parse("Searching.\n" + ls + "\n" + pwd + "\n" + tail);
+        failures += check(parsed.is_tool_call_response && commands(parsed) == "ls;pwd;" &&
+                              parsed.content == "Searching." && parsed.trailing_content.empty() &&
+                              parsed.diagnostics.discarded_bytes == tail.size(),
+                          "text glued to closers after complete calls lost the calls");
+    }
+    for (const auto& [text, expected] :
+         std::initializer_list<std::pair<std::string, std::string_view>>{
+             {ls + "\n" + broken, "ls;"},
+             {ls + "\n" + broken + "\n" + pwd, "ls;pwd;"},
+             {broken + "\n" + pwd, "pwd;"}}) {
+        const auto parsed = parse(text);
+        failures += check(parsed.is_tool_call_response && commands(parsed) == expected &&
+                              parsed.content.empty() && parsed.trailing_content.empty() &&
+                              parsed.diagnostics.discarded_call_count == 1 &&
+                              parsed.diagnostics.discarded_bytes >= broken.size(),
+                          "a call that does not parse lost the complete calls: " + text);
+    }
+    {
+        const auto parsed = parse(ls + "\n<tool_call>\n<function=bash>\n<parameter=command>\nrm -",
+                                  fi::ToolCallRegionEnd::Cut);
+        failures += check(parsed.is_tool_call_response && commands(parsed) == "ls;" &&
+                              parsed.diagnostics.discarded_call_count == 1,
+                          "a call cut short lost the complete call before it");
+    }
+    {
+        const auto parsed = parse("Checking.\n" + ls + "\nand also\n" + pwd);
+        failures += check(parsed.is_tool_call_response && parsed.content == "Checking." &&
+                              commands(parsed) == "ls;pwd;" && parsed.trailing_content.empty() &&
+                              parsed.diagnostics.discarded_bytes == 9,
+                          "text between two calls lost a call or reached the content");
+    }
+
+    failures += check_rejected(broken + "\n" + broken, contract,
+                               ninfer::ToolCallParseFallbackReason::MalformedStructure,
+                               "a region without a complete call did not stay text");
+    failures += check_rejected(ls + "\n" + tool_call("bad.name", {{"command", "x"}}), contract,
+                               ninfer::ToolCallParseFallbackReason::InvalidToolName,
+                               "an unresolved name beside a complete call did not stay text");
+
+    fi::ToolCallOutputDecoder decoder(
+        output_contract_for("bash", Json{{"command", Json{{"type", "string"}}}}), 64);
+    std::string visible = decoder.feed("Let me check.\n");
+    visible += decoder.feed(ls + "\n" + pwd + "\nfunctionresults</parameter></tool_call>");
+    const auto terminal = decoder.finish(fi::ToolCallRegionEnd::ModelStop);
+    visible += terminal.content;
+    failures += check(visible == "Let me check." && terminal.tool_calls.size() == 2 &&
+                          terminal.diagnostics.discarded_bytes > 0,
+                      "streamed calls beside damaged markup leaked it or lost a call: " + visible);
+    return failures;
+}
+
 // Responses flattens a namespace member to `<namespace>__<name>` (openai_responses_request.cpp).
 // A catalog spelling of such a member resolves to that declared name, not to a plain tool that
 // shares its last segment; the plain tool keeps its own spellings.
@@ -1170,6 +1282,7 @@ int main() {
     failures += test_trailing_prose_and_markup();
     failures += test_unterminated_value_takes_no_call_markup();
     failures += test_stray_tool_call_closer_after_calls();
+    failures += test_complete_calls_beside_damaged_markup();
     failures += test_catalog_spelling_resolves_namespace_member();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

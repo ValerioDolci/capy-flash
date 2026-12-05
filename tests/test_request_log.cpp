@@ -770,11 +770,14 @@ int main() {
 
     GenerationOutcome salvaged_outcome = outcome;
     salvaged_outcome.tool_call_parse   = {
-          .marker_seen              = true,
-          .structured_call_count    = 1,
-          .salvaged_call_count      = 1,
-          .trailing_content_bytes   = 12,
-          .structural_salvage_count = 1,
+          .marker_seen                 = true,
+          .structured_call_count       = 1,
+          .salvaged_call_count         = 1,
+          .trailing_content_bytes      = 12,
+          .structural_salvage_count    = 1,
+          .discarded_bytes             = 50,
+          .discarded_call_count        = 1,
+          .overwritten_parameter_count = 1,
     };
     const Json salvaged_done =
         Json::parse(format_request_done_json("serve-test", 3004, context, salvaged_outcome));
@@ -784,6 +787,10 @@ int main() {
         salvaged_done.at("result").at("tool_call_parse").at("salvaged_call_count") == 1 &&
             salvaged_done.at("result").at("tool_call_parse").at("trailing_content_bytes") == 12 &&
             salvaged_done.at("result").at("tool_call_parse").at("structural_salvage_count") == 1 &&
+            salvaged_done.at("result").at("tool_call_parse").at("discarded_bytes") == 50 &&
+            salvaged_done.at("result").at("tool_call_parse").at("discarded_call_count") == 1 &&
+            salvaged_done.at("result").at("tool_call_parse").at("overwritten_parameter_count") ==
+                1 &&
             salvage_record && salvage_record->severity == OperationalSeverity::Info &&
             salvage_record->message ==
                 "req#7 tool call name salvaged (undeclared or catalog spelling) | 1 call(s)",

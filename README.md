@@ -29,7 +29,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.0**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.1**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -623,6 +623,16 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.17.1** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.1)): Qwen tool calls are read
+as the official Qwen parsers read them
+- Complete tool calls followed by stray closing tags, by text glued to them or by a call that does not parse are kept,
+  and the rest is dropped; a parameter written twice keeps its last value. Such replies were returned as text, and
+  an agent took them for its final answer: 5 of 81 runs of Qwen4-35B-A3B on our agentic coding bench, in three
+  configurations, ended that way.
+  The rule holds for every Qwen model ([rules](docs/serving/chat-completions.md)).
+- `install.sh --dir` with a relative path makes a working `current` link (#139, megakilo).
+- Every model runs the same machine code as v0.17.0.
 
 **v0.17.0** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.0)): Qwen4-35B-A3B on two
 16 GB GPUs, images included; dense Qwen4 ready for the 27B

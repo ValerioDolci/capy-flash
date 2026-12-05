@@ -28,6 +28,7 @@ constexpr std::string_view kParamOpen     = "<parameter=";
 constexpr std::string_view kParamClose    = "</parameter>";
 constexpr std::array kCallTags{kToolOpen,      kToolClose, kFunctionOpen,
                                kFunctionClose, kParamOpen, kParamClose};
+constexpr std::array kCloserTags{kToolClose, kFunctionClose, kParamClose};
 
 // Whether `text` holds any tag of the call markup.
 bool contains_call_markup(std::string_view text) {
@@ -47,10 +48,20 @@ struct RawToolCall {
     // Name kept as a call despite being undeclared, or repaired from a punctuated spelling to a
     // declared tool: counted in diagnostics.salvaged_call_count.
     bool salvaged = false;
-    // Repaired without guessing bytes: closers supplied at the model's stop, or a stray
-    // </parameter> or </tool_call> dropped where a parameter or the next call should open
-    // (diagnostics.structural_salvage_count).
+    // Repaired without guessing bytes: closers supplied at the model's stop, a stray </parameter>
+    // dropped where a parameter should open, or stray closers dropped where the next call should
+    // open (diagnostics.structural_salvage_count).
     bool structural = false;
+    // Parameters written again in this call; the last value is kept.
+    std::uint32_t overwritten_parameters = 0;
+};
+
+// What the region holds besides its complete calls.
+struct RegionRemainder {
+    // Start of the prose after the last call, returned as content; npos when there is none.
+    std::size_t trailing_begin    = std::string_view::npos;
+    std::uint32_t discarded_bytes = 0;
+    std::uint32_t discarded_calls = 0;
 };
 
 enum class JsonValueKind : std::uint8_t {
@@ -472,34 +483,65 @@ public:
         : text_(text), max_name_length_(max_name_length), contract_(contract),
           end_closes_call_(end == ToolCallRegionEnd::ModelStop) {}
 
-    // Where parsing stopped; meaningful when parse() returned TrailingContent.
-    mutable std::size_t stop_pos = 0;
-
-    FallbackReason parse(std::vector<RawToolCall>& calls) const {
-        std::size_t pos = 0;
+    // Reads the region as the official Qwen detectors do (qwen3_coder, qwen4): every complete call
+    // is kept and the rest is dropped - a call that does not parse up to the next `<tool_call>`,
+    // text between the calls, and text after them that carries call markup; prose after the last
+    // call returns as content. Without a complete call the reason of the first failure is
+    // returned and the region stays text. A name the request parsers or allowed_tools refuse
+    // keeps the whole region text, beside complete calls too.
+    FallbackReason parse(std::vector<RawToolCall>& calls, RegionRemainder& remainder) const {
+        FallbackReason first_failure = FallbackReason::None;
+        std::size_t pos              = 0;
         for (;;) {
             skip_format_whitespace(text_, pos);
-            if (pos == text_.size()) {
-                return calls.empty() ? FallbackReason::MalformedStructure : FallbackReason::None;
-            }
-            // A stray `</tool_call>` where the next call should open: no call is open, so dropping
-            // the tag repairs the region without guessing any bytes.
-            if (!calls.empty() && starts_with_at(text_, pos, kToolClose)) {
-                calls.back().structural = true;
-                pos += kToolClose.size();
-                continue;
+            if (pos == text_.size()) { break; }
+            // Stray closers where the next call should open: no call is open, so dropping them
+            // repairs the region without guessing any bytes.
+            if (!calls.empty()) {
+                if (const auto closer = std::find_if(
+                        kCloserTags.begin(), kCloserTags.end(),
+                        [&](std::string_view tag) { return starts_with_at(text_, pos, tag); });
+                    closer != kCloserTags.end()) {
+                    calls.back().structural = true;
+                    pos += closer->size();
+                    continue;
+                }
             }
             if (!starts_with_at(text_, pos, kToolOpen)) {
-                stop_pos = pos;
-                return calls.empty() ? FallbackReason::MalformedStructure
-                                     : FallbackReason::TrailingContent;
+                const std::size_t next = text_.find(kToolOpen, pos);
+                if (next == std::string_view::npos) {
+                    if (contains_call_markup(text_.substr(pos))) {
+                        remainder.discarded_bytes += static_cast<std::uint32_t>(text_.size() - pos);
+                    } else {
+                        remainder.trailing_begin = pos;
+                    }
+                    break;
+                }
+                remainder.discarded_bytes += static_cast<std::uint32_t>(next - pos);
+                pos = next;
+                continue;
             }
 
+            const std::size_t call_begin = pos;
             RawToolCall call;
             const FallbackReason failure = parse_tool_call(pos, call);
-            if (failure != FallbackReason::None) { return failure; }
-            calls.push_back(std::move(call));
+            if (failure == FallbackReason::None) {
+                calls.push_back(std::move(call));
+                continue;
+            }
+            if (failure != FallbackReason::MalformedStructure) { return failure; }
+            if (first_failure == FallbackReason::None) { first_failure = failure; }
+            const std::size_t next   = text_.find(kToolOpen, call_begin + kToolOpen.size());
+            const std::size_t resume = next == std::string_view::npos ? text_.size() : next;
+            remainder.discarded_bytes += static_cast<std::uint32_t>(resume - call_begin);
+            ++remainder.discarded_calls;
+            pos = resume;
         }
+        if (calls.empty()) {
+            return first_failure == FallbackReason::None ? FallbackReason::MalformedStructure
+                                                         : first_failure;
+        }
+        return FallbackReason::None;
     }
 
 private:
@@ -614,10 +656,6 @@ private:
             return FallbackReason::MalformedStructure;
         }
         const std::string_view name = text_.substr(name_begin, name_end - name_begin);
-        if (std::any_of(call.parameters.begin(), call.parameters.end(),
-                        [&](const RawParameter& existing) { return existing.name == name; })) {
-            return FallbackReason::DuplicateParameter;
-        }
 
         const std::size_t value_begin = name_end + 1;
         std::size_t value_end         = 0;
@@ -629,16 +667,27 @@ private:
             if (!end_closes_call_ || markup_follows(value_begin)) {
                 return FallbackReason::MalformedStructure;
             }
-            call.parameters.push_back(
-                RawParameter{.name = name, .value = text_.substr(value_begin)});
+            set_parameter(call, name, text_.substr(value_begin));
             call.structural = true;
             pos             = text_.size();
             return FallbackReason::None;
         }
-        call.parameters.push_back(RawParameter{
-            .name = name, .value = text_.substr(value_begin, value_end - value_begin)});
+        set_parameter(call, name, text_.substr(value_begin, value_end - value_begin));
         pos = value_end + kParamClose.size();
         return FallbackReason::None;
+    }
+
+    // A parameter written again keeps its first position and its last value.
+    static void set_parameter(RawToolCall& call, std::string_view name, std::string_view value) {
+        const auto existing =
+            std::find_if(call.parameters.begin(), call.parameters.end(),
+                         [&](const RawParameter& parameter) { return parameter.name == name; });
+        if (existing == call.parameters.end()) {
+            call.parameters.push_back(RawParameter{.name = name, .value = value});
+            return;
+        }
+        existing->value = value;
+        ++call.overwritten_parameters;
     }
 
     // Only a tool with declared parameters can tell a quoted delimiter from structure. A call to an
@@ -794,32 +843,29 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
     out.diagnostics.marker_seen = true;
 
     std::vector<RawToolCall> raw_calls;
+    RegionRemainder remainder;
     const std::string_view tool_region = std::string_view(text).substr(first);
     const QwenToolRegionParser parser(tool_region, max_tool_name_length, contract, end);
-    const FallbackReason failure = parser.parse(raw_calls);
+    const FallbackReason failure = parser.parse(raw_calls, remainder);
     if (failure != FallbackReason::None) {
-        // Complete calls followed by prose: keep the calls, hand the prose back as content. Prose
-        // that carries any call tag holds a call the parser could not read (only a stray
-        // `</tool_call>` where the next call would open is dropped, above): running the calls
-        // before it while that one returns as text would split one turn's calls, so the whole
-        // region stays text.
-        const std::string_view trailing = tool_region.substr(parser.stop_pos);
-        const bool salvage_trailing     = failure == FallbackReason::TrailingContent &&
-                                      !raw_calls.empty() && !contains_call_markup(trailing);
-        if (!salvage_trailing) {
-            out.diagnostics.fallback_reason = failure;
-            return fallback(text, out.diagnostics);
-        }
-        out.trailing_content = rtrim_format_whitespace(trailing);
+        out.diagnostics.fallback_reason = failure;
+        return fallback(text, out.diagnostics);
+    }
+    if (remainder.trailing_begin != std::string_view::npos) {
+        out.trailing_content =
+            rtrim_format_whitespace(tool_region.substr(remainder.trailing_begin));
         out.diagnostics.trailing_content_bytes =
             static_cast<std::uint32_t>(out.trailing_content.size());
     }
+    out.diagnostics.discarded_bytes      = remainder.discarded_bytes;
+    out.diagnostics.discarded_call_count = remainder.discarded_calls;
 
     out.tool_calls.reserve(raw_calls.size());
     for (const RawToolCall& raw : raw_calls) {
         out.tool_calls.push_back(normalize_raw_tool_call(raw, contract, out.diagnostics));
         if (raw.salvaged) { ++out.diagnostics.salvaged_call_count; }
         if (raw.structural) { ++out.diagnostics.structural_salvage_count; }
+        out.diagnostics.overwritten_parameter_count += raw.overwritten_parameters;
     }
 
     out.diagnostics.structured_call_count = static_cast<std::uint32_t>(out.tool_calls.size());

@@ -190,7 +190,7 @@ fi
   exit 1
 }
 ok "release $version verified ($release)"
-ln -sfn "$release" "$dir/current" # stable path for units and llama-swap (examples/serving)
+ln -sfn "$(basename "$release")" "$dir/current" # relative so $dir can be moved; stable path for units and llama-swap (examples/serving)
 missing_libs=$(LD_LIBRARY_PATH="$release/lib" ldd "$release/bin/ninfer-serve" | awk '/not found/ {print $1}' | tr '\n' ' ')
 if [ -n "$missing_libs" ]; then
   warn "missing libraries: $missing_libs"

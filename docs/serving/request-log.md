@@ -5,7 +5,7 @@ in append mode and flushes every event, so successive model or MTP blocks may sh
 file. The parent directory must already exist. Failure to open the file aborts startup; the log path
 is also rejected if it resolves to the model artifact.
 
-Every line is one `ninfer_serve_request_log` schema-v28 JSON object. All events carry
+Every line is one `ninfer_serve_request_log` schema-v29 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance. Successful request-start records include request-scoped acquisition,
 media-preprocessing wall/work, tokenizer, cache hit/miss/single-flight, and payload-size fields;
@@ -47,12 +47,14 @@ thinking control is not model-origin and raw output does not hide it. `thinking_
 call count, empty non-string arguments omitted during normalization, schema-mismatched arguments
 preserved for consumer validation, and a stable text-fallback reason. Of the structured calls,
 `salvaged_call_count` kept a name outside the effective tool set or had a catalog spelling renamed,
-and `structural_salvage_count` had closers supplied or a stray `</parameter>` or `</tool_call>`
-dropped;
-`trailing_content_bytes` is the prose returned as content after the calls (the recovery rules are
-under [OpenAI Chat Completions](chat-completions.md)). Fallback reasons are `none`,
-`malformed_structure`, `duplicate_parameter`, `invalid_tool_name`, `filtered_tool`, and
-`trailing_content`; recovered output reports `none`. A salvaged name also writes an Info line to
+and `structural_salvage_count` had closers supplied or stray closers dropped;
+`trailing_content_bytes` is the prose returned as content after the calls, `discarded_bytes` the
+region bytes dropped beside the calls, `discarded_call_count` the calls that did not parse among
+them, and `overwritten_parameter_count` the parameters written again in a call, whose last value
+is kept (the recovery rules are under [OpenAI Chat Completions](chat-completions.md)). Fallback
+reasons are `none`, `malformed_structure`, `invalid_tool_name` and `filtered_tool`;
+`duplicate_parameter` and `trailing_content` appear only before schema 29. Recovered output reports
+`none`. A salvaged name also writes an Info line to
 the operational log. These counters contain no tool arguments or generated text.
 
 `request_done.timings_seconds` contains `prepare`, `ttft`, `vision`, `prefill`, `decode`, and `total`

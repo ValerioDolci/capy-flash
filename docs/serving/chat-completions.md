@@ -92,8 +92,8 @@ properties, perform recursive JSON Schema validation, or use constrained decodin
 String parameters preserve function/tool-call markers and balanced nested
 `<parameter=...>...</parameter>` text as value bytes. The Qwen wire format has no delimiter escape,
 so an unmatched nested parameter opener or a standalone `</parameter>` inside a value cannot be
-represented unambiguously; either causes the complete tool-call region to fall back to ordinary
-content.
+represented unambiguously; either makes that call unreadable, and a region without another,
+complete call falls back to ordinary content (the recovery rules below).
 
 Chat Completions, Responses and Anthropic Messages also recover some tool-call markup the grammar
 rejects. Well-formed calls to the effective tool set parse exactly as described above; the rules
@@ -113,19 +113,23 @@ run or refuse it and send it back in the next request's history:
   the effective tool set can produce a call the client runs.
 - Prose after complete calls returns as content, after the content published before the calls and
   separated from it by the whitespace the model wrote before its first call (a newline if none).
-  If that prose holds any call tag (`<tool_call>`, `</tool_call>`, `<function=`, `</function>`,
-  `<parameter=`, `</parameter>`), the whole region stays text (`trailing_content`), so a turn
-  never runs only part of its calls and no call markup reaches the content.
-- A `</parameter>` where a parameter should open, and a `</tool_call>` where the next call should
-  open, are dropped.
+- Beside complete calls, the rest of the region is dropped, as the official Qwen tool-call parsers
+  (`qwen3_coder`, `qwen4`) read it: a call that does not parse, up to the next `<tool_call>`; text
+  between calls; and text after the last call that holds any call tag (`<tool_call>`,
+  `</tool_call>`, `<function=`, `</function>`, `<parameter=`, `</parameter>`). No call markup
+  reaches the content. A region without a complete call stays text, and a name refused by the
+  rules above keeps the whole region text even beside complete calls.
+- A `</parameter>` where a parameter should open, and any `</parameter>`, `</function>` or
+  `</tool_call>` where the next call should open, are dropped.
+- A parameter written twice in one call keeps its last value.
 - When the model ends its response with its stop token inside a call whose last parameter is
   complete or runs to the end of the response, the missing `</parameter>`, `</function>` and
   `</tool_call>` closers are supplied; a call that the stop token ends before any parameter becomes
   a call with empty arguments (`{}`), as the model wrote no argument. An unterminated value that
   any call markup follows (a `</tool_call>`, another `<parameter=`) stays text: the markup would
   become argument bytes. A response cut by its output-token limit, the context capacity, a stop
-  sequence or a cancellation gets no closers: its last value may be incomplete, so its region
-  stays text.
+  sequence or a cancellation gets no closers: its last value may be incomplete, so that call is
+  not kept (dropped beside complete calls; alone, its region stays text).
 
 `request_done.result.tool_call_parse` counts these recoveries; see
 [Structured request log](request-log.md).

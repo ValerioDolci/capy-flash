@@ -660,7 +660,10 @@ struct GeneratedToolCall {
 // call (salvaged_call_count) so the client sees a visible unknown-tool error it can feed back to
 // the model; a punctuated name the client could not echo back next turn is not. Complete calls
 // followed by prose without call markup, and calls damaged only at their closers, are kept too
-// (trailing_content_bytes, structural_salvage_count).
+// (trailing_content_bytes, structural_salvage_count). Beside complete calls, calls that do not
+// parse and text carrying call markup are dropped, and a repeated parameter keeps its last value,
+// as the official Qwen detectors read the output (discarded_bytes, discarded_call_count,
+// overwritten_parameter_count).
 enum class ToolCallParseFallbackReason : std::uint8_t {
     None,
     MalformedStructure,
@@ -699,9 +702,16 @@ struct ToolCallParseDiagnostics {
     // Bytes of prose after the calls, returned as content.
     std::uint32_t trailing_content_bytes = 0;
     // Subset of structured_call_count repaired structurally: closers supplied at the model's stop,
-    // or a stray </parameter> or </tool_call> dropped where a parameter or the next call should
-    // open.
-    std::uint32_t structural_salvage_count      = 0;
+    // a stray </parameter> dropped where a parameter should open, or stray closers dropped where
+    // the next call should open.
+    std::uint32_t structural_salvage_count = 0;
+    // Region bytes dropped beside the structured calls: calls that do not parse, and text between
+    // or after the calls that is not returned as content.
+    std::uint32_t discarded_bytes = 0;
+    // Calls opened by <tool_call> that do not parse, dropped beside complete calls.
+    std::uint32_t discarded_call_count = 0;
+    // Parameters written again in the same call: the last value is kept.
+    std::uint32_t overwritten_parameter_count   = 0;
     ToolCallParseFallbackReason fallback_reason = ToolCallParseFallbackReason::None;
 
     [[nodiscard]] friend constexpr bool
