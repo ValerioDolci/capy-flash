@@ -99,8 +99,12 @@ uses `flash-next` with `--host-kv-mib 1024 --host-state-slots 2` (smaller RAM ca
   below 75 GiB in total and warns below 75 GiB free (56 GiB for the 64 GB edition). The 27B needs no RAM beyond its
   context cache.
 - **Qwen4-35B-A3B experts and n-gram table.** With `--experts resident` (its profile) the expert banks (17.3 GiB) are
-  read into pageable RAM while loading and freed once both GPUs hold their halves: the peak is at startup
-  (the server process peaks at about 28 GB with the profile), about 10 GB once it runs. The n-gram table (20.8 GB) is never
+  mapped read-only from the artifact while loading and unmapped once both GPUs hold their halves: the copy to the GPUs
+  reads them through the page cache, which the kernel reclaims under pressure instead of swapping other processes out,
+  and the RAM check at startup counts only what is read or page-locked. A bank that crosses the boundary between the
+  artifact's files, or sits at an offset that breaks its alignment, is read into pageable RAM as before (none in the
+  published artifact). Four streams read the mapped banks into the page cache ahead of the copies, skipping what is
+  already there, so a start with the artifact on disk costs about what reading the banks directly did. About 10 GB once it runs. The n-gram table (20.8 GB) is never
   loaded: it stays in the artifact file, mapped read-only, and its rows are read in place (keep the artifact on an
   SSD; the page cache keeps the rows in use).
 - **CMA memory (Ubuntu 26.04, Linux 7.0).** The kernel may hold part of the RAM as CMA (`CmaTotal` / `CmaFree` in
@@ -256,8 +260,8 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
 
 - Both GPUs hold half of the attention heads, half of the output head and every expert at half its intermediate width; nothing
   runs on the CPU, so RAM and CPU threads do not matter. Weights take about 10 GB per GPU.
-- One request at a time (`--max-concurrency 1`, the default; another value stops the start); further requests
-  queue. Decode runs from one CUDA Graph (`--no-cuda-graph` keeps it eager).
+- One request at a time by default (`--max-concurrency 1`); further requests queue. `--max-concurrency 2` to `16`
+  with `--no-prefix-reuse` decodes them as one batch. Decode runs from one CUDA Graph (`--no-cuda-graph` keeps it eager).
 - `--max-context` is reserved whole at startup and does not grow: 16 KiB per token per GPU, 18 KiB with the drafter.
   On two 16 GB boards the launcher's 253,952 tokens with 4096-token prefill blocks and the token embedding in pinned
   host memory (`--embedding-host`, which the launcher passes) leave about 130 MiB free per GPU with both drafters

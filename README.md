@@ -29,7 +29,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.1**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.2**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -43,7 +43,7 @@ NVIDIA or Thinking Machines.
 | Qwen3.8-27B, NVFP4 | two with 16 GB | nothing special (8 GiB of context cache) | 169.2 tok/s | 19.2 GB / 22 GB | `--model 27b` |
 | Flash-Next, 64 GB edition | **one** or two with 16 GB | a **64 GB** machine (~56 GiB free) | 112.2 tok/s on one, 197.5 on two | 108.9 GB / 118 GB | `--model flash-next-64gb` |
 | Flash-Next, NVIDIA NVFP4 (default) | two with 16 GB | a **96 GB** machine (~75 GiB free) | 158.8 tok/s | 126.6 GB / 135 GB | (default) |
-| Qwen4-35B-A3B, NVFP4 experts | **two** with 16 GB | ~28 GB free at startup, ~10 GB after; the artifact on an SSD | 362 tok/s (below) | 42.8 GB / 47 GB | `--model qwen4-35b` |
+| Qwen4-35B-A3B, NVFP4 experts | **two** with 16 GB | ~10 GB free; the artifact on an SSD | 362 tok/s (below) | 42.8 GB / 47 GB | `--model qwen4-35b` |
 | Inkling 2 Mini, NVFP4 + MXFP8 (the checkpoint's own) | **two** with 16 GB | nothing special | 255.1 tok/s (205.0 with the DSpark drafter alone) | 20.3 GB / 23 GB | `--model inkling2-mini` |
 
 Decode on RTX 5070 Ti cards, as many as the GPUs column says, measured on v0.16.6 with the launchers' defaults
@@ -165,8 +165,8 @@ routed experts (8 routed and 1 shared expert per token, about 3B active paramete
 Qwen3.8-Flash-Next: Gated DeltaNet and Qwen Sparse Attention layers, hyper-connections, an n-gram embedding, an MTP
 layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs it on two 16 GB GPUs, images included.
 
-- **What you need:** two `sm_120` GPUs with 16 GB, as for the other models; about 28 GB of free RAM
-  while it starts and 10 GB once it runs; the artifact on an SSD (below). No expert runs on the CPU, so
+- **What you need:** two `sm_120` GPUs with 16 GB, as for the other models; about 10 GB of free RAM
+  (the expert banks reach the GPUs through the page cache while it starts); the artifact on an SSD (below). No expert runs on the CPU, so
   there is no CPU requirement.
 - **Weights**, two ways (42.8 GB of artifact either way):
   - ready to serve, on Hugging Face:
@@ -200,8 +200,8 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
   The launcher runs `--profile 35b-a3b`: `--tp 2`, every routed expert resident on the GPUs (`--experts resident`:
   each card holds the half with its expert ID parity, 8.65 GiB), INT8 KV, 262,144 tokens of context in VRAM, MTP with 3
   draft tokens, one request at a time, the token embedding and 4 GiB of idle conversations in RAM: 13,329 MiB per
-  card, ready in about 8 s with the artifact in the page cache. The expert banks pass through RAM while
-  loading and are freed once both cards hold them. The n-gram table is not loaded: it stays in the artifact file
+  card, ready in about 5 s with the artifact in the page cache and about 8 s without. The expert banks are
+  mapped from the artifact and copied to the cards through the page cache, not read into RAM first. The n-gram table is not loaded: it stays in the artifact file
   and its rows are read in place, so keep the artifact on an SSD; free RAM lets the page cache hold the rows in use.
   `NINFER_PORT`, `NINFER_DEVICES`, `NINFER_MAX_CONTEXT`, `NINFER_MODEL_ID` and `NINFER_CHAT_TEMPLATE` (a template file
   instead of the artifact's) change the launcher's flags; extra flags after the artifact win over the profile.
@@ -234,8 +234,9 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
   GSM8K and MMLU-Pro we use to compare Flash-Next builds (questions chosen where builds differ, so the scores do not
   stand for the full benchmarks), with reasoning on: GSM8K 0.932 (of 161), MMLU-Pro 0.697 (of 228).
 - **What it does not do (yet):** one GPU, or the routed experts on the CPU (`--experts offload`, which implements
-  Flash-Next's expert geometry only); more than one request at a time is not part of the profile and was not measured
-  on this model; images together with `--kv-ram-active` were not tried.
+  Flash-Next's expert geometry only); more than one request at a time is not part of the profile (the server accepts
+  up to 8 with `--max-concurrency`, the ceiling of the Qwen models, and without `--kv-capacity` they share one KV pool
+  of `--max-context` tokens); images together with `--kv-ram-active` were not tried.
 
 Support for the dense Qwen4 architecture (`Qwen4ForConditionalGeneration`) ships ready for the 27B: at hidden size
 5120 with an indexer of 4 × 128, 4 × 256 or 16 × 256 and rank-640 hyper-connections (with a fused Q8 decode route),
@@ -623,6 +624,17 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.17.2** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.2)): Qwen4-35B-A3B loads its
+experts without copying them into RAM
+- The expert banks (17.3 GiB) are mapped from the artifact and copied to the GPUs through the page cache instead of being
+  read into RAM first (#142, chocofoxy): the server peaks at 2.7 GiB of anonymous memory while loading instead of
+  20.0 GiB, and is ready in 4.9 s instead of 8.6 s with the artifact in the page cache. Four streams read the banks
+  ahead of the copies, so a start with the artifact on disk takes 8.4 s (8.1 s before).
+- `--max-concurrency` above 8 on a Qwen model stops the start before the weights load; the startup line reads the KV
+  pool as shared by the requests (`pages 4,096 of 16,384 (max-concurrency x max-context)`), and the docs give the
+  ceilings: 8 on the Qwen models, 16 on Inkling 2 Mini (#140).
+- Every model runs the same machine code as v0.17.1.
 
 **v0.17.1** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.1)): Qwen tool calls are read
 as the official Qwen parsers read them

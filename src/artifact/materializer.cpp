@@ -18,6 +18,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <optional>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -29,6 +30,7 @@
 #include <future>
 #include <limits>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -348,7 +350,8 @@ void parallel_read(const Reader& reader, std::span<const HostRead> reads,
 // Read-only shared mapping of one file range; the page cache owns residency.
 class FileMapping {
 public:
-    FileMapping(const std::filesystem::path& path, std::uint64_t offset, std::uint64_t bytes) {
+    FileMapping(const std::filesystem::path& path, std::uint64_t offset, std::uint64_t bytes,
+                int advice) {
         const auto page    = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
         const auto aligned = offset / page * page;
         length_            = static_cast<std::size_t>(offset - aligned + bytes);
@@ -360,8 +363,7 @@ public:
             base_ = nullptr;
             throw ArtifactError(path.string() + ": mmap failed");
         }
-        // Lookups touch scattered rows; read-ahead would only evict other pages.
-        (void)::madvise(base_, length_, MADV_RANDOM);
+        (void)::madvise(base_, length_, advice);
         data_ = static_cast<const std::byte*>(base_) + (offset - aligned);
     }
 
@@ -378,6 +380,110 @@ private:
     void* base_            = nullptr;
     std::size_t length_    = 0;
     const std::byte* data_ = nullptr;
+};
+
+namespace {
+
+// The file range of a load-only pageable parent the devices can copy from in place: stored whole,
+// without padding, in one file, at an offset that keeps the parent's alignment in a mapping.
+std::optional<ReadSegment> pageable_file_range(const Reader& reader,
+                                               const HostMappedPlacement& placement) {
+    const auto& descriptor = reader.directory().tensor(placement.object);
+    if (placement.tail_bytes != 0 || descriptor.bytes != placement.bytes) { return std::nullopt; }
+    const auto segments = reader.segments(descriptor.offset, descriptor.bytes);
+    const auto page     = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
+    if (segments.size() != 1 || placement.alignment > page ||
+        segments[0].file_offset % placement.alignment != 0) {
+        return std::nullopt;
+    }
+    return segments[0];
+}
+
+// One piece of a mapped parent's file range, and the mapped address of its first byte.
+struct PrefetchPiece {
+    std::size_t file          = 0;
+    std::uint64_t file_offset = 0;
+    std::uint64_t bytes       = 0;
+    const std::byte* mapped   = nullptr;
+};
+
+} // namespace
+
+// The device copies of a mapped parent fault its pages in one readahead window at a time; on an
+// artifact outside the page cache that reads far slower than the direct reads of the other parents.
+// Four streams of large buffered reads fill the page cache ahead of the copies instead, skipping
+// the pieces already resident. Best effort: a piece it does not read, the mapping reads on demand.
+class PageCachePrefetch {
+public:
+    PageCachePrefetch(const Reader& reader, std::span<const PrefetchPiece> ranges) {
+        const auto page     = static_cast<std::uintptr_t>(::sysconf(_SC_PAGESIZE));
+        const auto resident = [&](const std::byte* at, std::uint64_t bytes) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(at) / page * page;
+            const auto end   = reinterpret_cast<std::uintptr_t>(at) + bytes;
+            std::vector<unsigned char> pages((end - begin + page - 1) / page);
+            if (::mincore(reinterpret_cast<void*>(begin), end - begin, pages.data()) != 0) {
+                return false;
+            }
+            return std::all_of(pages.begin(), pages.end(),
+                               [](unsigned char flags) { return (flags & 1U) != 0; });
+        };
+        fds_.assign(reader.directory().files.size(), -1);
+        for (const auto& range : ranges) {
+            for (std::uint64_t at = 0; at < range.bytes; at += kPiece) {
+                const PrefetchPiece piece{range.file, range.file_offset + at,
+                                          std::min(kPiece, range.bytes - at), range.mapped + at};
+                if (resident(piece.mapped, piece.bytes)) { continue; }
+                int& fd = fds_[piece.file];
+                if (fd < 0) {
+                    fd = ::open(reader.file_path(piece.file).c_str(), O_RDONLY | O_CLOEXEC);
+                }
+                if (fd >= 0) { pieces_.push_back(piece); }
+            }
+        }
+        try {
+            for (std::size_t stream = 0; stream < std::min(kStreams, pieces_.size()); ++stream) {
+                streams_.emplace_back([this, stream] { read_stream(stream); });
+            }
+        } catch (const std::system_error&) {
+            // Fewer streams, or none: the mapping reads what they leave.
+        }
+    }
+
+    ~PageCachePrefetch() {
+        stop_.store(true, std::memory_order_relaxed);
+        for (auto& stream : streams_) { stream.join(); }
+        for (const int fd : fds_) {
+            if (fd >= 0) { ::close(fd); }
+        }
+    }
+
+    PageCachePrefetch(const PageCachePrefetch&)            = delete;
+    PageCachePrefetch& operator=(const PageCachePrefetch&) = delete;
+
+private:
+    static constexpr std::uint64_t kPiece = 64ULL << 20;
+    static constexpr std::size_t kStreams = 4;
+
+    void read_stream(std::size_t stream) {
+        const std::unique_ptr<std::byte[]> buffer(new (std::nothrow) std::byte[kPiece]);
+        if (!buffer) { return; }
+        for (std::size_t i = stream; i < pieces_.size(); i += kStreams) {
+            const PrefetchPiece& piece = pieces_[i];
+            for (std::uint64_t got = 0; got < piece.bytes;) {
+                if (stop_.load(std::memory_order_relaxed)) { return; }
+                const auto read = ::pread(fds_[piece.file], buffer.get(),
+                                          static_cast<std::size_t>(piece.bytes - got),
+                                          static_cast<off_t>(piece.file_offset + got));
+                if (read <= 0) { break; }
+                got += static_cast<std::uint64_t>(read);
+            }
+        }
+    }
+
+    std::atomic<bool> stop_{false};
+    std::vector<int> fds_;
+    std::vector<PrefetchPiece> pieces_;
+    std::vector<std::thread> streams_;
 };
 
 MaterializedArtifact::MaterializedArtifact() = default;
@@ -402,15 +508,18 @@ bool RetainedHostWeights::matches(const MaterializationPlan& plan,
 }
 
 std::uint64_t MaterializedArtifact::release_pageable_host_weights() {
-    if (host_pageable_ == nullptr) { return 0; }
-    const std::uint64_t bytes = host_pageable_->size();
+    if (host_pageable_ == nullptr && pageable_file_mappings_.empty()) { return 0; }
+    pageable_prefetch_.reset();
+    std::uint64_t bytes = host_pageable_ != nullptr ? host_pageable_->size() : 0;
+    if (!pageable_file_mappings_.empty()) { bytes += stats_.host_pageable_mapped_bytes; }
     host_pageable_.reset();
+    pageable_file_mappings_.clear();
     host_record_.reset();
     return bytes;
 }
 
 std::shared_ptr<RetainedHostWeights> MaterializedArtifact::release_host_weights() {
-    if (host_record_ == nullptr || host_tails_ != nullptr ||
+    if (host_record_ == nullptr || host_tails_ != nullptr || !pageable_file_mappings_.empty() ||
         (host_mapped_ == nullptr && host_pageable_ == nullptr)) {
         return nullptr;
     }
@@ -596,13 +705,38 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         std::shared_ptr<RetainedHostWeights> retained = std::move(plan.retained_host);
         const bool adopt =
             retained != nullptr && tail_total == 0 && retained->matches(plan, reader.artifact_id());
-        if (!adopt) { require_host_memory(host_mapped_total); }
         const std::span<const HostMappedPlacement> placements(compact);
         // Load-only copies (plan.host_pageable_ranked): every ranked parent pageable, the rank 0
         // parents alone page-locked, whatever the limit.
         const bool ranked_pageable = !adopt && plan.host_pageable_ranked && tail_total == 0;
         HostResidency ranked;
-        if (ranked_pageable) { ranked = plan_host_residency(placements, host_mapped_total, 0); }
+        // The ranked parents stored whole in one artifact file are mapped from it instead of read:
+        // the copy to the devices reads them through the page cache, which the kernel can reclaim,
+        // and the pageable allocation holds only the others.
+        std::vector<std::optional<ReadSegment>> in_file(placements.size());
+        std::size_t file_objects = 0;
+        if (ranked_pageable) {
+            ranked                     = plan_host_residency(placements, host_mapped_total, 0);
+            std::uint64_t pageable_end = 0;
+            for (std::size_t i = 0; i < placements.size(); ++i) {
+                if (ranked.pageable[i] == 0) { continue; }
+                in_file[i] = pageable_file_range(reader, placements[i]);
+                if (in_file[i]) {
+                    ++file_objects;
+                    out.stats_.host_pageable_mapped_bytes += placements[i].bytes;
+                    continue;
+                }
+                ranked.offset[i] =
+                    align_up(pageable_end, placements[i].alignment, "pageable offset");
+                pageable_end = checked_add(ranked.offset[i], placements[i].bytes, "pageable bytes");
+            }
+            ranked.pageable_bytes = pageable_end;
+        }
+        // What is read into host memory or page-locked; mapped parents stay in the page cache.
+        if (!adopt) {
+            require_host_memory(ranked_pageable ? ranked.pinned_bytes + ranked.pageable_bytes
+                                                : host_mapped_total);
+        }
         const std::uint64_t pinned_weights =
             ranked_pageable ? ranked.pinned_bytes : host_mapped_total;
         std::uint64_t pinned_limit =
@@ -757,15 +891,22 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             selection.select(device);
             mapped[device] = static_cast<const std::byte*>(out.host_mapped_->device_data());
         }
-        // The placement's bytes in the allocation the residency gave it.
+        // The placement's bytes in the allocation the residency gave it, or in its file mapping
+        // (read-only: the loop below neither reads into nor zero-fills a mapped parent).
+        std::vector<const std::byte*> mapped_from_file(plan.host_mapped_objects.size(), nullptr);
         const auto bytes_of = [&](std::size_t i) {
             const auto& placement = plan.host_mapped_objects[i];
-            std::byte* base       = residency.pageable[i] != 0 ? pageable : host;
+            if (mapped_from_file[i] != nullptr) {
+                return std::span(const_cast<std::byte*>(mapped_from_file[i]),
+                                 static_cast<std::size_t>(placement.bytes));
+            }
+            std::byte* base = residency.pageable[i] != 0 ? pageable : host;
             return std::span(base + residency.offset[i],
                              static_cast<std::size_t>(placement.bytes - placement.tail_bytes));
         };
         std::uint64_t end = 0;
         std::vector<HostRead> reads;
+        std::vector<PrefetchPiece> prefetch;
         reads.reserve(plan.host_mapped_objects.size() * 2);
         std::vector<const std::byte*> tail_of(plan.host_mapped_objects.size(), nullptr);
         std::size_t tail_used = 0;
@@ -788,8 +929,19 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             }
             placed[placement.object.index] = true;
             end                            = placement.offset + placement.bytes;
-            const auto bytes               = bytes_of(i);
-            auto payload                   = static_cast<std::size_t>(descriptor.bytes);
+            if (in_file[i]) {
+                const ReadSegment& segment = *in_file[i];
+                auto mapping               = std::make_unique<FileMapping>(
+                    reader.file_path(segment.file_index), segment.file_offset, segment.bytes,
+                    MADV_SEQUENTIAL); // one pass, front to back
+                mapped_from_file[i] = mapping->data();
+                prefetch.push_back(
+                    {segment.file_index, segment.file_offset, segment.bytes, mapping->data()});
+                out.pageable_file_mappings_.push_back(std::move(mapping));
+                continue;
+            }
+            const auto bytes = bytes_of(i);
+            auto payload     = static_cast<std::size_t>(descriptor.bytes);
             if (placement.tail_bytes != 0) {
                 // Exclusive tier: payload and parent are the same size in these formats.
                 if (descriptor.bytes != placement.bytes) {
@@ -811,6 +963,9 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                       std::byte{0});
             out.stats_.read_bytes =
                 checked_add(out.stats_.read_bytes, descriptor.bytes, "host-mapped read bytes");
+        }
+        if (!prefetch.empty()) {
+            out.pageable_prefetch_ = std::make_unique<PageCachePrefetch>(reader, prefetch);
         }
         if (!reads.empty()) {
             parallel_read(reader, reads,
@@ -839,10 +994,11 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                 }
             }
         }
-        out.stats_.host_mapped_bytes     = residency.pinned_bytes;
-        out.stats_.host_pageable_bytes   = residency.pageable_bytes;
-        out.stats_.host_pageable_objects = residency.pageable_objects;
-        out.stats_.host_mapped_objects   = plan.host_mapped_objects.size();
+        out.stats_.host_mapped_bytes            = residency.pinned_bytes;
+        out.stats_.host_pageable_bytes          = residency.pageable_bytes;
+        out.stats_.host_pageable_objects        = residency.pageable_objects - file_objects;
+        out.stats_.host_pageable_mapped_objects = file_objects;
+        out.stats_.host_mapped_objects          = plan.host_mapped_objects.size();
         if (tail_total == 0) {
             // What release_host_weights() hands out with the bytes at an unload.
             out.host_record_                           = std::make_shared<RetainedHostWeights>();
@@ -861,8 +1017,10 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         const auto& object = reader.directory().object(handle);
         if (!storage.file.empty()) { throw ArtifactError("duplicate file-mapped placement"); }
         for (const auto& segment : reader.segments(object_offset(object), object_bytes(object))) {
-            auto mapping = std::make_unique<FileMapping>(reader.file_path(segment.file_index),
-                                                         segment.file_offset, segment.bytes);
+            // Lookups touch scattered rows; read-ahead would only evict other pages.
+            auto mapping =
+                std::make_unique<FileMapping>(reader.file_path(segment.file_index),
+                                              segment.file_offset, segment.bytes, MADV_RANDOM);
             storage.file.push_back({segment.destination_offset, segment.bytes, mapping->data()});
             out.mappings_.push_back(std::move(mapping));
         }

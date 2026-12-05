@@ -12,9 +12,9 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--api-key-file FILE` | read the key from FILE (one line); without either flag `NINFER_API_KEY` is used when set | unset |
 | `--model-id ID` | override the public OpenAI model alias | artifact `metadata.name` |
 | `--max-context N` | logical context ceiling of each sequence | `8192` |
-| `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory; omitted means `--max-context` | `8192` |
+| `--kv-capacity N\|auto` | explicit Main Text KV capacity shared by every request (from `--max-context` up to `--max-concurrency` × `--max-context`), or maximize it from remaining GPU memory; omitted means `--max-context` | `8192` |
 | `--vram-headroom-mib N` | VRAM in MiB that `--kv-capacity auto` leaves free after sizing the KV pool; requires `auto` | `1024` |
-| `--max-concurrency N` | maximum admitted requests; valid range `1..8` (Inkling 2 Mini: `1` only) | `1` |
+| `--max-concurrency N` | maximum admitted requests: `1..8` on the Qwen models, `1..16` on Inkling 2 Mini (above 1 with `--no-prefix-reuse`); a larger value stops the start before the weights load. The requests share one KV pool (`--kv-capacity`) | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `600000` (10 minutes) |
 | `--decode-share F` | while a request's prompt runs, the requests already decoding get `F` times the time of each prompt unit (at least one decode round per unit). `0` keeps one round per unit: with Flash-Next a prompt unit of 16k tokens takes several seconds, during which the others produce almost nothing; `1` gives both equal time. Measured (Flash-Next, 2 GPUs, one request decoding while a 48k prompt arrives): the decoding request gets 1.7 / 41.8 / 71.0 tokens/s during that prompt with `0` / `0.5` / `1`, and the prompt's first token comes after 10.2 / 14.7 / 19.5 s. A prompt unit is not split: with 16k-token units the decoding requests still wait about 3.3 s per unit | `0` |

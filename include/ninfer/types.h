@@ -1676,6 +1676,8 @@ struct LoadSummary {
     // RoutedExpertBackend::Resident: the pageable host copy of the expert banks (in
     // host_pageable_bytes), freed once every rank held its device copy; 0 otherwise.
     std::uint64_t host_released_bytes = 0;
+    // Of host_released_bytes, the banks mapped from the artifact instead of read.
+    std::uint64_t host_released_mapped_bytes = 0;
     std::vector<LoadDeviceSummary> devices; // One entry per tensor-parallel rank.
     // tp 2: the driver granted direct peer access between the two devices. When false every
     // cross-device transfer is staged through Host memory by CUDA. Always false at tp 1.

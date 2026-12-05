@@ -581,7 +581,8 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
     const ninfer::ContextCacheOptions& cache      = engine.context_cache;
     const ninfer::ContextCostSummary context_cost = service.load_summary().context_cost;
 
-    logger_->info("capacity | KV {} tokens, {}, {} | pages {}/{} | runtime {} | free {}",
+    logger_->info("capacity | KV {} tokens shared by the requests, {}, {} | pages {} of {} "
+                  "(max-concurrency x max-context) | runtime {} | free {}",
                   product::format_pretty_count(memory.kv_capacity), kv_dtype_name(memory.kv_cache),
                   product::kv_capacity_mode_name(memory.kv_capacity_mode),
                   product::format_pretty_count(memory.kv_capacity_page_groups),

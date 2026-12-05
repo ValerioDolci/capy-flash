@@ -280,6 +280,12 @@ namespace {
 ConstructedModel construct_model_on(const EngineOptions& requested, DeviceContext& device,
                                     ExecutionContext* execution) {
     validate_options(requested);
+    // The Qwen family's Programs plan up to kMaximumConcurrency requests: a wider Engine is refused
+    // here, before the weights load, not by the Program's planner after them.
+    if (requested.max_concurrency > kMaximumConcurrency) {
+        throw std::invalid_argument("max_concurrency must be in [1,8] on the Qwen models: pass "
+                                    "--max-concurrency 1..8");
+    }
     // Adjusted below once the routed-expert storage is known (ggml block banks).
     EngineOptions options = requested;
     if ((execution != nullptr) != (options.tp == 2)) {
@@ -520,6 +526,7 @@ ConstructedModel construct_model_on(const EngineOptions& requested, DeviceContex
     summary.host_pinned_limit_bytes  = stats.host_pinned_limit_bytes;
     summary.host_pinned_alloc_failed = stats.host_pinned_alloc_failed;
     summary.host_released_bytes      = host_released;
+    summary.host_released_mapped_bytes = host_released != 0 ? stats.host_pageable_mapped_bytes : 0;
     for (int i = 0; i < stats.device_count; ++i) {
         const auto rank = static_cast<std::size_t>(i);
         summary.devices.push_back(

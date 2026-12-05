@@ -127,6 +127,13 @@ ninfer_add_test(ninfer_qwen4_tp2_engine_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_qwen4_tp2.cpp"
   LIBRARIES ninfer_engine ninfer_core)
 
+# Qwen family: an Engine of more than 8 requests is refused before its weights load. Skips (77)
+# without NINFER_TEST_QWEN4_ARTIFACT (the synthetic fn4) or without a CUDA device.
+ninfer_add_test(ninfer_qwen_concurrency_ceiling_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_concurrency_ceiling.cpp"
+  LIBRARIES ninfer_engine ninfer_core)
+set_tests_properties(ninfer_qwen_concurrency_ceiling_test PROPERTIES SKIP_RETURN_CODE 77)
+
 set_tests_properties(
   ninfer_qwen4_tp2_engine_test
   PROPERTIES SKIP_RETURN_CODE 77)
@@ -172,7 +179,7 @@ set_tests_properties(
 
 if(NINFER_TEST_QWEN4_ARTIFACT)
   set_tests_properties(ninfer_qwen4_tp2_engine_test ninfer_qwen4_tp2_moe_abandon_test
-    ninfer_qwen4_mtp_engine_test PROPERTIES
+    ninfer_qwen4_mtp_engine_test ninfer_qwen_concurrency_ceiling_test PROPERTIES
     ENVIRONMENT "NINFER_TEST_QWEN4_ARTIFACT=${NINFER_TEST_QWEN4_ARTIFACT}")
 endif()
 if(NINFER_TEST_QWEN4_VISION_ARTIFACT)
