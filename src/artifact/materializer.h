@@ -142,7 +142,12 @@ struct MaterializationStats {
     // allocation with alignment, and how many); 0 when the pinned allocation holds them all.
     std::uint64_t host_pageable_bytes = 0;
     std::size_t host_pageable_objects = 0;
-    std::size_t host_mapped_objects   = 0; // every HostMapped parent, pinned or pageable
+    // Load-only copies (MaterializationPlan::host_pageable_ranked): the pageable parents mapped
+    // read-only from the artifact instead of read (their bytes, and how many); not in the two
+    // above.
+    std::uint64_t host_pageable_mapped_bytes = 0;
+    std::size_t host_pageable_mapped_objects = 0;
+    std::size_t host_mapped_objects          = 0; // every HostMapped parent, pinned or pageable
     // The page-locked limit in force (0 = none) and whether the full allocation was tried and
     // failed first.
     std::uint64_t host_pinned_limit_bytes = 0;
@@ -200,15 +205,16 @@ public:
     [[nodiscard]] HostTails* host_tails() const noexcept { return host_tails_.get(); }
 
     // Unload: hands the host-mapped parents' bytes out (RetainedHostWeights) so they outlive this
-    // artifact; null without any, or with the exclusive tier (it writes them). The parents keep
+    // artifact; null without any, with the exclusive tier (it writes them), or with parents mapped
+    // from the artifact. The parents keep
     // pointing into them, so the caller frees the Engine using them right after.
     [[nodiscard]] std::shared_ptr<RetainedHostWeights> release_host_weights();
 
     // Frees the pageable host copies of the host-mapped parents (pinned fallback, or every ranked
-    // parent under MaterializationPlan::host_pageable_ranked) and returns their bytes; 0 without
-    // any. Their parents keep pointing at the freed memory: only a caller whose readers are done
-    // with them (a backend that holds device copies) releases them. release_host_weights() then
-    // hands out nothing: a later load reads every parent again.
+    // parent under MaterializationPlan::host_pageable_ranked, read or mapped from the artifact)
+    // and returns their bytes; 0 without any. Their parents keep pointing at the freed memory: only
+    // a caller whose readers are done with them (a backend that holds device copies) releases them.
+    // release_host_weights() then hands out nothing: a later load reads every parent again.
     std::uint64_t release_pageable_host_weights();
 
 private:
@@ -238,6 +244,8 @@ private:
     // What release_host_weights() records with the bytes (no buffers in it until then).
     std::shared_ptr<RetainedHostWeights> host_record_;
     std::vector<std::unique_ptr<FileMapping>> mappings_;
+    // The load-only pageable parents mapped from the artifact; freed with host_pageable_.
+    std::vector<std::unique_ptr<FileMapping>> pageable_file_mappings_;
     std::vector<ObjectStorage> objects_;
     MaterializationStats stats_;
 };

@@ -99,8 +99,11 @@ uses `flash-next` with `--host-kv-mib 1024 --host-state-slots 2` (smaller RAM ca
   below 75 GiB in total and warns below 75 GiB free (56 GiB for the 64 GB edition). The 27B needs no RAM beyond its
   context cache.
 - **Qwen4-35B-A3B experts and n-gram table.** With `--experts resident` (its profile) the expert banks (17.3 GiB) are
-  read into pageable RAM while loading and freed once both GPUs hold their halves: the peak is at startup
-  (the server process peaks at about 28 GB with the profile), about 10 GB once it runs. The n-gram table (20.8 GB) is never
+  mapped read-only from the artifact while loading and unmapped once both GPUs hold their halves: the copy to the GPUs
+  reads them through the page cache, which the kernel reclaims under pressure instead of swapping other processes out,
+  and the RAM check at startup counts only what is read or page-locked. A bank that crosses the boundary between the
+  artifact's files, or sits at an offset that breaks its alignment, is read into pageable RAM as before (none in the
+  published artifact). About 10 GB once it runs. The n-gram table (20.8 GB) is never
   loaded: it stays in the artifact file, mapped read-only, and its rows are read in place (keep the artifact on an
   SSD; the page cache keeps the rows in use).
 - **CMA memory (Ubuntu 26.04, Linux 7.0).** The kernel may hold part of the RAM as CMA (`CmaTotal` / `CmaFree` in

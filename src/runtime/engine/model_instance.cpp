@@ -520,6 +520,7 @@ ConstructedModel construct_model_on(const EngineOptions& requested, DeviceContex
     summary.host_pinned_limit_bytes  = stats.host_pinned_limit_bytes;
     summary.host_pinned_alloc_failed = stats.host_pinned_alloc_failed;
     summary.host_released_bytes      = host_released;
+    summary.host_released_mapped_bytes = host_released != 0 ? stats.host_pageable_mapped_bytes : 0;
     for (int i = 0; i < stats.device_count; ++i) {
         const auto rank = static_cast<std::size_t>(i);
         summary.devices.push_back(
