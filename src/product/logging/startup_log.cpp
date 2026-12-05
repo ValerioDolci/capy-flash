@@ -305,7 +305,8 @@ void StartupLogRenderer::engine_ready(const LoadSummary& load) {
                 format_pretty_bytes(device.local_bytes), host_mapped);
         }
     }
-    if (load.host_mapped_bytes != 0 && load.host_pageable_bytes == 0) {
+    if (load.host_mapped_bytes != 0 && load.host_pageable_bytes == 0 &&
+        load.host_released_bytes == 0) {
         // One copy that every device reads in place, outside every device's `weights`.
         impl_->logger->info("host-mapped weights | {} of pinned host memory | read in place by {} "
                             "device{} over PCIe",
@@ -313,14 +314,19 @@ void StartupLogRenderer::engine_ready(const LoadSummary& load) {
                             load.devices.size() == 1 ? "" : "s");
     }
     if (load.host_released_bytes != 0) {
-        // Resident experts: the banks were read only to be copied to the GPUs.
+        // Resident experts: the banks were mapped from the artifact (or read, when one crosses a
+        // file boundary) only to be copied to the GPUs.
         const std::string pinned =
             load.host_mapped_bytes != 0
                 ? " | " + format_pretty_bytes(load.host_mapped_bytes) + " pinned, read in place"
                 : std::string();
-        impl_->logger->info("host-mapped weights | expert banks {} read into pageable memory, "
-                            "copied to the GPUs and released{}",
-                            format_pretty_bytes(load.host_released_bytes), pinned);
+        impl_->logger->info(
+            "host-mapped weights | expert banks {} copied to the GPUs and released | {} mapped "
+            "from the artifact, {} read into pageable memory{}",
+            format_pretty_bytes(load.host_released_bytes),
+            format_pretty_bytes(load.host_released_mapped_bytes),
+            format_pretty_bytes(load.host_released_bytes - load.host_released_mapped_bytes),
+            pinned);
     } else if (load.host_pageable_bytes != 0) {
         // Pinned fallback: part of the expert banks beyond the page-locked limit.
         const std::string why =

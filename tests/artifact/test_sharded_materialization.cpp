@@ -780,32 +780,46 @@ void host_mapped_reservation(const Fixture& fixture, std::span<DeviceContext* co
     }
 }
 
-// Load-only copies (MaterializationPlan::host_pageable_ranked): the ranked parent "fp8" goes to
-// pageable memory even without a page-locked limit, "shared" (rank 0) stays page-locked; both
-// read back the stored bytes. Releasing frees the pageable copy alone, once, and leaves nothing
-// to retain for a later load.
+// Load-only copies (MaterializationPlan::host_pageable_ranked): the ranked parents go to pageable
+// memory even without a page-locked limit, "shared" (rank 0) stays page-locked. "bf16", stored
+// whole in the entry file, is mapped from it and never read; "q5" crosses the file boundary and
+// "fp8" sits at an offset of the second file that breaks its alignment, so both are read. All of
+// them reach the devices with their stored bytes, and only the read ones count as RAM. Releasing
+// frees the read and the mapped copies, once, and leaves nothing to retain for a later load.
 void host_mapped_load_only(const Fixture& fixture, std::span<DeviceContext* const> devices) {
     Reader reader(fixture.entry);
     Binder binder(reader, static_cast<int>(devices.size()));
     binder.set_shard_resolver([&reader](ObjectHandle object, const WeightGeometry&) {
-        return host_mapped_resolver(reader, object);
+        const auto& id = reader.directory().tensor(object).id;
+        ShardPlacement out;
+        if (id == "bf16" || id == "q5" || id == "fp8" || id == "shared") {
+            out.axis = ShardAxis::HostMapped;
+        }
+        return out;
     });
     (void)bind_all(binder);
-    auto plan               = std::move(binder).finish();
-    const ObjectHandle fp8  = reader.find("fp8");
-    const ObjectHandle kept = reader.find("shared");
+    auto plan                 = std::move(binder).finish();
+    const ObjectHandle mapped = reader.find("bf16");
+    const ObjectHandle kept   = reader.find("shared");
+    const std::array read     = {reader.find("q5"), reader.find("fp8")};
     for (auto& placement : plan.host_mapped_objects) {
-        if (placement.object == fp8) { placement.pageable_rank = 1; }
+        if (placement.object != kept) { placement.pageable_rank = 1; }
     }
     plan.host_pageable_ranked = true;
     auto backing              = materialize(reader, std::move(plan), devices);
     const auto& stats         = backing.stats();
-    const auto fp8_bytes      = reader.geometry(fp8).bytes;
-    require(stats.host_pageable_objects == 1 && stats.host_pageable_bytes >= fp8_bytes &&
-                stats.host_mapped_bytes >= reader.geometry(kept).bytes &&
-                stats.host_mapped_bytes < reader.geometry(kept).bytes + fp8_bytes,
-            "load-only placement: the ranked parent is not alone in pageable memory");
-    for (const ObjectHandle object : {fp8, kept}) {
+    const auto read_bytes     = reader.geometry(read[0]).bytes + reader.geometry(read[1]).bytes;
+    require(stats.host_pageable_mapped_objects == 1 &&
+                stats.host_pageable_mapped_bytes == reader.geometry(mapped).bytes,
+            "load-only placement: the parent stored whole in one file was not mapped");
+    require(stats.host_pageable_objects == 2 && stats.host_pageable_bytes >= read_bytes &&
+                stats.host_pageable_bytes < read_bytes + reader.geometry(mapped).bytes,
+            "load-only placement: a parent that cannot be mapped was not read, or a mapped one "
+            "took pageable memory");
+    require(stats.host_mapped_bytes >= reader.geometry(kept).bytes &&
+                stats.host_mapped_bytes < reader.geometry(kept).bytes + read_bytes,
+            "load-only placement: a ranked parent is page-locked");
+    for (const ObjectHandle object : {mapped, read[0], read[1], kept}) {
         const auto expected = reader.read_object(object);
         for (std::size_t rank = 0; rank < devices.size(); ++rank) {
             const auto& parent = backing.device_parent(object, static_cast<int>(rank));
@@ -816,8 +830,9 @@ void host_mapped_load_only(const Fixture& fixture, std::span<DeviceContext* cons
         }
     }
     CUDA_CHECK(cudaSetDevice(devices[0]->device));
-    require(backing.release_pageable_host_weights() == stats.host_pageable_bytes,
-            "release did not free the pageable copy");
+    require(backing.release_pageable_host_weights() ==
+                stats.host_pageable_bytes + stats.host_pageable_mapped_bytes,
+            "release did not free the read and the mapped copies");
     require(backing.release_pageable_host_weights() == 0, "a second release freed bytes");
     require(backing.release_host_weights() == nullptr,
             "released pageable parents are still retained for a later load");

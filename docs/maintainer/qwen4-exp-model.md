@@ -426,9 +426,11 @@ Program-owned inputs and taps in `execution/forward_runtime.h`), entry points in
     exchange). The two routes keep the W4A4 recipe and differ in a column's bits only by the FP32
     summation order. For models whose experts fit the GPUs: Qwen4-35B-A3B in NVFP4 holds
     (40 + 1) x 128 experts of 1,769,472 bytes, 8.65 GiB per GPU at tp 2. The load reads the
-    banks into pageable host memory (`MaterializationPlan::host_pageable_ranked`: no page-locked
-    copy) and the Engine frees it once every rank holds its pool, so the host keeps none of the
-    17.3 GiB (`--embedding-host` stays page-locked).
+    banks as pageable host parents (`MaterializationPlan::host_pageable_ranked`: no page-locked
+    copy), each mapped read-only from the artifact when it is stored whole in one file at an
+    aligned offset and read into pageable memory otherwise, and the Engine frees them once every
+    rank holds its pool, so the host keeps none of the 17.3 GiB (`--embedding-host` stays
+    page-locked).
     A layer whose bank is stored for BF16 activations (every expert input `A16Only`, no activation
     divisor: `qwen3_8_flash_next_nvfp4_a16`) runs W4A16 instead: the GPU holds the contiguous
     experts `[r E / tp, (r + 1) E / tp)` as two stacked NVFP4 parents (gate|up, down) and every call
