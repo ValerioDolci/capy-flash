@@ -176,6 +176,9 @@ struct EngineTransition {
     std::string message;  // why, for Busy, InsufficientMemory and Failed
 };
 
+// The Engine options of a server (the Engine the service builds at every load).
+[[nodiscard]] ninfer::EngineOptions to_engine_options(const ServeOptions& options);
+
 class GenerationService {
 public:
     explicit GenerationService(ServeOptions options, StartupObserver startup_observer = {});

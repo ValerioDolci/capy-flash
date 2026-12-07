@@ -404,6 +404,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         grammar_masks_host.emplace(grammar_staged_config_offset(grammar_masks_device.bytes()) +
                                    kMaximumConcurrency * sizeof(ops::SamplingConfig));
     }
+    if (plan.persistent.script_mask) {
+        script_mask_device = plan.persistent.script_mask->bind(backing);
+    }
     active_continuations.fill(continuation_capacity);
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) { lane_epochs[lane] = 1; }
     for (std::uint32_t index = 0; index < continuation_capacity; ++index) {

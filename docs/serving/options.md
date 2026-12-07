@@ -13,7 +13,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--model-id ID` | override the public OpenAI model alias | artifact `metadata.name` |
 | `--max-context N` | logical context ceiling of each sequence | `8192` |
 | `--kv-capacity N\|auto` | explicit Main Text KV capacity shared by every request (from `--max-context` up to `--max-concurrency` × `--max-context`), or maximize it from remaining GPU memory; omitted means `--max-context` | `8192` |
-| `--vram-headroom-mib N` | VRAM in MiB that `--kv-capacity auto` leaves free after sizing the KV pool; requires `auto` | `1024` |
+| `--vram-headroom-mib N` | VRAM in MiB that `--kv-capacity auto` leaves free after sizing the KV pool, at least the startup margin (24 MiB on the Qwen models); requires `auto` | `1024` |
 | `--max-concurrency N` | maximum admitted requests: `1..8` on the Qwen models, `1..16` on Inkling 2 Mini (above 1 with `--no-prefix-reuse`); a larger value stops the start before the weights load. The requests share one KV pool (`--kv-capacity`) | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `600000` (10 minutes) |
@@ -64,6 +64,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--loopcd-pass B` | reference pass of `--loopcd`, before the last | `1` |
 | `--default-max-tokens N` | output limit when omitted by a request | the context left after the prompt |
 | `--default-thinking-budget N` | positive thinking cap inherited by thinking-enabled requests | unset |
+| `--answer-reserve N`, `--no-answer-reserve` | a thinking request with no budget closes its thinking N tokens before its output limit (max tokens or the context left, whichever is smaller; at most half the limit, none under 256), so the answer fits; N ≥ 128 | 8000 |
 | `--default-reasoning-effort E` | effort of a thinking request that names none: a name (`minimal` … `max`) resolved per model as a request's, or a number in (0, 0.99] for Inkling 2 (another model stops the start); does not turn thinking on | the template's |
 | `--vision` | enable media input and load Vision GPU allocations | off |
 | `--no-vision` | turn Vision off, also dropping a profile's `--vision-device` and `--max-vision-tokens` (the 27B profiles turn Vision on) | Vision off unless `--vision` |
@@ -123,6 +124,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--frequency-penalty F` | process-level frequency-penalty override | unset |
 | `--seed N` | fixed seed when a request omits one | fresh random seed per request |
 | `--greedy` | force exact argmax for all requests | off |
+| `--mask-scripts LIST` | never write characters of these scripts, in the thinking and in the answer: `none`, `non-latin` (every group) or a comma-separated list of `cjk`, `cyrillic`, `armenian`, `hebrew`, `arabic`, `indic`, `thai-lao` ([Masked scripts](#masked-scripts)). **Not for users who write those scripts.** Qwen models only | `none` |
 
 Context-cost coefficients resolve once at startup from generic defaults, matching compiled values,
 and optional transfer or prefill entries from `--context-cost-presets FILE`. Prefill entries match
@@ -156,6 +158,52 @@ mode and cannot be combined with any of the seven explicit context-cache capacit
 zero-valued flags.
 
 Run `./build/apps/ninfer-serve --help` for the exact option contract.
+
+## Masked scripts
+
+`--mask-scripts LIST` keeps the sampler from writing the characters of some scripts, in the thinking and in the
+answer of every request. It is meant for a model that slips words of another script into its replies: Qwen4-35B-A3B
+now and then writes a Chinese word into an Italian or English answer. **Do not turn it on for users who write in
+those scripts**: the server then cannot write them at all, not even to translate into them, to quote them or to keep
+them in code and file names. It is off by default.
+
+| Group | Code points |
+|---|---|
+| `cjk` | U+3000-A4CF (CJK symbols and punctuation, hiragana, katakana, bopomofo, Hangul compatibility jamo, CJK strokes, enclosed CJK, CJK compatibility, CJK Extension A, CJK unified ideographs, Yi), U+A960-A97F and U+AC00-D7FF (Hangul syllables and jamo), U+F900-FAFF (CJK compatibility ideographs), U+FF00-FFEF (halfwidth and fullwidth forms), U+16FE0-16FFF, U+1AFF0-1B16F (kana supplements), U+20000-3FFFF (CJK Extensions B to I) |
+| `cyrillic` | U+0400-052F |
+| `armenian` | U+0530-058F |
+| `hebrew` | U+0590-05FF |
+| `arabic` | U+0600-08FF (Arabic, Syriac, Thaana, NKo, Samaritan, Mandaic), U+FB50-FDFF, U+FE70-FEFE |
+| `indic` | U+0900-0DFF (Devanagari to Sinhala), U+0F00-0FFF (Tibetan) |
+| `thai-lao` | U+0E00-0EFF |
+
+`non-latin` is every group. Everything else stays writable: Latin with its extensions and Vietnamese, Greek, digits,
+punctuation, symbols, math and emoji, and the chat format's special tokens (thinking tags, tool calls, stop tokens).
+
+At startup the server reads the bytes of every token of the model's vocabulary and allows a token only when nothing
+it writes can belong to a masked character: no complete character of the token is masked and, when the token ends
+inside a character (a byte-level token can hold part of a UTF-8 character, the next tokens the rest), no masked
+character starts with those bytes. No sequence of allowed tokens can therefore write a masked character, however the
+tokens split it (checked over the whole vocabulary by `tests/models/qwen3_5/test_script_mask.cpp`). On the Qwen
+vocabulary `cjk` masks 66,549 of the 248,077 tokens and `non-latin` 103,078. Every sampled token is drawn among the
+allowed ones with the request's own settings: greedy, sampling, the verification of speculative drafts (a draft the
+mask forbids is rejected) and the reasoning EOS guard; with structured output the grammar's legal tokens are
+intersected with the allowed ones. Nothing else changes: tool calls, drafting and the reasoning retry work as without
+the mask.
+
+Limits:
+- The scripts that share their first UTF-8 byte with characters that must stay writable are in no group: Myanmar,
+  Georgian, Hangul Jamo, Ethiopic, Cherokee, Canadian syllabics, Ogham, Runic, Khmer, Mongolian, Glagolitic, Coptic,
+  Tifinagh and the CJK and Kangxi radicals (U+1000-2FFF). Masking one of them would mask the one-byte tokens with
+  which the tokenizer writes, for example, ⊂, ⌊, ⚠, ᵢ, ᵀ and polytonic Greek.
+- With `cjk` a few compatibility presentation forms cannot be written: the Latin ligatures ﬀ ﬂ ﬃ ﬄ ﬅ ﬆ (ﬁ can),
+  the Hebrew and Arabic presentation forms, the small form variants (U+FE50-FE6F) and U+FFF9-FFFC.
+- When the model's preferred token is masked it writes the best allowed one instead. Where it slipped a word of
+  another script into Italian or English text, it then writes the word in the reply's language; a reply it would
+  write in a masked script (asked to answer in Chinese, say) comes out in English, pinyin or romaji, now and then as
+  repeated words or with a stray number in place of the characters, and a JSON string can come out as escape
+  sequences.
+- Qwen models only: an Inkling 2 Mini server refuses the option at startup.
 
 ## Disk tier of the context cache
 

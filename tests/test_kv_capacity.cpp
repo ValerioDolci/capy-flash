@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -84,6 +85,54 @@ int main() {
     failures += check(symmetric.main_page_groups == 4 && symmetric.resolved_tokens == 256 &&
                           symmetric.available_after_weights_bytes == 1360,
                       "symmetric KV capacity did not follow the tightest rank");
+
+    // The startup margin stays free: an explicit capacity must leave it, an automatic headroom
+    // below it is raised to it.
+    auto margined                    = curve;
+    margined.startup_margin_bytes    = 100;
+    const std::string margin_message = failure_message([&] {
+        (void)ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::explicit_capacity(129),
+                                                   margined, 1227);
+    });
+    failures += check(margin_message == "requested Engine runtime reservation requires 1128 bytes "
+                                        "+ 100 bytes startup margin, but only 1227 bytes are "
+                                        "available after weights",
+                      "explicit KV capacity did not leave the startup margin free");
+    const auto margin_fit = ninfer::runtime::resolve_kv_capacity(
+        ninfer::KvCapacityPolicy::explicit_capacity(129), margined, 1228);
+    failures += check(margin_fit.main_page_groups == 3 && margin_fit.planned_slack_bytes == 100 &&
+                          margin_fit.automatic_headroom_bytes == 0,
+                      "explicit KV capacity refused a reservation that leaves the startup margin");
+    const auto raised = ninfer::runtime::resolve_kv_capacity(
+        ninfer::KvCapacityPolicy::automatic(50), margined, 1440);
+    failures += check(raised.main_page_groups == 4 && raised.automatic_headroom_bytes == 100,
+                      "automatic KV headroom below the startup margin was not raised to it");
+    const auto kept = ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::automatic(500),
+                                                           margined, 1800);
+    failures += check(kept.main_page_groups == 4 && kept.automatic_headroom_bytes == 500,
+                      "automatic KV headroom above the startup margin changed");
+
+    // A request that does not fit names the largest smaller ones that do: a Program of
+    // 1000 + 100 per request + 10 per 64-token page in a budget of 2000 bytes.
+    int planned     = 0;
+    const auto fits = [&](std::uint32_t lanes, std::uint32_t context) {
+        ++planned;
+        failures += check(lanes >= 1 && context >= 64 && context % 64 == 0,
+                          "smaller request hint planned an empty or partial-page candidate");
+        return 1000U + 100U * lanes + 10U * ((context + 63U) / 64U) <= 2000U;
+    };
+    failures += check(ninfer::runtime::smaller_request_hint(8, 4096, 64, fits) ==
+                          "; at --max-context 4096 at most --max-concurrency 3 fits, and "
+                          "--max-concurrency 8 fits up to --max-context 1280",
+                      "smaller request hint did not name the largest fitting requests");
+    failures += check(planned <= 7 + 7, "smaller request hint did not bisect the context");
+    failures += check(ninfer::runtime::smaller_request_hint(1, 8192, 64, fits) ==
+                          "; --max-concurrency 1 fits up to --max-context 5760",
+                      "smaller request hint with one request did not name its context");
+    failures += check(ninfer::runtime::smaller_request_hint(
+                          10, 64, 64, [](std::uint32_t, std::uint32_t) { return false; })
+                          .empty(),
+                      "smaller request hint named a request that does not fit");
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

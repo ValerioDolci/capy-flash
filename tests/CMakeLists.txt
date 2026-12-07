@@ -40,6 +40,7 @@ set_tests_properties(
   ninfer_qwen3_5_engine_mtp_tp2_real_test
   ninfer_qwen3_5_engine_mtp_tp2_optimized_real_test
   ninfer_qwen3_5_engine_dflash2_tp2_real_test
+  ninfer_qwen3_5_engine_dflash2_tp2_eager_real_test
   ninfer_qwen3_5_engine_vision_tp2_real_test
   ninfer_qwen3_5_engine_vision_tp2_mtp_real_test
   ninfer_qwen3_5_engine_vision_tp2_dflash2_real_test

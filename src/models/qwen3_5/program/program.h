@@ -212,7 +212,8 @@ public:
 
     [[nodiscard]] const runtime::SequenceCapacityCurve& capacity_curve() const noexcept;
     // Bytes of the curve's per-rank reservation that `rank` does not allocate, whatever the page
-    // count: at tp 2 with Vision, the encode workspace of the rank without the tower.
+    // count: at tp 2, the encode workspace of the rank without the Vision tower and the persistent
+    // bytes of the smaller rank layout.
     [[nodiscard]] std::size_t unallocated_reservation_bytes(int rank) const noexcept;
     // One rank's KV page-pool device bytes (Text + MTP pools) at `main_page_groups` Text
     // pages (the MTP pool has its lanes' draft pages more), the curve's minimum page count, and
@@ -1117,6 +1118,11 @@ public:
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     void reset_memory_peaks() noexcept;
     [[nodiscard]] const TpTransportStatus& tp_transport() const noexcept;
+    // EngineOptions::masked_scripts: uploads the allowed-token words (Frontend::script_token_mask,
+    // ceil(V/32) words) once, before the first request. From then on every sampled position of
+    // every request draws only allowed tokens; a structured-output mask is intersected with them.
+    // The plan must have been made with masked scripts.
+    void install_script_mask(std::span<const std::uint32_t> words);
     // A captured tensor-parallel exchange timed out (the pinned-host mailbox's sticky hang word;
     // under WSL2 an exchange occasionally hangs while serving). The work in flight
     // diverged between the ranks, but the poller gave up after a bounded spin, so both devices

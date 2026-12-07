@@ -6,6 +6,7 @@
 #include "product/tensor_parallel_options.h"
 #include "product/vision_options.h"
 #include "ops/host_moe/host_moe_executor.h"
+#include "text/script_mask.h"
 
 #include <cmath>
 #include <algorithm>
@@ -409,7 +410,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--kv-dtype bf16|int8|fp8|nvfp4|k8v4] [--spec mtp|dflash2|auto|off --draft-tokens N] "
            "[--loopcd off|hidden|logits|adaptive --loopcd-omega W [--loopcd-pass B]] "
            "[--rope-yarn-factor F] [--rope-original-max-position N] "
-           "[--default-max-tokens N] [--default-thinking-budget N] [--default-reasoning-effort E] "
+           "[--default-max-tokens N] [--default-thinking-budget N] "
+           "[--answer-reserve N|--no-answer-reserve] [--default-reasoning-effort E] "
            "[--vision|--no-vision] [--vision-device N] [--max-vision-tokens N] [--no-cuda-graph] "
            "[--no-tp-mailbox] [--embedding-host] [--host-pinned-max-gib G] [--no-prefix-reuse] "
            "[--q8-a8 32|128] [--attn-pv-f16acc] [--tp-ar-payload fp16|int8] "
@@ -420,7 +422,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--preserve-thinking] "
            "[--cors] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
-           "[--frequency-penalty F] [--seed N] [--greedy] "
+           "[--frequency-penalty F] [--seed N] [--greedy] [--mask-scripts LIST] "
            "[--log-level trace|debug|info|warning|error|critical|off]\n"
            "\n"
            "Serves OpenAI Responses/Chat Completions and Anthropic Messages endpoints.\n"
@@ -811,6 +813,11 @@ std::string serve_usage_text(const char* argv0) {
            "  --default-thinking-budget <N>\n"
            "    Cap model-origin thinking for enabled requests; control tokens count toward the "
            "request output limit.\n"
+           "  --answer-reserve <N>, --no-answer-reserve\n"
+           "    A thinking request with no budget closes its thinking N tokens before its output "
+           "limit (the request's max tokens or the context left, whichever is smaller), so the "
+           "answer fits; at most half the limit, none under 256 tokens. N >= 128.\n"
+           "    default: 8000\n"
            "  --default-reasoning-effort <E>\n"
            "    Effort of a request that names none: minimal, low, medium, high, xhigh or max, "
            "resolved per model as a request's effort; Inkling 2 also takes a number in "
@@ -884,6 +891,13 @@ std::string serve_usage_text(const char* argv0) {
            "    Random seed.\n"
            "  --greedy\n"
            "    Force temperature 0 (exact argmax).\n"
+           "  --mask-scripts <LIST>\n"
+           "    Never write characters of these scripts, in the thinking and in the answer: "
+           "none, non-latin (all the groups) or a comma-separated list of cjk, cyrillic, "
+           "armenian, hebrew, arabic, indic, thai-lao. Latin, Greek, digits, punctuation, "
+           "symbols, math, emoji and the chat format's special tokens stay allowed. Do not turn "
+           "it on for users who write in those scripts. Qwen models only.\n"
+           "    default: none\n"
            "\n"
            "Misc:\n"
            "  --no-cuda-graph\n"
@@ -1382,6 +1396,17 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--default-thinking-budget is out of range");
             }
             options.default_thinking_budget = static_cast<std::uint32_t>(budget);
+        } else if (arg == "--answer-reserve") {
+            const std::uint64_t reserve =
+                parse_u64(require_value("--answer-reserve"), "answer-reserve");
+            if (reserve < ninfer::kMinimumAnswerReserve ||
+                reserve > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--answer-reserve is out of range (at least " +
+                                            std::to_string(ninfer::kMinimumAnswerReserve) + ")");
+            }
+            options.answer_reserve = static_cast<std::uint32_t>(reserve);
+        } else if (arg == "--no-answer-reserve") {
+            options.answer_reserve = 0;
         } else if (arg == "--default-reasoning-effort") {
             const std::string effort = require_value("--default-reasoning-effort");
             const auto name          = parse_requested_reasoning_effort(effort);
@@ -1498,6 +1523,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.sampling_overrides.seed = parse_u64(require_value("--seed"), "seed");
         } else if (arg == "--greedy") {
             options.greedy = true;
+        } else if (arg == "--mask-scripts") {
+            options.masked_scripts = text::parse_masked_scripts(require_value("--mask-scripts"));
         } else if (arg == "--log-level") {
             options.log_level = product::parse_log_level(require_value("--log-level"));
         } else {

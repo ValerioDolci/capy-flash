@@ -1,3 +1,4 @@
+#include "serve/generation_service.h"
 #include "serve/request_json.h"
 #include "serve/serve_options.h"
 #include "serve/translate.h"
@@ -238,6 +239,7 @@ int main() {
                       "model id override is unexpectedly configured by default");
     failures += check(!defaults.default_thinking_budget,
                       "thinking budget is unexpectedly limited by default");
+    failures += check(defaults.answer_reserve == 8000, "the answer reserve is not 8000 by default");
     failures += check(
         !defaults.sampling_overrides.temperature && !defaults.sampling_overrides.top_p &&
             !defaults.sampling_overrides.top_k && !defaults.sampling_overrides.presence_penalty &&
@@ -281,6 +283,33 @@ int main() {
         (void)parse({"ninfer-serve", "model.ninfer", "--default-thinking-budget", "0"});
     } catch (const std::invalid_argument&) { zero_thinking_budget_rejected = true; }
     failures += check(zero_thinking_budget_rejected, "zero --default-thinking-budget was accepted");
+
+    failures += check(
+        parse({"ninfer-serve", "model.ninfer", "--answer-reserve", "2000"}).answer_reserve == 2000,
+        "--answer-reserve did not preserve its value");
+    failures +=
+        check(parse({"ninfer-serve", "model.ninfer", "--no-answer-reserve"}).answer_reserve == 0,
+              "--no-answer-reserve did not turn the reserve off");
+    for (const char* value : {"0", "127", "4294967296"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--answer-reserve", value});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures +=
+            check(rejected, (std::string("--answer-reserve ") + value + " was accepted").c_str());
+    }
+    // The rule (ninfer::answer_reserve_budget): the reserve, at most half the limit; none when
+    // that half is under the minimum.
+    failures += check(ninfer::answer_reserve_budget(32000, 8000) == 24000U &&
+                          ninfer::answer_reserve_budget(16000, 8000) == 8000U &&
+                          ninfer::answer_reserve_budget(4096, 8000) == 2048U &&
+                          ninfer::answer_reserve_budget(1000, 8000) == 500U &&
+                          ninfer::answer_reserve_budget(256, 8000) == 128U &&
+                          !ninfer::answer_reserve_budget(255, 8000) &&
+                          !ninfer::answer_reserve_budget(0, 8000) &&
+                          ninfer::answer_reserve_budget(200000, 128) == 199872U &&
+                          ninfer::answer_reserve_budget(4294967295U, 8000) == 4294959295U,
+                      "answer_reserve_budget does not keep min(reserve, limit / 2) for the answer");
 
     bool empty_model_id_rejected = false;
     try {
@@ -477,6 +506,51 @@ int main() {
     } catch (const std::invalid_argument&) { oversized_top_k_rejected = true; }
     failures += check(oversized_top_k_rejected,
                       "server accepted top_k beyond the executable candidate domain");
+
+    // --mask-scripts: off by default, every group by name, the non-latin preset, refusals.
+    {
+        using ninfer::MaskedScript;
+        failures += check(parse({"ninfer-serve", "model.ninfer"}).masked_scripts.empty(),
+                          "scripts are masked by default");
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--mask-scripts", "none"})
+                              .masked_scripts.empty(),
+                          "--mask-scripts none masked a script");
+        failures +=
+            check(parse({"ninfer-serve", "model.ninfer", "--mask-scripts", "cjk"}).masked_scripts ==
+                      std::vector{MaskedScript::Cjk},
+                  "--mask-scripts cjk did not mask exactly the CJK group");
+        const std::vector all{MaskedScript::Cjk,    MaskedScript::Cyrillic, MaskedScript::Armenian,
+                              MaskedScript::Hebrew, MaskedScript::Arabic,   MaskedScript::Indic,
+                              MaskedScript::ThaiLao};
+        failures += check(
+            parse({"ninfer-serve", "model.ninfer", "--mask-scripts", "non-latin"}).masked_scripts ==
+                all,
+            "--mask-scripts non-latin is not every group");
+        failures +=
+            check(parse({"ninfer-serve", "model.ninfer", "--mask-scripts",
+                         "thai-lao,cjk,cyrillic,armenian,hebrew,arabic,indic"})
+                          .masked_scripts ==
+                      std::vector{MaskedScript::ThaiLao, MaskedScript::Cjk, MaskedScript::Cyrillic,
+                                  MaskedScript::Armenian, MaskedScript::Hebrew,
+                                  MaskedScript::Arabic, MaskedScript::Indic},
+                  "--mask-scripts did not keep a list of groups");
+        failures +=
+            check(to_engine_options(
+                      parse({"ninfer-serve", "model.ninfer", "--mask-scripts", "cjk,arabic"}))
+                          .masked_scripts == std::vector{MaskedScript::Cjk, MaskedScript::Arabic},
+                  "--mask-scripts did not reach the Engine options");
+        for (const char* bad : {"", "greek", "latin", "cjk,", ",cjk", "cjk,cjk", "CJK",
+                                "cjk, arabic", "none,cjk", "non-latin,cjk"}) {
+            bool rejected = false;
+            try {
+                (void)parse({"ninfer-serve", "model.ninfer", "--mask-scripts", bad});
+            } catch (const std::invalid_argument&) { rejected = true; }
+            if (!rejected) {
+                std::cerr << "--mask-scripts accepted '" << bad << "'\n";
+                ++failures;
+            }
+        }
+    }
 
     GenerationRequest request;
     request.max_tokens   = 1;

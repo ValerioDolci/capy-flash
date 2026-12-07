@@ -71,30 +71,34 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
 
     std::uint32_t pages         = curve.minimum_main_page_groups;
     std::size_t capacity_budget = available_runtime_bytes;
+    // The bytes left free after the reservation: the startup margin, or an automatic headroom
+    // that covers it.
+    std::size_t headroom = curve.startup_margin_bytes;
     switch (policy.mode) {
     case KvCapacityMode::Explicit:
         if (policy.automatic_headroom_bytes != 0) {
             throw std::invalid_argument("explicit KV capacity must not carry automatic headroom");
         }
         pages = explicit_page_groups(policy, curve);
+        capacity_budget =
+            available_runtime_bytes > headroom ? available_runtime_bytes - headroom : 0;
         break;
     case KvCapacityMode::Automatic:
-        if (available_runtime_bytes < policy.automatic_headroom_bytes) {
+        headroom = std::max(headroom, policy.automatic_headroom_bytes);
+        if (available_runtime_bytes < headroom) {
             throw std::invalid_argument(
-                "automatic KV headroom requires " +
-                std::to_string(policy.automatic_headroom_bytes) + " bytes, but only " +
+                "automatic KV headroom requires " + std::to_string(headroom) + " bytes, but only " +
                 std::to_string(available_runtime_bytes) + " bytes are available after weights");
         }
-        capacity_budget -= policy.automatic_headroom_bytes;
+        capacity_budget -= headroom;
         if (capacity_budget < curve.minimum_device_reservation_bytes) {
             const std::size_t required_total =
-                checked_add(curve.minimum_device_reservation_bytes, policy.automatic_headroom_bytes,
+                checked_add(curve.minimum_device_reservation_bytes, headroom,
                             "automatic KV capacity requirement overflows size_t");
             throw std::invalid_argument(
                 "automatic KV capacity requires " + std::to_string(required_total) +
                 " bytes total (" + std::to_string(curve.minimum_device_reservation_bytes) +
-                " bytes minimum Engine runtime reservation + " +
-                std::to_string(policy.automatic_headroom_bytes) +
+                " bytes minimum Engine runtime reservation + " + std::to_string(headroom) +
                 " bytes automatic headroom), but only " + std::to_string(available_runtime_bytes) +
                 " bytes are available after weights");
         }
@@ -115,12 +119,14 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
     const std::size_t reservation = curve.reservation_bytes(pages);
     if (reservation > capacity_budget) {
         // Explicit mode is the only reachable path here: automatic mode caps pages so that the
-        // reservation fits the budget by construction, and explicit mode carries no headroom, so
-        // the budget is the full after-weights allowance.
-        throw std::invalid_argument("requested Engine runtime reservation requires " +
-                                    std::to_string(reservation) + " bytes, but only " +
-                                    std::to_string(capacity_budget) +
-                                    " bytes are available after weights");
+        // reservation fits the budget by construction; the explicit budget is the after-weights
+        // allowance less the startup margin.
+        throw std::invalid_argument(
+            "requested Engine runtime reservation requires " + std::to_string(reservation) +
+            " bytes" +
+            (headroom != 0 ? " + " + std::to_string(headroom) + " bytes startup margin" : "") +
+            ", but only " + std::to_string(available_runtime_bytes) +
+            " bytes are available after weights");
     }
 
     return KvCapacityResolution{
@@ -132,8 +138,8 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
         .bytes_per_additional_main_page_group = curve.bytes_per_additional_main_page_group,
         .runtime_reservation_bytes            = reservation,
         .available_after_weights_bytes        = available_runtime_bytes,
-        .automatic_headroom_bytes             = policy.automatic_headroom_bytes,
-        .planned_slack_bytes                  = available_runtime_bytes - reservation,
+        .automatic_headroom_bytes = policy.mode == KvCapacityMode::Automatic ? headroom : 0,
+        .planned_slack_bytes      = available_runtime_bytes - reservation,
     };
 }
 
@@ -146,6 +152,35 @@ resolve_kv_capacity_symmetric(const KvCapacityPolicy& policy, const SequenceCapa
     return resolve_kv_capacity(policy, curve,
                                *std::min_element(available_runtime_bytes_per_rank.begin(),
                                                  available_runtime_bytes_per_rank.end()));
+}
+
+std::string smaller_request_hint(std::uint32_t max_concurrency, std::uint32_t max_context,
+                                 std::uint32_t page_tokens,
+                                 const std::function<bool(std::uint32_t, std::uint32_t)>& fits) {
+    if (max_concurrency == 0 || max_context == 0 || page_tokens == 0) { return {}; }
+    std::uint32_t lanes = max_concurrency - 1;
+    while (lanes > 0 && !fits(lanes, max_context)) { --lanes; }
+    std::uint32_t low  = 0;
+    std::uint32_t high = (max_context - 1) / page_tokens;
+    while (low < high) {
+        const std::uint32_t mid = low + (high - low + 1) / 2;
+        if (fits(max_concurrency, mid * page_tokens)) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    std::string hint;
+    if (lanes > 0) {
+        hint = "; at --max-context " + std::to_string(max_context) + " at most --max-concurrency " +
+               std::to_string(lanes) + " fits";
+    }
+    if (low > 0) {
+        hint += (hint.empty() ? "; " : ", and ") + std::string("--max-concurrency ") +
+                std::to_string(max_concurrency) + " fits up to --max-context " +
+                std::to_string(low * page_tokens);
+    }
+    return hint;
 }
 
 } // namespace ninfer::runtime

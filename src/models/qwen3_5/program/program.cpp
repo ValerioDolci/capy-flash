@@ -634,6 +634,10 @@ const TpTransportStatus& Program::tp_transport() const noexcept {
     return impl_->tp_transport_status;
 }
 
+void Program::install_script_mask(std::span<const std::uint32_t> words) {
+    impl_->install_script_mask(words);
+}
+
 bool Program::peer_exchange_timed_out() const noexcept {
     return impl_->peer_mailbox && impl_->peer_mailbox->hang_reported();
 }

@@ -124,13 +124,15 @@ The explicit policy of `kv_capacity` resolves to:
 M=\left\lceil K_{main}/P\right\rceil
 \]
 
-and requires \(K_{main}\ge S\) and \(M\in[M_{min},M_{max}]\).
+and requires \(K_{main}\ge S\), \(M\in[M_{min},M_{max}]\) and \(B(M)+G\le F\), with the reservation
+\(B(M)\), the startup margin \(G\) and the free memory \(F\) of §3.3.
 
 ### 3.3 Automatic capacity
 
 After the weights are loaded, the automatic policy resolves \(M\) once from the currently available
-device memory \(F\) and the required headroom \(R\). The model planner provides an affine
-`SequenceCapacityCurve` based on the bound parameters and the selected execution domain:
+device memory \(F\) and the headroom \(R\): the requested automatic headroom, at least the startup
+margin \(G\). The model planner provides an affine `SequenceCapacityCurve` based on the bound
+parameters and the selected execution domain:
 
 \[
 B(M)=B_{min}+(M-M_{min})B_{step}
@@ -144,6 +146,12 @@ including:
 - block tables and fixed persistent state;
 - unified workspace;
 - CUDA Graph allowance.
+
+The curve also carries \(G\) (`startup_margin_bytes`): device memory the startup takes beyond
+\(B(M)\), such as the driver state of the first kernel launches and of the CUDA Graph
+instantiation and the transfer buffers. The Qwen3.5 planner sets the measured 24 MiB per device
+(`kStartupMarginBytes`, `planning/startup.cpp`); with less left free the startup fails after
+planning.
 
 Automatic selects:
 

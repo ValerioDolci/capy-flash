@@ -562,6 +562,13 @@ int test_thinking_and_count_tokens() {
     int failures = check(enabled.enable_thinking == true && enabled.thinking_budget == 1024 &&
                              options.execution.thinking.budget == 1024,
                          "request Thinking budget did not reach Engine options");
+    failures += check(options.execution.thinking.answer_reserve == 8000U,
+                      "the server's answer reserve did not reach Engine options");
+    ServeOptions no_reserve;
+    no_reserve.answer_reserve = 0;
+    failures += check(!to_request_options(enabled, no_reserve, semantics(enabled), true)
+                           .execution.thinking.answer_reserve,
+                      "--no-answer-reserve still sent a reserve to the Engine");
 
     body["thinking"]["budget_tokens"] = 4096;
     failures += check(api_param([&] { (void)parse(body); }) == "thinking",

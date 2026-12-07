@@ -31,7 +31,9 @@ network serialization run outside the GPU executor and do not delay formation of
 
 `--max-context` is each sequence's logical ceiling. `--kv-capacity` fixes the shared Main Text KV
 pool used by active requests and retained prefixes. `auto` accounts for the complete enabled runtime
-and leaves 1 GiB of sizing headroom (`--vram-headroom-mib` changes that margin); omitting the option makes it follow `--max-context`. Capacity
+and leaves 1 GiB of sizing headroom (`--vram-headroom-mib` changes that margin, never below the 24 MiB the
+startup of a Qwen model takes beyond its plan, which an explicit capacity leaves free too); omitting the option
+makes it follow `--max-context`. Capacity
 resolves once at startup. The startup line `capacity | KV T tokens shared by the requests, … | pages R of M
 (max-concurrency x max-context)` reports it: R pages hold the T tokens of every request together, and M is the
 most `--kv-capacity` can reserve. Without `--kv-capacity`, requests run together only while their KV fits in

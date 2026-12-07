@@ -129,6 +129,10 @@ struct ServeOptions {
     std::optional<bool> enable_thinking;
     std::optional<bool> preserve_thinking;
     std::optional<std::uint32_t> default_thinking_budget;
+    // --answer-reserve N (on by default; --no-answer-reserve = 0): a thinking request with no
+    // budget gets one that keeps N tokens of its output limit for the answer (at most half the
+    // limit; ninfer::answer_reserve_budget).
+    std::uint32_t answer_reserve = 8000;
     // --default-reasoning-effort: the effort of a request that names none, a name or a number in
     // [0, 0.99] (Inkling 2 only, checked when the model is loaded). At most one is set.
     std::optional<RequestedReasoningEffort> default_reasoning_effort;
@@ -138,7 +142,10 @@ struct ServeOptions {
     // Process-level explicit overrides layered between registered model/mode defaults and request
     // fields. An omitted seed is replaced per request with a fresh random seed.
     SamplingOverrides sampling_overrides;
-    bool greedy                 = false; // --greedy: force temperature 0 (exact argmax)
+    bool greedy = false; // --greedy: force temperature 0 (exact argmax)
+    // --mask-scripts (EngineOptions::masked_scripts): scripts no generated token may write;
+    // empty = none (the default).
+    std::vector<MaskedScript> masked_scripts;
     product::LogLevel log_level = product::LogLevel::Info;
 
     // Test measurement in request_done (per-step accepted draft lengths, prompt n-gram overlap);

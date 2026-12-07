@@ -423,6 +423,18 @@ struct LossyPrefillOptions {
     bool tp_ar_payload_int8 = false;
 };
 
+// Script groups the sampler can be kept from writing (EngineOptions::masked_scripts, serve
+// --mask-scripts). The code points of each group are in text/script_mask.cpp.
+enum class MaskedScript : std::uint8_t {
+    Cjk,
+    Cyrillic,
+    Armenian,
+    Hebrew,
+    Arabic,
+    Indic,
+    ThaiLao,
+};
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
@@ -521,6 +533,11 @@ struct EngineOptions {
     // Structured output: input limits, compilation limits, grammar cache and matcher time budgets
     // (output_constraint.h). Unconstrained requests never read them.
     OutputConstraintLimits constraint_limits;
+    // Scripts no generated token may write, in the thinking and in the answer alike: the sampler
+    // of every request draws only tokens that cannot write a character of these scripts, alone or
+    // with the tokens around them (text/script_mask.h). Empty = off. Generation on the Qwen models
+    // only; an Inkling 2 Engine refuses it.
+    std::vector<MaskedScript> masked_scripts;
 };
 
 enum class SamplingMode : std::uint8_t {
@@ -594,7 +611,24 @@ struct ThinkingControlOptions {
     // Omitted means unlimited. Injected target-control tokens consume the total output budget but
     // not this model-origin budget.
     std::optional<std::uint32_t> budget;
+    // With no budget: output tokens kept for the answer of a reply that starts in thinking. Its
+    // thinking gets the budget answer_reserve_budget(L, answer_reserve), where L is the smaller of
+    // the requested output and the context left after the prompt. Omitted: no automatic budget.
+    std::optional<std::uint32_t> answer_reserve;
 };
+
+// The smallest answer reserve: above every model's thinking-close control suffix plus one token.
+inline constexpr std::uint32_t kMinimumAnswerReserve = 128;
+
+// The thinking budget an answer reserve gives a reply whose output limit is `output_limit`:
+// the limit less the reserve, the reserve being at most half the limit. None when that half is
+// under kMinimumAnswerReserve (the reply is too short to split).
+[[nodiscard]] constexpr std::optional<std::uint32_t>
+answer_reserve_budget(std::uint32_t output_limit, std::uint32_t reserve) noexcept {
+    const std::uint32_t kept = reserve < output_limit / 2 ? reserve : output_limit / 2;
+    if (kept < kMinimumAnswerReserve) { return std::nullopt; }
+    return output_limit - kept;
+}
 
 struct ExecutionOptions {
     SamplingOverrides sampling;

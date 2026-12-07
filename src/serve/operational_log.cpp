@@ -1,6 +1,7 @@
 #include "serve/operational_log.h"
 
 #include "product/engine_options.h"
+#include "text/script_mask.h"
 #include "product/logging/pretty_format.h"
 #include "product/speculative_options.h"
 
@@ -602,6 +603,11 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
             *cache.max_long_anchors_per_continuation, service.turn_anchors());
     } else {
         logger_->info("context cache | root only");
+    }
+
+    if (!engine.masked_scripts.empty()) {
+        logger_->info("masked scripts | {} | the sampler never writes their characters",
+                      text::format_masked_scripts(engine.masked_scripts));
     }
 
     if (service.options().enable_vision) {

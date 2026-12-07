@@ -23,8 +23,9 @@ enum SamplePurpose : std::int32_t {
 
 // Borrowed per-row token mask (constrained decoding). words == nullptr is the unconstrained row:
 // every kernel then takes exactly the route it took before masks existed. Otherwise position p of
-// the row is the packed bit vector words[p*stride .. p*stride+stride), bit v%32 of word v/32 set
-// = token v legal, stride >= ceil(token_domain/32); bits at or above token_domain are never read.
+// the row is the packed bit vector words[p*stride .. p*stride+ceil(token_domain/32)), bit v%32 of
+// word v/32 set = token v legal, with stride >= ceil(token_domain/32), or stride 0 for one mask
+// that every position reads; bits at or above token_domain are never read.
 // sample() reads position 0; speculative acceptance reads position i for verification column i
 // (i = 0..extent: the drafts' columns and the bonus column). Every position a kernel consumes
 // must have at least one legal token: the caller tracks dead ends itself and fills positions it

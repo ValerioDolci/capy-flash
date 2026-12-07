@@ -3,7 +3,10 @@
 #include "runtime/contract/resources.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <span>
+#include <string>
 
 namespace ninfer::runtime {
 
@@ -19,5 +22,16 @@ namespace ninfer::runtime {
 [[nodiscard]] KvCapacityResolution
 resolve_kv_capacity_symmetric(const KvCapacityPolicy& policy, const SequenceCapacityCurve& curve,
                               std::span<const std::size_t> available_runtime_bytes_per_rank);
+
+// For a request whose automatic KV capacity does not fit: the largest max_concurrency below
+// `max_concurrency` that fits at `max_context`, and the largest max_context below it, in whole
+// `page_tokens` pages, at which `max_concurrency` fits, as a clause naming the serving flags
+// ("; at --max-context ... at most --max-concurrency ... fits, ..."); empty when neither fits.
+// `fits(max_concurrency, max_context)` plans and resolves one candidate and returns whether it
+// fits; the Program grows with both, so the context is bisected.
+[[nodiscard]] std::string
+smaller_request_hint(std::uint32_t max_concurrency, std::uint32_t max_context,
+                     std::uint32_t page_tokens,
+                     const std::function<bool(std::uint32_t, std::uint32_t)>& fits);
 
 } // namespace ninfer::runtime

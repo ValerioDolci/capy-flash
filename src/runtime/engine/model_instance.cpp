@@ -455,8 +455,35 @@ ConstructedModel construct_model_on(const EngineOptions& requested, DeviceContex
     auto planner      = make_planner(planned_options);
     auto rank_budgets = budgets_of(planner);
     for (auto& b : rank_budgets) { b += elastic_unbacked; }
-    auto resolution =
-        resolve_kv_capacity_symmetric(options.kv_capacity, planner.capacity_curve(), rank_budgets);
+    auto resolution = [&] {
+        try {
+            return resolve_kv_capacity_symmetric(options.kv_capacity, planner.capacity_curve(),
+                                                 rank_budgets);
+        } catch (const std::invalid_argument& error) {
+            // An automatic KV capacity is the planner's choice: when even its minimum (each
+            // request able to reach max_context) does not fit, the refusal names the smaller
+            // requests that do, planned the same way. Requests are not shrunk silently.
+            if (options.kv_capacity.mode != KvCapacityMode::Automatic ||
+                options.elastic_kv.enabled) {
+                throw;
+            }
+            const auto fits = [&](std::uint32_t lanes, std::uint32_t context) {
+                EngineOptions candidate   = planned_options;
+                candidate.max_concurrency = lanes;
+                candidate.max_context     = context;
+                try {
+                    auto probe = make_planner(candidate);
+                    (void)resolve_kv_capacity_symmetric(candidate.kv_capacity,
+                                                        probe.capacity_curve(), budgets_of(probe));
+                    return true;
+                } catch (const std::exception&) { return false; }
+            };
+            throw std::invalid_argument(
+                error.what() + smaller_request_hint(options.max_concurrency, options.max_context,
+                                                    planner.capacity_curve().main_page_tokens,
+                                                    fits));
+        }
+    }();
     auto sequence = std::move(planner).finalize(resolution.main_page_groups);
     if (sequence.device_reservation_bytes() != resolution.runtime_reservation_bytes ||
         sequence.kv_capacity() != resolution.resolved_tokens) {
@@ -483,6 +510,10 @@ ConstructedModel construct_model_on(const EngineOptions& requested, DeviceContex
             : models::qwen3_5::create_program(instance->parameters, std::move(sequence), device,
                                               options.startup_observer);
     synchronize_ranks(device, execution);
+    if (!options.masked_scripts.empty() && options.purpose == EnginePurpose::Generation) {
+        instance->program->install_script_mask(
+            instance->frontend.script_token_mask(options.masked_scripts));
+    }
     // Resident experts: every rank copied its partition of the expert banks into its pool while
     // the Program was built; nothing reads the host copy any more.
     const std::uint64_t host_released =

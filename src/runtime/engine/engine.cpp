@@ -197,6 +197,11 @@ public:
         // through host memory. With direct P2P the copies stay the captured transport.
         if (peer_access) { options.tp_mailbox = false; }
         if (models::inkling2::is_inkling2_artifact(options.artifact_path)) {
+            if (!options.masked_scripts.empty()) {
+                throw std::invalid_argument(
+                    "masked scripts (--mask-scripts) are not supported on Inkling 2: its sampler "
+                    "takes no token mask");
+            }
             inkling2 = models::inkling2::EngineFamily::start(options, execution, peer_access, load,
                                                              sampling_defaults);
             return;
@@ -425,6 +430,15 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         throw RequestError(
             RequestErrorKind::ContextLengthExceeded,
             context_capacity_error(prompt_summary.prompt_tokens, impl_->options.max_context));
+    }
+    // The answer reserve: a reply that starts in thinking with no budget closes its thinking early
+    // enough for the answer to fit in its output limit (the same limit EngineCore enforces).
+    ThinkingControlOptions& thinking = resolved_options.execution.thinking;
+    if (!thinking.budget && thinking.answer_reserve && prompt_summary.starts_in_reasoning) {
+        const std::uint32_t output_limit =
+            std::min(resolved_options.execution.requested_output_tokens,
+                     impl_->options.max_context - prompt_summary.prompt_tokens + 1U);
+        thinking.budget = answer_reserve_budget(output_limit, *thinking.answer_reserve);
     }
     const double prepare_seconds = prompt.impl_->prepare.seconds;
     if (resolved_options.execution.requested_output_tokens == 0) {

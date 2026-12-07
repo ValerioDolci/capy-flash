@@ -783,8 +783,19 @@ public:
         return (mask_bytes + alignment - 1U) / alignment * alignment;
     }
 
+    // Script mask (EngineOptions::masked_scripts), device 0 only: [ceil(V/32)] allowed-token
+    // words uploaded once (install_script_mask) and their host copy, which a structured-output
+    // mask is intersected with. Empty when no script is masked.
+    Tensor script_mask_device;
+    std::vector<std::uint32_t> script_mask_host;
+    void install_script_mask(std::span<const std::uint32_t> words);
+    // The mask of a row without a structured-output constraint: the script mask at every
+    // position (stride 0), or {} (no mask) when no script is masked.
+    [[nodiscard]] ops::SamplingMask script_sampling_mask() const noexcept;
+
     // Fills the lane's slot with the row's masks for (drafts.size() + 1) positions, uploads it on
-    // the device stream (before the launch) and returns the row's SamplingMask; {} unconstrained.
+    // the device stream (before the launch) and returns the row's SamplingMask; an unconstrained
+    // row gets script_sampling_mask().
     [[nodiscard]] ops::SamplingMask fill_grammar_mask(std::size_t row, std::uint32_t lane,
                                                       std::span<const TokenId> drafts);
     void bind_prefill_grammar_mask(SequenceState& sequence, RequestControl& request);

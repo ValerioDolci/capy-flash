@@ -277,12 +277,15 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
                                    std::uint32_t output_tokens) {
     Tensor counts = token_counts.slice(1, static_cast<std::int32_t>(sequence.lane), 1)
                         .view({dimension(parameters.model.resources().public_token_count)});
-    request.sampling_host     = config;
-    request.speculative_stats = SpeculativeStats{
-        .backend               = speculative_backend,
-        .enabled               = speculative_backend != SpeculativeBackend::None,
-        .draft_window          = draft_window,
-        .accepted_per_position = std::vector<std::uint64_t>(draft_window, 0),
+    request.sampling_host = config;
+    // The first token is sampled with the lane's config: the script mask, if any; a constrained
+    // request binds its own mask over it (bind_prefill_grammar_mask).
+    request.sampling_host.mask = script_sampling_mask();
+    request.speculative_stats  = SpeculativeStats{
+         .backend               = speculative_backend,
+         .enabled               = speculative_backend != SpeculativeBackend::None,
+         .draft_window          = draft_window,
+         .accepted_per_position = std::vector<std::uint64_t>(draft_window, 0),
     };
     // Every decode step commits at least one of the output tokens, so the bound below is never
     // exceeded and recording never reallocates inside a round.
@@ -1121,7 +1124,7 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         execution::DFlashBatchContext schedule_state{
             {device, parameters, work, state_images->linear(), &*replay_records_at[width], io,
              prefill_hidden, prefill_chunk, proposal_head, tp_round ? &*tp_round : nullptr,
-             graph_peer_bridge()},
+             graph_peer_bridge(), forward_runtime()},
             decoder->text_kv,
             *dflash,
             *io.dflash_decode,

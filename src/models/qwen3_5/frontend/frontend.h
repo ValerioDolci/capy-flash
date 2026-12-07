@@ -86,6 +86,10 @@ public:
     [[nodiscard]] ReasoningGuardTokens reasoning_guard_tokens() const;
     [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text) const;
     [[nodiscard]] std::string detokenize_text(std::span<const TokenId> token_ids) const;
+    // The tokens the sampler may draw when no character of `scripts` may be written
+    // (text/script_mask.h), one bit per token of the public domain. Special tokens stay allowed.
+    [[nodiscard]] std::vector<std::uint32_t>
+    script_token_mask(std::span<const MaskedScript> scripts) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     [[nodiscard]] OutputSession
     make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,

@@ -29,7 +29,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.2**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.3**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -43,7 +43,7 @@ NVIDIA or Thinking Machines.
 | Qwen3.8-27B, NVFP4 | two with 16 GB | nothing special (8 GiB of context cache) | 169.2 tok/s | 19.2 GB / 22 GB | `--model 27b` |
 | Flash-Next, 64 GB edition | **one** or two with 16 GB | a **64 GB** machine (~56 GiB free) | 112.2 tok/s on one, 197.5 on two | 108.9 GB / 118 GB | `--model flash-next-64gb` |
 | Flash-Next, NVIDIA NVFP4 (default) | two with 16 GB | a **96 GB** machine (~75 GiB free) | 158.8 tok/s | 126.6 GB / 135 GB | (default) |
-| Qwen4-35B-A3B, NVFP4 experts | **two** with 16 GB | ~10 GB free; the artifact on an SSD | 421 tok/s (below) | 42.8 GB / 47 GB | `--model qwen4-35b` |
+| Qwen4-35B-A3B, NVFP4 experts | **two** with 16 GB | ~10 GB free; the artifact on an SSD | 447 tok/s (below) | 42.8 GB / 47 GB | `--model qwen4-35b` |
 | Inkling 2 Mini, NVFP4 + MXFP8 (the checkpoint's own) | **two** with 16 GB | nothing special | 255.1 tok/s (205.0 with the DSpark drafter alone) | 20.3 GB / 23 GB | `--model inkling2-mini` |
 
 Decode on RTX 5070 Ti cards, as many as the GPUs column says, measured on v0.16.6 with the launchers' defaults
@@ -190,6 +190,14 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
   - the n-gram table FP8 with one scale per row (20.8 GB);
   - the MTP layer as the text layers, its experts NVFP4 with 4-bit activations scaled from the weights alone;
   - the vision tower Q8 (0.46 GiB).
+
+  The MTP draft head scores a shortlist of 117,053 tokens instead of all 248,320, read from a file beside the artifact
+  (the same text, about 6 % faster; Hugging Face has it). For an artifact you converted, write it with:
+  ```bash
+  python3 tools/qwen4_draft_shortlist.py --prefix 98304 --count-top 32768 \
+    --extra-ranking tools/freq_corpus/fixtures/ranking/it.train.counts.i64 --extra-top 8192 \
+    --tokenizer /path/to/Qwen4-35B-A3B/tokenizer-compat --out /path/to/qwen4_35b_a3b_nvfp4_a16_vision.draft_shortlist.txt
+  ```
 - **MTP update (7 December 2026):** Qwen retrained the release's MTP layer (commit
   [`e45bb952`](https://huggingface.co/Qwen/Qwen4-35B-A3B/commit/e45bb9529f2e6c3f4c2c91984926a3e1619f296d); the other
   weights are unchanged), and the artifact on Hugging Face carries it: decode 362 → 421 tok/s, the same text. A copy
@@ -200,6 +208,11 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
   curl -fsSLO https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/tools/capy_flash/update_mtp.py
   python3 update_mtp.py ~/capy-flash/models/qwen4-35b
   ```
+- **Draft shortlist (7 December 2026):** the repository also has `qwen4_35b_a3b_nvfp4_a16_vision.draft_shortlist.txt`,
+  the tokens the MTP draft head scores; the engine (v0.17.0 or newer) reads it from beside the artifact. Every draft is
+  still checked against the whole vocabulary, so the text is the same: decode 420 → 447 tok/s. A copy downloaded before
+  gets it with `update_mtp.py` as above, or with
+  `hf download Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash qwen4_35b_a3b_nvfp4_a16_vision.draft_shortlist.txt --local-dir ~/capy-flash/models/qwen4-35b`.
 - **Launch:**
   ```bash
   curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/install.sh | bash -s -- --model qwen4-35b
@@ -209,14 +222,14 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
   ```
   The launcher runs `--profile 35b-a3b`: `--tp 2`, every routed expert resident on the GPUs (`--experts resident`:
   each card holds the half with its expert ID parity, 8.65 GiB), INT8 KV, 262,144 tokens of context in VRAM, MTP with 3
-  draft tokens, one request at a time, the token embedding and 4 GiB of idle conversations in RAM: 13,329 MiB per
-  card, ready in about 5 s with the artifact in the page cache and about 8 s without. The expert banks are
+  draft tokens, one request at a time, the token embedding and 4 GiB of idle conversations in RAM: 13,331 / 13,417 MiB
+  per card, ready in about 5 s with the artifact in the page cache and about 8 s without. The expert banks are
   mapped from the artifact and copied to the cards through the page cache, not read into RAM first. The n-gram table is not loaded: it stays in the artifact file
   and its rows are read in place, so keep the artifact on an SSD; free RAM lets the page cache hold the rows in use.
   `NINFER_PORT`, `NINFER_DEVICES`, `NINFER_MAX_CONTEXT`, `NINFER_MODEL_ID` and `NINFER_CHAT_TEMPLATE` (a template file
   instead of the artifact's) change the launcher's flags; extra flags after the artifact win over the profile.
 - **Images:** add `--vision --vision-device 1 --max-vision-tokens 4096` after the artifact. The tower and its
-  workspace go on the second card (13,349 / 13,833 MiB per card); the text of a request without images is the same as
+  workspace go on the second card (13,351 / 13,923 MiB per card); the text of a request without images is the same as
   without `--vision`.
   ```bash
   ~/capy-flash/current/serve-qwen4-35b.sh ~/capy-flash/models/qwen4-35b/qwen4_35b_a3b_nvfp4_a16_vision.ninfer \
@@ -228,17 +241,23 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
   NINFER_MAX_CONTEXT=1048576 ~/capy-flash/current/serve-qwen4-35b.sh ~/capy-flash/models/qwen4-35b/qwen4_35b_a3b_nvfp4_a16_vision.ninfer \
     --kv-capacity 1048576 --kv-ram-active
   ```
-  11,983 MiB per card.
+  11,983 / 12,071 MiB per card.
 - **Chat format:** the artifact carries the release's tokenizer and chat template (from its `tokenizer-compat/`
   folder), and the server recognizes the Qwen4 format from that template: compact `<think>…</think>` reasoning, tool
   calls, the `developer` role. Prompts are tokenized as the release's reference encoder (`encoding_qwen4.py`) does,
   segment by segment, with the same token ids. Reasoning effort (`reasoning_effort`, `reasoning.effort`,
   `output_config.effort`): `xhigh`, `high` (the default), `low` and `off` or `none`; `minimal` gives `low`, `medium` and
   `adaptive` give `high`, `max` gives `xhigh`; a number is refused.
-- **Speed** (2 × RTX 5070 Ti, the launcher's profile, one request): decode 421 tok/s, 7.13 ms per decode
-  round, 68.4 % of the drafted tokens accepted (the 60 short prompts of our greedy gate, 128-token answers,
-  temperature 0; 362 tok/s and 53.5 % with the MTP layer before Qwen's update); on ~4k-token prompts with 512-token
-  answers, prose 297, code 469 and JSON with a schema 508 tok/s; prefill of a 52,206-token prompt 8,255 tok/s.
+- **Chinese words in Italian or English replies:** the model now and then writes one («Mappatura架构 del percorso»).
+  `--mask-scripts cjk` after the artifact keeps Chinese, Japanese kana and Korean out of its thinking and answers, at no
+  measurable cost ([masked scripts](docs/serving/options.md#masked-scripts)). Do not use it if you or your users write
+  those languages: the server then cannot write them at all.
+- **Speed** (2 × RTX 5070 Ti, the launcher's profile, one request): decode 447 tok/s, 6.67 ms per decode
+  round, 67.7 % of the drafted tokens accepted (the 60 short prompts of our greedy gate, 128-token answers,
+  temperature 0; 420 tok/s without the draft shortlist, 362 tok/s and 53.5 % with the MTP layer before Qwen's update);
+  on ~4k-token prompts with 512-token answers, prose 317, code 501 and JSON with a schema 542 tok/s (296, 468 and 507
+  without the shortlist); on a 131,027-token prompt, 503 tok/s (472 without); prefill of a 52,206-token prompt
+  8,255 tok/s.
 - **Quality:** KL divergence against the BF16 release run by the official transformers implementation in FP32
   arithmetic: mean 0.095, median 0.010, same top token at 91.6 % of positions, perplexity ×1.011 (teacher-forced,
   texts of 1,024 tokens in English, Italian, code, math and Qwen4-format chats). On the subsets of
@@ -636,11 +655,28 @@ The app's tests run without a GPU: `cd app && python3 -m unittest discover -s te
 
 ## What's new
 
+**v0.17.3** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.3)): room for the answer
+after a long thinking, an option that keeps chosen scripts out of the replies, clear startup errors
+- A reply that starts in thinking with no thinking budget now closes its thinking 8,000 tokens before its output limit
+  (`--answer-reserve N`, on by default; `--no-answer-reserve` turns it off), so it ends with an answer instead of
+  running out inside its reasoning. On Qwen4-35B-A3B, 62 MMLU-Pro questions at `max_tokens` 3,072: replies with no
+  answer 5 → 0, correct 47 → 50; the replies that end their thinking earlier are the same token for token.
+- `--mask-scripts cjk` (off by default) keeps Chinese, Japanese kana and Korean out of the replies of the Qwen models;
+  other groups: `cyrillic`, `armenian`, `hebrew`, `arabic`, `indic`, `thai-lao`, `non-latin`
+  ([masked scripts](docs/serving/options.md#masked-scripts)). No measurable cost on any of the four production models;
+  not for users who write those languages.
+- DFlash2 runs with `--no-cuda-graph` (it stopped at warmup); a `--max-concurrency` whose KV does not fit names the
+  concurrency and the context that do; a start at the planner's exact VRAM limit no longer dies in CUDA graph
+  instantiation: the plan keeps a measured 24 MiB free and counts the draft-shortlist rows of the second GPU.
+- The Qwen4 frontend oracle checks the order of tool results against the official encoder and chat template.
+
 **7 December 2026** (no new engine): Qwen4-35B-A3B's MTP update
 - Qwen retrained the MTP layer of Qwen4-35B-A3B and left the other weights unchanged. The artifact on Hugging Face
   carries the new layer: decode 362 → 421 tok/s on our greedy gate, and on ~4k-token prompts code 371 → 469 and JSON
   with a schema 406 → 508 tok/s, with the same text. `tools/capy_flash/update_mtp.py` updates a copy downloaded before in
   place, downloading only the MTP layer (0.48 GB) ([details](#qwen4-35b-a3b)).
+- The repository also has the MTP draft head's token shortlist, which the engine reads from beside the artifact:
+  decode 420 → 447 tok/s, the same text ([details](#qwen4-35b-a3b)).
 
 **v0.17.2** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.2)): Qwen4-35B-A3B loads its
 experts without copying them into RAM

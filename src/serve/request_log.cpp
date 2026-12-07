@@ -1,5 +1,6 @@
 #include "serve/request_log.h"
 #include "product/engine_options.h"
+#include "text/script_mask.h"
 #include "product/logging/pretty_format.h"
 #include "product/speculative_options.h"
 
@@ -591,7 +592,8 @@ std::string format_server_start_json(
              {"non_thinking", preset_json(sampling_defaults.non_thinking)},
              {"server_overrides", overrides_json(options.sampling_overrides)},
              {"omitted_seed", "random"},
-             {"greedy", options.greedy}};
+             {"greedy", options.greedy},
+             {"masked_scripts", text::format_masked_scripts(engine_options.masked_scripts)}};
     record["memory"] =
         Json{{"weights", arena_json(memory.weights)},
              {"sequence", arena_json(memory.sequence)},

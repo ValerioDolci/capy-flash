@@ -2,7 +2,8 @@
 // proposal head) on NINFER_TEST_ARTIFACT, through the public generation route ninfer-serve uses.
 // Qwen3.8 27B does not fit one 16 GB device, so the reference is the same model at tp 2 without
 // speculation. CUDA Graphs, the context cache and two request lanes are on, as in the served
-// default.
+// default; the argument `eager` runs every check with CUDA Graphs off (eager DFlash2 rounds, as
+// under --no-cuda-graph).
 //
 //   * parity: three short greedy prompts run first on a tp 2 Engine without speculation and then
 //     on the DFlash2 Engine. Greedy verification is lossless with respect to the target's own
@@ -44,9 +45,10 @@ namespace {
 constexpr std::uint32_t kMaxContext  = 8192;
 constexpr std::uint32_t kDraftTokens = 4;
 
-ninfer::EngineOptions engine_options(const char* artifact, bool dflash2) {
+ninfer::EngineOptions engine_options(const char* artifact, bool dflash2, bool graphs) {
     ninfer::EngineOptions options;
     options.artifact_path        = artifact;
+    options.use_cuda_graph       = graphs;
     options.tp                   = 2;
     options.device               = 0;
     options.devices              = {0, 1};
@@ -246,9 +248,9 @@ int exercise_prefix_reuse(ninfer::Engine& engine) {
     return failures;
 }
 
-int exercise_wide_rounds(const char* artifact) {
+int exercise_wide_rounds(const char* artifact, bool graphs) {
     constexpr std::uint32_t kLanes   = 8;
-    ninfer::EngineOptions options    = engine_options(artifact, true);
+    ninfer::EngineOptions options    = engine_options(artifact, true, graphs);
     options.prefill_chunk            = 128;
     options.max_concurrency          = kLanes;
     options.max_pending_requests     = kLanes;
@@ -289,7 +291,12 @@ int exercise_wide_rounds(const char* artifact) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "eager")) {
+        std::cerr << "usage: " << argv[0] << " [eager]\n";
+        return 2;
+    }
+    const bool graphs    = argc == 1;
     const char* artifact = std::getenv("NINFER_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "skip: NINFER_TEST_ARTIFACT is not set\n";
@@ -304,17 +311,17 @@ int main() {
         // One Engine at a time: each holds the whole model across both devices.
         std::vector<ninfer::GenerationResult> reference;
         {
-            ninfer::Engine ordinary(engine_options(artifact, false));
+            ninfer::Engine ordinary(engine_options(artifact, false, graphs));
             reference = run_probes(ordinary);
         }
         int failures = 0;
         {
-            ninfer::Engine engine(engine_options(artifact, true));
+            ninfer::Engine engine(engine_options(artifact, true, graphs));
             failures += exercise_parity(engine, reference);
             failures += exercise_concurrent(engine);
             failures += exercise_prefix_reuse(engine);
         }
-        failures += exercise_wide_rounds(artifact);
+        failures += exercise_wide_rounds(artifact, graphs);
         if (failures != 0) { return 1; }
     } catch (const std::exception& error) {
         std::cerr << "tp 2 DFlash2 Engine failed: " << error.what() << '\n';

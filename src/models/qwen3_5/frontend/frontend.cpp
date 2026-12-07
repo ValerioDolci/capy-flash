@@ -11,6 +11,7 @@
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "text/grammar.h"
+#include "text/script_mask.h"
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
@@ -1095,6 +1096,20 @@ std::vector<TokenId> Frontend::tokenize_text(std::string_view text) const {
 std::string Frontend::detokenize_text(std::span<const TokenId> token_ids) const {
     if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
     return impl_->tokenizer->decode(token_ids);
+}
+
+std::vector<std::uint32_t>
+Frontend::script_token_mask(std::span<const MaskedScript> scripts) const {
+    if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
+    const fi::Tokenizer& tokenizer = *impl_->tokenizer;
+    return text::script_token_mask(
+        tokenizer.vocab_size(), scripts, [&](std::size_t id) -> std::optional<std::string_view> {
+            const auto token = static_cast<int>(id);
+            if (!tokenizer.is_valid_token(token)) { return std::nullopt; }
+            const fi::DecodedTokenView decoded = tokenizer.decoded_token(token);
+            if (decoded.special) { return std::nullopt; }
+            return decoded.bytes;
+        });
 }
 
 OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,

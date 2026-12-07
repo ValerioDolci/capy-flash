@@ -46,6 +46,14 @@ namespace workspace = execution::workspace;
 
 constexpr std::size_t kMiB        = 1024ULL * 1024ULL;
 constexpr std::size_t kArenaAlign = 256ULL;
+// Device memory a Program's startup takes beyond its reservation, per device: the modules of the
+// kernels its warmup launches first, the tp 2 exchange buffers, the peak of the CUDA Graph
+// instantiation. With less left free, startup fails after planning (out of memory in a first
+// kernel launch, a PeerMailbox allocation or cudaGraphInstantiate). On two RTX 5070 Ti the
+// smallest free memory that started Qwen4-35B-A3B at one request, with or without CUDA Graphs or
+// Vision, was 20.6-21.0 MiB, at four requests 10.6 MiB; Qwen3.8-27B at four requests needed at
+// most 14.0 MiB and started at its limit (2.0 MiB free) on one device.
+constexpr std::size_t kStartupMarginBytes = 24 * kMiB;
 
 // The routed-expert banks of the offload backend's cache layers (Text, then MTP under MTP).
 std::vector<execution::Qwen4ExpertBank> gguf_bank_list(const execution::Parameters& parameters,
@@ -345,6 +353,12 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan, int rank_index)
                 {dimension((parameters.model.resources().public_token_count + 31U) / 32U),
                  positions, static_cast<std::int32_t>(plan.inputs.max_concurrency)},
                 "structured output token masks");
+            if (plan.inputs.script_mask) {
+                out.script_mask = add_tensor(
+                    builder, DType::I32,
+                    {dimension((parameters.model.resources().public_token_count + 31U) / 32U)},
+                    "script token mask");
+            }
         }
     }
     {
@@ -1675,11 +1689,10 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         }
     }
 
-    // Rank 0's layout bounds rank 1's, which only omits the drafter's state; both ranks are
-    // budgeted for it. With Vision the budget carries the encoding rank's workspace; the other
-    // rank's budget is credited with the part it does not allocate.
+    // Both ranks are budgeted for the larger persistent layout and, with Vision, the encoding
+    // rank's workspace; each rank's budget is credited with the part it does not allocate.
     impl->device_reservation_bytes =
-        checked_add(checked_add(impl->persistent.bytes + impl->persistent.elastic_bytes,
+        checked_add(checked_add(std::max(impl->persistent_bytes(0), impl->persistent_bytes(1)),
                                 impl->workspace.capacity, "sequence memory plan"),
                     impl->graph_allowance_bytes, "sequence graph allowance");
     return impl;
@@ -1766,6 +1779,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters,
         .features            = models::load_options(options),
         .use_cuda_graph      = options.use_cuda_graph,
         .causal_scoring      = options.purpose == EnginePurpose::CausalScoring,
+        .script_mask         = !options.masked_scripts.empty(),
         .device              = options.device,
         .tp                  = options.tp,
         .tp_mailbox          = options.tp_mailbox,
@@ -1884,6 +1898,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters,
           .maximum_main_page_groups             = maximum_pages,
           .minimum_device_reservation_bytes     = planner->minimum->device_reservation_bytes,
           .bytes_per_additional_main_page_group = 0,
+          .startup_margin_bytes                 = kStartupMarginBytes,
     };
     if (minimum_pages < maximum_pages) {
         auto adjacent = build_sequence_candidate(inputs, minimum_pages + 1U);

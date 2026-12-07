@@ -2,15 +2,23 @@
 // launch. The masks are operands at fixed addresses read by the sampler through
 // SamplingConfig::mask, so the graph is not split. The fill/bind shape is ported from ninfer
 // (program/grammar_masks.cpp), with per-lane slots and a pinned staging area.
+//
+// Script mask (EngineOptions::masked_scripts): one allowed-token word vector on the device,
+// uploaded at startup; the rows without a constraint read it at every position (stride 0), the
+// constrained rows read their grammar masks intersected with it on the host. Every sampled
+// position therefore goes through the masked sampling routes, and a request is not constrained
+// by it (DFlash2 drafting, the reasoning EOS guard, tool calls are unchanged).
 
 #include "models/qwen3_5/program/program_impl.h"
 #include "core/device.h"
+#include "core/device_scope.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer::models::qwen3_5::detail {
 namespace {
@@ -79,10 +87,35 @@ std::size_t ProgramImpl::grammar_mask_positions() const noexcept {
                : 0U;
 }
 
+void ProgramImpl::install_script_mask(std::span<const std::uint32_t> words) {
+    if (script_mask_device.data == nullptr) {
+        throw std::logic_error("the script mask was not planned (EngineOptions::masked_scripts)");
+    }
+    if (words.size() != static_cast<std::size_t>(script_mask_device.ne[0])) {
+        throw std::invalid_argument("script mask: " + std::to_string(words.size()) +
+                                    " words for a token domain of " +
+                                    std::to_string(script_mask_device.ne[0]) + " words");
+    }
+    if (std::all_of(words.begin(), words.end(), [](std::uint32_t word) { return word == 0; })) {
+        throw std::invalid_argument("script mask allows no token");
+    }
+    script_mask_host.assign(words.begin(), words.end());
+    const ScopedCurrentDevice scope(device.device);
+    CUDA_CHECK(cudaMemcpyAsync(script_mask_device.data, script_mask_host.data(),
+                               script_mask_host.size() * sizeof(std::uint32_t),
+                               cudaMemcpyHostToDevice, device.stream));
+    CUDA_CHECK(cudaStreamSynchronize(device.stream));
+}
+
+ops::SamplingMask ProgramImpl::script_sampling_mask() const noexcept {
+    if (script_mask_host.empty()) { return {}; }
+    return {static_cast<const std::uint32_t*>(script_mask_device.data), 0};
+}
+
 ops::SamplingMask ProgramImpl::fill_grammar_mask(std::size_t row, std::uint32_t lane,
                                                  std::span<const TokenId> drafts) {
     grammar_dead_positions.at(row) = 0;
-    if (!row_constrained(row)) { return {}; }
+    if (!row_constrained(row)) { return script_sampling_mask(); }
     if (!grammar_masks_host || grammar_masks_device.data == nullptr) {
         throw std::logic_error("structured output mask buffer was not planned");
     }
@@ -98,10 +131,16 @@ ops::SamplingMask ProgramImpl::fill_grammar_mask(std::size_t row, std::uint32_t 
     const std::span<std::uint32_t> host(host_words, positions * words);
     std::uint32_t dead = round_masks->fill(row, drafts, host);
     // An empty mask on a consumed position traps the sampler and poisons the CUDA context. The
-    // provider never returns one (dead or unreachable positions carry a one-token mask); check it
-    // anyway before anything reaches the device.
+    // provider never returns one (dead or unreachable positions carry a one-token mask), but the
+    // script mask can empty a position whose only legal tokens it masks: such a position is a
+    // dead end of the request. Check every position before anything reaches the device.
     for (std::size_t position = 0; position < positions; ++position) {
         const auto mask = host.subspan(position * words, words);
+        if (!script_mask_host.empty()) {
+            for (std::size_t word = 0; word < words; ++word) {
+                mask[word] &= script_mask_host[word];
+            }
+        }
         if (std::all_of(mask.begin(), mask.end(), [](std::uint32_t word) { return word == 0; })) {
             mask[0] = 1U;
             dead |= 1U << position;

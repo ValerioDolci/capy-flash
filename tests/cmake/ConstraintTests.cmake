@@ -47,6 +47,19 @@ if(NINFER_TEST_QWEN_TOKENIZER_DIR)
     ENVIRONMENT "NINFER_TEST_TOKENIZER_DIR=${NINFER_TEST_QWEN_TOKENIZER_DIR}")
 endif()
 
+# Script mask (serve --mask-scripts, text/script_mask.h) on the real Qwen3.8 tokenizer: closure of
+# the allowed tokens over the vocabulary, necessity of every masked token, group counts. Skips
+# without NINFER_TEST_QWEN_TOKENIZER_DIR.
+ninfer_add_test(ninfer_script_mask_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/qwen3_5/test_script_mask.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_engine ninfer_core)
+set_tests_properties(ninfer_script_mask_test PROPERTIES SKIP_RETURN_CODE 77)
+if(NINFER_TEST_QWEN_TOKENIZER_DIR)
+  set_tests_properties(ninfer_script_mask_test PROPERTIES
+    ENVIRONMENT "NINFER_TEST_TOKENIZER_DIR=${NINFER_TEST_QWEN_TOKENIZER_DIR}")
+endif()
+
 # capy-flash: client JSON at --max-request-json-depth through the whole prompt path (real Qwen3.8
 # template and tokenizer); one level more is a 400. Skips without NINFER_TEST_QWEN_TOKENIZER_DIR.
 ninfer_add_test(ninfer_request_json_depth_test
@@ -83,4 +96,17 @@ if(NINFER_TEST_CONSTRAINT_FLASHNEXT_ARGS)
   set_tests_properties(ninfer_engine_constraint_real_flashnext_test PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 3600
     ENVIRONMENT "NINFER_TEST_CONSTRAINT_SERVE_ARGS=${NINFER_TEST_CONSTRAINT_FLASHNEXT_ARGS}")
+endif()
+
+# Script mask (serve --mask-scripts) on a real artifact: prompts that ask for Chinese, Japanese or
+# Korean, greedy and sampled, thinking off and on, and a JSON-Schema request must write no masked
+# character. Without arguments it skips; with NINFER_TEST_CONSTRAINT_ARGS ctest runs it on that
+# profile (GPU: inside gpu-lease).
+ninfer_add_test(ninfer_engine_script_mask_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/qwen3_5/test_engine_script_mask_real.cpp"
+  LIBRARIES ninfer_engine ninfer_core ninfer_serve ninfer::json)
+set_tests_properties(ninfer_engine_script_mask_real_test PROPERTIES SKIP_RETURN_CODE 77)
+if(NINFER_TEST_CONSTRAINT_ARGS)
+  set_tests_properties(ninfer_engine_script_mask_real_test PROPERTIES TIMEOUT 1800
+    ENVIRONMENT "NINFER_TEST_CONSTRAINT_SERVE_ARGS=${NINFER_TEST_CONSTRAINT_ARGS}")
 endif()

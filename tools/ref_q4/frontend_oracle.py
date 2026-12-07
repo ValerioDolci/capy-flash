@@ -200,6 +200,65 @@ CONVERSATIONS = [
         ],
         "tools": TOOLS,
     },
+    *(
+        {
+            "name": f"tool_results_{name}",
+            "messages": [
+                user("Run the three checks."),
+                assistant(
+                    "",
+                    "Three calls at once.",
+                    [
+                        call(i, "get_weather", {"city": city})
+                        for i, city in (("A", "Oslo"), ("B", "Bergen"), ("C", "Tromsø"))
+                    ],
+                ),
+                *(tool(f"result {i}", i) for i in order),
+                assistant("Done.", "All three are back."),
+                user("Again for two."),
+            ],
+            "tools": TOOLS,
+        }
+        for name, order in (("in_order", "ABC"), ("out_of_order", "CAB"))
+    ),
+    {
+        "name": "tool_results_out_of_order_two_turns",
+        "messages": [
+            user("Two cities."),
+            assistant(
+                "",
+                "Both.",
+                [call("a1", "get_weather", {"city": "Oslo"}), call("a2", "get_weather", {"city": "Bergen"})],
+            ),
+            tool("Bergen: +1 °C", "a2"),
+            tool("Oslo: -3 °C", "a1"),
+            assistant(
+                "",
+                "Two more.",
+                [call("b1", "get_weather", {"city": "Roma"}), call("b2", "get_weather", {"city": "Milano"})],
+            ),
+            tool("Milano: 9 °C", "b2"),
+            tool("Roma: 18 °C", "b1"),
+            assistant("Fatto.", "All four are back."),
+            user("Grazie."),
+        ],
+        "tools": TOOLS,
+    },
+    *(
+        {
+            "name": f"tool_result_{name}_id",
+            "messages": [
+                user("Two calls."),
+                assistant(
+                    "", None, [call("a", "get_weather", {"city": "Oslo"}), call("b", "get_weather", {"city": "Bergen"})]
+                ),
+                tool("Bergen: +1 °C", "b"),
+                tool("Oslo: -3 °C", second),
+            ],
+            "tools": TOOLS,
+        }
+        for name, second in (("missing", None), ("unknown", "z"))
+    ),
     {
         "name": "tool_result_parts",
         "messages": [

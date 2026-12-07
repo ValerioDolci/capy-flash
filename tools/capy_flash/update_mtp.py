@@ -10,8 +10,9 @@ Qwen4-35B-A3B on 7 December 2026. The republished artifact then differs from the
      components); if not, it stops and you download the artifact in full;
   3. downloads only the objects of the MTP layer (those the `mtp/` bindings and uses refer to), the directory and the
      file headers, and writes them over your files;
-  4. updates the repository's small files you have beside it (README, conversion report, SHA256SUMS) and checks every
-     file against SHA256SUMS: the result is the published artifact, byte for byte.
+  4. updates the repository's small files you have beside it (README, conversion report, SHA256SUMS), adds the MTP
+     draft shortlist if the repository has one, and checks every file against SHA256SUMS: the result is the published
+     artifact, byte for byte. An artifact already up to date gets the small files only.
 
   python3 update_mtp.py <artifact .ninfer or its directory> [--repo REPO] [--revision REV]
   python3 update_mtp.py <artifact> --source <directory or .ninfer of the newer artifact>
@@ -239,6 +240,22 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def update_small_files(folder: Path, files: list, sums: dict, sums_text: str, source) -> list:
+    """The repository's files other than the artifact's: those you have beside it, the conversion report and the MTP
+    draft shortlist, which the engine reads from beside the artifact. Returns their names."""
+    small = [
+        name
+        for name in sums
+        if folder / name not in files
+        and (name.endswith((".conversion.json", ".draft_shortlist.txt")) or (folder / name).is_file())
+    ]
+    for name in small:
+        (folder / name).write_bytes(source.whole(name))
+    (folder / "SHA256SUMS").write_text(sums_text)
+    print(f"updated beside it: {', '.join(small + ['SHA256SUMS'])}", flush=True)
+    return small
+
+
 def verify(paths, sums: dict) -> list:
     with ThreadPoolExecutor(len(paths)) as ex:
         got = list(ex.map(sha256, paths))
@@ -283,6 +300,10 @@ def main() -> None:
     if old_header == new_header and old_raw == new_raw:
         print(f"{entry.name} already has the directory of {source.label}; checking SHA-256", flush=True)
         if not verify(files, sums):
+            small = update_small_files(folder, files, sums, sums_text, source)
+            bad = verify([folder / name for name in small], sums) if small else []
+            if bad:
+                die(f"{', '.join(bad)} differ from SHA256SUMS after the update: run the tool again")
             print("ok: already up to date")
             return
         print("the files differ from SHA256SUMS: updating them again", flush=True)
@@ -321,15 +342,8 @@ def main() -> None:
         for handle in handles:
             handle.close()
 
-    small = [
-        name
-        for name in sums
-        if folder / name not in files and (name.endswith(".conversion.json") or (folder / name).is_file())
-    ]
-    for name in small:
-        (folder / name).write_bytes(source.whole(name))
-    (folder / "SHA256SUMS").write_text(sums_text)
-    print(f"updated beside it: {', '.join(small + ['SHA256SUMS'])}; checking every file against SHA256SUMS", flush=True)
+    small = update_small_files(folder, files, sums, sums_text, source)
+    print("checking every file against SHA256SUMS", flush=True)
     bad = verify(files + [folder / name for name in small], sums)
     if bad:
         die(

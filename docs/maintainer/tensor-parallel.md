@@ -502,10 +502,13 @@ reuse that needs a Host replica is unavailable.
 **`--kv-capacity auto`.** Both ranks address the same pages, so they must agree on one page count.
 `construct_model_on` takes each rank's free memory (`rank_free_bytes`), credits a rank with the
 reservation part it does not allocate (`unallocated_reservation_bytes`: the Vision encode workspace
-of the rank without the tower), and `runtime::resolve_kv_capacity_symmetric`
+of the rank without the tower, and the persistent bytes of the smaller rank layout, which both ranks
+are budgeted for: rank 1 omits the masked drafter's state, rank 0 the split draft shortlist rows),
+and `runtime::resolve_kv_capacity_symmetric`
 ([`kv_capacity.cpp`](../../src/runtime/engine/kv_capacity.cpp)) resolves against the minimum. The
 automatic headroom is the fixed `kDefaultKvCapacityHeadroomBytes` (1 GiB), subtracted once from
-that bottleneck budget as at tp 1; an explicit capacity carries none. Under DFlash2 both
+that bottleneck budget as at tp 1; an explicit capacity carries none but leaves the startup margin
+free ([Paged KV cache §3.3](paged-kv-cache.md#33-automatic-capacity)). Under DFlash2 both
 ranks hold the same drafter state, so the one layout is exact for both, and rank 0, which also holds
 Vision, is normally the bottleneck; the candidate selector sits on rank 1 for that reason.
 
@@ -649,7 +652,7 @@ in [`tests/ops/tests.cmake`](../../tests/ops/tests.cmake), `tests/artifact/tests
 | `ninfer_qwen3_5_text_context_tp2_real_test` | real artifact at tp 2: finite logits, "What is 17*23?" answers 391 |
 | `ninfer_qwen3_5_engine_tp2_real_test` | Engine with graphs, context cache and two lanes: single and concurrent answers (rank 1 must prefill through each lane's own row), prefix reuse, ≥ 80% reuse of a ~6k-token prefix with 4 and 1 lanes, reuse after a one-shot flood |
 | `ninfer_qwen3_5_engine_mtp_tp2_real_test` (+ `_optimized_real`) | MTP K=3 against the same model without speculation (answers right, common prefixes, half identical), acceptance floor, two-lane rounds, repeated binds (leaked rank 1 row), ~9k-token prefix resume through the bridge, zero-suffix repeat |
-| `ninfer_qwen3_5_engine_dflash2_tp2_real_test` | DFlash2 K=4 `--lm-head-draft` (split drafter): token ids identical to plain tp 2 on three prompts, ≥ 30% acceptance, two-lane rounds, prefix reuse |
+| `ninfer_qwen3_5_engine_dflash2_tp2_real_test` (+ `_eager_real`: CUDA Graphs off) | DFlash2 K=4 `--lm-head-draft` (split drafter): token ids identical to plain tp 2 on three prompts, ≥ 30% acceptance, two-lane rounds, prefix reuse |
 | `ninfer_proposal_topk_split_test`, `ninfer_dflash2_head_blocks_test` | the split top sixteen against `linear_topk` over the whole head (ids and score bits, eager and through the mailbox, planted ties); the drafter's head-block Ops (16/4 attention, H4 context K/V, the Q8 QKV shard, 16/4 norm-RoPE) against the complete profiles' heads bit for bit, the convolution finish and `n5120_k2048` against FP64 |
 | `ninfer_qwen3_5_engine_vision_tp2_real_test` (+ `_mtp_real`, `_dflash2_real`) | `vision_device` outside `devices` rejected, text identical with and without Vision, colors of synthetic images with the tower on device 0, same token ids with it on device 1, second turn resumed |
 | `ninfer_qwen4_tp2_moe_abandon_test` | Qwen4Exp on `NINFER_TEST_QWEN4_ARTIFACT`, CausalScoring over the HostExchange: a prompt chunk that throws inside its open MoE exchange (injected by wrapping `ops::moe_accumulate_shared`) abandons the call, and the next scoring reproduces the scores before the failure bit for bit |

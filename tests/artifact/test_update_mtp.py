@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -78,3 +79,23 @@ def test_a_different_layout_is_refused_and_left_alone(tmp_path):
     assert result.returncode != 0
     assert "different layout" in result.stderr
     assert [p.read_bytes() for p in old] == before
+
+
+def test_an_up_to_date_artifact_gets_the_draft_shortlist(tmp_path):
+    """The repository gains the MTP draft shortlist after the artifact: the tool adds it and leaves the artifact alone."""
+    new = _artifact(tmp_path / "new", 0x22)
+    mine = tmp_path / "mine"
+    shutil.copytree(tmp_path / "new", mine)
+    shortlist = tmp_path / "new" / "model.draft_shortlist.txt"
+    shortlist.write_text("# shortlist\n0\n1\n")
+    sums = (tmp_path / "new" / "SHA256SUMS").read_text()
+    sums += f"{hashlib.sha256(shortlist.read_bytes()).hexdigest()}  {shortlist.name}\n"
+    (tmp_path / "new" / "SHA256SUMS").write_text(sums)
+    before = [(mine / p.name).stat().st_mtime_ns for p in new]
+
+    result = _run(mine / NAME, "--source", tmp_path / "new")
+    assert result.returncode == 0, result.stderr
+    assert "already up to date" in result.stdout
+    assert (mine / shortlist.name).read_bytes() == shortlist.read_bytes()
+    assert (mine / "SHA256SUMS").read_text() == sums
+    assert [(mine / p.name).stat().st_mtime_ns for p in new] == before

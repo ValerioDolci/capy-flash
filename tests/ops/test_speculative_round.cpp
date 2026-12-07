@@ -1300,14 +1300,16 @@ struct MaskedAcceptBatch {
     std::vector<std::int32_t> lengths;             // [B]
     std::vector<ops::SamplingConfig> configs;      // [B]; mask and token_counts are bound here
     std::vector<std::vector<std::uint32_t>> masks; // per row: empty = unmasked, else (K+1)*words
-    std::vector<std::int32_t> counts;              // [domain, B] committed counts, or empty = null
+    // Per row: true = masks[row] is one position that every column reads (stride 0).
+    std::vector<bool> shared;
+    std::vector<std::int32_t> counts; // [domain, B] committed counts, or empty = null
 
     MaskedAcceptBatch(int token_domain, int physical_rows, int drafts_per_row, int rows)
         : domain(token_domain), physical(physical_rows), k(drafts_per_row), batch(rows),
           logits(static_cast<std::size_t>(physical_rows) * (drafts_per_row + 1) * rows, -20.0f),
           targets(static_cast<std::size_t>(drafts_per_row + 1) * rows, 0),
           drafts(static_cast<std::size_t>(drafts_per_row) * rows, 0), extents(rows, drafts_per_row),
-          lengths(rows, 500), configs(rows), masks(rows) {}
+          lengths(rows, 500), configs(rows), masks(rows), shared(rows, false) {}
 
     int words() const { return (domain + 31) / 32; }
 
@@ -1327,10 +1329,22 @@ struct MaskedAcceptBatch {
         for (int token : legal) { position[token / 32] |= 1u << (token % 32); }
     }
 
+    // One mask for every column of the row (stride 0).
+    void set_shared_legal(int row, const std::vector<int>& legal) {
+        auto& mask = masks[static_cast<std::size_t>(row)];
+        mask.assign(static_cast<std::size_t>(words()), 0u);
+        for (int token : legal) {
+            mask[static_cast<std::size_t>(token / 32)] |= 1u << (token % 32);
+        }
+        shared[static_cast<std::size_t>(row)] = true;
+    }
+
     bool legal(int row, int col, int token) const {
         const auto& mask = masks[static_cast<std::size_t>(row)];
         if (mask.empty()) { return true; }
-        return (mask[static_cast<std::size_t>(col) * words() + token / 32] >> (token % 32)) & 1u;
+        const int position = shared[static_cast<std::size_t>(row)] ? 0 : col;
+        return (mask[static_cast<std::size_t>(position) * words() + token / 32] >> (token % 32)) &
+               1u;
     }
 };
 
@@ -1369,7 +1383,7 @@ public:
             if (offsets[static_cast<std::size_t>(row)] >= 0) {
                 config.mask = {static_cast<const std::uint32_t*>(d_masks_.p) +
                                    offsets[static_cast<std::size_t>(row)],
-                               b.words()};
+                               b.shared[static_cast<std::size_t>(row)] ? 0 : b.words()};
             }
             config.token_counts = b.counts.empty() ? nullptr
                                                    : static_cast<std::int32_t*>(d_counts_.p) +
@@ -1744,6 +1758,77 @@ int masked_mixed_batch_case(const AcceptRoute& route) {
     return failures;
 }
 
+// One mask read by every column (SamplingMask stride 0, the script mask of serve --mask-scripts)
+// against the same mask stored once per column: identical results, illegal drafts rejected, every
+// committed token legal. Row 0 drafts an illegal token at column 2, row 1 only legal tokens.
+int masked_shared_case(const AcceptRoute& route, float temperature) {
+    constexpr int batch = 2;
+    MaskedAcceptBatch shared(route.domain, route.physical, route.k, batch);
+    std::vector<int> legal;
+    for (int token = 0; token < 40; token += 3) { legal.push_back(token); }
+    for (int row = 0; row < batch; ++row) {
+        const auto r       = static_cast<std::size_t>(row);
+        auto& config       = shared.configs[r];
+        config.temperature = temperature;
+        config.top_k       = 8;
+        config.seed        = 600 + row;
+        shared.lengths[r]  = 2000 + 31 * row;
+        for (int col = 0; col <= route.k; ++col) {
+            for (int token = 0; token < 40; ++token) {
+                shared.logit(row, col, token) =
+                    static_cast<float>((token * 5 + col * 3 + row) % 13) * 0.5f;
+            }
+            if (col < route.k) {
+                const int draft =
+                    row == 0 && col == 2
+                        ? 1
+                        : legal[static_cast<std::size_t>(col * 4 + row) % legal.size()];
+                shared
+                    .drafts[r * static_cast<std::size_t>(route.k) + static_cast<std::size_t>(col)] =
+                    draft;
+                shared.targets[r * static_cast<std::size_t>(route.k + 1) +
+                               static_cast<std::size_t>(col)] = draft;
+                shared.logit(row, col, draft)                 = 9.0f;
+            }
+        }
+        shared.set_shared_legal(row, legal);
+    }
+    MaskedAcceptBatch replicated = shared;
+    for (int row = 0; row < batch; ++row) {
+        replicated.shared[static_cast<std::size_t>(row)] = false;
+        replicated.masks[static_cast<std::size_t>(row)].clear();
+        for (int col = 0; col <= route.k; ++col) { replicated.set_legal(row, col, legal); }
+    }
+    MaskedAcceptRunner shared_runner(shared), replicated_runner(replicated);
+    const auto once         = shared_runner.run();
+    const auto per_column   = replicated_runner.run();
+    const std::string label = accept_label("masked shared stride 0", route, temperature);
+    int failures =
+        shared_runner.integrity(label) + replicated_runner.integrity(label + " per column");
+    failures += verify_exact((label + " licensed").c_str(), once.licensed, per_column.licensed);
+    failures += verify_exact((label + " counts").c_str(), once.counts, per_column.counts);
+    failures += verify_exact((label + " accepted").c_str(), once.accepted, per_column.accepted);
+    failures += verify_exact((label + " anchors").c_str(), once.anchors, per_column.anchors);
+    const int cols = route.k + 1;
+    for (int row = 0; row < batch; ++row) {
+        const auto r = static_cast<std::size_t>(row);
+        for (int i = 0; i <= once.accepted[r]; ++i) {
+            const int token =
+                once.licensed[r * static_cast<std::size_t>(cols) + static_cast<std::size_t>(i)];
+            if (!shared.legal(row, i, token)) {
+                std::cerr << label << ": illegal token " << token << " at column " << i << '\n';
+                ++failures;
+            }
+        }
+        if (temperature == 0.0f) { failures += verify_masked_row(label, replicated, once, row); }
+    }
+    if (once.accepted[0] > 2) {
+        std::cerr << label << ": the illegal draft of column 2 was accepted\n";
+        ++failures;
+    }
+    return failures;
+}
+
 // Mask + penalties (committed counts and the round overlay) + top-k/top-p/min-p against the FP64
 // law of (A, terminal) over many seeds. Two draft patterns: A has every draft legal (bonus
 // reachable), B has an illegal draft at column 2.
@@ -1911,6 +1996,7 @@ int masked_accept_suite() {
         for (const float temperature : {0.0f, 1.0f}) {
             failures += masked_onehot_case(route, temperature);
             failures += masked_reject_every_position_case(route, temperature);
+            failures += masked_shared_case(route, temperature);
         }
         failures += masked_mixed_batch_case(route);
     }

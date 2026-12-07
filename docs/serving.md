@@ -41,6 +41,7 @@ was an anchor of this page still is one: it leads to the section's new place.
   - <a id="cost"></a>[Cost](serving/structured-output.md#cost)
 - <a id="authentication-and-cors"></a>[Authentication and CORS](serving/authentication.md)
 - <a id="server-options"></a>[Server options](serving/options.md)
+  - <a id="masked-scripts"></a>[Masked scripts](serving/options.md#masked-scripts)
   - <a id="disk-tier-of-the-context-cache"></a>[Disk tier of the context cache](serving/options.md#disk-tier-of-the-context-cache)
   - <a id="two-gpus"></a>[Two GPUs](serving/options.md#two-gpus)
 - <a id="structured-request-log"></a>[Structured request log](serving/request-log.md)

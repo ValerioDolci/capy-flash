@@ -386,8 +386,6 @@ private:
 
 } // namespace
 
-namespace {
-
 ninfer::EngineOptions to_engine_options(const ServeOptions& options) {
     ninfer::EngineOptions out;
     out.artifact_path          = options.artifact_path;
@@ -446,10 +444,9 @@ ninfer::EngineOptions to_engine_options(const ServeOptions& options) {
     out.media_live_bytes           = options.media_live_bytes;
     out.media_preprocess_threads   = options.media_preprocess_threads;
     out.constraint_limits          = options.constraint_limits;
+    out.masked_scripts             = options.masked_scripts;
     return out;
 }
-
-} // namespace
 
 namespace {
 

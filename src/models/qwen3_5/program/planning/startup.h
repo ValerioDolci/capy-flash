@@ -11,6 +11,7 @@
 #include "models/qwen3_5/state/state_image.h"
 #include "models/load_options.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -114,6 +115,8 @@ struct PersistentLayout {
     std::optional<TensorLayout> token_counts;
     std::optional<TensorLayout> sampling_config;
     std::optional<TensorLayout> grammar_masks;
+    // EngineOptions::masked_scripts: the allowed-token words every sampled row reads.
+    std::optional<TensorLayout> script_mask;
     std::optional<Qwen4PersistentLayout> qwen4;
     std::size_t bytes            = 0;
     std::size_t kv_payload_bytes = 0;
@@ -198,7 +201,10 @@ struct SequencePlanningInputs {
     models::LoadOptions features;
     bool use_cuda_graph = true;
     bool causal_scoring = false;
-    int device          = 0;
+    // EngineOptions::masked_scripts is not empty: plan the script mask
+    // (Program::install_script_mask).
+    bool script_mask = false;
+    int device       = 0;
     // Tensor-parallel width. At 2 every layout below is one rank's: KV heads, GDN channels and
     // value heads are halved, and both ranks allocate the same layout except the masked drafter's
     // state, which only rank 0 holds.
@@ -246,14 +252,22 @@ struct SequencePlanImpl {
     std::optional<PersistentLayout> peer_persistent;
     WorkspacePlan workspace;
     std::size_t graph_allowance_bytes = 0;
-    // Per rank: at tp 2 each device is budgeted for rank 0's reservation, which bounds rank 1's,
-    // with the encoding rank's workspace (see unallocated_reservation_bytes).
+    // Per rank: at tp 2 each device is budgeted for the larger rank's persistent layout and the
+    // encoding rank's workspace (see unallocated_reservation_bytes).
     std::size_t device_reservation_bytes = 0;
 
-    // Bytes of device_reservation_bytes that `rank` does not allocate: at tp 2 with Vision, the
-    // encode workspace of the rank without the tower.
+    // `rank`'s persistent device bytes (arena and elastic layout).
+    [[nodiscard]] std::size_t persistent_bytes(int rank) const noexcept {
+        const PersistentLayout& own = rank == 0 || !peer_persistent ? persistent : *peer_persistent;
+        return own.bytes + own.elastic_bytes;
+    }
+
+    // Bytes of device_reservation_bytes that `rank` does not allocate at tp 2: the encode
+    // workspace of the rank without the Vision tower, and the persistent bytes of the smaller
+    // layout (rank 1 omits the masked drafter's state; rank 0 the split draft shortlist rows).
     [[nodiscard]] std::size_t unallocated_reservation_bytes(int rank) const noexcept {
-        return workspace.capacity - workspace.rank_capacity(rank, inputs.features.vision_rank);
+        return workspace.capacity - workspace.rank_capacity(rank, inputs.features.vision_rank) +
+               std::max(persistent_bytes(0), persistent_bytes(1)) - persistent_bytes(rank);
     }
 };
 

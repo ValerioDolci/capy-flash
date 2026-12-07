@@ -392,6 +392,10 @@ struct SequenceCapacityCurve {
     std::uint32_t maximum_main_page_groups           = 0;
     std::size_t minimum_device_reservation_bytes     = 0;
     std::size_t bytes_per_additional_main_page_group = 0;
+    // Device bytes the startup takes beyond the reservation (driver state of the first kernel
+    // launches and of the CUDA Graphs, transfer buffers). An explicit capacity must leave them
+    // free; an automatic one leaves at least them as its headroom.
+    std::size_t startup_margin_bytes = 0;
 
     [[nodiscard]] std::size_t reservation_bytes(std::uint32_t main_page_groups) const;
     [[nodiscard]] std::uint32_t resolved_tokens(std::uint32_t main_page_groups) const;
