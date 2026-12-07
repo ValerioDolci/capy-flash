@@ -43,7 +43,7 @@ NVIDIA or Thinking Machines.
 | Qwen3.8-27B, NVFP4 | two with 16 GB | nothing special (8 GiB of context cache) | 169.2 tok/s | 19.2 GB / 22 GB | `--model 27b` |
 | Flash-Next, 64 GB edition | **one** or two with 16 GB | a **64 GB** machine (~56 GiB free) | 112.2 tok/s on one, 197.5 on two | 108.9 GB / 118 GB | `--model flash-next-64gb` |
 | Flash-Next, NVIDIA NVFP4 (default) | two with 16 GB | a **96 GB** machine (~75 GiB free) | 158.8 tok/s | 126.6 GB / 135 GB | (default) |
-| Qwen4-35B-A3B, NVFP4 experts | **two** with 16 GB | ~10 GB free; the artifact on an SSD | 362 tok/s (below) | 42.8 GB / 47 GB | `--model qwen4-35b` |
+| Qwen4-35B-A3B, NVFP4 experts | **two** with 16 GB | ~10 GB free; the artifact on an SSD | 421 tok/s (below) | 42.8 GB / 47 GB | `--model qwen4-35b` |
 | Inkling 2 Mini, NVFP4 + MXFP8 (the checkpoint's own) | **two** with 16 GB | nothing special | 255.1 tok/s (205.0 with the DSpark drafter alone) | 20.3 GB / 23 GB | `--model inkling2-mini` |
 
 Decode on RTX 5070 Ti cards, as many as the GPUs column says, measured on v0.16.6 with the launchers' defaults
@@ -190,6 +190,16 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
   - the n-gram table FP8 with one scale per row (20.8 GB);
   - the MTP layer as the text layers, its experts NVFP4 with 4-bit activations scaled from the weights alone;
   - the vision tower Q8 (0.46 GiB).
+- **MTP update (7 December 2026):** Qwen retrained the release's MTP layer (commit
+  [`e45bb952`](https://huggingface.co/Qwen/Qwen4-35B-A3B/commit/e45bb9529f2e6c3f4c2c91984926a3e1619f296d); the other
+  weights are unchanged), and the artifact on Hugging Face carries it: decode 362 → 421 tok/s, the same text. A copy
+  downloaded before updates in place with `tools/capy_flash/update_mtp.py`: it downloads only the MTP layer (0.48 GB of
+  the 42.8 GB) and checks the result against the repository's `SHA256SUMS`. Stop the server first; the tool needs only
+  Python 3.11, so it runs without a checkout:
+  ```bash
+  curl -fsSLO https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/tools/capy_flash/update_mtp.py
+  python3 update_mtp.py ~/capy-flash/models/qwen4-35b
+  ```
 - **Launch:**
   ```bash
   curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/install.sh | bash -s -- --model qwen4-35b
@@ -225,9 +235,10 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
   segment by segment, with the same token ids. Reasoning effort (`reasoning_effort`, `reasoning.effort`,
   `output_config.effort`): `xhigh`, `high` (the default), `low` and `off` or `none`; `minimal` gives `low`, `medium` and
   `adaptive` give `high`, `max` gives `xhigh`; a number is refused.
-- **Speed** (2 × RTX 5070 Ti, the launcher's profile, one request): decode 362 tok/s, 7.14 ms per decode
-  round (the 60 short prompts of our greedy gate, 128-token answers, temperature 0); prefill of a 52,206-token prompt
-  8,255 tok/s.
+- **Speed** (2 × RTX 5070 Ti, the launcher's profile, one request): decode 421 tok/s, 7.13 ms per decode
+  round, 68.4 % of the drafted tokens accepted (the 60 short prompts of our greedy gate, 128-token answers,
+  temperature 0; 362 tok/s and 53.5 % with the MTP layer before Qwen's update); on ~4k-token prompts with 512-token
+  answers, prose 297, code 469 and JSON with a schema 508 tok/s; prefill of a 52,206-token prompt 8,255 tok/s.
 - **Quality:** KL divergence against the BF16 release run by the official transformers implementation in FP32
   arithmetic: mean 0.095, median 0.010, same top token at 91.6 % of positions, perplexity ×1.011 (teacher-forced,
   texts of 1,024 tokens in English, Italian, code, math and Qwen4-format chats). On the subsets of
@@ -624,6 +635,12 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**7 December 2026** (no new engine): Qwen4-35B-A3B's MTP update
+- Qwen retrained the MTP layer of Qwen4-35B-A3B and left the other weights unchanged. The artifact on Hugging Face
+  carries the new layer: decode 362 → 421 tok/s on our greedy gate, and on ~4k-token prompts code 371 → 469 and JSON
+  with a schema 406 → 508 tok/s, with the same text. `tools/capy_flash/update_mtp.py` updates a copy downloaded before in
+  place, downloading only the MTP layer (0.48 GB) ([details](#qwen4-35b-a3b)).
 
 **v0.17.2** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.2)): Qwen4-35B-A3B loads its
 experts without copying them into RAM
