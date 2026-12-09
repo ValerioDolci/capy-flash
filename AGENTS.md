@@ -43,7 +43,7 @@ capy-flash is a C++/CUDA inference engine built on NInfer (ninfer-tp2, renamed a
 (`Qwen4ExpForCausalLM`: NVFP4 routed experts in page-locked host RAM, missing experts computed on
 the CPU with AVX-512 VNNI or AVX2 (chosen at run time), n-gram (PLE) table read from disk), the dense Qwen3.8-27B
 (`Qwen3_5ForCausalLM`) and the text part of Inkling 2 Mini (`Inkling2LoopForConditionalGeneration`, its own
-family under `src/models/inkling2/`, two GPUs, one request at a time: `docs/maintainer/inkling2-model.md`) through
+family under `src/models/inkling2/`, two GPUs, up to 16 requests at a time: `docs/maintainer/inkling2-model.md`) through
 the same Engine. It is tuned on 2x RTX 5070 Ti, Ryzen 9 9900X,
 96 GB DDR5; `--profile flash-next|27b` is the tested serving configuration of each Qwen model (Inkling 2 has
 none: its launcher `capy-serve-inkling2-mini.sh` passes the flags).

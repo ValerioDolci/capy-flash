@@ -555,8 +555,9 @@ one for the 27B on long prompts. All three are **off by default**. Pass them to 
 | `--attn-pv-f16acc` (`NINFER_ATTN_PV_F16ACC=1`) | the 27B (Flash-Next unchanged) | the INT8-KV prefill attention sums P x V of each 64-key tile in FP16 before adding it to the FP32 accumulator (GeForce Blackwell runs FP16 accumulation at twice the rate) | +6 % at 16k, +18 % at 64k, +25 % at 128k | perplexity +1.1 % on the full 64k corpus (p 0.29, all of it from one English domain); GSM8K (1,319) 0.9629 vs 0.9666 (p 0.23); MMLU-Pro (504) 0.8095 = 0.8095; long-context retrieval at 64k and 126k unchanged |
 
 The lossy switches change individual tokens, so they stay opt-in. On Flash-Next the loss is negligible in our tests;
-`--attn-pv-f16acc` moves the 27B's perplexity more, but its answers and long-context retrieval held. The three
-Flash-Next switches together on Flash-Next NVFP4: prefill +28-29 % over the default; GSM8K (1,319 questions) 0.9788, against 0.9811
+`--attn-pv-f16acc` moves the 27B's perplexity more, but its answers and long-context retrieval held. The two
+Flash-Next switches together on Flash-Next NVFP4: prefill +13.8 % at 30k and +14.3 % at 100k tokens over the v0.11.0 defaults,
+measured with the kernel receive of the prefill exchange, on by default since v0.11.1; GSM8K (1,319 questions) 0.9788, against 0.9811
 for vLLM on a GB300 (McNemar p 0.38); MMLU-Pro (504 questions) 0.8472, against 0.8492 for the default under the same
 conditions (paired, p 1.0). Details in [docs/capy-flash/diagnostics.md](docs/capy-flash/diagnostics.md).
 

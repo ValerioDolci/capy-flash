@@ -833,6 +833,7 @@ calls without peer access use a `HostExchange`. The DSpark drafter (`--spec mtp`
 way: heads and MLP halves per rank, its folded head by vocabulary rows, two BF16 all-reduces per
 layer and one 16-byte exchange of the two ranks' top-1 per proposal; its verification round is one
 more two-device graph ([Inkling 2 model, Speculative decoding](inkling2-model.md#speculative-decoding)).
-One request at a time, no Vision. Tests: `ninfer_inkling2_forward_tp2_test` (synthetic, tp 2 against tp 1 within the
+Up to 16 requests at a time: a decode step of B requests replays the two-device graph captured for B rows
+([Inkling 2 model, Several requests](inkling2-model.md#several-requests)). No Vision. Tests: `ninfer_inkling2_forward_tp2_test` (synthetic, tp 2 against tp 1 within the
 registered KL bounds, replicated values bit-identical on the two ranks) and the family's shard-map
 and loading tests ([Inkling 2 model, Validating a change](inkling2-model.md#validating-a-change)).

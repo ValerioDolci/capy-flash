@@ -24,8 +24,8 @@ The upstream authority is the Transformers implementation `models/inkling2_loop`
 | Text generation and CausalScoring through the public Engine (`ninfer-serve`, `ninfer-perplexity`) | Vision (`--vision` is refused at startup) |
 | `--tp 1` and `--tp 2`; the released model's weights need two 16 GB boards, synthetic checkpoints run at either width | `--kv-dtype` other than `bf16` |
 | Speculative decoding (off by default in the server; `capy-serve-inkling2-mini.sh` passes `--spec auto --draft-tokens 3`) with the checkpoint's DSpark drafter (artifact component `mtp`): `--spec mtp --draft-tokens K`, or with a DFlash2 drafter (component `dflash2`): `--spec dflash2 --draft-tokens K`, or with both and the one that proposes (or none) chosen every round: `--spec auto --draft-tokens K`; on greedy and sampled rows | `--lm-head-draft`, `--adaptive-draft` |
-| One request at a time (`--max-concurrency 1`); further requests queue | Concurrent requests, decode batches of more than one row |
-| Prefix reuse on the one lane: the finished sequence's endpoint and its prompt-end anchor, device only | Shared prefixes, several catalogued conversations, `Retain` sources, Host and disk tiers (`--disk-cache-dir` is refused) |
+| One request at a time by default (`--max-concurrency 1`); `--max-concurrency 2` to `16` with `--no-prefix-reuse` decodes the active requests together ([Several requests](#several-requests)) | More than 16 requests at a time; the context cache with more than one |
+| Prefix reuse at `--max-concurrency 1`: the finished sequence's endpoint and its prompt-end anchor, device only | Shared prefixes, several catalogued conversations, `Retain` sources, Host and disk tiers (`--disk-cache-dir` is refused) |
 | Greedy decoding and host sampling (temperature, top-k up to 20, top-p, min-p, presence and frequency penalties) | Structured output and grammars |
 | Tool calls (JSON), thinking budget, stop tokens and strings | `tool_choice` other than automatic (`required`, allowed names, `parallel=false`, strict constraints) |
 | Decode replayed from one CUDA Graph (`--no-cuda-graph` keeps it eager) | Continuation of a final assistant message |
@@ -405,6 +405,14 @@ speculative verification call write up to 7 positions past the frontier it commi
 overwriting a position that a later query still sees. At tp 2 the K/V and their tails are the
 rank's heads; the post-attention and post-FFN tails are replicated and updated identically.
 
+With `--max-concurrency` above 1 the state holds that many sequences (lanes). Every lane has rings
+of its own; the global planes hold one pool of pages ([Capacity](#capacity)), and lane l's row of
+the block table maps the pages its request was given. The convolution tails a call reads are those
+of its batch rows (the working rows, one block per row); a lane's tails wait in a parked block of
+their own while another lane uses a working row, and parking or unparking them is one copy of the
+block. Each lane costs its rings and tails, about 92 MiB per rank at tp 2, besides its pages. At
+one lane the layout is the one above, with no parked blocks.
+
 Block states, messages and residuals are **not** state: they are per token and per depth and are
 recomputed inside every call. There is no rollback: re-running a position requires restoring the
 state first.
@@ -490,6 +498,26 @@ both devices: a 16 KiB `PeerMailbox` is attached to the `PeerEvents` before the 
 `DecodeGraphPeerBridge` gates each launch ([tensor parallelism §5](tensor-parallel.md#5-cuda-graphs-across-two-devices)).
 Prefill, scoring, decode calls of more than one token (after forced control tokens) and every call
 under `--no-cuda-graph` run eagerly; without peer access their exchanges use a `HostExchange`.
+With more than one lane, startup also captures the step of B batch rows for every B from 1 to the
+number of lanes, and each decode step of B rows replays that graph.
+
+### Several requests
+
+With `--max-concurrency` 2 to 16 the Engine core admits that many requests, each on a lane of the
+[per-sequence state](#per-sequence-state); the context cache is refused above one lane
+(`--no-prefix-reuse`). Prompt chunks run eagerly on one lane at a time. A decode step of B lanes
+(`decode_rows`) is one forward of B columns, one per row: linears, router, expert bank, mix,
+norms, attention and head run once over the B columns. The short convolutions of every row run in
+one launch per kind (`short_conv_rows`, up to 32 calls: K and V of 16 rows), each column over its
+own row's tails, inside the bits of a one-column call; every route keeps its one-column bits at up
+to 16 columns, so a request's text is the one it gets alone.
+
+The drafter follows at most one lane: the one that finds it free when its sequence starts. Only
+that lane runs speculative rounds, and only in a step where it decodes alone. With both drafters
+(`--spec auto`) a multi-row step puts that lane in row 0 and keeps feeding the drafters its
+states, so its speculative rounds resume as soon as it decodes alone again; with one drafter
+(`--spec mtp` or `--spec dflash2`) a multi-row step drops it for the rest of that sequence. The
+drafter is free again when the sequence ends.
 
 ### Speculative verification
 
@@ -711,7 +739,7 @@ reasoning and control tokens included.
 [`program/program.h`](../../src/models/inkling2/program/program.h) declares the types the common
 cores instantiate (`RuntimeTypes`, [`program/runtime_types.h`](../../src/models/inkling2/program/runtime_types.h));
 `ProgramImpl` ([`program/program_impl.cpp`](../../src/models/inkling2/program/program_impl.cpp))
-implements them over one lane and `ProgramExecution` drives the forward.
+implements them over 1 to 16 lanes (`--max-concurrency`) and `ProgramExecution` drives the forward.
 
 | | Methods |
 |---|---|
@@ -742,8 +770,9 @@ resolution, the zero-output path and the handles.
 
 ### Prefix reuse
 
-With the context cache on (the `ninfer-serve` default; `--no-prefix-reuse` turns it off) and a
-reusable prompt, `plan_request` computes two 64-bit digests per frontier for
+At `--max-concurrency 1` only (above it the context cache is refused at startup), with the
+context cache on (the `ninfer-serve` default; `--no-prefix-reuse` turns it off) and a reusable
+prompt, `plan_request` computes two 64-bit digests per frontier for
 `prefix_shortlist_key`, and the lane's state stays on the device after `finish`, catalogued as one
 continuation with two checkpoints:
 
@@ -762,10 +791,16 @@ independent of the conversation's length.
 
 ### Capacity
 
-`--max-context` sizes everything at startup: the global K/V of every lane covers `max_context`
+`--max-context` sizes everything at startup. At one lane the global K/V covers `max_context`
 positions from admission and never grows, so the capacity curve has one point (the 64-token pages
 of `max_context`): an explicit `--kv-capacity` that rounds to another page count fails at
-startup. A prompt over `max_context` is refused in preparation with `ContextLengthExceeded`.
+startup. With C lanes the curve runs from one lane's pages to C times as many: `--kv-capacity`
+(`auto` takes what fits) sizes one pool of global K/V pages that the lanes share. An admitted
+request takes the pages of every position it may write (prompt, effective output limit, one
+round's drafts and one more, at most `max_context`) and gives them back when it ends; a root
+admission that finds too few free pages waits in the queue like one that finds no free lane, and
+one request at `max_context` always fits.
+A prompt over `max_context` is refused in preparation with `ContextLengthExceeded`.
 `model_max_length` does not bound `--max-context`.
 
 ## Frontend
