@@ -262,7 +262,9 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   runs on the CPU, so RAM and CPU threads do not matter. Weights take about 10 GB per GPU.
 - One request at a time by default (`--max-concurrency 1`); further requests queue. `--max-concurrency 2` to `16`
   with `--no-prefix-reuse` decodes them as one batch. Decode runs from one CUDA Graph (`--no-cuda-graph` keeps it eager).
-- `--max-context` is reserved whole at startup and does not grow: 16 KiB per token per GPU, 18 KiB with the drafter.
+- The K/V is reserved whole at startup and does not grow, 16 KiB per token per GPU (18 KiB with the drafter): `--max-context`
+  tokens at one request; above one, a pool of `--kv-capacity` tokens (default `--max-context`, `auto` takes what fits)
+  that the requests share.
   On two 16 GB boards the launcher's 253,952 tokens with 4096-token prefill blocks and the token embedding in pinned
   host memory (`--embedding-host`, which the launcher passes) leave about 130 MiB free per GPU with both drafters
   (`--spec auto`, the launcher's), about 570 MiB with the DSpark drafter alone; a GPU that also drives a display needs

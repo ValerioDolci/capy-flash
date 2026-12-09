@@ -28,7 +28,7 @@ The upstream authority is the Transformers implementation `models/inkling2_loop`
 | Prefix reuse at `--max-concurrency 1`: the finished sequence's endpoint and its prompt-end anchor, device only | Shared prefixes, several catalogued conversations, `Retain` sources, Host and disk tiers (`--disk-cache-dir` is refused) |
 | Greedy decoding and host sampling (temperature, top-k up to 20, top-p, min-p, presence and frequency penalties) | Structured output and grammars |
 | Tool calls (JSON), thinking budget, stop tokens and strings | `tool_choice` other than automatic (`required`, allowed names, `parallel=false`, strict constraints) |
-| Decode replayed from one CUDA Graph (`--no-cuda-graph` keeps it eager) | Continuation of a final assistant message |
+| Decode replayed from CUDA Graphs captured at startup, one more per batch width above one lane (`--no-cuda-graph` keeps it eager) | Continuation of a final assistant message |
 | `--embedding-host`: the token embedding in one mapped page-locked host copy ([Embedding in host memory](embedding-host.md)) | |
 | Loop contrast (LoopCD, `--loopcd`, off by default): [below](#loop-contrast-loopcd) | Guidance limited to the answer or to some tokens (other implementations: [differences](#loop-contrast-loopcd)) |
 
@@ -399,8 +399,9 @@ tokens after it, per rank and per visit slot:
 | Global K/V (8 slots) | page-major planes [D, 64, Hkv, pages] for `max_context`, K BF16, V FP16, read through `PagedKVBatchLayerView` with an identity block table of one row | 16 KiB per position |
 | Convolution tails (48 slots) | four BF16 [C, 3] tails per slot: K and V over the rank's KV channels, post-attention and post-FFN over H | about 1.5 MiB |
 
-`reset()` zeroes the tails and the batch-row index, the only state that must be zero at a new
-sequence; K/V rows are written before they are read. The rings' 7 extra positions let a
+At one lane `reset()` zeroes the tails and the batch-row index, the only state that must be zero at a
+new sequence (above one lane `reset_row` and `reset_parked` zero a working row's or a lane's parked
+tails); K/V rows are written before they are read. The rings' 7 extra positions let a
 speculative verification call write up to 7 positions past the frontier it commits without
 overwriting a position that a later query still sees. At tp 2 the K/V and their tails are the
 rank's heads; the post-attention and post-FFN tails are replicated and updated identically.
@@ -410,8 +411,9 @@ of its own; the global planes hold one pool of pages ([Capacity](#capacity)), an
 the block table maps the pages its request was given. The convolution tails a call reads are those
 of its batch rows (the working rows, one block per row); a lane's tails wait in a parked block of
 their own while another lane uses a working row, and parking or unparking them is one copy of the
-block. Each lane costs its rings and tails, about 92 MiB per rank at tp 2, besides its pages. At
-one lane the layout is the one above, with no parked blocks.
+block. Each lane costs about 93 MiB per rank at tp 2 besides its pages: its rings (90 MiB) and its
+working and parked tails (3.1 MiB); with CUDA Graphs each lane also adds 6 MiB of graph allowance.
+At one lane the layout is the one above, with no parked blocks.
 
 Block states, messages and residuals are **not** state: they are per token and per depth and are
 recomputed inside every call. There is no rollback: re-running a position requires restoring the
@@ -431,7 +433,9 @@ compiled once in `forward.cpp`.
 
 One `run(ids, ForwardColumns{width, first_position, logit_columns}, ForwardLogits{logits, capped})`
 processes T consecutive tokens of one sequence (a prefill block, or T = 1 for a decode step) and
-advances every rank's `VisitState` by T positions. Positions are read on the device from
+advances every rank's `VisitState` by T positions. With `ForwardColumns::rows` > 1 the T columns are
+instead one decode token of each of `rows` sequences (column b is batch row b, over the lane in
+`VisitState::rows()[b]` and the tails of working row b). Positions are read on the device from
 `ForwardRank::positions`. The head runs only for the last `logit_columns` columns: `logits` BF16
 [Vu, n] and, when given, `capped` FP32 [Vu, n] on rank 0. A `ForwardTap` receives
 teacher-forcing points (visit outputs and internal parts, routing ids and weights) and, at tp 2,
@@ -490,16 +494,17 @@ Consequences:
 `ForwardExecution` ([`program/execution.cpp`](../../src/models/inkling2/program/execution.cpp))
 captures the T = 1 forward, the soft cap and the argmax on rank 0 once, at the lane's first
 single-token decode (at startup, where `prepare` runs one prompt block, one decode step and, with a
-drafter, one speculative round before the first request), and replays it for every later step of
-every request: the state, the token
+drafter, one speculative round before the first request), and replays it for every later
+single-token step of a lane decoding alone (with a drafter, of the lane it follows; the other lanes
+replay the graph of one batch row): the state, the token
 and position buffers and the workspace keep their addresses for the Program's lifetime (the arena
 is deterministic at fixed T), and the position is read on the device. At tp 2 the capture spans
 both devices: a 16 KiB `PeerMailbox` is attached to the `PeerEvents` before the capture and a
 `DecodeGraphPeerBridge` gates each launch ([tensor parallelism §5](tensor-parallel.md#5-cuda-graphs-across-two-devices)).
 Prefill, scoring, decode calls of more than one token (after forced control tokens) and every call
 under `--no-cuda-graph` run eagerly; without peer access their exchanges use a `HostExchange`.
-With more than one lane, startup also captures the step of B batch rows for every B from 1 to the
-number of lanes, and each decode step of B rows replays that graph.
+With more than one lane, startup also captures the step of B batch rows for every B from 2 to the
+number of lanes (from 1 with a drafter), and each decode step of B rows replays that graph.
 
 ### Several requests
 
@@ -507,17 +512,20 @@ With `--max-concurrency` 2 to 16 the Engine core admits that many requests, each
 [per-sequence state](#per-sequence-state); the context cache is refused above one lane
 (`--no-prefix-reuse`). Prompt chunks run eagerly on one lane at a time. A decode step of B lanes
 (`decode_rows`) is one forward of B columns, one per row: linears, router, expert bank, mix,
-norms, attention and head run once over the B columns. The short convolutions of every row run in
-one launch per kind (`short_conv_rows`, up to 32 calls: K and V of 16 rows), each column over its
-own row's tails, inside the bits of a one-column call; every route keeps its one-column bits at up
-to 16 columns, so a request's text is the one it gets alone.
+norms, attention and head run once over the B columns. The K and V short convolutions of every row run in
+one launch (`short_conv_rows`, up to 32 calls: K and V of 16 rows) and the post-attention and
+post-FFN ones in `residual_conv_mix` and `residual_conv_round` over per-column tails, each column
+over its own row's tails with the bits of a one-column call. Every route keeps its one-column bits
+at up to 16 columns, so a request's greedy text is the one it gets alone (checked on the released
+model with waves of 2, 4 and 8 requests against the same requests one at a time).
 
 The drafter follows at most one lane: the one that finds it free when its sequence starts. Only
 that lane runs speculative rounds, and only in a step where it decodes alone. With both drafters
 (`--spec auto`) a multi-row step puts that lane in row 0 and keeps feeding the drafters its
 states, so its speculative rounds resume as soon as it decodes alone again; with one drafter
-(`--spec mtp` or `--spec dflash2`) a multi-row step drops it for the rest of that sequence. The
-drafter is free again when the sequence ends.
+(`--spec mtp` or `--spec dflash2`) a multi-row step drops it for the rest of that sequence, and it
+is free for the next sequence that starts. Otherwise the drafter is free again when its sequence
+ends.
 
 ### Speculative verification
 
@@ -795,7 +803,9 @@ independent of the conversation's length.
 positions from admission and never grows, so the capacity curve has one point (the 64-token pages
 of `max_context`): an explicit `--kv-capacity` that rounds to another page count fails at
 startup. With C lanes the curve runs from one lane's pages to C times as many: `--kv-capacity`
-(`auto` takes what fits) sizes one pool of global K/V pages that the lanes share. An admitted
+(`auto` takes what fits; without it the server asks for `max_context` tokens) sizes one pool of
+global K/V pages that the lanes share, and startup fails, asking to raise `--kv-capacity`, when the
+pool cannot give every lane the pages of one prefill chunk, a round's drafts and two positions more. An admitted
 request takes the pages of every position it may write (prompt, effective output limit, one
 round's drafts and one more, at most `max_context`) and gives them back when it ends; a root
 admission that finds too few free pages waits in the queue like one that finds no free lane, and

@@ -25,7 +25,8 @@ The NInfer Engine with the Generation purpose always runs:
 
 - one GPU;
 - one resident model instance;
-- a `max_concurrency=1..8` fixed at startup;
+- a `max_concurrency` fixed at startup (1..16 in the Engine core; the Qwen family's Programs refuse more
+  than 8);
 - one bounded FIFO waiting queue;
 - no preemption of already activated requests;
 - each decode round groups all decode-ready requests into one compact batch.

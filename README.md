@@ -556,8 +556,9 @@ one for the 27B on long prompts. All three are **off by default**. Pass them to 
 
 The lossy switches change individual tokens, so they stay opt-in. On Flash-Next the loss is negligible in our tests;
 `--attn-pv-f16acc` moves the 27B's perplexity more, but its answers and long-context retrieval held. The two
-Flash-Next switches together on Flash-Next NVFP4: prefill +13.8 % at 30k and +14.3 % at 100k tokens over the v0.11.0 defaults,
-measured with the kernel receive of the prefill exchange, on by default since v0.11.1; GSM8K (1,319 questions) 0.9788, against 0.9811
+Flash-Next switches together on Flash-Next NVFP4, with the lossless kernel receive of the prefill exchange (on by default
+without P2P since v0.11.1): prefill +13.8 % at 30k and +14.3 % at 100k tokens over the v0.11.0 defaults, GPU clocks locked
+at 2.1 GHz; GSM8K (1,319 questions) 0.9788, against 0.9811
 for vLLM on a GB300 (McNemar p 0.38); MMLU-Pro (504 questions) 0.8472, against 0.8492 for the default under the same
 conditions (paired, p 1.0). Details in [docs/capy-flash/diagnostics.md](docs/capy-flash/diagnostics.md).
 

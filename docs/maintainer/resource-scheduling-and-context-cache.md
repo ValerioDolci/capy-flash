@@ -40,7 +40,7 @@ request order. Logits or generated tokens are not required to be identical acros
 chunkings or numerical paths.
 
 The current product conditions are a single GPU, a single resident model, a fixed
-`max_concurrency=1..8` and non-preemptive active requests. Two basic rules follow:
+`max_concurrency` (1..16; 1..8 for the Qwen family) and non-preemptive active requests. Two basic rules follow:
 
 1. The Scheduler first determines the request for this attempt; the resource layer only optimizes
    that request's materialization;
