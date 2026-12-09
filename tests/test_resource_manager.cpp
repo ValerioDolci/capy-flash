@@ -214,8 +214,12 @@ struct FakeRequestBasePlan {
     RequestPlanSummary value;
     FakeContextCache cache;
     std::uint32_t shortlist_digest = 0;
-    bool allow_shortlist           = true;
-    bool isolated_feasible         = true;
+    // Frontiers up to common_until carry common_digest: conversations that start with the same
+    // instructions and differ after them.
+    std::uint32_t common_digest = 0;
+    std::uint32_t common_until  = 0;
+    bool allow_shortlist        = true;
+    bool isolated_feasible      = true;
 
     [[nodiscard]] const RequestPlanSummary& summary() const noexcept { return value; }
 
@@ -224,7 +228,9 @@ struct FakeRequestBasePlan {
     [[nodiscard]] std::optional<FakeShortlistKey>
     prefix_shortlist_key(std::uint32_t frontier) const noexcept {
         if (!allow_shortlist || frontier == 0) { return std::nullopt; }
-        return FakeShortlistKey{.digest = shortlist_digest, .frontier = frontier};
+        return FakeShortlistKey{.digest =
+                                    frontier <= common_until ? common_digest : shortlist_digest,
+                                .frontier = frontier};
     }
 
     [[nodiscard]] std::optional<PrefillWork>
@@ -3503,6 +3509,76 @@ void test_projected_nested_shared_candidates_use_marginal_value() {
     (void)finish_active(manager, program, active);
 }
 
+// A new conversation: the end of its leading instructions is captured beside its prompt end
+// while shared slots are free, so the next conversation that starts the same way can reuse it.
+void test_first_structural_candidate_is_captured_beside_the_prompt_end() {
+    const auto conversation = [] {
+        FakeRequestBasePlan base = make_base(95);
+        base.cache.opportunities = {
+            FakeContextCache::Opportunity{
+                .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+                .evidence = ninfer::SharedCandidateEvidence::EngineStructural,
+                .frontier = 40,
+            },
+            FakeContextCache::Opportunity{
+                .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+                .evidence = ninfer::SharedCandidateEvidence::DefaultAutomatic,
+                .frontier = 62,
+            },
+        };
+        return base;
+    };
+    {
+        FakeManager manager = make_manager(1, 2, 2);
+        FakeProgram program;
+        const ActiveRequest active = start_active(manager, program, 95, conversation(), 1);
+        require(program.selected_shared_capture_frontiers == std::vector<std::uint32_t>{40, 62},
+                "the end of the leading instructions was not captured beside the prompt end");
+        (void)finish_active(manager, program, active);
+    }
+    {
+        FakeManager manager = make_manager(1, 2, 1);
+        FakeProgram program;
+        const ActiveRequest active = start_active(manager, program, 95, conversation(), 1);
+        require(program.selected_shared_capture_frontiers == std::vector<std::uint32_t>{40},
+                "one free shared slot did not go to the prefix other conversations can reuse");
+        (void)finish_active(manager, program, active);
+    }
+}
+
+// Two independent conversations asked for the same prefix, and each keeps its own deeper
+// checkpoint: the shared prefix is still worth capturing for the next conversation.
+void test_prefix_of_independent_conversations_keeps_its_value() {
+    const auto conversation = [](std::uint32_t digest, std::uint32_t prompt_end) {
+        FakeRequestBasePlan base = make_base(digest);
+        base.common_digest       = 96;
+        base.common_until        = 40;
+        base.cache.opportunities = {
+            FakeContextCache::Opportunity{
+                .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+                .evidence = ninfer::SharedCandidateEvidence::EngineObserved,
+                .frontier = 40,
+            },
+            FakeContextCache::Opportunity{
+                .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+                .evidence = ninfer::SharedCandidateEvidence::DefaultAutomatic,
+                .frontier = prompt_end,
+            },
+        };
+        return base;
+    };
+    FakeManager manager = make_manager(1, 4, 4);
+    FakeProgram program;
+    const ActiveRequest first = start_active(manager, program, 97, conversation(97, 62), 1);
+    (void)finish_active(manager, program, first, 62);
+    const ActiveRequest second = start_active(manager, program, 98, conversation(98, 61), 2);
+    require(std::find(program.selected_shared_capture_frontiers.begin(),
+                      program.selected_shared_capture_frontiers.end(),
+                      40U) != program.selected_shared_capture_frontiers.end(),
+            "a prefix two independent conversations asked for was valued by their replays alone");
+    (void)finish_active(manager, program, second);
+}
+
 void test_observed_shared_candidate_requires_independent_domains() {
     const auto observed_base = [](std::optional<FakeCacheSessionKey> session) {
         FakeRequestBasePlan base = make_base(71, session);
@@ -4294,6 +4370,10 @@ int main() {
              test_projected_nested_shared_candidates_use_marginal_value);
     run_test("observed shared independent domains",
              test_observed_shared_candidate_requires_independent_domains);
+    run_test("first structural candidate is captured beside the prompt end",
+             test_first_structural_candidate_is_captured_beside_the_prompt_end);
+    run_test("prefix of independent conversations keeps its value",
+             test_prefix_of_independent_conversations_keeps_its_value);
     run_test("zero-prefill private promotion",
              test_repeated_private_reuse_selects_zero_prefill_shared_promotion);
     run_test("shared fanout owner edges",

@@ -1204,6 +1204,30 @@ int test_common_objects() {
 
 } // namespace
 
+// Default and implicit requests let the Engine add its structural shared-prefix candidates (end
+// of the leading system messages, after the tools); an explicit-only request does not.
+int test_prompt_cache_engine_candidates() {
+    int failures       = 0;
+    Json system        = base_request();
+    system["messages"] = Json::array({Json{{"role", "system"}, {"content", "shared instructions"}},
+                                      Json{{"role", "user"}, {"content", "question"}}});
+    failures += check(
+        parse(system).generation.allow_engine_automatic_shared_prefixes &&
+            prompt(parse(system).generation).context_cache.allow_engine_automatic_shared_prefixes,
+        "a default request lets the Engine publish its structural prefixes");
+    Json implicit                    = system;
+    implicit["prompt_cache_options"] = Json{{"mode", "implicit"}};
+    failures += check(parse(implicit).generation.allow_engine_automatic_shared_prefixes,
+                      "an implicit request lets the Engine publish its structural prefixes");
+    Json explicit_only                    = system;
+    explicit_only["prompt_cache_options"] = Json{{"mode", "explicit"}};
+    failures += check(!parse(explicit_only).generation.allow_engine_automatic_shared_prefixes &&
+                          !prompt(parse(explicit_only).generation)
+                               .context_cache.allow_engine_automatic_shared_prefixes,
+                      "an explicit-only request keeps only its declared boundaries");
+    return failures;
+}
+
 int main() {
     int failures = 0;
     failures += test_request_envelope_and_sampling();
@@ -1212,6 +1236,7 @@ int main() {
     failures += test_constraint_limits();
     failures += test_tools();
     failures += test_messages_and_media();
+    failures += test_prompt_cache_engine_candidates();
     failures += test_reasoning_and_extensions();
     failures += test_stops_and_ranges();
     failures += test_aggregate_response();

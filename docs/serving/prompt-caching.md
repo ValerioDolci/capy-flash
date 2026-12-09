@@ -10,6 +10,13 @@ candidates:
 - `prompt_cache_breakpoint:{"mode":"explicit"}` on supported content creates an explicit
   candidate.
 
+Default and implicit requests also let the Engine add its own candidates at the end of the leading
+system/developer messages and after the tool definitions, so a new conversation that starts with
+the same instructions and tools reuses that prefix instead of prefilling it again. These candidates
+take a free shared slot (`--max-shared-prefixes`); once more than one conversation has asked for the
+same prefix, it can also take the place of a less valuable one. `mode:"explicit"` keeps only the
+declared boundaries; `--no-prefix-reuse` turns every candidate off.
+
 One request carries at most four distinct writes. An implicit target occupies one slot unless it
 coincides with an explicit target; the remaining slots contain the latest explicit boundaries.
 Earlier schema-valid historical breakpoints are accepted but are not new write candidates. Exact

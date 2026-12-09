@@ -722,7 +722,7 @@ public:
                 owner_policies.push_back(typename CapturePlanner::OwnerPolicy{
                     .owner                    = owner,
                     .private_retention_weight = 0,
-                    .explicit_shared_credit   = entry.explicit_credit,
+                    .explicit_shared_credit   = shared_credit(entry),
                 });
                 checkpoint_policies.push_back(typename CapturePlanner::CheckpointPolicy{
                     .owner      = owner,
@@ -1808,6 +1808,20 @@ private:
         return count;
     }
 
+    // A shared checkpoint that independent conversations have asked for is worth the next one that
+    // will: each past request is covered by its own deeper checkpoint, so their demands alone give
+    // the shared prefix no value.
+    [[nodiscard]] bool shared_credit(const SharedCatalogEntry& entry) const noexcept {
+        return entry.explicit_credit ||
+               matching_reuse_domains(entry.summary.checkpoint.shortlist_key) >= 2U;
+    }
+
+    [[nodiscard]] bool shared_credit(const SharedCatalogEntry& entry,
+                                     const PrefixDemandRecord& provisional) const noexcept {
+        return entry.explicit_credit ||
+               matching_reuse_domains(entry.summary.checkpoint.shortlist_key, provisional) >= 2U;
+    }
+
     [[nodiscard]] static std::uint32_t private_retention_weight(RetentionClass retention) noexcept {
         switch (retention) {
         case RetentionClass::Disposable:
@@ -2193,6 +2207,7 @@ private:
             std::uint32_t demand_mask        = 0;
             std::uint64_t rebuild_ns         = 0;
             bool pressure_capable            = false;
+            bool credit                      = false;
         };
 
         std::vector<ProjectedSharedCandidate> shared_candidates;
@@ -2247,7 +2262,25 @@ private:
                 .demand_mask      = demand_mask_for(*key, provisional_demand),
                 .rebuild_ns       = cost_model_.prefill_ns(*rebuild),
                 .pressure_capable = declared || repeated,
+                .credit           = declared || repeated,
             });
+        }
+        // The end of the leading instructions and tools: in a free shared slot it is kept beside
+        // the prompt end, so the next conversation that starts the same way reuses it. Nested
+        // under the prompt end, a first sighting has no demand of its own to be valued by.
+        std::optional<std::uint32_t> structural_end;
+        for (const auto& opportunity : base.context_cache().opportunities) {
+            if (opportunity.kind == PromptCacheMarkerKind::SharedStablePrefix &&
+                has_shared_candidate_evidence(opportunity.evidence,
+                                              SharedCandidateEvidence::EngineStructural)) {
+                structural_end = std::max(structural_end.value_or(0U), opportunity.frontier);
+            }
+        }
+        for (ProjectedSharedCandidate& candidate : shared_candidates) {
+            if (vacant_shared_slots != 0 && structural_end &&
+                candidate.frontier == *structural_end) {
+                candidate.credit = true;
+            }
         }
 
         std::vector<ContextPortfolioOwnerPolicy> projected_owners;
@@ -2298,7 +2331,7 @@ private:
             const PlanningOwnerId owner{.value = next_projected_owner++};
             projected_owners.push_back(ContextPortfolioOwnerPolicy{
                 .owner                  = owner,
-                .explicit_shared_credit = entry.explicit_credit,
+                .explicit_shared_credit = shared_credit(entry, provisional_demand),
             });
             append_existing(owner, *entry.handle, entry.summary.checkpoint);
         }
@@ -2325,14 +2358,9 @@ private:
                 frontiers.push_back(candidate.frontier);
                 const PlanningOwnerId owner{.value = next_projected_owner +
                                                      static_cast<std::uint32_t>(index)};
-                const bool credit =
-                    has_shared_candidate_evidence(candidate.evidence,
-                                                  SharedCandidateEvidence::ExplicitBoundary) ||
-                    has_shared_candidate_evidence(candidate.evidence,
-                                                  SharedCandidateEvidence::RequestedAutomatic);
                 owners.push_back(ContextPortfolioOwnerPolicy{
                     .owner                  = owner,
-                    .explicit_shared_credit = credit,
+                    .explicit_shared_credit = candidate.credit,
                 });
                 checkpoints.push_back(ContextPortfolioCheckpointValue{
                     .owner                = owner,
@@ -2502,7 +2530,7 @@ private:
                     .selected_hit_count       = entry.observation.selected_hit_count,
                     .last_hit_epoch           = entry.observation.last_hit_epoch,
                     .private_retention_weight = 0,
-                    .explicit_shared_credit   = entry.explicit_credit,
+                    .explicit_shared_credit   = shared_credit(entry, provisional_demand),
                 });
                 checkpoint_policies.push_back(MaterializationCheckpointPolicy{
                     .owner              = owner,

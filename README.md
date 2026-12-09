@@ -29,7 +29,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.3**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.4**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -654,6 +654,16 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.17.4** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.4)): a new conversation
+reuses the system prompt and tools another conversation already prefilled
+- With the OpenAI APIs and no cache options, the engine now keeps the end of the leading system/developer messages and
+  of the tool definitions as a shared prefix, so the next conversation that starts the same way skips that prefill
+  ([prompt caching](docs/serving/prompt-caching.md)). Qwen4-35B-A3B on two RTX 5070 Ti, a 42,903-token system prompt:
+  first answer token 6.6 s → 0.17–0.25 s from the second conversation on, with the same reply as a cold start.
+- Requests with a system message or tools now split their prefill at the end of that block: same precision, different
+  rounding, so greedy texts can differ from v0.17.3 (no change on GSM8K in our paired check). Requests without them run
+  exactly as before.
 
 **v0.17.3** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.3)): room for the answer
 after a long thinking, an option that keeps chosen scripts out of the replies, clear startup errors

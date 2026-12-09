@@ -417,7 +417,7 @@ int exercise_repeated(ninfer::Engine& engine) {
 }
 
 // OpenAI Chat Completions without prompt_cache_options: one default implicit shared-prefix
-// candidate after the last content part, and no Engine structural candidates
+// candidate after the last content part, plus the Engine structural candidates
 // (serve/openai_common.cpp).
 void mark_like_chat_completions(ninfer::PromptInput& input) {
     const ninfer::ChatMessage& last = input.messages.back();
@@ -428,7 +428,7 @@ void mark_like_chat_completions(ninfer::PromptInput& input) {
         .location                 = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
         .after_message_part_count = static_cast<std::uint32_t>(last.parts.size()),
     });
-    input.context_cache.allow_engine_automatic_shared_prefixes = false;
+    input.context_cache.allow_engine_automatic_shared_prefixes = true;
 }
 
 std::string long_document() {
