@@ -29,7 +29,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.4**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.5**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -656,6 +656,24 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.17.5** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.5)): a system prompt built in
+layers is reused layer by layer, a repeated request decodes at full speed again, a full KV pool no longer stops the engine
+- The end of each leading system/developer message is now a shared prefix of its own, and a cache breakpoint on a part
+  before the last part of its message stays where it is instead of moving to the end of the turn, for OpenAI and
+  Anthropic alike ([prompt caching](docs/serving/prompt-caching.md)). Qwen4-35B-A3B on two RTX 5070 Ti, layers of 2k, 7k
+  and 31k tokens with the shared slots full: a second chat with the first two layers in their own system messages
+  starts after 0.06 s instead of 1.45 s. Storing a shared prefix when the slots are full no longer pauses the other
+  requests for up to 2 s.
+- The same request sent again decodes as fast as the first time (#147): v0.17.4 lost 5–6 % on the repetitions of short
+  answers.
+- When the GPU's KV pool runs out, the engine keeps running: new requests wait in the queue, and a text request whose
+  pages were taken before its first token goes back to its place in the queue. Requests with images or video, or that
+  cannot get their pages, fail alone with HTTP 429 `kv_cache_full` (Anthropic: 529); answers already running can still
+  end early (`length`) ([execution behavior](docs/serving/execution.md)).
+- Requests with more than one leading system message or with a breakpoint inside a message now split their prefill
+  at those points: same precision, different rounding (no loss on GSM8K and MMLU-Pro in our paired checks). Other
+  requests run exactly as in v0.17.4.
 
 **v0.17.4** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.4)): a new conversation
 reuses the system prompt and tools another conversation already prefilled

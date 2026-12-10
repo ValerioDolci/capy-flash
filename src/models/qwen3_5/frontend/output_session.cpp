@@ -574,7 +574,8 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         throw std::invalid_argument("generated-token round exceeds the remaining budget");
     }
     if (limit_reason != FinishReason::OutputLimit &&
-        limit_reason != FinishReason::ContextCapacity) {
+        limit_reason != FinishReason::ContextCapacity &&
+        limit_reason != FinishReason::KvCacheCapacity) {
         throw std::invalid_argument("generated-token budget has an invalid limit reason");
     }
 

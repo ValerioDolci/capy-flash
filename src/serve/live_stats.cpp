@@ -22,6 +22,8 @@ const char* finish_reason_name(ninfer::FinishReason reason) noexcept {
         return "stop_string";
     case ninfer::FinishReason::Cancelled:
         return "cancelled";
+    case ninfer::FinishReason::KvCacheCapacity:
+        return "kv_cache_capacity";
     }
     return "unknown";
 }

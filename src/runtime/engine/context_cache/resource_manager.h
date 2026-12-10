@@ -219,6 +219,10 @@ public:
         ContextTransactionStatus status = ContextTransactionStatus::Aborted;
         std::optional<PublishedActivation> activation;
         MaterializationDiagnostics diagnostics;
+        // Aborted: a pool could not supply a reservation (Program MaterializationResult), and
+        // the request's prompt when the Program handed it back.
+        bool capacity_exhausted = false;
+        std::optional<PreparedPrompt> prompt;
     };
 
     enum class MaterializationReserveResult : std::uint8_t {
@@ -1822,6 +1826,40 @@ private:
                matching_reuse_domains(entry.summary.checkpoint.shortlist_key, provisional) >= 2U;
     }
 
+    // For each earlier request of another reuse domain in the window, the deepest of this request's
+    // shared candidates it also asked for: the prefix the two conversations share. A shallower
+    // candidate under it was asked for only as part of that prefix, and its next request will
+    // resume from the deeper one.
+    [[nodiscard]] std::vector<std::uint32_t>
+    deepest_shared_frontiers(const RequestBasePlan& base,
+                             const PrefixDemandRecord& provisional) const {
+        std::vector<std::pair<std::uint32_t, PrefixShortlistKey>> keys;
+        keys.reserve(base.context_cache().opportunities.size());
+        for (const auto& opportunity : base.context_cache().opportunities) {
+            if (opportunity.kind != PromptCacheMarkerKind::SharedStablePrefix) { continue; }
+            if (const auto key = base.prefix_shortlist_key(opportunity.frontier)) {
+                keys.emplace_back(opportunity.frontier, *key);
+            }
+        }
+        std::vector<std::uint32_t> frontiers;
+        const std::size_t begin = demand_window_.size() == kDemandWindowCapacity ? 1U : 0U;
+        for (std::size_t index = begin; index < demand_window_.size(); ++index) {
+            const PrefixDemandRecord& demand = demand_window_[index];
+            if (demand.domain == provisional.domain) { continue; }
+            std::optional<std::uint32_t> deepest;
+            for (const auto& [frontier, key] : keys) {
+                if (demand_matches(demand, key) && (!deepest || frontier > *deepest)) {
+                    deepest = frontier;
+                }
+            }
+            if (deepest &&
+                std::find(frontiers.begin(), frontiers.end(), *deepest) == frontiers.end()) {
+                frontiers.push_back(*deepest);
+            }
+        }
+        return frontiers;
+    }
+
     [[nodiscard]] static std::uint32_t private_retention_weight(RetentionClass retention) noexcept {
         switch (retention) {
         case RetentionClass::Disposable:
@@ -2216,6 +2254,8 @@ private:
             std::count_if(shared_catalog_.begin(), shared_catalog_.end(), [](const auto& entry) {
                 return entry.state == SharedCatalogState::Vacant;
             }));
+        const std::vector<std::uint32_t> repeated_frontiers =
+            deepest_shared_frontiers(base, provisional_demand);
         for (const auto& opportunity : base.context_cache().opportunities) {
             if (opportunity.kind != PromptCacheMarkerKind::SharedStablePrefix ||
                 opportunity.frontier < selected_summary.reusable_prompt_tokens) {
@@ -2242,7 +2282,8 @@ private:
                                               SharedCandidateEvidence::ExplicitBoundary) ||
                 has_shared_candidate_evidence(opportunity.evidence,
                                               SharedCandidateEvidence::RequestedAutomatic);
-            const bool repeated = matching_reuse_domains(*key, provisional_demand) >= 2U;
+            const bool repeated = std::find(repeated_frontiers.begin(), repeated_frontiers.end(),
+                                            opportunity.frontier) != repeated_frontiers.end();
             const bool surplus_candidate =
                 vacant_shared_slots != 0 &&
                 (has_shared_candidate_evidence(opportunity.evidence,
@@ -2339,7 +2380,7 @@ private:
         std::vector<std::uint32_t> selected_frontiers;
         std::uint64_t selected_gain = 0;
         ContextPortfolioValue projected_value;
-        if (shared_candidates.size() > 7U) {
+        if (shared_candidates.size() > kMaximumSharedCacheCandidates) {
             throw std::logic_error("prepared shared candidates exceeded the fixed subset bound");
         }
         const std::uint32_t subset_count = 1U << shared_candidates.size();
@@ -3468,7 +3509,12 @@ private:
             lanes_[record->destination.value] = LogicalLaneState::Free;
             transaction_.template emplace<std::monostate>();
             program.finalize_context_transaction();
-            return {.status = ContextTransactionStatus::Aborted};
+            MaterializationOutcome aborted{.status             = ContextTransactionStatus::Aborted,
+                                           .capacity_exhausted = result.capacity_exhausted};
+            if constexpr (requires { result.prompt; }) {
+                aborted.prompt = std::move(result.prompt);
+            }
+            return aborted;
         }
 
         CatalogEntry& publication = catalog_[record->publication_slot];

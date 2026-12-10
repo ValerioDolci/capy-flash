@@ -155,6 +155,24 @@ set_tests_properties(
   ninfer_qwen4_tp2_moe_abandon_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
+# A request whose Main KV pages are taken between its admission and its reservation (an
+# activation, a prefix fork) is queued again and completes, the Engine keeps its retained context;
+# a shared-prefix capture whose snapshot finds the pool full is skipped and the request keeps its
+# tokens (NINFER_TEST_KV_FULL=activation|fork|consume|backend|restore|capture runs one variant).
+# Link-time wrappers around DeviceKVPagePool::resize_reservation and
+# Program::progress_context_transaction hold the pool's free pages for the chosen reservation or
+# capture step, as the running requests' Device KV leases do; no production hooks. One board,
+# synthetic Flash-Next artifact. Skips (77) without NINFER_TEST_QWEN4_ARTIFACT.
+ninfer_add_test(ninfer_qwen3_5_kv_pool_full_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_kv_pool_full.cpp"
+  LIBRARIES ninfer_engine ninfer_model_loading)
+target_link_options(ninfer_qwen3_5_kv_pool_full_test PRIVATE
+  "LINKER:--wrap=_ZN6ninfer16DeviceKVPagePool18resize_reservationERNS_23DeviceKVPageReservationEj"
+  "LINKER:--wrap=_ZN6ninfer6models7qwen3_57Program28progress_context_transactionENS_7runtime20CancellationFlagViewE")
+set_tests_properties(
+  ninfer_qwen3_5_kv_pool_full_test
+  PROPERTIES SKIP_RETURN_CODE 77)
+
 # Qwen4Exp MTP rounds through the Engine: MTP == no-draft == oracle drafts with mapped and
 # offloaded experts, and a cancelled row. Skips (77) without NINFER_TEST_QWEN4_ARTIFACT (a
 # synthetic artifact with an MTP layer: tools/capy_flash/make_test_artifact.sh).
@@ -179,7 +197,8 @@ set_tests_properties(
 
 if(NINFER_TEST_QWEN4_ARTIFACT)
   set_tests_properties(ninfer_qwen4_tp2_engine_test ninfer_qwen4_tp2_moe_abandon_test
-    ninfer_qwen4_mtp_engine_test ninfer_qwen_concurrency_ceiling_test PROPERTIES
+    ninfer_qwen4_mtp_engine_test ninfer_qwen_concurrency_ceiling_test
+    ninfer_qwen3_5_kv_pool_full_test PROPERTIES
     ENVIRONMENT "NINFER_TEST_QWEN4_ARTIFACT=${NINFER_TEST_QWEN4_ARTIFACT}")
 endif()
 if(NINFER_TEST_QWEN4_VISION_ARTIFACT)

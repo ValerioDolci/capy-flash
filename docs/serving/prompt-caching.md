@@ -17,6 +17,15 @@ take a free shared slot (`--max-shared-prefixes`); once more than one conversati
 same prefix, it can also take the place of a less valuable one. `mode:"explicit"` keeps only the
 declared boundaries; `--no-prefix-reuse` turns every candidate off.
 
+A candidate is a point where the prefill stops to take a checkpoint, so a request that resumes from
+it runs the same prefill passes as one that does not. The end of the tool definitions and of each
+leading system/developer message, and a breakpoint on a part before the last part of its message,
+stay where they are: layered text marked before the question in the same user message is reused by
+a request that changes only the question. Any other candidate, a breakpoint at the end of a message
+included, moves to the first assistant turn after it, where every later turn of that conversation
+passes. The same placement applies to Anthropic `cache_control`, see
+[Anthropic Messages](anthropic-messages.md).
+
 One request carries at most four distinct writes. An implicit target occupies one slot unless it
 coincides with an explicit target; the remaining slots contain the latest explicit boundaries.
 Earlier schema-valid historical breakpoints are accepted but are not new write candidates. Exact

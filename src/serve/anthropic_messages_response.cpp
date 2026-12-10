@@ -56,6 +56,7 @@ StopPresentation stop_presentation(const GenerationOutcome& outcome) {
     if (!outcome.tool_calls.empty()) { return StopPresentation{.reason = "tool_use"}; }
     switch (outcome.finish_reason) {
     case ninfer::FinishReason::OutputLimit:
+    case ninfer::FinishReason::KvCacheCapacity:
         return StopPresentation{.reason = "max_tokens"};
     case ninfer::FinishReason::ContextCapacity:
         return StopPresentation{.reason = "model_context_window_exceeded"};

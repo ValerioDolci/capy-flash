@@ -71,6 +71,8 @@ std::string format_finish(ninfer::FinishReason reason) {
         return "stop-string";
     case ninfer::FinishReason::Cancelled:
         return "cancelled";
+    case ninfer::FinishReason::KvCacheCapacity:
+        return "kv-cache-capacity";
     }
     return "unknown";
 }

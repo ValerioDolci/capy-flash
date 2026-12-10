@@ -327,9 +327,9 @@ Free -> Materializing -> Active -> TerminalPending -> Free
 A request can enter Active only after both the physical and the logical result of materialization
 have been successfully adopted. A terminal request must keep active ownership until a complete
 checkpoint has been published or all active resources have been released.
-A streaming request publishes `GenerationStart` once, after the admission choice is committed and
+A streaming request publishes `GenerationStart` once, after its materialization has published and
 before any output delta; the prompt tokens and reused-prefix tokens in it are committed facts of the
-resource choice and do not wait for prefill to complete.
+resource choice that runs and do not wait for prefill to complete.
 
 Control lane, StateImage slot, KV execution row and decode batch row are distinct identities:
 
@@ -432,7 +432,15 @@ Only facts that can change the admission outcome trigger a new check:
 - a lane is released;
 - the staged-prefill gate changes;
 - a resource transition reaches its terminal state;
-- Program's global resource revision changes.
+- Program's global resource revision changes;
+- no decoding request's Device KV lease is short of pages any more (while one is, nothing is admitted).
+
+A materialization that aborts because the pools no longer hold what its admission counted on returns
+a text prompt intact; while other requests run, the Engine puts the request back in the queue in
+arrival order (`Scheduler::queue_in_arrival_order`: a backfill stays behind the head it was admitted
+behind) and admits nothing until a running request has left its lane; its `GenerationStart` has not
+been published yet. A request goes back at most twice; with nothing running, or the third time, it
+fails with `kv_cache_full`.
 
 Ordinary decode frontier advances, output publication and statistics updates do not scan the cache
 catalog and do not rerun the pressure planner.

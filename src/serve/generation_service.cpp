@@ -195,6 +195,14 @@ ApiError request_error_to_api_error(const ninfer::RequestError& exception,
         error.type   = "rate_limit_error";
         error.code   = "server_overloaded";
         break;
+    // Not a full queue (server_overloaded): the request was admitted, and the cache it was
+    // admitted with was taken by the running requests before it started.
+    case ninfer::RequestErrorKind::KvCacheFull:
+        error.param.clear();
+        error.status = 429;
+        error.type   = "rate_limit_error";
+        error.code   = "kv_cache_full";
+        break;
     case ninfer::RequestErrorKind::QueueTimeout:
         error.param.clear();
         error.status = 503;

@@ -42,8 +42,33 @@ most `--kv-capacity` can reserve. Without `--kv-capacity`, requests run together
 Admission reserves the prompt plus a lease of `--kv-lease-window` output tokens (default 4096),
 which grows at decode-round boundaries as the answer grows (see [Start the server](start.md));
 `--kv-lease-window 0` reserves the full prompt-plus-effective-output page entitlement through request
-completion, as earlier releases did. A request remains queued until a legal resource plan can satisfy its
-reservation.
+completion, as earlier releases did. Admission also leaves free the next lease growth of every running
+request (one window, up to its output ceiling) and admits nothing while a running answer's lease cannot grow
+for lack of pages: under KV pressure a new request waits in the queue instead of taking the pages the running
+answers grow into. A request remains queued until a legal resource plan can satisfy its reservation together
+with that growth. Until an admitted request's KV is in place, the running leases grow no further than that
+growth, so the pages its admission counted on stay its own.
+
+Admission prices a request against the pages free at that moment, but its KV is put in place over
+several decode boundaries when it needs copies (retained KV moved to or restored from the Host tier,
+a partial page copied), and in between the running requests keep extending their leases within the
+growth admission left them. If the pages (or state slots) the request was admitted with are nevertheless
+gone when it reserves them, the request goes back to the queue in its arrival place with its prompt, before its
+first token, and is admitted again once a running request has left: the client sees a longer wait
+(a stream's start, such as Anthropic `message_start` or the first Chat `prompt_progress`, goes out only
+once the request's KV is in place, so it reports the reuse of the admission that runs), the other requests, the queue and the
+retained context are not affected, and the throughput log counts it (`kv_cache_requeued_requests`). It
+goes back at most twice, and only while other requests run (with none running the shortage is not theirs
+and would repeat). A request with images or video cannot go back (its media were already handed to the
+model); it, a request refused with nothing running, and one refused a third time fail alone with HTTP
+429, type `rate_limit_error`, code `kv_cache_full` (Anthropic Messages: 529 `overloaded_error`), and can
+be sent again. A streaming request has already received HTTP 200 (and,
+depending on the protocol, its first events) at that point: the error arrives as the stream's error event (`data: {"error": …}`
+for Chat Completions, `response.failed` for Responses, `event: error` for Messages) and the stream
+ends without `[DONE]`, so a client that retries on HTTP status only does not retry it. The same
+shortage during a prompt capture (a checkpoint of the prompt, such as a shared prefix) skips that
+capture: the request continues with the same tokens, without that cache entry. `--kv-lease-window 0`
+avoids the shortage (no lease grows) at the cost of reserving every request's full `max_tokens`.
 
 Each reusable checkpoint contains KV and complete continuation state. At admission, capture, and
 finish boundaries, resource pressure may keep it on Device, move its StateImage and/or KV replicas

@@ -26,10 +26,13 @@ public:
         remaining_ -= tokens;
     }
 
-    // Narrows the licensed output to a bounded completion; the limit reason stays the one this
-    // budget reports when it runs out.
-    void cap_remaining(std::uint32_t limit) noexcept {
-        if (limit < remaining_) { remaining_ = limit; }
+    // Narrows the licensed output to a bounded completion; when the bound is tighter than what
+    // remains, the budget reports `reason` when it runs out. Returns whether it was tighter.
+    bool cap_remaining(std::uint32_t limit, FinishReason reason) noexcept {
+        if (limit >= remaining_) { return false; }
+        remaining_    = limit;
+        limit_reason_ = reason;
+        return true;
     }
 
 private:

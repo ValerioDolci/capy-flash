@@ -84,6 +84,8 @@ const char* finish_reason_name(ninfer::FinishReason reason) {
         return "stop_string";
     case ninfer::FinishReason::Cancelled:
         return "cancelled";
+    case ninfer::FinishReason::KvCacheCapacity:
+        return "kv_cache_capacity";
     }
     return "unknown";
 }
@@ -884,7 +886,9 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
              {"kv_lease_reclaimed_owners", monotonic_delta(previous.kv_lease_reclaimed_owners,
                                                            current.kv_lease_reclaimed_owners)},
              {"kv_lease_shortened_answers", monotonic_delta(previous.kv_lease_shortened_answers,
-                                                            current.kv_lease_shortened_answers)}}},
+                                                            current.kv_lease_shortened_answers)},
+             {"kv_cache_requeued_requests", monotonic_delta(previous.kv_cache_requeued_requests,
+                                                            current.kv_cache_requeued_requests)}}},
         {"occupancy", Json{{"device_state_slots", current.device_state_occupied_slots},
                            {"host_state_slots", current.host_state_occupied_slots},
                            {"device_main_kv_pages", current.device_main_kv_occupied_pages},

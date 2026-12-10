@@ -661,6 +661,44 @@ int test_thinking_history_transport_metadata() {
     return failures;
 }
 
+// An agent loop turn: a tool result and the text after it in one user message, a breakpoint on the
+// result and one on the layered text before the question, and request-level caching. The result
+// becomes a message of its own with the breakpoint after it, the text breakpoint stays before the
+// last part of the user message, and the Engine adds no candidates of its own.
+int test_cache_control_on_a_block_before_the_last() {
+    Json body             = base_request();
+    body["system"]        = "base";
+    body["cache_control"] = Json{{"type", "ephemeral"}};
+    body["messages"]      = Json::array(
+        {Json{{"role", "user"}, {"content", "task"}},
+              Json{{"role", "assistant"}, {"content", Json::array({tool_use("toolu_a")})}},
+              Json{{"role", "user"},
+                   {"content", Json::array({Json{{"type", "tool_result"},
+                                                 {"tool_use_id", "toolu_a"},
+                                                 {"content", "result"},
+                                                 {"cache_control", Json{{"type", "ephemeral"}}}},
+                                            Json{{"type", "text"},
+                                                 {"text", "layers\n\n"},
+                                                 {"cache_control", Json{{"type", "ephemeral"}}}},
+                                            Json{{"type", "text"}, {"text", "question"}}})}}});
+    const ninfer::PromptInput input = prompt(parse(body).generation);
+    const auto& markers             = input.context_cache.markers;
+    using Location                  = ninfer::PromptCacheMarkerLocation;
+    return check(
+        !input.context_cache.allow_engine_automatic_shared_prefixes && input.messages.size() == 5 &&
+            input.messages[3].role == ninfer::ChatRole::Tool && markers.size() == 3 &&
+            markers[0].location == Location::MessageBoundary &&
+            markers[0].after_message_count == 4 &&
+            markers[1].location == Location::MessagePartBoundary &&
+            markers[1].after_message_count == 5 && markers[1].after_message_part_count == 1 &&
+            markers[1].evidence == ninfer::SharedCandidateEvidence::ExplicitBoundary &&
+            markers[2].location == Location::MessagePartBoundary &&
+            markers[2].after_message_count == 5 && markers[2].after_message_part_count == 2 &&
+            ninfer::has_shared_candidate_evidence(
+                markers[2].evidence, ninfer::SharedCandidateEvidence::RequestedAutomatic),
+        "an agent loop turn did not reach the Engine with its three breakpoints");
+}
+
 int test_content_and_cache_hints() {
     Json body                       = base_request();
     body["cache_control"]           = Json{{"type", "ephemeral"}, {"ttl", "5m"}};
@@ -756,6 +794,11 @@ int test_aggregate_and_errors() {
     failures +=
         check(empty["content"].empty() && empty["stop_reason"] == "model_context_window_exceeded",
               "empty output was fabricated or context capacity was misclassified");
+    outcome.finish_reason = ninfer::FinishReason::KvCacheCapacity;
+    failures +=
+        check(Json::parse(make_anthropic_messages_response(identity, outcome))["stop_reason"] ==
+                  "max_tokens",
+              "a KV cache capacity finish is not reported as max_tokens");
 
     ApiError overloaded;
     overloaded.status         = 429;
@@ -767,6 +810,12 @@ int test_aggregate_and_errors() {
                           error["request_id"] == "req_error" &&
                           error["error"]["type"] == "overloaded_error",
                       "Anthropic overload or request-id error mapping is wrong");
+    // An admitted request whose KV cache was taken before it started: retryable overload too.
+    const ApiError kv_full = normalize_anthropic_error(request_error_to_api_error(
+        ninfer::RequestError(ninfer::RequestErrorKind::KvCacheFull, "full"), "messages"));
+    failures += check(kv_full.status == 529 && kv_full.type == "overloaded_error" &&
+                          kv_full.code == "kv_cache_full",
+                      "Anthropic mapping of a full KV cache is wrong");
     return failures;
 }
 
@@ -1172,6 +1221,7 @@ int main() {
     failures += test_thinking_and_count_tokens();
     failures += test_thinking_history_transport_metadata();
     failures += test_content_and_cache_hints();
+    failures += test_cache_control_on_a_block_before_the_last();
     failures += test_aggregate_and_errors();
     failures += test_tool_call_presentation();
     failures += test_salvaged_tool_calls();

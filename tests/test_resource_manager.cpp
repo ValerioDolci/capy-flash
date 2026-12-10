@@ -457,6 +457,7 @@ struct FakeMaterializationResult {
     std::vector<FakeMaterializationSharedVictimResult> shared_victims;
     std::vector<ContextTransferObservation> transfer_observations;
     ContextOperationCounts operations;
+    bool capacity_exhausted = false;
 };
 
 struct FakeSharedPrefixPublication {
@@ -912,9 +913,10 @@ public:
         require(pending_plan_.has_value(), "fake materialization plan disappeared");
         const FakeResourcePlan& plan = *pending_plan_;
         FakeMaterializationResult result;
-        result.status = (abort_progress || cancellation.requested())
+        result.status = (abort_progress || abort_capacity_exhausted || cancellation.requested())
                             ? ContextTransactionStatus::Aborted
                             : ContextTransactionStatus::Published;
+        result.capacity_exhausted = abort_capacity_exhausted;
         for (std::size_t index = 0; index < plan.private_actions.size(); ++index) {
             const FakeTargetDecision& action = plan.private_actions[index];
             const bool evicted               = action.evicts_continuation;
@@ -1284,6 +1286,7 @@ public:
     bool require_evictions                               = false;
     bool abort_start                                     = false;
     bool abort_progress                                  = false;
+    bool abort_capacity_exhausted                        = false;
     bool malform_last_private_victim                     = false;
     bool malform_last_capture_private_victim             = false;
     bool malform_private_checkpoint_identity             = false;
@@ -2240,6 +2243,203 @@ void test_shared_capture_subtracts_private_transition_loss() {
             "shared capture gain did not subtract the private capability transition loss");
 }
 
+// Three idle conversations, any one of which makes room for the capture: the search keeps the
+// best single-owner target (each owner can be degraded or evicted) and assesses none that pressures
+// more of them.
+void test_shared_capture_settles_at_first_feasible_depth() {
+    using Planner = ninfer::runtime::SharedCapturePlanner<FakeModelContract>;
+
+    constexpr std::size_t owner_count = 3;
+    FakeProgram program;
+    program.required_pressure_actions             = 1;
+    program.pressure_target_immediate_ns_override = 0;
+    FakeCaptureAssessment capture{
+        .shared_evidence     = ninfer::SharedCandidateEvidence::ExplicitBoundary,
+        .publishes_shared    = true,
+        .physically_feasible = false,
+    };
+    std::array<FakeContinuationHandle, owner_count> handles;
+    std::array<const FakeContinuationHandle*, owner_count> private_owners;
+    std::array<PlanningOwnerId, owner_count> private_owner_ids;
+    std::array<Planner::OwnerPolicy, owner_count> owner_policies;
+    std::array<Planner::CheckpointPolicy, owner_count> checkpoint_policies;
+    for (std::size_t index = 0; index < owner_count; ++index) {
+        handles[index]        = FakeContinuationHandle(static_cast<std::uint32_t>(7U + index), 0);
+        private_owners[index] = &handles[index];
+        private_owner_ids[index] = PlanningOwnerId{.value = static_cast<std::uint32_t>(index)};
+        owner_policies[index] =
+            Planner::OwnerPolicy{.owner = private_owner_ids[index], .private_retention_weight = 4};
+        checkpoint_policies[index] = Planner::CheckpointPolicy{
+            .owner      = private_owner_ids[index],
+            .checkpoint = CheckpointRef{.kind     = CheckpointKind::SessionEndpoint,
+                                        .frontier = program.finish_frontier,
+                                        .ordinal  = 0},
+            .rebuild_ns = 1000,
+        };
+    }
+
+    Planner planner;
+    const auto result = planner.plan(program, test_cost_model(),
+                                     Planner::Input{
+                                         .capture              = &capture,
+                                         .private_owners       = private_owners,
+                                         .private_owner_ids    = private_owner_ids,
+                                         .shared_owners        = {},
+                                         .shared_owner_ids     = {},
+                                         .owner_policies       = owner_policies,
+                                         .checkpoint_policies  = checkpoint_policies,
+                                         .candidate_rebuild_ns = 1000,
+                                     });
+    require(result && result->owner_outcomes.size() == 1 &&
+                result->owner_outcomes.front().disposition == VictimDisposition::Retained,
+            "shared capture did not keep the lightest feasible target");
+    require(result && result->targets_evaluated == 1U + 2U * owner_count,
+            "shared capture searched past the first depth with a feasible target");
+}
+
+// One large conversation makes room alone, but losing it costs more than the capture is worth; two
+// small idle conversations make room together and keep their endpoints. The capture takes the two
+// small ones instead of giving up at the first depth that holds a feasible target.
+void test_shared_capture_looks_past_a_feasible_target_that_does_not_pay() {
+    using Planner = ninfer::runtime::SharedCapturePlanner<FakeModelContract>;
+
+    constexpr std::size_t owner_count = 3;
+    constexpr std::uint32_t large     = 7;
+    FakeProgram program;
+    program.required_pressure_actions             = 2;
+    program.eviction_pressure_action_units        = 2;
+    program.pressure_target_immediate_ns_override = 0;
+    program.pressure_checkpoint_recovery_ns       = 100'000;
+    program.owner_decisions.push_back({large,
+                                       {FakeTargetDecision{
+                                           .id                  = 2000U + large,
+                                           .degradation_units   = 4,
+                                           .dropped_checkpoints = 1,
+                                           .evicts_continuation = true,
+                                       }}});
+    for (std::uint32_t id = large + 1U; id < large + owner_count; ++id) {
+        program.owner_decisions.push_back({id, {FakeTargetDecision{.id = 1000U + id}}});
+    }
+    FakeCaptureAssessment capture{
+        .shared_evidence     = ninfer::SharedCandidateEvidence::ExplicitBoundary,
+        .publishes_shared    = true,
+        .physically_feasible = false,
+    };
+    std::array<FakeContinuationHandle, owner_count> handles;
+    std::array<const FakeContinuationHandle*, owner_count> private_owners;
+    std::array<PlanningOwnerId, owner_count> private_owner_ids;
+    std::array<Planner::OwnerPolicy, owner_count> owner_policies;
+    std::array<Planner::CheckpointPolicy, owner_count> checkpoint_policies;
+    for (std::size_t index = 0; index < owner_count; ++index) {
+        handles[index] = FakeContinuationHandle(large + static_cast<std::uint32_t>(index), 0);
+        private_owners[index]    = &handles[index];
+        private_owner_ids[index] = PlanningOwnerId{.value = static_cast<std::uint32_t>(index)};
+        owner_policies[index] =
+            Planner::OwnerPolicy{.owner = private_owner_ids[index], .private_retention_weight = 4};
+        checkpoint_policies[index] = Planner::CheckpointPolicy{
+            .owner      = private_owner_ids[index],
+            .checkpoint = CheckpointRef{.kind     = CheckpointKind::SessionEndpoint,
+                                        .frontier = program.finish_frontier,
+                                        .ordinal  = 0},
+            .rebuild_ns = index == 0 ? 100'000U : 1000U,
+        };
+    }
+
+    Planner planner;
+    const auto result = planner.plan(program, test_cost_model(),
+                                     Planner::Input{
+                                         .capture              = &capture,
+                                         .private_owners       = private_owners,
+                                         .private_owner_ids    = private_owner_ids,
+                                         .shared_owners        = {},
+                                         .shared_owner_ids     = {},
+                                         .owner_policies       = owner_policies,
+                                         .checkpoint_policies  = checkpoint_policies,
+                                         .candidate_rebuild_ns = 1000,
+                                     });
+    require(result.has_value(),
+            "shared capture gave up although two small owners make room at a gain");
+    require(result->owner_outcomes.size() == 2 &&
+                std::all_of(result->owner_outcomes.begin(), result->owner_outcomes.end(),
+                            [](const ninfer::runtime::PressureOwnerOutcome& outcome) {
+                                return outcome.owner.value != 0 &&
+                                       outcome.disposition == VictimDisposition::Retained;
+                            }) &&
+                result->net_gain == 1000,
+            "shared capture did not make room with the two small owners");
+    // Identity, the three single-owner targets, then the three pairs: the large owner's target is
+    // feasible and is not expanded, the depth of the pairs settles the search.
+    require(result->targets_evaluated == 1U + 3U + 3U,
+            "shared capture searched past the depth of its first paying target");
+}
+
+// One large conversation makes room alone at a loss; three small ones make room only together, one
+// depth further than the search looks past a feasible depth that does not pay. The capture is given
+// up: the search past the first feasible depth assesses at most as many targets again as it took to
+// reach the end of that depth.
+void test_shared_capture_search_past_an_unpaid_depth_is_bounded() {
+    using Planner = ninfer::runtime::SharedCapturePlanner<FakeModelContract>;
+
+    constexpr std::size_t owner_count = 4;
+    constexpr std::uint32_t large     = 7;
+    FakeProgram program;
+    program.required_pressure_actions             = 3;
+    program.eviction_pressure_action_units        = 3;
+    program.pressure_target_immediate_ns_override = 0;
+    program.pressure_checkpoint_recovery_ns       = 100'000;
+    program.owner_decisions.push_back({large,
+                                       {FakeTargetDecision{
+                                           .id                  = 2000U + large,
+                                           .degradation_units   = 4,
+                                           .dropped_checkpoints = 1,
+                                           .evicts_continuation = true,
+                                       }}});
+    for (std::uint32_t id = large + 1U; id < large + owner_count; ++id) {
+        program.owner_decisions.push_back({id, {FakeTargetDecision{.id = 1000U + id}}});
+    }
+    FakeCaptureAssessment capture{
+        .shared_evidence     = ninfer::SharedCandidateEvidence::ExplicitBoundary,
+        .publishes_shared    = true,
+        .physically_feasible = false,
+    };
+    std::array<FakeContinuationHandle, owner_count> handles;
+    std::array<const FakeContinuationHandle*, owner_count> private_owners;
+    std::array<PlanningOwnerId, owner_count> private_owner_ids;
+    std::array<Planner::OwnerPolicy, owner_count> owner_policies;
+    std::array<Planner::CheckpointPolicy, owner_count> checkpoint_policies;
+    for (std::size_t index = 0; index < owner_count; ++index) {
+        handles[index] = FakeContinuationHandle(large + static_cast<std::uint32_t>(index), 0);
+        private_owners[index]    = &handles[index];
+        private_owner_ids[index] = PlanningOwnerId{.value = static_cast<std::uint32_t>(index)};
+        owner_policies[index] =
+            Planner::OwnerPolicy{.owner = private_owner_ids[index], .private_retention_weight = 4};
+        checkpoint_policies[index] = Planner::CheckpointPolicy{
+            .owner      = private_owner_ids[index],
+            .checkpoint = CheckpointRef{.kind     = CheckpointKind::SessionEndpoint,
+                                        .frontier = program.finish_frontier,
+                                        .ordinal  = 0},
+            .rebuild_ns = index == 0 ? 100'000U : 1000U,
+        };
+    }
+
+    Planner planner;
+    const auto result = planner.plan(program, test_cost_model(),
+                                     Planner::Input{
+                                         .capture              = &capture,
+                                         .private_owners       = private_owners,
+                                         .private_owner_ids    = private_owner_ids,
+                                         .shared_owners        = {},
+                                         .shared_owner_ids     = {},
+                                         .owner_policies       = owner_policies,
+                                         .checkpoint_policies  = checkpoint_policies,
+                                         .candidate_rebuild_ns = 1000,
+                                     });
+    // Identity and the four single-owner targets, then at most five of the six pairs: the three
+    // small owners together sit at the third depth.
+    require(!result.has_value(),
+            "shared capture searched past a depth that does not pay without a bound");
+}
+
 void test_shared_capture_budget_bounds_committed_canonical_targets() {
     using Planner = ninfer::runtime::SharedCapturePlanner<FakeModelContract>;
 
@@ -2758,6 +2958,7 @@ void test_materialization_abort_preserves_source() {
     auto outcome  = std::get<FakeManager::MaterializationOutcome>(std::move(progress));
     require(outcome.status == ContextTransactionStatus::Aborted && !outcome.activation,
             "cancelled materialization did not abort before publication");
+    require(!outcome.capacity_exhausted, "a cancelled materialization reported exhausted capacity");
     require(manager.catalog_state(0) == FakeManager::CatalogState::Catalogued,
             "aborted Move did not restore its source visibility");
 
@@ -2770,6 +2971,31 @@ void test_materialization_abort_preserves_source() {
                                           {});
     require(program.started_source_id == seed.sequence.id,
             "abort restored the wrong source capability");
+}
+
+// A Program that aborts a materialization because a pool could not supply its reservations
+// reports it, and the source is restored as for a cancellation.
+void test_materialization_capacity_abort_is_reported() {
+    FakeManager manager = make_manager(1, 2);
+    FakeProgram program;
+    const ActiveRequest seed = start_active(manager, program, 5, make_base(5), 1);
+    (void)finish_active(manager, program, seed);
+
+    auto inspection = manager.inspect(program, FakePreparedPrompt{5}, make_base(5), 2);
+    require(inspection.choice.has_value(), "capacity abort test did not select its private source");
+    program.abort_capacity_exhausted = true;
+    require(manager.reserve_materialization(program, std::move(*inspection.choice),
+                                            FakePreparedPrompt{5}, {}) ==
+                FakeManager::MaterializationReserveResult::Reserved,
+            "capacity abort test could not reserve materialization");
+    auto progress = manager.progress_context_transaction(program, {});
+    auto outcome  = std::get<FakeManager::MaterializationOutcome>(std::move(progress));
+    require(outcome.status == ContextTransactionStatus::Aborted && !outcome.activation &&
+                outcome.capacity_exhausted,
+            "a materialization aborted for capacity was not reported as such");
+    require(manager.catalog_state(0) == FakeManager::CatalogState::Catalogued &&
+                manager.lane_state(LaneId{0}) == ninfer::runtime::LogicalLaneState::Free,
+            "a materialization aborted for capacity did not restore its source and lane");
 }
 
 void test_committed_victim_survives_transaction_abort() {
@@ -3579,6 +3805,36 @@ void test_prefix_of_independent_conversations_keeps_its_value() {
     (void)finish_active(manager, program, second);
 }
 
+// Two conversations share their first 60 tokens and a third only its first 40: each new shared
+// prefix is the deepest one a conversation shares with an earlier one, not every prefix in it.
+void test_repeated_credit_goes_to_the_deepest_shared_prefix() {
+    const auto conversation = [](std::uint32_t digest, std::uint32_t common_until) {
+        FakeRequestBasePlan base = make_base(digest);
+        base.common_digest       = 96;
+        base.common_until        = common_until;
+        for (const std::uint32_t frontier : {20U, 40U, 60U}) {
+            base.cache.opportunities.push_back(FakeContextCache::Opportunity{
+                .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+                .evidence = ninfer::SharedCandidateEvidence::EngineObserved,
+                .frontier = frontier,
+            });
+        }
+        return base;
+    };
+    FakeManager manager = make_manager(1, 4, 4);
+    FakeProgram program;
+    const ActiveRequest first = start_active(manager, program, 97, conversation(97, 60), 1);
+    (void)finish_active(manager, program, first, 62);
+    const ActiveRequest second = start_active(manager, program, 98, conversation(98, 60), 2);
+    require(program.selected_shared_capture_frontiers == std::vector<std::uint32_t>{60},
+            "every prefix inside the one two conversations share took the shared credit");
+    (void)finish_active(manager, program, second, 62);
+    const ActiveRequest third = start_active(manager, program, 99, conversation(99, 40), 3);
+    require(program.selected_shared_capture_frontiers == std::vector<std::uint32_t>{40},
+            "a conversation sharing a shorter prefix did not keep that one");
+    (void)finish_active(manager, program, third, 62);
+}
+
 void test_observed_shared_candidate_requires_independent_domains() {
     const auto observed_base = [](std::optional<FakeCacheSessionKey> session) {
         FakeRequestBasePlan base = make_base(71, session);
@@ -4325,6 +4581,12 @@ int main() {
     run_test("portfolio demand and owner aggregation", test_portfolio_demand_and_owner_aggregation);
     run_test("shared capture private transition loss",
              test_shared_capture_subtracts_private_transition_loss);
+    run_test("shared capture settles at the first feasible depth",
+             test_shared_capture_settles_at_first_feasible_depth);
+    run_test("shared capture looks past a feasible target that does not pay",
+             test_shared_capture_looks_past_a_feasible_target_that_does_not_pay);
+    run_test("shared capture search past an unpaid depth is bounded",
+             test_shared_capture_search_past_an_unpaid_depth_is_bounded);
     run_test("shared capture committed target budget",
              test_shared_capture_budget_bounds_committed_canonical_targets);
     run_test("equal lower-bound tie-break",
@@ -4342,6 +4604,8 @@ int main() {
     run_test("cancelled request is catalogued", test_cancelled_request_is_catalogued);
     run_test("stale revision is retryable", test_stale_revision_is_retryable);
     run_test("materialization abort preserves source", test_materialization_abort_preserves_source);
+    run_test("materialization capacity abort is reported",
+             test_materialization_capacity_abort_is_reported);
     run_test("committed victim survives abort", test_committed_victim_survives_transaction_abort);
     run_test("uncommitted pressure acknowledgement",
              test_uncommitted_pressure_acknowledgement_is_not_degradation);
@@ -4368,6 +4632,8 @@ int main() {
     run_test("in-progress and capture", test_in_progress_adoption_and_private_capture);
     run_test("projected shared marginal value",
              test_projected_nested_shared_candidates_use_marginal_value);
+    run_test("repeated credit goes to the deepest shared prefix",
+             test_repeated_credit_goes_to_the_deepest_shared_prefix);
     run_test("observed shared independent domains",
              test_observed_shared_candidate_requires_independent_domains);
     run_test("first structural candidate is captured beside the prompt end",

@@ -174,6 +174,7 @@ class PreparedPromptAccess {
 public:
     [[nodiscard]] static const PreparedPromptData& view(const PreparedPrompt& prompt);
     [[nodiscard]] static PreparedPromptData take(PreparedPrompt&& prompt);
+    [[nodiscard]] static PreparedPrompt wrap(PreparedPromptData&& data);
 };
 
 } // namespace ninfer::models::qwen3_5

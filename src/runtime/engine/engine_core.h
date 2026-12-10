@@ -843,14 +843,25 @@ private:
         request->cv.notify_one();
     }
 
-    void publish_generation_start(const std::shared_ptr<Request>& request, BeginSummary begin) {
-        if (request->admitted_begin) {
-            throw std::logic_error("request admission published generation start twice");
+    // Admission: the prompt the request reuses and the start of its prompt clock. A request
+    // queued again (queue_again()) is admitted again with the plan of that admission.
+    void record_admission(const std::shared_ptr<Request>& request, BeginSummary begin) {
+        if (request->admitted_begin && request->queued_again == 0) {
+            throw std::logic_error("request was admitted twice");
         }
         request->admitted_begin = begin;
         if (request->observation.phase_timings || request->observation.live_timings ||
             request->observation.prompt_progress) {
             request->admitted_at = Clock::now();
+        }
+    }
+
+    // The stream's start goes out once the request's materialization has published, so it
+    // carries the reuse of the admission that runs: one whose materialization aborts may go back
+    // to the queue and be admitted with another plan.
+    void publish_generation_start(const std::shared_ptr<Request>& request) {
+        if (!request->admitted_begin) {
+            throw std::logic_error("generation start has no admitted request");
         }
         if (request->consumer_mode != OutputConsumerMode::Streaming) { return; }
         {
@@ -860,7 +871,7 @@ private:
             }
             request->stream_start = GenerationStart{
                 .prompt               = request->prompt_summary,
-                .reused_prompt_tokens = begin.reused_prompt_tokens,
+                .reused_prompt_tokens = request->admitted_begin->reused_prompt_tokens,
             };
         }
         request->cv.notify_one();
@@ -1010,6 +1021,7 @@ private:
 
     void remove_completed_slot(std::uint32_t lane) {
         slots_[lane].reset();
+        ++lane_releases_;
         request_admission_check();
     }
 
@@ -1715,7 +1727,23 @@ private:
                                 "aborted materialization retained an activation");
                         }
                         materializing_.reset();
-                        complete_detached_cancelled(request);
+                        if (terminal.capacity_exhausted && terminal.prompt &&
+                            may_queue_again(*request)) {
+                            queue_again(request, std::move(*terminal.prompt));
+                        } else if (terminal.capacity_exhausted) {
+                            // The pools could not supply what the request was admitted with and
+                            // it does not go back to the queue (media, nothing running, or
+                            // already queued again too often): it fails alone, before its first
+                            // token, and the client may retry.
+                            complete_error(request,
+                                           std::make_exception_ptr(RequestError(
+                                               RequestErrorKind::KvCacheFull,
+                                               "the KV cache is full: this request could not "
+                                               "reserve the cache memory it was admitted with "
+                                               "and was not started; retry it")));
+                        } else {
+                            complete_detached_cancelled(request);
+                        }
                         request_admission_check();
                         publish_runtime_stats();
                         return AdmissionProgress::ControlProgress;
@@ -1743,6 +1771,7 @@ private:
                     record_prefix_selection(control.summary);
                     materializing_.reset();
                     scheduler_.set_prefill_lane(lane);
+                    publish_generation_start(request);
                     request_admission_check();
                     publish_runtime_stats();
                     return AdmissionProgress::ControlProgress;
@@ -1768,6 +1797,34 @@ private:
                 throw std::logic_error("unknown resource transaction outcome");
             },
             std::move(outcome));
+    }
+
+    // A materialization that could not reserve what its admission counted on lost the pages to
+    // the running requests' leases only if some request runs: then it may wait for one of them to
+    // leave and try again, at most kMaximumKvCacheRequeues times. With none running the shortage
+    // has another cause, and trying again would fail the same way.
+    [[nodiscard]] bool may_queue_again(const Request& request) const {
+        return request.queued_again < kMaximumKvCacheRequeues &&
+               std::any_of(
+                   slots_.begin(), slots_.end(), [](const auto& slot) { return slot != nullptr; });
+    }
+
+    // The running requests took the pages a materializing request was admitted with, while its
+    // copies ran: it goes back to the queue with its prompt, in arrival order, as before admission,
+    // and the client sees only the wait (its stream has not started yet). The queue is looked at
+    // again once a running request has left, so the same plan is not tried again against the same
+    // leases.
+    void queue_again(const std::shared_ptr<Request>& request, PreparedPrompt&& prompt) {
+        request->prompt      = std::move(prompt);
+        request->model_state = EngineRequestState::Waiting;
+        ++request->queued_again;
+        {
+            std::lock_guard lock(queue_mutex_);
+            Scheduling::queue_in_arrival_order(pending_, request);
+        }
+        queued_again_at_release_ = lane_releases_;
+        queued_again_waiting_    = true;
+        ++cumulative_stats_.kv_cache_requeued_requests;
     }
 
     [[nodiscard]] AdmissionProgress
@@ -1845,10 +1902,10 @@ private:
         request->model_state = EngineRequestState::Materializing;
         materializing_.emplace(std::move(control));
         scheduler_.commit_admission(std::move(grant));
-        publish_generation_start(
-            request, BeginSummary{.prompt_tokens        = summary.prompt_tokens,
-                                  .reused_prompt_tokens = summary.reusable_prompt_tokens,
-                                  .prefix_reuse_path    = summary.prefix_reuse_path});
+        record_admission(request,
+                         BeginSummary{.prompt_tokens        = summary.prompt_tokens,
+                                      .reused_prompt_tokens = summary.reusable_prompt_tokens,
+                                      .prefix_reuse_path    = summary.prefix_reuse_path});
 
         publish_runtime_stats();
         return progress_context_transaction(false);
@@ -1890,6 +1947,21 @@ private:
                               "inference request expired while waiting for admission")));
                 control_progress = true;
                 continue;
+            }
+            // A running answer whose lease cannot grow has first claim on the pages a request
+            // finishing or retained cache gives back: nothing new is admitted until it grows.
+            if (lease_space_short_) {
+                return control_progress ? AdmissionProgress::ControlProgress
+                                        : AdmissionProgress::None;
+            }
+            if (queued_again_waiting_) {
+                const bool running = std::any_of(slots_.begin(), slots_.end(),
+                                                 [](const auto& slot) { return slot != nullptr; });
+                if (running && lane_releases_ == queued_again_at_release_) {
+                    return control_progress ? AdmissionProgress::ControlProgress
+                                            : AdmissionProgress::None;
+                }
+                queued_again_waiting_ = false;
             }
 
             try {
@@ -2039,9 +2111,10 @@ private:
     // Device KV lease: a sequence whose lease can no longer grow finishes at the frontier the
     // lease covers. When the pool ran out of space, retained cache is released first so the
     // answer can continue; only a lease that still cannot take its smallest step has its remaining
-    // budget bounded, so the finish carries the request's generation limit reason instead of a
-    // launch failing on coverage.
+    // budget bounded, so the answer finishes with KvCacheCapacity instead of a launch failing on
+    // coverage.
     void apply_device_kv_lease_settlements() {
+        bool lease_short = false;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             const auto& request = slots_[lane];
             if (request == nullptr || !request->is_decode_ready() || !request->sequence ||
@@ -2055,23 +2128,28 @@ private:
                     shortfall->minimum_main_pages, shortfall->minimum_backend_pages);
                 cumulative_stats_.kv_lease_reclaimed_owners += released;
                 if (instance_.program->resume_device_kv_lease(*request->sequence)) { continue; }
-                if (!request->lease_shortfall_reported) {
-                    request->lease_shortfall_reported = true;
-                    ++cumulative_stats_.kv_lease_shortened_answers;
-                    std::fprintf(stderr,
-                                 "[engine] warning: Device KV lease of lane %u cannot grow after "
-                                 "releasing %u retained cache owner(s); still short %u main / %u "
-                                 "backend pages for its smallest step, so the answer ends early "
-                                 "with output_limit\n",
-                                 lane, released, shortfall->minimum_main_pages,
-                                 shortfall->minimum_backend_pages);
-                }
+                lease_short = true;
             }
             const std::uint32_t control = request->output.control_suffix_tokens();
             const std::optional<std::uint32_t> limit =
                 instance_.program->device_kv_lease_settlement_tokens(*request->sequence, control);
-            if (limit) { request->budget->cap_remaining(*limit); }
+            // Counted when the lease edge bounds the answer below its own limit, not when growth
+            // first fails: a request finishing elsewhere may still give the lease its pages.
+            if (limit && request->budget->cap_remaining(*limit, FinishReason::KvCacheCapacity) &&
+                !request->lease_shortfall_reported) {
+                request->lease_shortfall_reported = true;
+                ++cumulative_stats_.kv_lease_shortened_answers;
+                std::fprintf(stderr,
+                             "[engine] warning: Device KV lease of lane %u cannot grow, so the "
+                             "answer ends within %u tokens with finish reason kv_cache_capacity "
+                             "(protocol: length)\n",
+                             lane, *limit);
+            }
         }
+        // While a running answer waits for pages, the queue waits with it (try_admit_one); once
+        // no lease is short any more, admission is looked at again.
+        if (lease_space_short_ && !lease_short) { request_admission_check(); }
+        lease_space_short_ = lease_short;
     }
 
     // Idle KV to the Host: with elastic KV and a Host KV tier, once the active requests
@@ -2588,6 +2666,17 @@ private:
     std::atomic<bool> disk_idle_check_{true};
     Scheduling scheduler_;
     std::atomic<bool> admission_check_pending_{false};
+    // Some decoding request's Device KV lease could not grow for lack of pool space at the last
+    // boundary (apply_device_kv_lease_settlements()).
+    bool lease_space_short_ = false;
+    // How often one request may go back to the queue after its admitted KV cache was taken
+    // (may_queue_again()); the next time it fails with kv_cache_full.
+    static constexpr std::uint32_t kMaximumKvCacheRequeues = 2;
+    // Requests that left their lane, and their count when a request was last queued again
+    // (queue_again()): until it grows, a running request has not left yet.
+    std::uint64_t lane_releases_               = 0;
+    std::uint64_t queued_again_at_release_     = 0;
+    bool queued_again_waiting_                 = false;
     std::uint64_t worker_accounted_elapsed_ns_ = 0;
     HostWorkClass current_host_work_class_     = HostWorkClass::Control;
     std::array<std::uint32_t, kMaximumEngineConcurrency> current_decode_lanes_{};

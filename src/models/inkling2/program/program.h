@@ -840,6 +840,9 @@ struct MaterializationResult {
     std::vector<MaterializationSharedVictimResult> shared_victims;
     std::vector<runtime::ContextTransferObservation> transfer_observations;
     runtime::ContextOperationCounts operations;
+    // Aborted because a pool could not supply a reservation the transaction needed (the Engine
+    // fails the request alone). The Inkling 2 Program does not abort for this reason.
+    bool capacity_exhausted = false;
 };
 
 using ContextTransactionProgress =

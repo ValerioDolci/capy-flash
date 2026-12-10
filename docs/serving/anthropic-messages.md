@@ -82,7 +82,11 @@ blocks creates explicit shared-prefix candidates. At most four distinct block-le
 accepted. Request-level `cache_control` targets the last cacheable block: it merges with an explicit
 breakpoint at the same target and TTL, conflicts at the same target with a different TTL, and needs
 an available fifth slot when four different explicit targets already exist. TTL must be `5m` or
-`1h`; it is a protocol hint, not a wall-clock residency guarantee.
+`1h`; it is a protocol hint, not a wall-clock residency guarantee. As in Anthropic, a breakpoint on
+a tool, on a System block, or on a block before the last block of its message ends the cached
+prefix at the end of that block; a breakpoint on the last block of a message, or on a tool result
+(a message of its own in the model prompt), moves to the start of the next assistant turn
+([placement](prompt-caching.md)). Messages requests get no Engine candidates of their own.
 
 NInfer maps representable boundaries to exact prompt frontiers and ignores a legal but
 unrepresentable advisory boundary without changing the prompt. Reuse still requires exact rendered

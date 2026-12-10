@@ -16,8 +16,14 @@ to the Host tier, least valuable first, and without room there they are released
 prefix pages a conversation shares with the shared prefix it was built on, which neither holds alone.
 A conversation is released only for pages the release returns: a page that a kept owner (a shared
 prefix with client credit) also holds never qualifies it. Only if that is not enough does the answer
-end early with `finish_reason` `length`. The request log reports the leased pages
-(`device_*_kv_lease_pages`), the owners released for a lease and the answers cut short.
+end early with `finish_reason` `length`. Admission leaves each running request room for its next window
+and admits nothing while a lease waits for pages, so new requests wait in the queue first. A request
+admitted while the pool is that full can also go back to the queue before its first token, or, with
+images or video, fail with `kv_cache_full` (see [Execution behavior](execution.md)).
+The request log reports the leased pages
+(`device_*_kv_lease_pages`), the owners released for a lease and the answers cut short; such an answer's
+own record has `finish_reason` `kv_cache_capacity` (the protocols still say `length`, `max_tokens` or
+`incomplete`), while `output_limit` is the request's own `max_tokens`.
 `--kv-lease-window N` sets the window (default 4096); `--kv-lease-window 0` reserves the whole
 `max_tokens` at admission, as earlier releases did.
 

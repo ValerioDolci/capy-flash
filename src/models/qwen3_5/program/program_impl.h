@@ -453,6 +453,10 @@ struct RequestControl {
     bool lease_space_limited    = false;
     DeviceKVPages lease_full_target;
     DeviceKVPages lease_minimum_target;
+    // While materialization `lease_limit_transaction` is open, the entitlements this lease may
+    // grow to: what it held when that request was admitted plus the growth admission left free.
+    std::uint64_t lease_limit_transaction = 0;
+    DeviceKVPages lease_limit;
 
     struct Prefill {
         PreparedPromptData prompt;
@@ -606,6 +610,9 @@ public:
                              runtime::CheckpointRef anchor) noexcept;
     [[nodiscard]] ReleaseResult release_shared_prefix(SharedPrefixHandle&& shared) noexcept;
     void fail_all_cleanup() noexcept;
+    // The pools' capacity, and the part of it new commitments may plan on: the capacity less the
+    // next lease growth of every running request (active_lease_growth_pages()).
+    [[nodiscard]] detail::PhysicalResources physical_capacity() const noexcept;
     [[nodiscard]] detail::PhysicalResources admission_capacity() const noexcept;
     [[nodiscard]] bool isolated_request_feasible(const RequestBasePlan& base) const noexcept;
 
@@ -640,6 +647,17 @@ public:
     releasable_device_kv_pages(std::span<const ContinuationHandle* const> continuations,
                                std::span<const SharedPrefixHandle* const> shared) const;
     [[nodiscard]] DeviceKVPages device_kv_available_pages() const noexcept;
+    // Pages the running requests' leases take at their next growth: one window each, up to the
+    // request's ceiling.
+    [[nodiscard]] DeviceKVPages active_lease_growth_pages() const noexcept;
+
+    // A running request's entitlements now and after that next growth.
+    struct LeaseGrowth {
+        DeviceKVPages held;
+        DeviceKVPages reach;
+    };
+
+    [[nodiscard]] std::optional<LeaseGrowth> active_lease_growth(std::uint32_t lane) const noexcept;
     [[nodiscard]] std::optional<ContinuationSummary>
     demote_retained_kv_for_lease(const ContinuationHandle& continuation,
                                  DeviceKVPages needed) noexcept;
@@ -1451,7 +1469,9 @@ private:
     install_private_capture(SequenceState& sequence, const CaptureGroup& group,
                             StateImageHandle checkpoint,
                             std::optional<runtime::CheckpointRef> replacement);
-    void prepare_active_capture(ActiveCaptureTransaction& transaction);
+    // False, with nothing changed, when the pools cannot hold the snapshot of a shared
+    // publication.
+    [[nodiscard]] bool prepare_active_capture(ActiveCaptureTransaction& transaction);
     void enqueue_active_capture_transfers(ActiveCaptureTransaction& transaction);
     void abort_active_capture(ActiveCaptureTransaction& transaction) noexcept;
     [[nodiscard]] ActiveCaptureResult publish_active_capture(ActiveCaptureTransaction& transaction);

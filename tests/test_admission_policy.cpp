@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -46,6 +47,7 @@ struct SchedulerRequest {
     [[nodiscard]] bool is_control_ready() const noexcept { return state == State::Control; }
 
     std::uint64_t id                              = 0;
+    std::uint64_t publication_order               = 0;
     std::uint64_t remaining_service_work          = 1;
     std::uint64_t backfill_epoch                  = 0;
     ninfer::runtime::BackfillClass backfill_class = ninfer::runtime::BackfillClass::None;
@@ -234,6 +236,34 @@ int main() {
     const auto alone = scheduler.build_control_membership(slots, 2);
     failures += check(alone.size == 1 && alone.lanes[0] == 1 && alone.row_stride == 1,
                       "a close-completion span did not run alone");
+
+    // A request queued again goes back in arrival order: a backfill behind the blocked head it
+    // was admitted behind, the head (or a request older than every waiting one) at the front.
+    const auto waiting = [](std::uint64_t order) {
+        auto request               = std::make_shared<SchedulerRequest>();
+        request->id                = order;
+        request->publication_order = order;
+        return request;
+    };
+    const auto orders = [](const std::deque<std::shared_ptr<SchedulerRequest>>& pending) {
+        std::vector<std::uint64_t> out;
+        for (const auto& request : pending) { out.push_back(request->publication_order); }
+        return out;
+    };
+    std::deque<std::shared_ptr<SchedulerRequest>> pending{waiting(3), waiting(6)};
+    Scheduler::queue_in_arrival_order(pending, waiting(5));
+    failures += check(orders(pending) == std::vector<std::uint64_t>{3, 5, 6},
+                      "a backfill queued again passed the head it was admitted behind");
+    Scheduler::queue_in_arrival_order(pending, waiting(1));
+    failures += check(orders(pending) == std::vector<std::uint64_t>{1, 3, 5, 6},
+                      "the oldest request queued again did not return to the head");
+    Scheduler::queue_in_arrival_order(pending, waiting(9));
+    failures += check(orders(pending) == std::vector<std::uint64_t>{1, 3, 5, 6, 9},
+                      "a request newer than every waiting one did not go to the back");
+    std::deque<std::shared_ptr<SchedulerRequest>> empty;
+    Scheduler::queue_in_arrival_order(empty, waiting(4));
+    failures += check(orders(empty) == std::vector<std::uint64_t>{4},
+                      "a request queued again into an empty queue was lost");
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

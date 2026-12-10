@@ -420,6 +420,9 @@ int test_constrained_decoding_extensions() {
         {ninfer::RequestErrorKind::InvalidToolConstraint, 400, "invalid_tool_constraint",
          "tools/x"},
         {ninfer::RequestErrorKind::InvalidToolOutput, 500, "invalid_tool_output", ""},
+        // Not a structured-output error, but the same mapping: an admitted request whose cache
+        // was taken before it started (retryable, distinct from a full queue).
+        {ninfer::RequestErrorKind::KvCacheFull, 429, "kv_cache_full", ""},
     };
     for (const auto& [kind, status, code, param] : kinds) {
         const auto mapped = request_error_to_api_error(ninfer::RequestError(kind, "m", "/x"),
@@ -1002,6 +1005,13 @@ int test_aggregate_response() {
             response["timings"]["predicted_per_second"] == 200.0 &&
             response["timings"]["draft_n"] == 9 && response["timings"]["draft_n_accepted"] == 6,
         "aggregate timings use exact cache and N-1 generation intervals");
+
+    // An answer cut at a Device KV lease the pool could not extend ends as an output limit.
+    outcome.finish_reason = ninfer::FinishReason::KvCacheCapacity;
+    response              = Json::parse(make_chat_completion_response(identity(), outcome));
+    failures += check(response["choices"][0]["finish_reason"] == "length",
+                      "a KV cache capacity finish is not reported as length");
+    outcome.finish_reason = ninfer::FinishReason::StopToken;
 
     outcome.text.clear();
     outcome.tool_calls.push_back(ninfer::GeneratedToolCall{

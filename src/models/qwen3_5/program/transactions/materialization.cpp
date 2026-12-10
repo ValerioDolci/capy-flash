@@ -376,6 +376,14 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
             }
             destination.role = ContinuationSlotRole::ReservedMaterialization;
         }
+        // Admission left each running lease its next growth (admission_capacity()); the rest of
+        // what pressure frees is this request's until it publishes (ensure_sequence_kv_lease()).
+        for (std::uint32_t active = 0; active < max_concurrency; ++active) {
+            if (const std::optional<LeaseGrowth> growth = active_lease_growth(active)) {
+                requests[active].lease_limit_transaction = transaction.id;
+                requests[active].lease_limit             = growth->reach;
+            }
+        }
         advance_resource_revision();
         context_transaction_.emplace<MaterializationTransaction>(std::move(transaction));
         return runtime::ContextTransactionReserveStatus::Reserved;
@@ -1859,6 +1867,28 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
         complete_victim_acknowledgement();
         complete_shared_victim_acknowledgement();
     };
+    // A Device pool (KV pages, StateImages) could not supply a reservation of the target: its
+    // activation, its KV restores, its prefix forks. Admission counted those resources, but the
+    // transaction spans scheduler boundaries while its copies run, and the decode rounds in
+    // between extend the Device KV leases of the running requests from the same pools. A failed
+    // reservation has published nothing (what the target staged is the transaction's own), so the
+    // transaction aborts as a cancellation would at the same point: its staging is released, the
+    // pressure already published stays (the owners it evicted or moved to the Host are reported),
+    // and only this request fails. Copies it may have queued finish first.
+    const auto abort_exhausted = [&]() {
+        synchronize_context_transfer_streams();
+        // Nothing has read or released a text prompt yet: it goes back with the result, so the
+        // request can wait for its pages in the queue instead of failing.
+        const std::uint32_t lane = transaction.destination.value;
+        std::optional<PreparedPrompt> prompt;
+        if (lane < max_concurrency && requests[lane].lifecycle == Lifecycle::Empty &&
+            requests[lane].prefill && !requests[lane].prefill->prompt.has_media()) {
+            prompt.emplace(PreparedPromptAccess::wrap(std::move(requests[lane].prefill->prompt)));
+        }
+        abort_transaction();
+        out.capacity_exhausted = true;
+        out.prompt             = std::move(prompt);
+    };
 
     if (cancellation.requested()) { transaction.cancel_pending = true; }
 
@@ -2143,7 +2173,12 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
             abort_transaction();
             return out;
         }
-        publish_materialization_transfers(transaction);
+        try {
+            publish_materialization_transfers(transaction);
+        } catch (const std::bad_alloc&) {
+            abort_exhausted();
+            return out;
+        }
         if (transaction.transfer_submitted) {
             out.status = runtime::ContextTransactionStatus::InProgress;
             return out;
@@ -2156,8 +2191,13 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
     }
 
     if (!transaction.prepared) {
-        prepare_materialization(transaction);
-        enqueue_materialization_transfers(transaction);
+        try {
+            prepare_materialization(transaction);
+            enqueue_materialization_transfers(transaction);
+        } catch (const std::bad_alloc&) {
+            abort_exhausted();
+            return out;
+        }
         if (transaction.transfer_submitted) {
             out.status = runtime::ContextTransactionStatus::InProgress;
             return out;

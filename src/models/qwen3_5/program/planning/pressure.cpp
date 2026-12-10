@@ -2687,7 +2687,7 @@ ProgramImpl::revalidate_materialization(const AdmissionCandidate& plan,
     return runtime::PreflightStatus::Ready;
 }
 
-detail::PhysicalResources ProgramImpl::admission_capacity() const noexcept {
+detail::PhysicalResources ProgramImpl::physical_capacity() const noexcept {
     const qwen3_5::PagedKVCache* backend = backend_kv_cache();
     return detail::PhysicalResources{
         .device =
@@ -2705,9 +2705,19 @@ detail::PhysicalResources ProgramImpl::admission_capacity() const noexcept {
     };
 }
 
+detail::PhysicalResources ProgramImpl::admission_capacity() const noexcept {
+    // New commitments (an admission, a capture) leave the running requests' next lease growth
+    // free, so the pages pressure frees for them are not the ones an answer needs next.
+    detail::PhysicalResources capacity = physical_capacity();
+    const DeviceKVPages growth         = active_lease_growth_pages();
+    capacity.device.main_kv_pages -= std::min(capacity.device.main_kv_pages, growth.main);
+    capacity.device.backend_kv_pages -= std::min(capacity.device.backend_kv_pages, growth.backend);
+    return capacity;
+}
+
 bool ProgramImpl::isolated_request_feasible(const RequestBasePlan& base) const noexcept {
     if (base.impl_ == nullptr) { return false; }
-    const detail::PhysicalResources capacity = admission_capacity();
+    const detail::PhysicalResources capacity = physical_capacity();
     const auto fits                          = [](detail::PhysicalResources value,
                          detail::PhysicalResources limit) noexcept {
         return value.device.active_lanes <= limit.device.active_lanes &&
@@ -2745,7 +2755,7 @@ bool ProgramImpl::persistent_backfill_safe(
     }
     borrowers = checked_resource_sum(borrowers, candidate.impl_->demand.active_entitlement);
 
-    const detail::PhysicalResources capacity = admission_capacity();
+    const detail::PhysicalResources capacity = physical_capacity();
     const auto fits                          = [](detail::PhysicalResources value,
                          detail::PhysicalResources limit) noexcept {
         return value.device.active_lanes <= limit.device.active_lanes &&

@@ -5,7 +5,7 @@ in append mode and flushes every event, so successive model or MTP blocks may sh
 file. The parent directory must already exist. Failure to open the file aborts startup; the log path
 is also rejected if it resolves to the model artifact.
 
-Every line is one `ninfer_serve_request_log` schema-v29 JSON object. All events carry
+Every line is one `ninfer_serve_request_log` schema-v30 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance. Successful request-start records include request-scoped acquisition,
 media-preprocessing wall/work, tokenizer, cache hit/miss/single-flight, and payload-size fields;
@@ -136,6 +136,12 @@ counters as interval deltas; `occupancy` and `last_selection` are end-of-interva
 request-owned and appear only on the corresponding `request_done` event.
 `pressure.searches` counts plans accepted into Program resource transactions, including a transaction that later ends in
 request-local abort; committed victim counters likewise report the resulting stable cache changes.
+`pressure.kv_lease_shortened_answers` counts answers whose Device KV lease the pool could not extend, once
+the lease edge bounds them below their own limit; such an answer's `request_done.result.finish_reason` is
+`kv_cache_capacity` (from schema 30), while `output_limit` is the request's own limit and `context_capacity`
+the context ceiling. `pressure.kv_cache_requeued_requests` (from schema 30) counts admitted requests
+queued again before their first token because the running requests took the KV cache they were
+admitted with ([Execution behavior](execution.md)).
 
 The JSONL `throughput.host_work` object is the aggregation authority: the Engine worker counts each
 wall-time segment once, independent of batch size. `elapsed_seconds` contains the same five

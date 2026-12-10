@@ -111,9 +111,26 @@ public:
         std::uint32_t canonical_targets = 1;
         std::uint32_t targets_evaluated = 0;
         std::size_t cursor              = 0;
+        // A child adds pressure to its parent, so a feasible target is not expanded: the targets
+        // under it only add degradation. Once a depth of the breadth-first search holds a feasible
+        // target with a positive gain, the targets left at that depth decide and nothing deeper is
+        // assessed, since the search runs on the Engine thread while every other request waits. A
+        // feasible target that does not pay settles nothing: the children of the infeasible
+        // targets beside it may make room at a lower loss. Past the first depth that holds a
+        // feasible target, the search assesses at most as many targets again as it assessed up to
+        // the end of that depth, so a capture that pays nowhere costs at most twice the search
+        // that settles at the first feasible depth.
+        std::optional<std::uint32_t> settled_depth;
+        std::optional<std::uint32_t> feasible_depth;
+        std::optional<std::uint32_t> assessment_limit;
 
         while (cursor < queue_.size() && targets_evaluated < input.target_budget) {
             const QueuedTarget queued = queue_[cursor++];
+            if (settled_depth && queued.depth > *settled_depth) { break; }
+            if (feasible_depth && queued.depth > *feasible_depth && !assessment_limit) {
+                assessment_limit = 2U * targets_evaluated;
+            }
+            if (assessment_limit && targets_evaluated >= *assessment_limit) { break; }
             if (target_marked(queued.ordinal, kTargetAssessed)) { continue; }
             AssessedPressureTarget assessed            = session.assess(queued.target);
             const PressureTargetAssessment& assessment = assessed.assessment();
@@ -124,8 +141,12 @@ public:
             mark_target(queued.ordinal, kTargetAssessed);
             ++targets_evaluated;
 
-            if (assessment.physical_status == MaterializationPhysicalStatus::Feasible) {
+            const bool feasible =
+                assessment.physical_status == MaterializationPhysicalStatus::Feasible;
+            if (feasible) {
+                if (!feasible_depth) { feasible_depth = queued.depth; }
                 const TransitionValue value = fold_target(input, assessment, machine_cost);
+                if (value.positive && !settled_depth) { settled_depth = queued.depth; }
                 if (value.positive &&
                     (!incumbent || better(value, assessment, input, *incumbent))) {
                     incumbent = Incumbent{
@@ -155,7 +176,8 @@ public:
                 }
             }
 
-            if (!assessment.expandable || target_marked(queued.ordinal, kTargetExpanded)) {
+            if (settled_depth || feasible || !assessment.expandable ||
+                target_marked(queued.ordinal, kTargetExpanded)) {
                 continue;
             }
             auto prepared                 = session.prepare_expansion(queued.target);
@@ -177,6 +199,7 @@ public:
                 queue_.push_back(QueuedTarget{
                     .target  = child,
                     .ordinal = guidance.stable_target_ordinal,
+                    .depth   = queued.depth + 1U,
                 });
             }
         }
@@ -206,6 +229,7 @@ private:
     struct QueuedTarget {
         PressureTargetHandle target;
         std::uint32_t ordinal = 0;
+        std::uint32_t depth   = 0;
     };
 
     struct CombinedImpact {

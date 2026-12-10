@@ -1620,6 +1620,320 @@ int test_explicit_leading_instruction_cache_boundary() {
                  "full-system marker");
 }
 
+// OpenAI requests carry an automatic candidate at the end of the last message; the Engine adds
+// its structural candidates beside it, and a candidate at the prompt end only when the request
+// has no automatic one.
+int test_engine_candidates_beside_protocol_automatic() {
+    const Frontend frontend = make_frontend(resources(), false);
+
+    const auto message = [](ninfer::ChatRole role, std::string text) {
+        ninfer::ChatMessage result;
+        result.role = role;
+        result.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = std::move(text), .media = {}});
+        return result;
+    };
+    const auto request = [&](bool instructions, bool automatic) {
+        ninfer::PromptInput input;
+        if (instructions) {
+            input.messages.push_back(message(ninfer::ChatRole::System, "stable instructions"));
+            input.options.tool_jsons.push_back(
+                R"({"type":"function","function":{"name":"inspect","parameters":{"type":"object"}}})");
+        }
+        input.messages.push_back(message(ninfer::ChatRole::User, "question"));
+        if (automatic) {
+            input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+                .after_message_count      = static_cast<std::uint32_t>(input.messages.size()),
+                .kind                     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+                .evidence                 = ninfer::SharedCandidateEvidence::DefaultAutomatic,
+                .location                 = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+                .after_message_part_count = 1,
+            });
+        }
+        input.context_cache.allow_engine_automatic_shared_prefixes = true;
+        return frontend.prepare(std::move(input));
+    };
+    const auto count = [](const auto& data, ninfer::SharedCandidateEvidence evidence) {
+        return std::count_if(data.context_cache.opportunities.begin(),
+                             data.context_cache.opportunities.end(), [&](const auto& opportunity) {
+                                 return ninfer::has_shared_candidate_evidence(opportunity.evidence,
+                                                                              evidence);
+                             });
+    };
+    const auto at_prompt_end = [](const auto& data) {
+        return std::count_if(
+            data.context_cache.opportunities.begin(), data.context_cache.opportunities.end(),
+            [&](const auto& opportunity) { return opportunity.frontier == data.token_ids.size(); });
+    };
+
+    int failures = 0;
+    {
+        const auto prepared = request(false, true);
+        const auto& data    = FrontendFactory::inspect(prepared);
+        failures += check(count(data, ninfer::SharedCandidateEvidence::DefaultAutomatic) == 1 &&
+                              count(data, ninfer::SharedCandidateEvidence::EngineObserved) == 0 &&
+                              at_prompt_end(data) == 0,
+                          "a request with an automatic candidate also got one at the prompt end");
+    }
+    {
+        const auto prepared = request(true, true);
+        const auto& data    = FrontendFactory::inspect(prepared);
+        failures += check(count(data, ninfer::SharedCandidateEvidence::EngineStructural) >= 1 &&
+                              count(data, ninfer::SharedCandidateEvidence::EngineObserved) == 0 &&
+                              at_prompt_end(data) == 0,
+                          "the structural candidates beside an automatic one changed");
+    }
+    {
+        const auto prepared = request(false, false);
+        const auto& data    = FrontendFactory::inspect(prepared);
+        failures += check(count(data, ninfer::SharedCandidateEvidence::EngineObserved) == 1 &&
+                              at_prompt_end(data) == 1,
+                          "a request without an automatic candidate lost the prompt-end one");
+    }
+    return failures;
+}
+
+// Layered instructions in the Qwen4 format: the request below as separate system messages
+// (base, rules, workspace), a user question with its automatic candidate, and one tool.
+struct LayeredRequest {
+    std::vector<std::string> system;
+    std::vector<std::string> user_parts{"question"};
+    std::vector<std::size_t> declared_system_ends;
+    std::optional<std::size_t> user_breakpoint_part;
+};
+
+const ninfer::models::qwen3_5::PreparedPromptData&
+prepare_layered(const Frontend& frontend, ninfer::models::qwen3_5::PreparedPrompt& storage,
+                const LayeredRequest& request) {
+    const auto message = [](ninfer::ChatRole role, const std::vector<std::string>& parts) {
+        ninfer::ChatMessage result;
+        result.role = role;
+        for (const std::string& text : parts) {
+            result.parts.push_back(ninfer::MessagePart{
+                .kind = ninfer::MessagePartKind::Text, .text = text, .media = {}});
+        }
+        return result;
+    };
+    ninfer::PromptInput input;
+    for (const std::string& text : request.system) {
+        input.messages.push_back(message(ninfer::ChatRole::System, {text}));
+    }
+    input.messages.push_back(message(ninfer::ChatRole::User, request.user_parts));
+    for (const std::size_t index : request.declared_system_ends) {
+        input.context_cache.markers.push_back(
+            index == 0
+                ? ninfer::PromptCacheMarker{.kind =
+                                                ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+                                            .evidence =
+                                                ninfer::SharedCandidateEvidence::ExplicitBoundary,
+                                            .location = ninfer::PromptCacheMarkerLocation::
+                                                LeadingInstructionBoundary,
+                                            .leading_instruction_bytes = static_cast<std::uint32_t>(
+                                                request.system.front().size())}
+                : ninfer::PromptCacheMarker{
+                      .after_message_count = static_cast<std::uint32_t>(index + 1U),
+                      .kind                = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+                      .evidence            = ninfer::SharedCandidateEvidence::ExplicitBoundary,
+                      .location            = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+                      .after_message_part_count = 1});
+    }
+    const auto user_count = static_cast<std::uint32_t>(input.messages.size());
+    if (request.user_breakpoint_part) {
+        input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+            .after_message_count = user_count,
+            .kind                = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+            .evidence            = ninfer::SharedCandidateEvidence::ExplicitBoundary,
+            .location            = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+            .after_message_part_count =
+                static_cast<std::uint32_t>(*request.user_breakpoint_part + 1U),
+        });
+    }
+    input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+        .after_message_count      = user_count,
+        .kind                     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+        .evidence                 = ninfer::SharedCandidateEvidence::DefaultAutomatic,
+        .location                 = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+        .after_message_part_count = static_cast<std::uint32_t>(request.user_parts.size()),
+    });
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"inspect","parameters":{"type":"object"}}})");
+    input.context_cache.allow_engine_automatic_shared_prefixes = true;
+    storage                                                    = frontend.prepare(std::move(input));
+    return FrontendFactory::inspect(storage);
+}
+
+std::vector<std::uint32_t> frontiers_with(const ninfer::models::qwen3_5::PreparedPromptData& data,
+                                          ninfer::SharedCandidateEvidence evidence) {
+    std::vector<std::uint32_t> out;
+    for (const auto& opportunity : data.context_cache.opportunities) {
+        if (ninfer::has_shared_candidate_evidence(opportunity.evidence, evidence)) {
+            out.push_back(opportunity.frontier);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// Each leading system message ends on an Engine candidate (besides the tools), so a request that
+// keeps the first layers and changes the next ones can resume after the last one it shares.
+int test_engine_candidate_after_each_leading_message() {
+    const Frontend frontend = make_frontend(resources(qwen4_template_source()), false);
+    ninfer::models::qwen3_5::PreparedPrompt storage;
+    const auto& data      = prepare_layered(frontend, storage,
+                                            LayeredRequest{.system = {"base", "rules", "workspace"}});
+    const auto structural = frontiers_with(data, ninfer::SharedCandidateEvidence::EngineStructural);
+    return check(structural.size() == 4 &&
+                     std::adjacent_find(structural.begin(), structural.end()) == structural.end(),
+                 "the leading system messages did not each end on an Engine candidate");
+}
+
+// A system message before the last whose end the client declared keeps only the declared candidate
+// there.
+int test_declared_message_end_has_no_engine_candidate() {
+    const Frontend frontend = make_frontend(resources(qwen4_template_source()), false);
+    ninfer::models::qwen3_5::PreparedPrompt plain_storage;
+    const auto& plain = prepare_layered(frontend, plain_storage,
+                                        LayeredRequest{.system = {"base", "rules", "workspace"}});
+    const auto all    = frontiers_with(plain, ninfer::SharedCandidateEvidence::EngineStructural);
+    ninfer::models::qwen3_5::PreparedPrompt declared_storage;
+    const auto& declared = prepare_layered(
+        frontend, declared_storage,
+        LayeredRequest{.system = {"base", "rules", "workspace"}, .declared_system_ends = {0, 1}});
+    const auto structural =
+        frontiers_with(declared, ninfer::SharedCandidateEvidence::EngineStructural);
+    const auto explicit_points =
+        frontiers_with(declared, ninfer::SharedCandidateEvidence::ExplicitBoundary);
+    // Tool end, then the ends of base, rules and workspace.
+    return check(all.size() == 4 && explicit_points.size() == 2 &&
+                     structural == std::vector<std::uint32_t>{all[0], all[3]},
+                 "a declared message end also got an Engine candidate");
+}
+
+// One system message whose text end the client declared: the end of the message stays an Engine
+// candidate beside the declared point, which sits before the message's closing tokens.
+int test_declared_single_system_keeps_its_engine_candidate() {
+    const Frontend frontend = make_frontend(resources(qwen4_template_source()), false);
+    ninfer::models::qwen3_5::PreparedPrompt plain_storage;
+    const auto& plain =
+        prepare_layered(frontend, plain_storage, LayeredRequest{.system = {"base"}});
+    const auto plain_structural =
+        frontiers_with(plain, ninfer::SharedCandidateEvidence::EngineStructural);
+    ninfer::models::qwen3_5::PreparedPrompt declared_storage;
+    const auto& declared =
+        prepare_layered(frontend, declared_storage,
+                        LayeredRequest{.system = {"base"}, .declared_system_ends = {0}});
+    const auto structural =
+        frontiers_with(declared, ninfer::SharedCandidateEvidence::EngineStructural);
+    const auto explicit_points =
+        frontiers_with(declared, ninfer::SharedCandidateEvidence::ExplicitBoundary);
+    // Tool end and the end of the system message.
+    return check(plain_structural.size() == 2 && structural == plain_structural &&
+                     explicit_points.size() == 1 && explicit_points.front() < structural.back(),
+                 "a declared single system message lost its Engine candidate");
+}
+
+// A breakpoint before the last part of the user message stays where the client put it.
+int test_breakpoint_inside_a_message_stays_there() {
+    const Frontend frontend = make_frontend(resources(qwen4_template_source()), false);
+    ninfer::models::qwen3_5::PreparedPrompt storage;
+    const auto& data = prepare_layered(frontend, storage,
+                                       LayeredRequest{.system     = {"base"},
+                                                      .user_parts = {"rules\n\n", "question"},
+                                                      .user_breakpoint_part = 0});
+    const auto explicit_points =
+        frontiers_with(data, ninfer::SharedCandidateEvidence::ExplicitBoundary);
+    const auto automatic  = frontiers_with(data, ninfer::SharedCandidateEvidence::DefaultAutomatic);
+    const auto& frontiers = data.identity.rewrite_execution_frontiers;
+    return check(explicit_points.size() == 1 && automatic.size() == 1 &&
+                     explicit_points.front() < automatic.front() &&
+                     std::find(frontiers.begin(), frontiers.end(), explicit_points.front()) !=
+                         frontiers.end(),
+                 "a breakpoint inside the user message moved to the end of the turn");
+}
+
+// The request an Anthropic agent loop sends after a tool call, as the Messages adapter gives it to
+// the Engine: no Engine candidates, a breakpoint on the tool result (a message of its own), one on
+// the layered text before the question in the same user message, and the request-level one on the
+// question. The breakpoint before the question stays at the end of the layered text, as Anthropic
+// caches the prefix up to the marked block; the other two meet at the end of the turn.
+int test_anthropic_breakpoint_inside_a_message_stays_there() {
+    const Frontend frontend = make_frontend(resources(qwen4_template_source()), false);
+    const auto message      = [](ninfer::ChatRole role, const std::vector<std::string>& parts) {
+        ninfer::ChatMessage result;
+        result.role = role;
+        for (const std::string& text : parts) {
+            result.parts.push_back(ninfer::MessagePart{
+                     .kind = ninfer::MessagePartKind::Text, .text = text, .media = {}});
+        }
+        return result;
+    };
+    const auto marker = [](ninfer::PromptCacheMarkerLocation location,
+                           ninfer::SharedCandidateEvidence evidence, std::uint32_t after_message,
+                           std::uint32_t after_part) {
+        return ninfer::PromptCacheMarker{.after_message_count = after_message,
+                                         .kind = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+                                         .evidence                 = evidence,
+                                         .location                 = location,
+                                         .after_message_part_count = after_part};
+    };
+    ninfer::PromptInput input;
+    input.messages.push_back(message(ninfer::ChatRole::System, {"base"}));
+    input.messages.push_back(message(ninfer::ChatRole::User, {"task"}));
+    ninfer::ChatMessage call = message(ninfer::ChatRole::Assistant, {});
+    call.tool_calls.push_back(
+        ninfer::ToolCall{.id = "toolu_a", .name = "inspect", .arguments_json = "{}"});
+    input.messages.push_back(std::move(call));
+    ninfer::ChatMessage result = message(ninfer::ChatRole::Tool, {"result"});
+    result.tool_call_id        = "toolu_a";
+    input.messages.push_back(std::move(result));
+    input.messages.push_back(message(ninfer::ChatRole::User, {"layers\n\n", "question"}));
+    input.context_cache.markers = {
+        marker(ninfer::PromptCacheMarkerLocation::MessageBoundary,
+               ninfer::SharedCandidateEvidence::ExplicitBoundary, 4, 0),
+        marker(ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+               ninfer::SharedCandidateEvidence::ExplicitBoundary, 5, 1),
+        marker(ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+               ninfer::SharedCandidateEvidence::RequestedAutomatic, 5, 2),
+    };
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"inspect","parameters":{"type":"object"}}})");
+    input.context_cache.allow_engine_automatic_shared_prefixes = false;
+    ninfer::models::qwen3_5::PreparedPrompt storage            = frontend.prepare(std::move(input));
+    const auto& data                                           = FrontendFactory::inspect(storage);
+    const auto explicit_points =
+        frontiers_with(data, ninfer::SharedCandidateEvidence::ExplicitBoundary);
+    const auto automatic =
+        frontiers_with(data, ninfer::SharedCandidateEvidence::RequestedAutomatic);
+    const auto& frontiers = data.identity.rewrite_execution_frontiers;
+    return check(data.context_cache.opportunities.size() == 2 && explicit_points.size() == 2 &&
+                     automatic.size() == 1 && explicit_points.back() == automatic.front() &&
+                     explicit_points.front() < automatic.front() &&
+                     std::find(frontiers.begin(), frontiers.end(), explicit_points.front()) !=
+                         frontiers.end(),
+                 "an Anthropic breakpoint inside the user message moved to the end of the turn");
+}
+
+// Many system messages: the request keeps at most kMaximumSharedCacheCandidates shared candidates,
+// the deepest messages.
+int test_leading_message_candidates_stay_within_the_bound() {
+    const Frontend frontend = make_frontend(resources(qwen4_template_source()), false);
+    ninfer::models::qwen3_5::PreparedPrompt storage;
+    const auto& data = prepare_layered(
+        frontend, storage,
+        LayeredRequest{.system = {"one", "two", "three", "four", "five", "six", "seven", "eight"}});
+    const auto shared = std::count_if(
+        data.context_cache.opportunities.begin(), data.context_cache.opportunities.end(),
+        [](const auto& opportunity) {
+            return opportunity.kind == ninfer::PromptCacheMarkerKind::SharedStablePrefix;
+        });
+    const auto structural = frontiers_with(data, ninfer::SharedCandidateEvidence::EngineStructural);
+    const auto automatic  = frontiers_with(data, ninfer::SharedCandidateEvidence::DefaultAutomatic);
+    return check(static_cast<std::size_t>(shared) == ninfer::kMaximumSharedCacheCandidates &&
+                     structural.size() == ninfer::kMaximumSharedCacheCandidates - 1 &&
+                     automatic.size() == 1,
+                 "eight system messages did not fill the shared candidates up to the bound");
+}
+
 int test_media_admission_uses_aggregate_resources(const Frontend& frontend) {
     constexpr std::size_t kMediaItems     = 17;
     const std::vector<std::uint8_t> bytes = gradient_ppm();
@@ -3077,6 +3391,13 @@ int main(int argc, char** argv) {
     failures += test_template_media_contract();
     failures += test_image_resize_rejection_policy();
     failures += test_explicit_leading_instruction_cache_boundary();
+    failures += test_engine_candidates_beside_protocol_automatic();
+    failures += test_engine_candidate_after_each_leading_message();
+    failures += test_declared_message_end_has_no_engine_candidate();
+    failures += test_declared_single_system_keeps_its_engine_candidate();
+    failures += test_breakpoint_inside_a_message_stays_there();
+    failures += test_anthropic_breakpoint_inside_a_message_stays_there();
+    failures += test_leading_message_candidates_stay_within_the_bound();
     failures += test_media_admission_uses_aggregate_resources(frontend);
     failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
     failures += test_attention_pairs_are_diagnostic(frontend);

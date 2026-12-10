@@ -62,6 +62,7 @@ constexpr std::string_view kThinkingGuidance =
     "\n\n Considering the limited time by the user, I have to give the solution based on the "
     "thinking directly now.";
 static_assert(kMaximumVisionItemTokens == kMaximumMaxVisionTokens);
+
 constexpr double kRescaleFactor = 1.0 / 255.0;
 constexpr double kVideoFps      = 2.0;
 constexpr int kVideoMinFrames   = 4;
@@ -467,7 +468,8 @@ PreparedContextCache prepare_context_cache(
     std::span<const PromptCacheMarker> rendered_markers,
     std::span<const std::optional<std::uint32_t>> cache_boundaries,
     std::span<const VisionItem> vision_items, std::optional<std::size_t> engine_tool_marker_index,
-    std::optional<std::uint32_t> leading_boundary, std::uint32_t full_prompt_frontier) {
+    std::optional<std::uint32_t> leading_boundary, const std::vector<bool>& declared_message_ends,
+    std::uint32_t full_prompt_frontier) {
     if (hints.markers.size() > kMaximumExplicitPromptCacheMarkers) {
         throw std::invalid_argument("PromptInput supports at most four explicit cache markers");
     }
@@ -548,7 +550,13 @@ PreparedContextCache prepare_context_cache(
         }
     }
 
-    out.opportunities.reserve(7U);
+    out.opportunities.reserve(kMaximumSharedCacheCandidates);
+    const auto shared_count = [&]() {
+        return static_cast<std::size_t>(std::count_if(
+            out.opportunities.begin(), out.opportunities.end(), [](const auto& opportunity) {
+                return opportunity.kind == PromptCacheMarkerKind::SharedStablePrefix;
+            }));
+    };
     const auto add_opportunity = [&](PromptCacheMarkerKind kind, SharedCandidateEvidence evidence,
                                      std::uint32_t frontier, std::uint32_t input_order) {
         if (frontier == 0 || !exact_vision_frontier(frontier, vision_items)) { return; }
@@ -556,6 +564,15 @@ PreparedContextCache prepare_context_cache(
             out.opportunities.begin(), out.opportunities.end(), [&](const auto& existing) {
                 return existing.kind == kind && existing.frontier == frontier;
             });
+        // The client's markers fit by construction (kMaximumExplicitPromptCacheMarkers); a new
+        // Engine candidate past the bound is left out.
+        const bool engine_candidate = evidence == SharedCandidateEvidence::EngineStructural ||
+                                      evidence == SharedCandidateEvidence::EngineObserved;
+        if (duplicate == out.opportunities.end() &&
+            kind == PromptCacheMarkerKind::SharedStablePrefix && engine_candidate &&
+            shared_count() >= kMaximumSharedCacheCandidates) {
+            return;
+        }
         if (duplicate == out.opportunities.end()) {
             out.opportunities.push_back(PreparedCacheOpportunity{.kind        = kind,
                                                                  .evidence    = evidence,
@@ -588,15 +605,43 @@ PreparedContextCache prepare_context_cache(
                             SharedCandidateEvidence::EngineStructural,
                             *cache_boundaries[*engine_tool_marker_index], engine_order++);
         }
-        if (leading_boundary && *leading_boundary < message_boundaries.size() &&
-            message_boundaries[*leading_boundary]) {
+        // A protocol automatic candidate already marks the end of the request, and it is captured
+        // during the prefill (at the first execution frontier after the last message). The prompt
+        // end itself is captured only after the first token: a repeated request would wait there
+        // for the capture and its pressure planning, inside the answer.
+        const bool protocol_marks_request_end = std::any_of(
+            out.opportunities.begin(), out.opportunities.end(), [](const auto& opportunity) {
+                return has_shared_candidate_evidence(opportunity.evidence,
+                                                     SharedCandidateEvidence::DefaultAutomatic) ||
+                       has_shared_candidate_evidence(opportunity.evidence,
+                                                     SharedCandidateEvidence::RequestedAutomatic);
+            });
+        // The end of each leading system/developer message, deepest first: a conversation that
+        // keeps the first instructions and changes the next ones resumes after the last message it
+        // shares. The end of the leading block is a candidate even when the client declared the end
+        // of its last message's text (the declared point sits before the message's closing tokens):
+        // a breakpoint adds a point to a request with one leading message and takes none away. An
+        // earlier message whose end the client declared keeps only the declared candidate, and the
+        // shallowest messages go first when the request reaches the context cache's bound.
+        const std::size_t room =
+            kMaximumSharedCacheCandidates - (protocol_marks_request_end ? 0U : 1U);
+        const std::uint32_t leading_count = leading_boundary.value_or(0U);
+        for (std::uint32_t count = leading_count; count != 0; --count) {
+            if (shared_count() >= room) { break; }
+            const bool declared = count != leading_count && count < declared_message_ends.size() &&
+                                  declared_message_ends[count];
+            if (declared || count >= message_boundaries.size() || !message_boundaries[count]) {
+                continue;
+            }
             add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
-                            SharedCandidateEvidence::EngineStructural,
-                            *message_boundaries[*leading_boundary], engine_order++);
+                            SharedCandidateEvidence::EngineStructural, *message_boundaries[count],
+                            engine_order++);
         }
-        add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
-                        SharedCandidateEvidence::EngineObserved, full_prompt_frontier,
-                        engine_order);
+        if (!protocol_marks_request_end) {
+            add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
+                            SharedCandidateEvidence::EngineObserved, full_prompt_frontier,
+                            engine_order);
+        }
     }
     return out;
 }
@@ -604,15 +649,25 @@ PreparedContextCache prepare_context_cache(
 // Capture points sit on content frontiers, where every prompt that contains them splits its
 // prefill, so a request resumed at one runs the passes of its cold prefill. The leading
 // instructions (system messages, tools) end on such a frontier for every request that shares
-// them; a later capture point moves to the first execution frontier at or after it (the prefix up
-// to there is history in every later turn), or is dropped when the prompt has none.
-void place_capture_points(PreparedPromptData& prompt, std::optional<std::uint32_t> leading_end) {
+// them, and so does a shared breakpoint the client puts inside a message, before its last part
+// (the text before it is what later requests repeat; the end of the turn would mark the rest of
+// the message instead). Any other capture point moves to the first execution frontier at or after
+// it (the prefix up to there is history in every later turn), or is dropped when the prompt has
+// none. `markers_inside_message` is indexed by the input order of the request's markers.
+void place_capture_points(PreparedPromptData& prompt, std::optional<std::uint32_t> leading_end,
+                          const std::vector<bool>& markers_inside_message) {
     auto& frontiers          = prompt.identity.rewrite_execution_frontiers;
     const auto prompt_tokens = static_cast<std::uint32_t>(prompt.token_ids.size());
     std::vector<PreparedCacheOpportunity> placed;
     placed.reserve(prompt.context_cache.opportunities.size());
     for (PreparedCacheOpportunity opportunity : prompt.context_cache.opportunities) {
-        if (leading_end && opportunity.frontier <= *leading_end) {
+        const bool inside_message =
+            opportunity.kind == PromptCacheMarkerKind::SharedStablePrefix &&
+            has_shared_candidate_evidence(opportunity.evidence,
+                                          SharedCandidateEvidence::ExplicitBoundary) &&
+            opportunity.input_order < markers_inside_message.size() &&
+            markers_inside_message[opportunity.input_order];
+        if ((leading_end && opportunity.frontier <= *leading_end) || inside_message) {
             const auto at =
                 std::lower_bound(frontiers.begin(), frontiers.end(), opportunity.frontier);
             if (opportunity.frontier < prompt_tokens &&
@@ -831,6 +886,10 @@ PreparedPromptData PreparedPromptAccess::take(PreparedPrompt&& prompt) {
     return std::move(*data);
 }
 
+PreparedPrompt PreparedPromptAccess::wrap(PreparedPromptData&& data) {
+    return PreparedPrompt(std::make_unique<PreparedPromptData>(std::move(data)));
+}
+
 const PreparedPromptData& FrontendTestAccess::inspect(const PreparedPrompt& prompt) {
     return PreparedPromptAccess::view(prompt);
 }
@@ -850,6 +909,31 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         options.tool_jsons, options.filtered_out_tool_names, !options.tool_jsons.empty());
     const std::optional<std::uint32_t> leading_boundary =
         leading_instruction_boundary(message_roles);
+    // Shared markers at the end of a message's text (indexed by the messages before the end) and
+    // markers before a message's last part (indexed by marker).
+    std::vector<bool> declared_message_ends(input.messages.size() + 1U, false);
+    std::vector<bool> markers_inside_message(cache_hints.markers.size(), false);
+    for (std::size_t index = 0; index < cache_hints.markers.size(); ++index) {
+        const PromptCacheMarker& marker = cache_hints.markers[index];
+        if (marker.kind != PromptCacheMarkerKind::SharedStablePrefix) { continue; }
+        if (marker.location == PromptCacheMarkerLocation::LeadingInstructionBoundary &&
+            !input.messages.empty()) {
+            std::size_t bytes = 0;
+            for (const MessagePart& part : input.messages.front().parts) {
+                bytes += part.text.size();
+            }
+            if (marker.leading_instruction_bytes == bytes) { declared_message_ends[1] = true; }
+        } else if (marker.location == PromptCacheMarkerLocation::MessagePartBoundary &&
+                   marker.after_message_count != 0 &&
+                   marker.after_message_count <= input.messages.size()) {
+            const std::size_t parts = input.messages[marker.after_message_count - 1U].parts.size();
+            if (marker.after_message_part_count == parts) {
+                declared_message_ends[marker.after_message_count] = true;
+            } else {
+                markers_inside_message[index] = true;
+            }
+        }
+    }
     std::vector<PromptCacheMarker> rendered_markers = cache_hints.markers;
     std::optional<std::size_t> engine_tool_marker_index;
     if (cache_hints.allow_engine_automatic_shared_prefixes && !options.tool_jsons.empty()) {
@@ -960,8 +1044,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     result.context_cache = prepare_context_cache(
         std::move(cache_hints), message_count, message_boundaries, rendered_markers,
         cache_boundaries, result.vision_items, engine_tool_marker_index, leading_boundary,
-        checked_token_count(result.token_ids.size()));
-    place_capture_points(result, leading_end);
+        declared_message_ends, checked_token_count(result.token_ids.size()));
+    place_capture_points(result, leading_end, markers_inside_message);
     result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
 }

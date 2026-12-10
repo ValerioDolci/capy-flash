@@ -641,12 +641,38 @@ ProgramImpl::install_private_capture(SequenceState& sequence, const CaptureGroup
     return removed;
 }
 
-void ProgramImpl::prepare_active_capture(ActiveCaptureTransaction& transaction) {
+bool ProgramImpl::prepare_active_capture(ActiveCaptureTransaction& transaction) {
     if (transaction.prepared || transaction.lane >= max_concurrency ||
         transaction.lane_epoch != lane_epochs[transaction.lane]) {
         throw std::logic_error("active capture capacity preparation is stale");
     }
     SequenceState& sequence = active_sequence(transaction.lane);
+    if (transaction.publish_shared && sequence.kv) {
+        // A shared publication copies the non-aligned tail page of each KV address into a page of
+        // its own. The capture was planned at a prefill boundary, but its pressure copies span
+        // scheduler boundaries and the decode rounds in between extend the running requests'
+        // Device KV leases from the same pools. Checked before anything below changes the
+        // sequence (the trim shortens its mapping) or the cache (a replaced shared prefix is
+        // released, which gives its own pages back): nothing before the snapshot's reservation
+        // takes pages from the pools.
+        const auto tail_pages = [](std::uint32_t frontier) {
+            return frontier % static_cast<std::uint32_t>(kPagedKVPageSize) == 0 ? 0U : 1U;
+        };
+        const detail::PhysicalDeviceResources released =
+            transaction.replaces_shared ? transaction.capacity_preparation_removed.device
+                                        : detail::PhysicalDeviceResources{};
+        const auto available = [](const LogicalKVPageStore& pages, std::uint32_t released_pages) {
+            return static_cast<std::uint64_t>(pages.physical_pool().available_pages()) +
+                   released_pages;
+        };
+        if (tail_pages(sequence.text_kv_valid) >
+                available(*text_kv_pages, released.main_kv_pages) ||
+            (sequence.kv->backend && backend_kv_pages &&
+             tail_pages(backend_kv_valid(sequence)) >
+                 available(*backend_kv_pages, released.backend_kv_pages))) {
+            return false;
+        }
+    }
     if (transaction.publish_shared) {
         if (!transaction.shared_index || *transaction.shared_index >= shared_prefix_capacity) {
             throw std::logic_error("shared capture has no reserved descriptor");
@@ -736,6 +762,7 @@ void ProgramImpl::prepare_active_capture(ActiveCaptureTransaction& transaction) 
         refresh_state_views(sequence);
     }
     transaction.prepared = true;
+    return true;
 }
 
 void ProgramImpl::enqueue_active_capture_transfers(ActiveCaptureTransaction& transaction) {
@@ -1297,13 +1324,17 @@ ProgramImpl::progress_active_capture_transaction(runtime::CancellationFlagView c
     if (cancellation.requested()) { return abort(); }
     if (!transaction.prepared) {
         if (cancellation.requested()) { return abort(); }
+        bool prepared = false;
         try {
-            prepare_active_capture(transaction);
+            prepared = prepare_active_capture(transaction);
         } catch (...) {
             abort_active_capture(transaction);
             transaction.published = true;
             throw;
         }
+        // The pools cannot hold the snapshot and nothing was changed: the capture is optional,
+        // so it is skipped as a cancelled one would be, and the request continues without it.
+        if (!prepared) { return abort(); }
     }
     if (transaction.transfer_enqueue_pending) {
         if (cancellation.requested()) { return abort(); }

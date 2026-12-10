@@ -119,6 +119,7 @@ const char* finish_reason(ninfer::FinishReason reason) {
     switch (reason) {
     case ninfer::FinishReason::OutputLimit:
     case ninfer::FinishReason::ContextCapacity:
+    case ninfer::FinishReason::KvCacheCapacity:
         return "length";
     case ninfer::FinishReason::None:
     case ninfer::FinishReason::StopToken:

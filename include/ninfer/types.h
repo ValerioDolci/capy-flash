@@ -33,6 +33,12 @@ inline constexpr std::uint32_t kMaximumEngineConcurrency         = 16;
 inline constexpr std::uint32_t kMaximumConcurrency               = 8;
 inline constexpr std::size_t kMaximumContextCacheSessionKeyBytes = 256;
 inline constexpr std::size_t kMaximumExplicitPromptCacheMarkers  = 4;
+// Shared context-cache candidates of one prompt: the context cache plans every subset of them. The
+// explicit markers, the end of the tools and the end of the prompt always fit; the ends of the
+// leading system messages take the room left.
+inline constexpr std::size_t kMaximumSharedCacheCandidates = 7;
+static_assert(kMaximumExplicitPromptCacheMarkers + 2 <= kMaximumSharedCacheCandidates);
+static_assert(kMaximumSharedCacheCandidates < 32, "subsets of shared candidates are 32-bit masks");
 // Aggregate encoded image/video payload retained by one prompt, independent of item count.
 inline constexpr std::size_t kMaximumPromptMediaBytes    = 256ULL << 20;
 inline constexpr std::size_t kDefaultMediaCacheBytes     = 1ULL << 30;
@@ -958,6 +964,10 @@ enum class RequestErrorKind : std::uint8_t {
     // its time budget while generating.
     ConstraintLimitExceeded,
     ConstraintBudgetExceeded,
+    // An admitted request whose KV pages or state slots were gone when its materialization
+    // reserved them (the running requests' leases took the pool's free pages meanwhile). It
+    // fails alone, before its first token; the client may retry.
+    KvCacheFull,
 };
 
 enum class RequestErrorSource : std::uint8_t { OutputConstraint, Tools };
@@ -1038,6 +1048,9 @@ enum class FinishReason : std::uint8_t {
     StopToken,
     StopString,
     Cancelled,
+    // The answer reached the end of a Device KV lease the shared pool could not extend: the
+    // request's own limit was not reached. Protocols report it as their output-limit finish.
+    KvCacheCapacity,
 };
 
 struct OutputDelta {
@@ -1591,8 +1604,11 @@ struct RuntimeStats {
     std::uint32_t device_main_kv_lease_pages    = 0;
     std::uint32_t device_backend_kv_lease_pages = 0;
     // Device KV leases extended by releasing retained cache, and answers a lease cut short.
-    std::uint64_t kv_lease_reclaimed_owners            = 0;
-    std::uint64_t kv_lease_shortened_answers           = 0;
+    std::uint64_t kv_lease_reclaimed_owners  = 0;
+    std::uint64_t kv_lease_shortened_answers = 0;
+    // Admitted requests queued again because the running requests took the KV cache they were
+    // admitted with before they started.
+    std::uint64_t kv_cache_requeued_requests           = 0;
     std::size_t host_kv_occupied_bytes                 = 0;
     std::uint64_t pressure_private_owners_degraded     = 0;
     std::uint64_t pressure_private_owners_evicted      = 0;

@@ -846,6 +846,12 @@ struct MaterializationResult {
     std::vector<MaterializationSharedVictimResult> shared_victims;
     std::vector<runtime::ContextTransferObservation> transfer_observations;
     runtime::ContextOperationCounts operations;
+    // Aborted because a Device pool (KV pages, StateImages) could not supply a reservation of the
+    // target: running requests took the pages its admission counted on while it waited for a copy.
+    // The request is not started. A text prompt comes back intact in `prompt` and the Engine queues
+    // the request again; without it (a prompt with media) the Engine fails the request alone.
+    bool capacity_exhausted = false;
+    std::optional<PreparedPrompt> prompt;
 };
 
 using ContextTransactionProgress =

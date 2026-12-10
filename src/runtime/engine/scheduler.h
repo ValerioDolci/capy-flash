@@ -4,6 +4,7 @@
 #include "runtime/contract/execution.h"
 #include "runtime/engine/admission_policy.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -140,6 +141,17 @@ public:
 
     [[nodiscard]] static FifoSnapshot fifo_snapshot(const std::deque<RequestPtr>& pending) {
         return FifoSnapshot(pending);
+    }
+
+    // An admitted request that goes back to the queue before it starts takes its place in arrival
+    // order, before the first request that arrived after it: one admitted as backfill behind a
+    // blocked head does not pass that head.
+    static void queue_in_arrival_order(std::deque<RequestPtr>& pending, RequestPtr request) {
+        const auto later =
+            std::find_if(pending.begin(), pending.end(), [&](const RequestPtr& queued) {
+                return queued->publication_order > request->publication_order;
+            });
+        pending.insert(later, std::move(request));
     }
 
     template <class Slots>

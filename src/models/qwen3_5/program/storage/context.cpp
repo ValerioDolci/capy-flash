@@ -1543,6 +1543,22 @@ void ProgramImpl::ensure_sequence_kv_lease(SequenceState& sequence, std::uint32_
         return static_cast<std::uint32_t>(std::min<std::uint64_t>(
             std::numeric_limits<std::uint32_t>::max(), std::uint64_t{tokens} + extra));
     };
+    // A materialization in progress was admitted with this lease's next growth left free and the
+    // rest of the free pool counted for itself; until it publishes, the lease grows no further.
+    const auto* materialization = std::get_if<MaterializationTransaction>(&context_transaction_);
+    const bool limited =
+        materialization != nullptr && request.lease_limit_transaction == materialization->id;
+    bool clamped     = false;
+    const auto clamp = [&](DeviceKVPages wanted) {
+        if (!limited) { return wanted; }
+        const DeviceKVPages allowed{
+            .main    = std::max(text_pages, request.lease_limit.main),
+            .backend = std::max(backend_pages, request.lease_limit.backend),
+        };
+        if (wanted.main > allowed.main || wanted.backend > allowed.backend) { clamped = true; }
+        return DeviceKVPages{.main    = std::min(wanted.main, allowed.main),
+                             .backend = std::min(wanted.backend, allowed.backend)};
+    };
     const auto targets = [&](std::uint32_t extra_tokens) {
         return DeviceKVPages{
             .main = target(text_kv_pages->physical_pool().capacity_pages(), text_pages,
@@ -1578,9 +1594,10 @@ void ProgramImpl::ensure_sequence_kv_lease(SequenceState& sequence, std::uint32_
     bool space_limited       = false;
     for (const std::uint32_t extra_tokens : {kv_lease_growth_margin_tokens(), 2U * page, page}) {
         try {
-            if (grow(targets(extra_tokens))) { return; }
+            if (grow(clamp(targets(extra_tokens)))) { return; }
         } catch (const std::bad_alloc&) { space_limited = true; }
     }
+    space_limited = space_limited || clamped;
 
     // The pools cannot extend this lease: the sequence settles where the lease still covers a
     // step, so no launch fails coverage mid-round. A space settlement records what its steps
@@ -1656,7 +1673,12 @@ bool ProgramImpl::resume_device_kv_lease(SequenceHandle sequence) noexcept {
     if (!shortfall || shortfall->minimum_main_pages != 0 || shortfall->minimum_backend_pages != 0) {
         return false;
     }
-    RequestControl& request      = requests[ContractAccess::lane(sequence).value];
+    RequestControl& request = requests[ContractAccess::lane(sequence).value];
+    // Free pages an open materialization counts on are not this lease's (ensure_sequence_kv_lease).
+    const auto* materialization = std::get_if<MaterializationTransaction>(&context_transaction_);
+    if (materialization != nullptr && request.lease_limit_transaction == materialization->id) {
+        return false;
+    }
     request.lease_settled        = false;
     request.lease_space_limited  = false;
     request.lease_full_target    = {};
@@ -1747,6 +1769,49 @@ DeviceKVPages ProgramImpl::device_kv_available_pages() const noexcept {
     DeviceKVPages out;
     if (text_kv_pages) { out.main = text_kv_pages->physical_pool().available_pages(); }
     if (backend_kv_pages) { out.backend = backend_kv_pages->physical_pool().available_pages(); }
+    return out;
+}
+
+std::optional<ProgramImpl::LeaseGrowth>
+ProgramImpl::active_lease_growth(std::uint32_t lane) const noexcept {
+    if (!text_kv_addresses || lane >= max_concurrency) { return std::nullopt; }
+    const RequestControl& request = requests[lane];
+    if (request.lifecycle == Lifecycle::Empty || request.lifecycle == Lifecycle::Finishable ||
+        active_continuations[lane] >= continuation_capacity) {
+        return std::nullopt;
+    }
+    const SequenceState& state = active_sequence(lane);
+    if (!state.kv) { return std::nullopt; }
+    const std::uint64_t page   = kPagedKVPageSize;
+    const std::uint64_t margin = kv_lease_growth_margin_tokens();
+    const auto window          = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        (margin + page - 1U) / page, std::numeric_limits<std::uint32_t>::max()));
+    // The same reach ensure_sequence_kv_lease() grows to: the request's ceiling plus the drafts a
+    // round may verify past it.
+    const auto ceiling        = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        capacity, std::uint64_t{request.lease_ceiling} + kv_lease_backend_allowance_tokens()));
+    const std::uint32_t reach = kv_pages_for_tokens(ceiling);
+    const auto next           = [&](std::uint32_t held) {
+        return held < reach ? held + std::min(window, reach - held) : held;
+    };
+    LeaseGrowth out;
+    out.held.main  = text_kv_addresses->entitlement(state.kv->text);
+    out.reach.main = next(out.held.main);
+    if (state.kv->backend && backend_kv_addresses) {
+        out.held.backend  = backend_kv_addresses->entitlement(*state.kv->backend);
+        out.reach.backend = next(out.held.backend);
+    }
+    return out;
+}
+
+DeviceKVPages ProgramImpl::active_lease_growth_pages() const noexcept {
+    DeviceKVPages out;
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        if (const std::optional<LeaseGrowth> growth = active_lease_growth(lane)) {
+            out.main += growth->reach.main - growth->held.main;
+            out.backend += growth->reach.backend - growth->held.backend;
+        }
+    }
     return out;
 }
 
