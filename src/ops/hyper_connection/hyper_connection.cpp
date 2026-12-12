@@ -138,7 +138,7 @@ void validate_combine(const Tensor& y, const Tensor& inject, const Tensor& resid
 }
 
 // Diagnostic: NINFER_QWEN4_HC_GENERAL=1 sends small-T mixers through the general route too
-// (the route of T > 8), to separate the route from the weight format.
+// (the route of wider T), to separate the route from the weight format.
 bool general_route_forced() {
     static const bool forced = [] {
         const char* value = std::getenv("NINFER_QWEN4_HC_GENERAL");
@@ -147,15 +147,21 @@ bool general_route_forced() {
     return forced;
 }
 
+// The widest T of the small-T route at hidden width H.
+std::int32_t fused_max_tokens(std::int32_t hidden) {
+    return hidden == 2048 ? detail::kHcFusedH2048MaxT : kHcFusedMaxT;
+}
+
 bool fused_route(std::int32_t tokens, const HyperConnectionWeights& weights,
                  const MixGeometry& geometry) {
     return !general_route_forced() &&
            detail::hyper_connection_fused_compiled(geometry.hidden, geometry.rank,
                                                    weights.down.qtype == QType::NVFP4,
                                                    weights.down.qtype == QType::BF16) &&
-           tokens <= kHcFusedMaxT && aligned16(weights.down.qdata) && aligned16(weights.up.qdata) &&
-           aligned16(weights.down.scales) && aligned16(weights.up.scales) &&
-           aligned16(weights.norm.data) && detail::hyper_connection_fused_supported();
+           tokens <= fused_max_tokens(geometry.hidden) && aligned16(weights.down.qdata) &&
+           aligned16(weights.up.qdata) && aligned16(weights.down.scales) &&
+           aligned16(weights.up.scales) && aligned16(weights.norm.data) &&
+           detail::hyper_connection_fused_supported();
 }
 
 void run_fused(Tensor& residual, const Tensor* previous_y, const Tensor* previous_inject,
@@ -319,9 +325,9 @@ std::size_t hyper_connection_mix_workspace_bytes(std::int32_t min_tokens, std::i
     // The small-T workspace depends on the rank only (not on H or the format); every rank it
     // serves has a Q8 route.
     if (detail::hyper_connection_fused_compiled(hidden, rank, false, false) &&
-        min_tokens <= kHcFusedMaxT) {
+        min_tokens <= fused_max_tokens(hidden)) {
         bytes = std::max(bytes, detail::hyper_connection_fused_workspace_bytes(
-                                    std::min(max_tokens, kHcFusedMaxT), rank));
+                                    std::min(max_tokens, fused_max_tokens(hidden)), rank));
     }
     return bytes;
 }

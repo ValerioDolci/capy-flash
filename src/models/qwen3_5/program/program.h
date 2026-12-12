@@ -759,8 +759,9 @@ private:
 
 struct PrefillProgress {
     runtime::BeginSummary summary;
-    std::uint32_t processed_prompt_tokens = 0;
-    bool complete                         = false;
+    std::uint32_t processed_prompt_tokens    = 0;
+    std::uint32_t disk_resumed_prompt_tokens = 0;
+    bool complete                            = false;
     runtime::ExecutionTiming timing;
     std::optional<PendingBatch> pending;
     std::optional<CaptureOffer> capture;

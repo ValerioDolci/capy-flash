@@ -120,7 +120,11 @@ struct SpeculativeOptions {
     // probability. Rounds the policy does not decide (several rows, validation) verify
     // draft_tokens + 1, which must not exceed N + 1.
     std::uint32_t adaptive_drafts = 0;
-    ProposalHead proposal_head    = ProposalHead::Full;
+    // MTP only: column budget of a round of several rows, 0 = off. A round whose rows' base
+    // windows (draft_tokens + 1 each) would verify more columns verifies the widest window that
+    // fits, never below one draft per row, and drafts only what that window verifies.
+    std::uint32_t round_columns = 0;
+    ProposalHead proposal_head  = ProposalHead::Full;
     // Qwen4Exp MTP only: a draft token shortlist file (whitespace-separated token IDs in
     // priority order, '#' comment lines). The proposal heads score only these rows of the Text
     // output head; the verification head stays the full vocabulary, so greedy output does not
@@ -1314,8 +1318,10 @@ struct GenerationResult {
     std::uint32_t reasoning_tokens = 0;
     FinishReason finish_reason     = FinishReason::None;
     std::optional<std::string> matched_stop_string;
-    std::uint32_t reused_prompt_tokens = 0;
-    PrefixReusePath prefix_reuse_path  = PrefixReusePath::Root;
+    // Prompt tokens not computed: the admitted prefix plus the ones loaded from the disk tier.
+    std::uint32_t reused_prompt_tokens       = 0;
+    std::uint32_t disk_resumed_prompt_tokens = 0;
+    PrefixReusePath prefix_reuse_path        = PrefixReusePath::Root;
     MaterializationDiagnostics materialization;
     GenerationTimings timings;
     GenerationEngineTiming engine_timing;

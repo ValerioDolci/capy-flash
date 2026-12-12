@@ -3,6 +3,7 @@
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/program/graph_execution.h"
+#include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "models/qwen3_5/execution/forward_runtime.h"
 #include "models/qwen3_5/execution/qwen4_tfdump.h"
 #include "core/nvtx.h"
@@ -737,6 +738,14 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
         round_drafts = mtp_drafts;
     }
     if (!policy_round) { adaptive_draft_more = false; }
+    // --round-columns: a round of several rows whose base windows pass the budget verifies the
+    // narrower window that fits and drafts only what it verifies.
+    if (const std::uint32_t narrow =
+            mtp_budget_width(mtp_width, round_columns, static_cast<std::uint32_t>(lanes.size()));
+        !policy_round && !validation && narrow < width) {
+        width        = narrow;
+        round_drafts = narrow - 1U;
+    }
     DecodeGraphFamily* family = &mtp_low_graphs[width];
     if (width == mtp_width && round_drafts == mtp_low_drafts) {
         family = &mtp_graphs;

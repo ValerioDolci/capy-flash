@@ -125,8 +125,8 @@ struct HyperConnectionWeights {
  * Execution:
  *   Stream ordered, no host synchronization, CUDA Graph capturable for every T. For T <= 8 on a
  *   device with thread block clusters (sm_90+), at H = 2560 and R = 320 (any weight format), at
- *   H = 5120 and R in {320, 640} or at H = 2048 and R = 256 with Q8 weights, the Op is two
- *   launches (three at R = 640) and
+ *   H = 5120 and R in {320, 640} or at H = 2048 and R = 256 with Q8 weights (there T <= 16), the
+ *   Op is two launches (three at R = 640) and
  *   needs no particular SM count or co-residency: a Down launch of thread block clusters (at
  *   R = 640 one per half of the Down rows, the second a programmatic dependent of the first), then
  *   an Up launch that is a programmatic dependent of the last. Other geometries of the domain take

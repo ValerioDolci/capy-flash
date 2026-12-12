@@ -52,6 +52,9 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         if (options.adaptive_drafts != 0) {
             throw std::invalid_argument("--adaptive-draft requires --spec mtp or --spec dflash2");
         }
+        if (options.round_columns != 0) {
+            throw std::invalid_argument("--round-columns requires --spec mtp");
+        }
         return;
     case SpeculativeBackend::Mtp:
         if (options.draft_tokens == 0 || options.draft_tokens > 5) {
@@ -62,6 +65,9 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         }
         if (options.adaptive_drafts != 0 && options.adaptive_drafts < options.draft_tokens) {
             throw std::invalid_argument("--adaptive-draft must be at least --draft-tokens");
+        }
+        if (options.round_columns > 64) {
+            throw std::invalid_argument("--round-columns takes 1..64 columns");
         }
         return;
     case SpeculativeBackend::DFlash2:
@@ -77,6 +83,9 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         if (options.adaptive_drafts != 0 && options.adaptive_drafts < options.draft_tokens) {
             throw std::invalid_argument("--adaptive-draft must be at least --draft-tokens");
         }
+        if (options.round_columns != 0) {
+            throw std::invalid_argument("--round-columns requires --spec mtp");
+        }
         return;
     case SpeculativeBackend::Auto:
         if (options.draft_tokens == 0 || options.draft_tokens > 7) {
@@ -86,6 +95,9 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
             options.proposal_head != ProposalHead::Full) {
             throw std::invalid_argument(
                 "--spec auto takes no --prompt-lookup, --adaptive-draft or --lm-head-draft");
+        }
+        if (options.round_columns != 0) {
+            throw std::invalid_argument("--round-columns requires --spec mtp");
         }
         return;
     }

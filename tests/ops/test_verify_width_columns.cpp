@@ -300,13 +300,14 @@ Case linear_half(std::int32_t k, DeviceWeight& weight, DeviceColumns& x) {
 }
 
 // A Flash-Next dense Q8 projection [n,k] through linear() under A16Only, FP32 output (BF16
-// rounding would hide most reduction-order changes on the narrow a|b rows).
-Case linear_q8(std::int32_t n, std::int32_t k, DeviceWeight& weight, DeviceColumns& x) {
+// rounding would hide most reduction-order changes on the narrow a|b rows), widths 1..max_width.
+Case linear_q8(std::int32_t n, std::int32_t k, DeviceWeight& weight, DeviceColumns& x,
+               std::int32_t max_width) {
     Case c;
     c.name      = "linear Q8 [" + std::to_string(n) + "," + std::to_string(k) + "]";
     c.outputs   = {{"y", n, 4}};
     c.x         = &x;
-    c.max_width = kQ8MaxWidth;
+    c.max_width = max_width;
     c.pass      = [&weight, &x, n, k](std::int32_t first, std::int32_t width, Outputs& out) {
         constexpr ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
         Tensor y                           = out.tensor(0, DType::FP32);
@@ -452,21 +453,26 @@ int main() {
 
     // Flash-Next dense Q8 (qwen3_8_flash_next_nvfp4 recipe): attention q|k|gate|v, GDN q|k|v|z and
     // a|b, the attention and GDN output, the shared expert, the PLE key/value parent and the MTP
-    // stem, at tp 1 and as one rank's tp 2 shard.
+    // stem, at tp 1 and as one rank's tp 2 shard. Then the hidden 2048 (Qwen4-35B-A3B) problems of
+    // the warp-row decode routes up to T = 8 (sliced-K MMA past it): the shared-expert gate|up and
+    // down, the tp 2 row half of the attention and GDN output (and the MTP stem) and the tp 2 shard
+    // of the GDN q|k|v|z.
     struct Q8Shape {
         std::int32_t n;
         std::int32_t k;
+        std::int32_t max_width = kQ8MaxWidth;
     };
 
     for (const Q8Shape shape :
          {Q8Shape{6656, 2560}, Q8Shape{8192, 2560}, Q8Shape{48, 2560}, Q8Shape{2560, 3072},
           Q8Shape{13312, 2560}, Q8Shape{16384, 2560}, Q8Shape{96, 2560}, Q8Shape{2560, 6144},
           Q8Shape{640, 2560}, Q8Shape{1280, 2560}, Q8Shape{2560, 640}, Q8Shape{12800, 2560},
-          Q8Shape{2560, 2560}}) {
+          Q8Shape{2560, 2560}, Q8Shape{1024, 2048, 8}, Q8Shape{2048, 512, 8},
+          Q8Shape{2048, 2048, 8}, Q8Shape{6144, 2048, 8}}) {
         const auto seed = static_cast<std::uint32_t>(shape.n * 31 + shape.k);
         DeviceWeight weight(random_q8(shape.n, shape.k, 6007U + seed));
         DeviceColumns x(shape.k, 7001U + seed);
-        failures += check(linear_q8(shape.n, shape.k, weight, x));
+        failures += check(linear_q8(shape.n, shape.k, weight, x, shape.max_width));
     }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " verify-width columns\n";
     return failures == 0 ? 0 : 1;

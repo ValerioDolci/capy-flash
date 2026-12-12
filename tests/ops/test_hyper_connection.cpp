@@ -1,7 +1,7 @@
 // Hyper-connection Ops against FP64 oracles: 4 streams of H = 2560 and 5120, low rank 320 and 640,
 // and of H = 2048 at low rank 256; Q8_G32_FP16 and BF16 Down/Up, and the NVFP4 option. The small-T
 // route (T <= 8) runs at H = 2560 / R = 320 in every format, in Q8 at H = 5120 / R = 320 and 640
-// and in Q8 at H = 2048 / R = 256.
+// and in Q8 at H = 2048 / R = 256 (there T <= 16).
 //
 // --bench [H [R]]: us per mixer of combine_mix (Q8, BF16) at hidden width H and low rank R (default
 // 2560 and 320) for T = 1, 2, 4, 8, in one CUDA Graph of 12 mixers over distinct device copies of
@@ -721,12 +721,12 @@ int fused_collapse_parity_case(const MixFixture& f, std::int32_t tokens, bool co
 }
 
 int route_parity_case(const MixFixture& f, std::int32_t tokens, bool combine, std::uint32_t seed) {
-    constexpr std::int32_t kGeneral = 9; // first T of the general route
-    const std::size_t wide          = static_cast<std::size_t>(kWide) * kGeneral;
-    const std::size_t narrow        = static_cast<std::size_t>(kHidden) * kGeneral;
-    const std::size_t gates         = static_cast<std::size_t>(kStreams) * kGeneral;
-    const auto residual             = random_bf16(wide, seed, -0.75F, 0.75F);
-    const auto previous_y           = random_bf16(narrow, seed + 1U, -0.5F, 0.5F);
+    const std::int32_t kGeneral = kHidden == 2048 ? 17 : 9; // first T of the general route
+    const std::size_t wide      = static_cast<std::size_t>(kWide) * kGeneral;
+    const std::size_t narrow    = static_cast<std::size_t>(kHidden) * kGeneral;
+    const std::size_t gates     = static_cast<std::size_t>(kStreams) * kGeneral;
+    const auto residual         = random_bf16(wide, seed, -0.75F, 0.75F);
+    const auto previous_y       = random_bf16(narrow, seed + 1U, -0.5F, 0.5F);
     std::vector<float> previous_inject(gates);
     fill_uniform(previous_inject, seed + 2U, 0.0F, 2.0F);
     DeviceBuffer d_y        = to_device(bits(previous_y));
@@ -772,6 +772,69 @@ int route_parity_case(const MixFixture& f, std::int32_t tokens, bool combine, st
         failures +=
             verify_pointwise(label + " residual", from_device_bf16(d_residual[0], used_wide),
                              from_device_bf16(d_residual[1], used_wide), kBf16Output);
+    return failures;
+}
+
+// The small-T route at H = 2048 gives a token column the same bits at every T: one call over T
+// columns (two MMA token tiles past 8) against calls of at most 8 of the same columns (one tile),
+// with every output compared exactly.
+int column_parity_case(const MixFixture& f, std::int32_t tokens, bool combine, std::uint32_t seed) {
+    const std::size_t wide   = static_cast<std::size_t>(kWide) * tokens;
+    const std::size_t narrow = static_cast<std::size_t>(kHidden) * tokens;
+    const std::size_t gates  = static_cast<std::size_t>(kStreams) * tokens;
+    const auto residual      = random_bf16(wide, seed, -0.75F, 0.75F);
+    const auto previous_y    = random_bf16(narrow, seed + 1U, -0.5F, 0.5F);
+    std::vector<float> previous_inject(gates);
+    fill_uniform(previous_inject, seed + 2U, 0.0F, 2.0F);
+    DeviceBuffer d_y        = to_device(bits(previous_y));
+    DeviceBuffer d_inj_prev = to_device(previous_inject);
+    DeviceContext device;
+    std::array<DeviceBuffer, 2> d_residual, d_mixed, d_inject;
+    for (int pass = 0; pass < 2; ++pass) { // 0: one call of T columns, 1: calls of <= 8 columns
+        d_residual[pass]         = to_device(bits(residual));
+        d_mixed[pass]            = DeviceBuffer(narrow * 2);
+        d_inject[pass]           = DeviceBuffer(gates * 4);
+        const std::int32_t width = pass == 0 ? tokens : 8;
+        for (std::int32_t first = 0; first < tokens; first += width) {
+            const std::int32_t n = std::min(width, tokens - first);
+            const auto column    = [&](void* base, std::int32_t rows, std::size_t bytes) {
+                return static_cast<char*>(base) + static_cast<std::size_t>(rows) * first * bytes;
+            };
+            Tensor t_residual(column(d_residual[pass].p, kWide, 2), DType::BF16, {kWide, n});
+            Tensor t_y(column(d_y.p, kHidden, 2), DType::BF16, {kHidden, n});
+            Tensor t_inj_prev(column(d_inj_prev.p, kStreams, 4), DType::FP32, {kStreams, n});
+            Tensor t_mixed(column(d_mixed[pass].p, kHidden, 2), DType::BF16, {kHidden, n});
+            Tensor t_inject(column(d_inject[pass].p, kStreams, 4), DType::FP32, {kStreams, n});
+            Tensor* inject = f.inject ? &t_inject : nullptr;
+            WorkspaceArena workspace(
+                ops::hyper_connection_mix_workspace_bytes(n, n, f.inject, kHidden, kRank));
+            if (combine)
+                ops::hyper_connection_combine_mix(t_residual, t_y, t_inj_prev, f.weights, kEps,
+                                                  t_mixed, inject, workspace, device.stream);
+            else
+                ops::hyper_connection_mix(t_residual, f.weights, kEps, t_mixed, inject, workspace,
+                                          device.stream);
+            cuda_synchronize(device.stream);
+        }
+    }
+    const std::string label = std::string("column parity q8 H=") + std::to_string(kHidden) +
+                              (combine ? " combine_mix" : " mix") +
+                              (f.inject ? " inject" : " head") + " T=" + std::to_string(tokens);
+    int failures    = 0;
+    const auto same = [&](const char* what, const std::vector<double>& a,
+                          const std::vector<double>& b) {
+        std::size_t differ = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) differ += a[i] != b[i];
+        if (differ == 0) return;
+        std::cerr << "FAIL " << label << " " << what << ": " << differ << " of " << a.size()
+                  << " values differ from the calls of at most 8 columns\n";
+        ++failures;
+    };
+    same("mixed", from_device_bf16(d_mixed[0].p, narrow), from_device_bf16(d_mixed[1].p, narrow));
+    if (f.inject) same("inject", read_f32(d_inject[0].p, gates), read_f32(d_inject[1].p, gates));
+    if (combine)
+        same("residual", from_device_bf16(d_residual[0], wide),
+             from_device_bf16(d_residual[1], wide));
     return failures;
 }
 
@@ -1175,9 +1238,10 @@ int main(int argc, char** argv) {
             std::cerr << "FAIL workspace at rank 640 is not larger than at 320\n";
             ++failures;
         }
-        // H = 2048 / low rank 256: Q8 on the small-T route for T <= 8 and the general route past
+        // H = 2048 / low rank 256: Q8 on the small-T route for T <= 16 and the general route past
         // it, BF16 on the general route at every T. The same oracle and criteria; the route is
-        // asserted and the two Q8 routes compared.
+        // asserted, the two Q8 routes compared and the small-T columns held to the same bits at
+        // every T.
         kHidden = 2048;
         kWide   = kStreams * kHidden;
         kRank   = 256;
@@ -1189,18 +1253,19 @@ int main(int argc, char** argv) {
             const MixFixture q8_s(true, 0x9810U);
             const MixFixture q8_s_head(false, 0xA810U);
             const MixFixture bf16_s(true, 0x9810U, Format::Bf16);
-            for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 64}) {
+            for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 64}) {
                 failures += mix_case(q8_s, tokens, false, Execution::Eager, 0x35000U + tokens);
                 failures += mix_case(q8_s, tokens, true, Execution::Eager, 0x36000U + tokens);
             }
             for (const std::int32_t tokens : {1, 4, 8, 9, 64})
                 failures += mix_case(bf16_s, tokens, true, Execution::Eager, 0x3F100U + tokens);
-            for (const std::int32_t tokens : {1, 8, 9}) {
+            for (const std::int32_t tokens : {1, 8, 9, 16}) {
                 failures += mix_case(q8_s_head, tokens, false, Execution::Eager, 0x37000U + tokens);
                 failures += mix_case(q8_s_head, tokens, true, Execution::Eager, 0x37100U + tokens);
             }
             failures += mix_case(q8_s, 4, true, Execution::Graph, 0x38004U);
             failures += mix_case(q8_s_head, 8, false, Execution::Graph, 0x38108U);
+            failures += mix_case(q8_s, 16, true, Execution::Graph, 0x38016U);
             const MixFixture q8_s_second(true, 0x9910U);
             for (const std::int32_t tokens : {1, 4, 8}) {
                 failures +=
@@ -1208,18 +1273,24 @@ int main(int argc, char** argv) {
                 failures +=
                     chain_case(q8_s, q8_s_second, tokens, Execution::Graph, 0x3D100U + tokens);
             }
-            for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16}) {
                 failures += route_parity_case(q8_s, tokens, true, 0x3E000U + tokens);
                 failures += route_parity_case(q8_s, tokens, false, 0x3E100U + tokens);
             }
             failures += route_parity_case(q8_s_head, 8, false, 0x3E200U);
             failures += route_parity_case(q8_s_head, 1, true, 0x3E300U);
+            failures += route_parity_case(q8_s_head, 16, false, 0x3E210U);
+            for (const std::int32_t tokens : {9, 12, 16}) {
+                failures += column_parity_case(q8_s, tokens, true, 0x3F200U + tokens);
+                failures += column_parity_case(q8_s, tokens, false, 0x3F300U + tokens);
+            }
+            failures += column_parity_case(q8_s_head, 16, false, 0x3F400U);
             for (const bool combine : {false, true}) {
-                for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8})
+                for (std::int32_t tokens = 1; tokens <= 16; ++tokens)
                     failures += expect_route(q8_s, tokens, combine, true);
                 failures += expect_route(q8_s_head, 1, combine, true);
-                failures += expect_route(q8_s_head, 8, combine, true);
-                failures += expect_route(q8_s, 9, combine, false);
+                failures += expect_route(q8_s_head, 16, combine, true);
+                failures += expect_route(q8_s, 17, combine, false);
                 failures += expect_route(bf16_s, 4, combine, false);
             }
         }

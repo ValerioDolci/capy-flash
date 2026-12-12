@@ -80,7 +80,9 @@ struct PrefillStepResult {
     BeginSummary summary;
     GeneratedRound round;
     std::uint32_t processed_prompt_tokens = 0;
-    bool complete                         = false;
+    // Of processed_prompt_tokens, the ones loaded from the disk tier instead of computed.
+    std::uint32_t disk_resumed_prompt_tokens = 0;
+    bool complete                            = false;
     ExecutionTiming timing;
 };
 

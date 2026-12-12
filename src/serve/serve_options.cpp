@@ -190,7 +190,9 @@ const std::vector<ServeProfile>& serve_profiles() {
           "--lm-head-draft"}},
         // Qwen4-35B-A3B on two 16 GB GPUs: every routed expert resident in VRAM (8.65 GiB per GPU
         // in NVFP4, no CPU path and no host copy once loaded), so no elastic KV (it trades KV
-        // against offloaded expert slots).
+        // against offloaded expert slots). With --max-concurrency raised, a round of three or more
+        // requests verifies one draft each (--round-columns 8): three drafts per request cost more
+        // than they save there.
         {"35b-a3b",
          {"--tp",
           "2",
@@ -208,6 +210,8 @@ const std::vector<ServeProfile>& serve_profiles() {
           "mtp",
           "--draft-tokens",
           "3",
+          "--round-columns",
+          "8",
           "--host-kv-mib",
           "4096",
           "--host-state-slots",
@@ -335,13 +339,19 @@ std::vector<std::string> expand_profiles(int argc, char** argv) {
             if (++i >= argc) { throw std::invalid_argument("--profile needs a value"); }
             const ServeProfile& profile                = find_profile(argv[i]);
             const std::optional<std::string_view> spec = explicit_spec(argc, argv);
-            for (const std::string_view flag :
-                 serve_profile_flags(profile.name, !profile.dflash2.empty() && !spec &&
-                                                       artifact_has_dflash2(argv[1]))) {
-                // Prompt lookup is an MTP option: a command line that picks another backend drops
-                // it.
-                if (flag == "--prompt-lookup" && spec && *spec != "mtp") { continue; }
-                head.emplace_back(flag);
+            const std::vector<std::string_view> flags  = serve_profile_flags(
+                profile.name, !profile.dflash2.empty() && !spec && artifact_has_dflash2(argv[1]));
+            for (std::size_t f = 0; f < flags.size(); ++f) {
+                // Prompt lookup and the round column budget are MTP options: a command line that
+                // picks another backend drops them.
+                if (spec && *spec != "mtp") {
+                    if (flags[f] == "--prompt-lookup") { continue; }
+                    if (flags[f] == "--round-columns") {
+                        ++f;
+                        continue;
+                    }
+                }
+                head.emplace_back(flags[f]);
             }
         } else {
             rest.push_back(arg);
@@ -418,6 +428,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--reasoning-close-retry|--no-reasoning-close-retry] "
            "[--reasoning-eos-guard|--no-reasoning-eos-guard] "
            "[--chat-template FILE] [--lm-head-draft] [--prompt-lookup] [--adaptive-draft N] "
+           "[--round-columns N] "
            "[--no-thinking] "
            "[--preserve-thinking] "
            "[--cors] "
@@ -715,6 +726,11 @@ std::string serve_usage_text(const char* argv0) {
            "    With --spec dflash2: a one-request round drafts and verifies up to N\n"
            "    (1..15) tokens, as many as its recent acceptance and the measured round\n"
            "    costs favour; several requests keep --draft-tokens.\n"
+           "  --round-columns <N>\n"
+           "    With --spec mtp: a round of several requests verifies at most N columns\n"
+           "    (1..64) when --draft-tokens + 1 each would be more, each request's window\n"
+           "    the widest that fits and never below one draft; changes rounding, not the\n"
+           "    method. default: 0 (off)\n"
            "\n"
            "Loop contrast (Inkling 2):\n"
            "  --loopcd <off|hidden|logits|adaptive>\n"
@@ -1490,6 +1506,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--adaptive-draft") {
             options.speculative.adaptive_drafts = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--adaptive-draft"), "adaptive-draft"));
+        } else if (arg == "--round-columns") {
+            options.speculative.round_columns = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--round-columns"), "round-columns"));
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--chat-template") {

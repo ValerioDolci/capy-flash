@@ -47,7 +47,7 @@ unless the profile sets it. `ninfer-serve --help` prints the same expansions.
 | `flash-next-1gpu` | `--device 0 --kv-dtype int8 --elastic --max-context 262144 --max-concurrency 1 --spec mtp --draft-tokens 3 --embedding-host --host-kv-mib 1024 --host-state-slots 8` |
 | `27b` | `--tp 2 --devices 0,1 --kv-dtype int8 --max-context 196608 --device-state-slots 4 --max-concurrency 1 --spec mtp --draft-tokens 3 --vision --vision-device 0 --max-vision-tokens 4096 --host-state-slots 8 --host-kv-mib 8192 --prefill-chunk 2048`; with an artifact that carries the DFlash2 drafter (a `dflash2` component, as `qwen3_8_27b_quasar_nvfp4_dflash2.ninfer`) and no `--spec` on the command line, `--spec dflash2 --draft-tokens 7 --lm-head-draft` instead of `--spec mtp --draft-tokens 3` |
 | `27b-16gb` | `--device 0 --kv-dtype int8 --max-context 65536 --kv-capacity auto --vram-headroom-mib 384 --device-state-slots 2 --max-concurrency 1 --spec mtp --draft-tokens 3 --lm-head-draft --prompt-lookup --embedding-host --vision --vision-device 0 --max-vision-tokens 4096 --host-state-slots 8 --host-kv-mib 4096 --prefill-chunk 2048` |
-| `35b-a3b` | `--tp 2 --devices 0,1 --kv-dtype int8 --experts resident --max-context 262144 --max-concurrency 1 --spec mtp --draft-tokens 3 --host-kv-mib 4096 --host-state-slots 8 --embedding-host` (Qwen4-35B-A3B: every routed expert resident on the GPUs, no elastic KV) |
+| `35b-a3b` | `--tp 2 --devices 0,1 --kv-dtype int8 --experts resident --max-context 262144 --max-concurrency 1 --spec mtp --draft-tokens 3 --round-columns 8 --host-kv-mib 4096 --host-state-slots 8 --embedding-host` (Qwen4-35B-A3B: every routed expert resident on the GPUs, no elastic KV) |
 
 `flash-next-multi` is `flash-next` for two or three clients at once (agents, several chats): three requests run
 together instead of queueing, the KV of the generating conversations lives in RAM (`--kv-ram-active`) so the VRAM
@@ -70,6 +70,20 @@ took 264 s.
 `flash-next-1gpu` is meant for the 64 GB edition (GSQ-RCO experts) on one GPU. The 64 GB edition on two GPUs
 uses `flash-next` with `--host-kv-mib 1024 --host-state-slots 2` (smaller RAM caches), which is what
 `install.sh --model flash-next-64gb` prints.
+
+`35b-a3b` serves one request at a time. With `--max-concurrency` raised (up to 8), its `--round-columns 8` makes a
+decode round of three or more requests verify one MTP draft per request instead of three
+([`--round-columns`](options.md)); one or two requests keep three. Measured on 2x RTX 5070 Ti, `--max-concurrency 8`,
+~3.4k-token prompts, 2,048-token answers, greedy, reasoning off, total decode tokens/s (median of three runs):
+
+| requests together | 1 | 2 | 3 | 4 | 5 | 6 | 8 |
+|---|---|---|---|---|---|---|---|
+| the profile (`--round-columns 8`) | 321 | 448 | 631 | 765 | 814 | 854 | 964 |
+| MTP 3 in every round (`--round-columns 0`) | 321 | 482 | 532 | 605 | 445 | 470 | 546 |
+| `--spec off` | 254 | 431 | 579 | 692 | 762 | 846 | 976 |
+
+Two requests decode at 448 or 484 tokens/s from run to run, with either setting, depending on the order in which they
+arrive. With the profile's `--max-concurrency 1` one request decodes at 321-322 tokens/s.
 
 ### Vision
 

@@ -711,6 +711,8 @@ public:
     // MTP: the columns a round verifies when the draft policy does not choose them (mtp_graphs):
     // --draft-tokens + 1.
     const std::uint32_t mtp_base_width;
+    // MTP: --round-columns (0 = off); a round of several rows past it verifies a narrower window.
+    const std::uint32_t round_columns;
     const SpeculativeBackend speculative_backend;
     const KvCacheStorage kv_storage;
     const ProposalHead proposal_head;
@@ -859,11 +861,12 @@ public:
     bool lookup_enabled    = false;
     bool adaptive_enabled  = false;
     unsigned lookup_widths = 0;
-    // The drafts a round makes for the next one. mtp_graphs and the narrow families draft
-    // mtp_low_drafts (--draft-tokens; mtp_drafts without the adaptive window), the policy's other
-    // windows (mtp_wide_graphs) draft mtp_drafts. With the adaptive window a one-row round drafts
-    // mtp_drafts after a round that kept every draft it verified (the window widens after
-    // windows whose drafts were all kept), or when its own window is wider than the base one.
+    // The drafts a round makes for the next one. mtp_graphs draft mtp_low_drafts (--draft-tokens;
+    // mtp_drafts without the adaptive window), the narrow windows of --round-columns
+    // (mtp_low_graphs) what they verify, the policy's other windows (mtp_wide_graphs) mtp_drafts.
+    // With the adaptive window a one-row round drafts mtp_drafts after a round that kept every
+    // draft it verified (the window widens after windows whose drafts were all kept), or when its
+    // own window is wider than the base one.
     std::uint32_t mtp_low_drafts = 0;
     std::array<DecodeGraphFamily, qwen3_5::kMtpDecodeMaximumWidth + 1> mtp_low_graphs;
     bool adaptive_draft_more = false;

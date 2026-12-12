@@ -1654,6 +1654,15 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                     checked_add(impl->graph_allowance_bytes, family_allowance(w, drafts),
                                 "lookup graph allowance");
             }
+            // --round-columns: the narrower window of each batch size that passes the budget
+            // (ProgramImpl::mtp_low_graphs), drafting what it verifies.
+            for (std::uint32_t b = 2U; b <= impl->inputs.max_concurrency; ++b) {
+                const std::uint32_t w = mtp_budget_width(t_mtp, impl->inputs.round_columns, b);
+                if (w >= t_mtp) { continue; }
+                impl->graph_allowance_bytes =
+                    checked_add(impl->graph_allowance_bytes, family_allowance(w, w - 1U),
+                                "narrow window graph allowance");
+            }
         } else {
             const auto profiles =
                 dflash_graph_profiles(impl->inputs.capacity, impl->inputs.draft_window);
@@ -1769,6 +1778,10 @@ make_sequence_planner_impl(const execution::Parameters& parameters,
         .mtp_drafts             = adaptive_mtp_window(options) ? options.speculative.adaptive_drafts
                                                                : options.speculative.draft_tokens,
         .mtp_base_drafts        = options.speculative.draft_tokens,
+        .round_columns          = options.speculative.backend == SpeculativeBackend::Mtp &&
+                                 options.purpose != EnginePurpose::CausalScoring
+                                      ? options.speculative.round_columns
+                                      : 0U,
         .prompt_lookup          = options.speculative.prompt_lookup &&
                          options.speculative.backend == SpeculativeBackend::Mtp &&
                          options.purpose != EnginePurpose::CausalScoring,

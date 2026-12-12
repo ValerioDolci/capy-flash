@@ -522,6 +522,7 @@ int main() {
     outcome.metrics.decode_seconds          = 5.3456789012345;
     outcome.metrics.total_seconds           = 5.7037035803702;
     outcome.metrics.prefix_cache_hit_tokens = 101;
+    outcome.metrics.disk_resumed_tokens     = 64;
     outcome.metrics.prefix_reuse_path       = ninfer::PrefixReusePath::PrivateTurnClosure;
     outcome.metrics.engine_timing           = {
                   .queue_wait_seconds                   = 0.001,
@@ -586,6 +587,8 @@ int main() {
                       "computed prefill tokens missing");
     failures += check(done.at("result").at("prefix_reuse_path") == "private_turn_closure",
                       "prefix reuse path missing");
+    failures +=
+        check(done.at("result").at("disk_resumed_tokens") == 64, "disk resumed tokens missing");
     failures += check(done.at("result").at("thinking_budget") == 256 &&
                           done.at("result").at("model_thinking_tokens") == 256 &&
                           done.at("result").at("thinking_control_tokens") == 19 &&

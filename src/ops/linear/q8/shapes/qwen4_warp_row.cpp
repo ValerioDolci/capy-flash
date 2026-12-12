@@ -33,12 +33,16 @@ Q8Launch select_q8_qwen4_n48_k2560(std::int32_t tokens) {
 }
 
 // Hidden 2048 (Qwen4-35B-A3B), on the schedules of the K = 2560 rows and of the Flash-Next shared
-// expert's down [2560, 640]. K = 2048 row projections: the shared-expert gate|up [1024, 2048], the
-// tp 2 row half of the attention and GDN output and the MTP stem [2048, 2048], and the tp 2 shard
-// of the GDN q|k|v|z [6144, 2048].
+// expert's down [2560, 640] up to T = 8. From T = 9 to 32 (rounds of several requests) the sliced-K
+// MMA routes, nearly flat in T, outrun both the warp-row pipeline and the generic routes; a token
+// column there has the MMA bits, not those of T <= 8. K = 2048 row projections: the shared-expert
+// gate|up [1024, 2048], the tp 2 row half of the attention and GDN output and the MTP stem
+// [2048, 2048], and the tp 2 shard of the GDN q|k|v|z [6144, 2048].
 Q8Launch select_q8_qwen4_rows_k2048(std::int32_t tokens) {
     if (tokens <= 4) return launch_q8_a16_warp_row_r4_p8;
     if (tokens <= 8) return launch_q8_a16_warp_row_r4_p8_t8;
+    if (tokens <= 16) return launch_q8_a16_sliced_r16_t16_w8_s2;
+    if (tokens <= 32) return launch_q8_a16_sliced_r16_t32_w4_s2;
     return select_q8_generic(tokens);
 }
 
@@ -46,6 +50,8 @@ Q8Launch select_q8_qwen4_rows_k2048(std::int32_t tokens) {
 Q8Launch select_q8_qwen4_n2048_k512(std::int32_t tokens) {
     if (tokens <= 4) return launch_q8_a16_warp_row_r4_p2;
     if (tokens <= 8) return launch_q8_a16_warp_row_r4_p2_t8;
+    if (tokens <= 16) return launch_q8_a16_sliced_r16_t16_w8_s2;
+    if (tokens <= 32) return launch_q8_a16_sliced_r16_t32_w4_s2;
     return select_q8_generic(tokens);
 }
 

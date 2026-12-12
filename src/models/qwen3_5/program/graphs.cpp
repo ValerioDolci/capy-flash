@@ -417,9 +417,11 @@ void ProgramImpl::prepare_graphs() {
         }
 
         if (speculative_backend == SpeculativeBackend::Mtp) {
-            // One family per verified width: the MTP's base window for every batch size and each
-            // window the draft policy may choose for one row (its rounds are solo).
+            // One family per verified width: the MTP's base window for every batch size, each
+            // window the draft policy may choose for one row (its rounds are solo) and the
+            // narrower windows of --round-columns for the batch sizes that take them.
             const auto capture_mtp_family = [&](DecodeGraphFamily& family, std::uint32_t width,
+                                                std::uint32_t batch_first,
                                                 std::uint32_t batch_limit, std::uint32_t drafts) {
                 representative_mtp_width = width;
                 const auto planned_profiles =
@@ -445,8 +447,9 @@ void ProgramImpl::prepare_graphs() {
                 const GraphExecutionProfile code_warm = planned_profiles.front();
                 // As for ordinary rounds: every batch size is warmed eagerly on both devices at
                 // tp 2 before any capture, since batch shape selects kernels.
-                const std::uint32_t warm_batches = tensor_parallel() ? batch_limit : 1U;
-                for (std::uint32_t batch_size = 1; batch_size <= warm_batches; ++batch_size) {
+                const std::uint32_t warm_batches = tensor_parallel() ? batch_limit : batch_first;
+                for (std::uint32_t batch_size = batch_first; batch_size <= warm_batches;
+                     ++batch_size) {
                     prepare_representative(code_warm.min, batch_size);
                     synchronize_all();
                     execution::mtp_decode_batch(
@@ -457,7 +460,8 @@ void ProgramImpl::prepare_graphs() {
                 }
 
                 family.profiles.reserve(planned_profiles.size() * batch_limit);
-                for (std::uint32_t batch_size = 1; batch_size <= batch_limit; ++batch_size) {
+                for (std::uint32_t batch_size = batch_first; batch_size <= batch_limit;
+                     ++batch_size) {
                     for (const GraphExecutionProfile planned : planned_profiles) {
                         family.profiles.emplace_back();
                         DecodeGraphProfile& profile    = family.profiles.back();
@@ -475,11 +479,23 @@ void ProgramImpl::prepare_graphs() {
                 }
                 representative_mtp_width = 0;
             };
-            capture_mtp_family(mtp_graphs, mtp_base_width, max_concurrency, mtp_low_drafts);
+            capture_mtp_family(mtp_graphs, mtp_base_width, 1U, max_concurrency, mtp_low_drafts);
             for (std::uint32_t w = 2; w <= qwen3_5::kMtpDecodeMaximumWidth; ++w) {
                 if (((lookup_widths >> w) & 1U) != 0) {
-                    capture_mtp_family(mtp_wide_graphs[w], w, 1U, mtp_drafts);
+                    capture_mtp_family(mtp_wide_graphs[w], w, 1U, 1U, mtp_drafts);
                 }
+            }
+            // The batch sizes of each narrower width are consecutive (the width falls as rows
+            // grow).
+            for (std::uint32_t w = 2; w < mtp_base_width; ++w) {
+                std::uint32_t first = 0;
+                std::uint32_t last  = 0;
+                for (std::uint32_t b = 2; b <= max_concurrency; ++b) {
+                    if (mtp_budget_width(mtp_base_width, round_columns, b) != w) { continue; }
+                    first = first == 0 ? b : first;
+                    last  = b;
+                }
+                if (first != 0) { capture_mtp_family(mtp_low_graphs[w], w, first, last, w - 1U); }
             }
         }
         if (speculative_backend == SpeculativeBackend::DFlash2) {
@@ -569,6 +585,13 @@ void ProgramImpl::prepare_graphs() {
                 // The representative lays out this family's columns.
                 representative_mtp_width = w;
                 instantiate_graph_family(mtp_wide_graphs[w], "MTP window", device,
+                                         prepare_representative, synchronize_graphs);
+                representative_mtp_width = 0;
+            }
+            for (std::uint32_t w = 2; w < mtp_base_width; ++w) {
+                if (mtp_low_graphs[w].profiles.empty()) { continue; }
+                representative_mtp_width = w;
+                instantiate_graph_family(mtp_low_graphs[w], "MTP narrow window", device,
                                          prepare_representative, synchronize_graphs);
                 representative_mtp_width = 0;
             }

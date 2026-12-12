@@ -29,7 +29,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.5**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.6**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -266,7 +266,9 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
 - **What it does not do (yet):** one GPU, or the routed experts on the CPU (`--experts offload`, which implements
   Flash-Next's expert geometry only); more than one request at a time is not part of the profile (the server accepts
   up to 8 with `--max-concurrency`, the ceiling of the Qwen models, and without `--kv-capacity` they share one KV pool
-  of `--max-context` tokens); images together with `--kv-ram-active` were not tried.
+  of `--max-context` tokens; with three or more requests in a round the profile's `--round-columns 8` verifies one
+  draft per request instead of three: [measured](docs/serving/capy-flash.md#profiles)); images together with
+  `--kv-ram-active` were not tried.
 
 Support for the dense Qwen4 architecture (`Qwen4ForConditionalGeneration`) ships ready for the 27B: at hidden size
 5120 with an indexer of 4 × 128, 4 × 256 or 16 × 256 and rank-640 hyper-connections (with a fused Q8 decode route),
@@ -474,7 +476,7 @@ order. `ninfer-serve --help` and [docs/serving/capy-flash.md](docs/serving/capy-
 | `flash-next-1gpu` | the 64 GB edition on one GPU (`NINFER_DEVICES=0`) | the same on one device, 1 GiB of idle KV and 8 states in RAM |
 | `27b` | Qwen3.8-27B NVFP4 on two GPUs | `--tp 2`, INT8 KV, 196,608 tokens, DFlash2 7 (MTP 3 with an artifact without the DFlash2 drafter), Vision, 8 GiB of context cache in RAM |
 | `27b-16gb` | Qwen3.8-27B 3-bit on one GPU | INT8 KV, 65,536 tokens, MTP 3 with prompt lookup, Vision, embedding in RAM (13.9 GB of VRAM) |
-| `35b-a3b` | Qwen4-35B-A3B on two GPUs | `--tp 2`, every routed expert resident on the GPUs, INT8 KV, 262,144 tokens, MTP 3, 4 GiB of idle KV and 8 conversation states in RAM, embedding in RAM |
+| `35b-a3b` | Qwen4-35B-A3B on two GPUs | `--tp 2`, every routed expert resident on the GPUs, INT8 KV, 262,144 tokens, MTP 3 (one draft per request in rounds of three or more requests), 4 GiB of idle KV and 8 conversation states in RAM, embedding in RAM |
 
 For the 64 GB edition on two GPUs add `--host-kv-mib 1024 --host-state-slots 2` to `--profile flash-next` (smaller RAM
 caches); `install.sh --model flash-next-64gb` prints that command.
@@ -656,6 +658,24 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.17.6** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.6)): Qwen4-35B-A3B decodes
+three to eight requests together faster
+- `--round-columns N` (MTP only, off by default) caps the columns a decode round of several requests verifies: when
+  `--draft-tokens` + 1 per request would pass N, every request in the round verifies the widest window that fits, at
+  least one draft ([options](docs/serving/options.md)). `--profile 35b-a3b` (`serve-qwen4-35b.sh`) sets 8, so with
+  `--max-concurrency` raised, rounds of three to eight requests verify one draft per request instead of three.
+- Past eight columns per round, Qwen4-35B-A3B's Q8 projections take the sliced-K MMA routes (up to 32 columns) and its
+  hyper-connections the fused route (up to 16) instead of slower general routes. Two RTX 5070 Ti, ~3.4k-token prompts,
+  2,048-token answers, `--max-concurrency 8`: 3 requests 374 → 631 tok/s, 4: 479 → 765, 5: 401 → 814, 8: 506 → 964
+  ([measured](docs/serving/capy-flash.md#profiles)). One request alone decodes at 321 tok/s instead of 330 with
+  `--max-concurrency 8`, and as before with the profile's one request at a time.
+- With three or more requests in a round the 35B's greedy texts can differ from v0.17.5: same precision, another
+  verifier batch and, past eight columns, another summation order (no loss on MMLU-Pro in our paired checks). A single
+  request decodes on the routes of v0.17.5; a prompt block of 9 to 32 tokens takes the new ones. The other models run as
+  in v0.17.5.
+- A prompt resumed from the disk tier of the context cache now counts as reused in `usage.cached_tokens` and in the
+  request log, which also reports it as `disk_resumed_tokens` ([execution behavior](docs/serving/execution.md)).
 
 **v0.17.5** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.5)): a system prompt built in
 layers is reused layer by layer, a repeated request decodes at full speed again, a full KV pool no longer stops the engine

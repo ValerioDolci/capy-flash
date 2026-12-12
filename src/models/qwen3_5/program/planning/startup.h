@@ -192,6 +192,8 @@ struct SequencePlanningInputs {
     // MTP: the drafts a round verifies when the draft policy does not choose its window (several
     // rows, validation, the first round after a prompt); 0 = mtp_drafts.
     std::uint32_t mtp_base_drafts = 0;
+    // MTP: --round-columns (0 = off), the narrower windows of rounds of several rows.
+    std::uint32_t round_columns = 0;
     // MTP: prompt lookup windows, and the adaptive window from the drafts' stated probabilities.
     bool prompt_lookup                     = false;
     bool adaptive_window                   = false;

@@ -194,6 +194,8 @@ struct RequestRecord {
     std::uint64_t backfill_epoch         = 0;
     BackfillClass backfill_class         = BackfillClass::None;
     std::uint32_t computed_prompt_tokens = 0;
+    // Of computed_prompt_tokens, the ones the Program loaded from its disk tier.
+    std::uint32_t disk_resumed_prompt_tokens = 0;
     GenerationTimings generation_timings;
     RequestHostTiming host_timing;
     SpeculativeStats speculative_stats;

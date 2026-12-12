@@ -1130,13 +1130,15 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
     const runtime::BeginSummary summary{.prompt_tokens        = staged.prompt_tokens,
                                         .reused_prompt_tokens = staged.base,
                                         .prefix_reuse_path    = staged.reuse};
-    std::uint32_t processed_prompt_tokens = 0;
-    const auto started                    = Clock::now();
+    std::uint32_t processed_prompt_tokens    = 0;
+    std::uint32_t disk_resumed_prompt_tokens = 0;
+    const auto started                       = Clock::now();
     try {
         // Disk tier: a root prefill first loads the longest saved checkpoint its prompt
         // begins with; the loaded tokens count as processed (the admitted Begin stays Root).
         if (disk_kv && !staged.disk_attempted) {
-            processed_prompt_tokens += disk_cache_resume(sequence, request);
+            disk_resumed_prompt_tokens = disk_cache_resume(sequence, request);
+            processed_prompt_tokens += disk_resumed_prompt_tokens;
         }
         if (staged.next_capture < staged.capture_groups.size() &&
             staged.capture_groups[staged.next_capture].frontier == staged.cursor) {
@@ -1359,9 +1361,10 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                         if (++next_capture_offer_id_ == 0) { ++next_capture_offer_id_; }
                         staged.pending_capture_offer = next_capture_offer_id_;
                         return runtime::PrefillStepResult{
-                            .summary                 = summary,
-                            .processed_prompt_tokens = processed_prompt_tokens,
-                            .timing                  = timing.finish(),
+                            .summary                    = summary,
+                            .processed_prompt_tokens    = processed_prompt_tokens,
+                            .disk_resumed_prompt_tokens = disk_resumed_prompt_tokens,
+                            .timing                     = timing.finish(),
                         };
                     }
                 }
@@ -1389,9 +1392,10 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 staged.elapsed_seconds +=
                     std::chrono::duration<double>(Clock::now() - started).count();
                 return runtime::PrefillStepResult{
-                    .summary                 = summary,
-                    .processed_prompt_tokens = processed_prompt_tokens,
-                    .timing                  = timing.finish(),
+                    .summary                    = summary,
+                    .processed_prompt_tokens    = processed_prompt_tokens,
+                    .disk_resumed_prompt_tokens = disk_resumed_prompt_tokens,
+                    .timing                     = timing.finish(),
                 };
             }
             if (staged.cursor != staged.prompt_tokens) {
@@ -1494,9 +1498,10 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         return runtime::PrefillStepResult{
             .summary = summary,
             .round   = runtime::GeneratedRound{.tokens = std::span<const TokenId>(host_tokens, 1)},
-            .processed_prompt_tokens = processed_prompt_tokens,
-            .complete                = true,
-            .timing                  = timing.finish(),
+            .processed_prompt_tokens    = processed_prompt_tokens,
+            .disk_resumed_prompt_tokens = disk_resumed_prompt_tokens,
+            .complete                   = true,
+            .timing                     = timing.finish(),
         };
     } catch (...) {
         timing.begin_wait();

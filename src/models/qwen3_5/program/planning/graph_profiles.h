@@ -14,6 +14,11 @@ mtp_graph_profiles(std::uint32_t capacity, std::uint32_t draft_window, bool qsa_
                                                                     std::uint32_t width,
                                                                     std::uint32_t drafts,
                                                                     bool qsa_split_topk);
+// MTP with --round-columns (0 = off): the columns a round of `rows` rows verifies when the base
+// window `base_width` passes the budget: the widest that fits, never below two. A one-row round
+// keeps the base window.
+[[nodiscard]] std::uint32_t mtp_budget_width(std::uint32_t base_width, std::uint32_t round_columns,
+                                             std::uint32_t rows);
 // The DFlash2 round's profiles.
 [[nodiscard]] std::vector<GraphExecutionProfile> dflash_graph_profiles(std::uint32_t capacity,
                                                                        std::uint32_t draft_window);

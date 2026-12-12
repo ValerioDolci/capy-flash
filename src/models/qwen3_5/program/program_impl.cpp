@@ -114,6 +114,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                       : plan.inputs.mtp_drafts != 0    ? plan.inputs.mtp_drafts
                                                        : plan.inputs.draft_window) +
                      1U),
+      round_columns(plan.inputs.round_columns),
       speculative_backend(plan.inputs.speculative_backend), kv_storage(plan.inputs.kv_storage),
       proposal_head(plan.inputs.proposal_head), vision_enabled(plan.inputs.features.vision),
       vision_rank(plan.inputs.features.vision_rank), use_cuda_graph(plan.inputs.use_cuda_graph),

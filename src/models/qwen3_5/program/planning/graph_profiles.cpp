@@ -71,6 +71,14 @@ std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity, st
     return causal_resource_profiles(capacity, (width - 1U) + drafts, qsa_split_topk);
 }
 
+std::uint32_t mtp_budget_width(std::uint32_t base_width, std::uint32_t round_columns,
+                               std::uint32_t rows) {
+    if (round_columns == 0 || rows <= 1 || rows * base_width <= round_columns) {
+        return base_width;
+    }
+    return std::max(2U, round_columns / rows);
+}
+
 std::vector<GraphExecutionProfile> dflash_graph_profiles(std::uint32_t capacity,
                                                          std::uint32_t draft_window) {
     if (capacity == 0 || draft_window == 0 || draft_window > 15) {

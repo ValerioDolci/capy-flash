@@ -1,8 +1,10 @@
 // Implements: ops/hyper_connection/launch.h (hc_fused_mix_h2048_launch)
 //
-// The small-T route (T <= 8) of a Q8 hyper-connection mixer at H = 2048 and low rank R = 256: the
+// The small-T route (T <= 16) of a Q8 hyper-connection mixer at H = 2048 and low rank R = 256: the
 // two launches of mix_small_t.cu's H = 2560 / R = 320 Q8 route with the lane, the rank and the
-// row-split K_pad of Up at this geometry.
+// row-split K_pad of Up at this geometry. The tokens are the N of one m16n8 MMA tile; past 8 a
+// second tile holds token g + 8 of each lane with the same weight fragments (and an Up + mix thread
+// a second item), so a token column has the same bits at every T.
 //   Down: one cluster of S = 4 CTAs per 16-row tile of Down [R + I, 4 H], one CTA per lane. The
 //     CTA's 16-row lane segment (2048 K) arrives by one tensor-map copy into shared memory
 //     (128-byte swizzle) with its group scales, requested with the lane's norm weights before the
@@ -53,9 +55,10 @@ constexpr int kUpRows     = kS * kCols; // 64
 constexpr int kLowStride  = kR + 8;     // FP16 elements per low row in shared memory
 constexpr int kLineBytes  = 128;
 constexpr int kDownLines  = kH / kLineBytes; // 128-byte lines of a lane row segment
+constexpr int kMaxTokens  = kHcFusedH2048MaxT;
 
 static_assert(kH % (kWarps * 32) == 0 && kR % 64 == 0 && kUpKPad % 128 == 0);
-static_assert(kUpRows == 16 * (kUpThreads / 32) && kHcFusedMaxT * kCols <= kUpThreads);
+static_assert(kUpRows == 16 * (kUpThreads / 32) && 8 * kCols == kUpThreads && kMaxTokens == 16);
 
 // Eight signed Q8 codes widened exactly to FP16 without the conversion pipe: with u = code + 128
 // in [1, 255], the FP16 word 0x6400 | u is 1024 + u, and subtracting 1152 leaves the code.
@@ -157,36 +160,44 @@ __device__ __forceinline__ int down_code_offset(int row, int byte) {
     return line * kLineBytes + ((((byte >> 4) & 7) ^ (line & 7)) << 4) + (byte & 15);
 }
 
+// Columns = 8 tokens per MMA tile in use.
+template <int Columns>
 struct alignas(1024) DownShared {
-    std::int8_t codes[kTile * kH]; // after the contraction: tile sums [16][8] FP32
+    std::int8_t codes[kTile * kH]; // after the contraction: tile sums [16][Columns] FP32
     __half scales[kTile][kScaleRow];
 
     union {
-        __nv_bfloat16 norm[kH];            // the lane's norm weights (activation phase)
-        float warp_sums[kWarps][kTile][8]; // after the contraction
+        __nv_bfloat16 norm[kH];                  // the lane's norm weights (activation phase)
+        float warp_sums[kWarps][kTile][Columns]; // after the contraction
     } stage;
 
-    float squares[kWarps][8];
+    float squares[kWarps][Columns];
     unsigned long long weight_barrier;
 };
 
+template <int Columns>
 struct alignas(128) UpShared {
     std::int8_t codes[kUpRows][kUpKPad]; // four [16][256 B] boxes, one per stream
     __half scales[kUpRows][kUpGroups];
-    __half low[8][kLowStride];
-    float logits[kUpRows][8];
-    float inverse_rms[8 * kS];
+    __half low[Columns][kLowStride];
+    float logits[kUpRows][Columns];
+    float inverse_rms[Columns * kS];
     unsigned long long barrier;
 };
 
-static_assert(sizeof(DownShared) <= 48 * 1024 && sizeof(UpShared) <= 48 * 1024);
-static_assert(kTile * 8 * 4 <= kTile * kH && sizeof(float) * kWarps * kTile * 8 <= kH * 2);
-static_assert((kLowStride * 2) % 16 == 0);
+static_assert(sizeof(DownShared<16>) <= 48 * 1024 && sizeof(UpShared<16>) <= 48 * 1024);
+static_assert(kTile * 16 * 4 <= kTile * kH && sizeof(float) * kWarps * kTile * 8 <= kH * 2);
+static_assert((kLowStride * 2) % 16 == 0 && kTile * 16 <= kThreads);
 
+// Past 8 tokens (kTwo) a lane also commits, normalizes and contracts token g + 8 (the *8 values),
+// and the kernel bounds one CTA per SM for the registers (the grid, S CTAs per 16-row tile, is 68
+// CTAs at R + I = 260).
 template <int Tokens>
-__global__ void __cluster_dims__(kS, 1, 1) __launch_bounds__(kThreads, 2)
+__global__ void __cluster_dims__(kS, 1, 1) __launch_bounds__(kThreads, Tokens > 8 ? 1 : 2)
     hc_down_h2048_kernel(const __grid_constant__ HcFusedMaps maps, HcFusedMix p) {
-    __shared__ DownShared sh;
+    constexpr bool kTwo   = Tokens > 8;
+    constexpr int kTokens = kTwo ? 16 : 8; // token columns of the sums
+    __shared__ DownShared<kTokens> sh;
     const int tid                             = static_cast<int>(threadIdx.x);
     const int lane                            = tid & 31;
     const int warp                            = tid >> 5;
@@ -262,6 +273,46 @@ __global__ void __cluster_dims__(kS, 1, 1) __launch_bounds__(kThreads, 2)
     square += __shfl_xor_sync(0xffffffffU, square, 1);
     square += __shfl_xor_sync(0xffffffffU, square, 2);
     if (quad == 0 && has_token) sh.squares[warp][group] = square;
+    const bool has_token8 = group + 8 < Tokens;
+    std::uint32_t lane_x8[kDownChunks][4];
+    if constexpr (kTwo) {
+        float square8 = 0.0F;
+        if (has_token8) {
+            const __nv_bfloat16* residual = p.residual +
+                                            static_cast<std::int64_t>(kSH) * (group + 8) +
+                                            kH * stream + k_warp + 8 * quad;
+#pragma unroll
+            for (int i = 0; i < kDownChunks; ++i) load_words(raw[i], residual + 32 * i);
+            float inject8 = 0.0F;
+            if (combine) {
+                inject8 = p.previous_inject[stream + kS * (group + 8)];
+                const __nv_bfloat16* y =
+                    p.previous_y + static_cast<std::int64_t>(kH) * (group + 8) + k_warp + 8 * quad;
+#pragma unroll
+                for (int i = 0; i < kDownChunks; ++i) load_words(yv[i], y + 32 * i);
+            }
+#pragma unroll
+            for (int i = 0; i < kDownChunks; ++i) {
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    if (combine) {
+                        const __nv_bfloat162 v = __floats2bfloat162_rn(
+                            __fmaf_rn(inject8, bf16_low(yv[i][w]), bf16_low(raw[i][w])),
+                            __fmaf_rn(inject8, bf16_high(yv[i][w]), bf16_high(raw[i][w])));
+                        lane_x8[i][w] = *reinterpret_cast<const std::uint32_t*>(&v);
+                    } else {
+                        lane_x8[i][w] = raw[i][w];
+                    }
+                    const float a = bf16_low(lane_x8[i][w]), b = bf16_high(lane_x8[i][w]);
+                    square8 = fmaf(a, a, square8);
+                    square8 = fmaf(b, b, square8);
+                }
+            }
+        }
+        square8 += __shfl_xor_sync(0xffffffffU, square8, 1);
+        square8 += __shfl_xor_sync(0xffffffffU, square8, 2);
+        if (quad == 0 && has_token8) sh.squares[warp][group + 8] = square8;
+    }
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     __syncthreads(); // square partials, norm weights, barrier initialized
 
@@ -289,9 +340,35 @@ __global__ void __cluster_dims__(kS, 1, 1) __launch_bounds__(kThreads, 2)
 #pragma unroll
             for (int w = 0; w < 4; ++w) activation[i][w] = 0;
     }
+    std::uint32_t activation8[kDownChunks][4];
+    if constexpr (kTwo) {
+        if (has_token8) {
+            float sum = 0.0F;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) sum += sh.squares[w][group + 8];
+            const float inv = rsqrtf(sum / static_cast<float>(kH) + p.eps);
+            if (tile == 0 && warp == 0 && quad == 0) p.square_sums[stream + kS * (group + 8)] = sum;
+#pragma unroll
+            for (int i = 0; i < kDownChunks; ++i) {
+                const uint4 v =
+                    *reinterpret_cast<const uint4*>(&sh.stage.norm[k_warp + 8 * quad + 32 * i]);
+                const std::uint32_t n[4]{v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int w = 0; w < 4; ++w)
+                    activation8[i][w] =
+                        pack_f16x2(bf16_low(lane_x8[i][w]) * inv * (1.0F + bf16_low(n[w])),
+                                   bf16_high(lane_x8[i][w]) * inv * (1.0F + bf16_high(n[w])));
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < kDownChunks; ++i)
+#pragma unroll
+                for (int w = 0; w < 4; ++w) activation8[i][w] = 0;
+        }
+    }
 
     barrier_wait(weight_barrier);
-    float acc[4] = {};
+    float acc[4] = {}, acc8[4] = {};
 #pragma unroll
     for (int i = 0; i < kDownChunks; ++i) {
         float chunk[4]  = {};
@@ -308,30 +385,46 @@ __global__ void __cluster_dims__(kS, 1, 1) __launch_bounds__(kThreads, 2)
         acc[1]         = fmaf(chunk[1], st, acc[1]);
         acc[2]         = fmaf(chunk[2], sb, acc[2]);
         acc[3]         = fmaf(chunk[3], sb, acc[3]);
+        if constexpr (kTwo) {
+            float chunk8[4] = {};
+            mma_chunk(chunk8, widen_codes(top), widen_codes(bot),
+                      make_uint4(activation8[i][0], activation8[i][1], activation8[i][2],
+                                 activation8[i][3]));
+            acc8[0] = fmaf(chunk8[0], st, acc8[0]);
+            acc8[1] = fmaf(chunk8[1], st, acc8[1]);
+            acc8[2] = fmaf(chunk8[2], sb, acc8[2]);
+            acc8[3] = fmaf(chunk8[3], sb, acc8[3]);
+        }
     }
     __syncthreads(); // norm and codes are dead: their space holds the sums
-    float (*warp_sums)[kTile][8]             = sh.stage.warp_sums;
-    float (*tile_sums)[8]                    = reinterpret_cast<float (*)[8]>(sh.codes);
+    float (*warp_sums)[kTile][kTokens]       = sh.stage.warp_sums;
+    float (*tile_sums)[kTokens]              = reinterpret_cast<float (*)[kTokens]>(sh.codes);
     warp_sums[warp][group][2 * quad]         = acc[0];
     warp_sums[warp][group][2 * quad + 1]     = acc[1];
     warp_sums[warp][group + 8][2 * quad]     = acc[2];
     warp_sums[warp][group + 8][2 * quad + 1] = acc[3];
+    if constexpr (kTwo) {
+        warp_sums[warp][group][8 + 2 * quad]         = acc8[0];
+        warp_sums[warp][group][8 + 2 * quad + 1]     = acc8[1];
+        warp_sums[warp][group + 8][8 + 2 * quad]     = acc8[2];
+        warp_sums[warp][group + 8][8 + 2 * quad + 1] = acc8[3];
+    }
     __syncthreads();
-    if (tid < kTile * 8) {
+    if (tid < kTile * kTokens) {
         float sum = 0.0F;
 #pragma unroll
-        for (int w = 0; w < kWarps; ++w) sum += warp_sums[w][tid / 8][tid % 8];
-        tile_sums[tid / 8][tid % 8] = sum;
+        for (int w = 0; w < kWarps; ++w) sum += warp_sums[w][tid / kTokens][tid % kTokens];
+        tile_sums[tid / kTokens][tid % kTokens] = sum;
     }
     cluster.sync();
-    if (stream == 0 && tid < kTile * 8) {
-        const int row   = row0 + tid / 8;
-        const int token = tid % 8;
+    if (stream == 0 && tid < kTile * kTokens) {
+        const int row   = row0 + tid / kTokens;
+        const int token = tid % kTokens;
         if (token < Tokens && row < p.rows) {
             float lane_sum[kS];
 #pragma unroll
             for (int s = 0; s < kS; ++s)
-                lane_sum[s] = *cluster.map_shared_rank(&tile_sums[tid / 8][token], s);
+                lane_sum[s] = *cluster.map_shared_rank(&tile_sums[tid / kTokens][token], s);
             float v = 0.0F;
 #pragma unroll
             for (int s = 0; s < kS; ++s) v += lane_sum[s];
@@ -350,7 +443,8 @@ __global__ void __cluster_dims__(kS, 1, 1) __launch_bounds__(kThreads, 2)
 template <int Tokens>
 __global__ void __launch_bounds__(kUpThreads)
     hc_up_mix_h2048_kernel(const __grid_constant__ HcFusedMaps maps, HcFusedMix p) {
-    __shared__ UpShared sh;
+    constexpr bool kTwo = Tokens > 8; // a thread also mixes item tid + 128 (token + 8)
+    __shared__ UpShared<kTwo ? 16 : 8> sh;
     const int tid          = static_cast<int>(threadIdx.x);
     const int lane         = tid & 31;
     const int warp         = tid >> 5;
@@ -396,6 +490,25 @@ __global__ void __launch_bounds__(kUpThreads)
             mix_norm[s]  = 1.0F + __bfloat162float(p.norm[kH * s + d]);
         }
     }
+    const bool active8   = tid + kUpThreads < Tokens * kCols;
+    float committed8[kS] = {};
+    if constexpr (kTwo) {
+        if (active8) {
+            const std::int64_t token8 = token + 8;
+            const float y =
+                p.previous_y != nullptr
+                    ? __bfloat162float(p.previous_y[d + static_cast<std::int64_t>(kH) * token8])
+                    : 0.0F;
+#pragma unroll
+            for (int s = 0; s < kS; ++s) {
+                const float h = __bfloat162float(p.residual[kSH * token8 + kH * s + d]);
+                committed8[s] = p.previous_y != nullptr
+                                    ? __bfloat162float(__float2bfloat16_rn(
+                                          __fmaf_rn(p.previous_inject[s + kS * token8], y, h)))
+                                    : h;
+            }
+        }
+    }
 
     cudaGridDependencySynchronize(); // the Down launch has completed: low, square sums, inject
     for (int i = tid; i < Tokens * (kR / 8); i += kUpThreads) {
@@ -408,7 +521,7 @@ __global__ void __launch_bounds__(kUpThreads)
     __syncthreads(); // also orders the barrier initialization before other threads wait on it
     barrier_wait(barrier);
 
-    float acc[4] = {};
+    float acc[4] = {}, acc8[4] = {};
 #pragma unroll
     for (int i = 0; i < kUpGroups; ++i) {
         const int k            = 8 * quad + 32 * i;
@@ -424,11 +537,30 @@ __global__ void __launch_bounds__(kUpThreads)
         acc[1]         = fmaf(chunk[1], st, acc[1]);
         acc[2]         = fmaf(chunk[2], sb, acc[2]);
         acc[3]         = fmaf(chunk[3], sb, acc[3]);
+        if constexpr (kTwo) {
+            float chunk8[4]         = {};
+            const uint4 activation8 = group + 8 < Tokens
+                                          ? *reinterpret_cast<const uint4*>(&sh.low[group + 8][k])
+                                          : make_uint4(0, 0, 0, 0);
+            mma_chunk(chunk8, widen_codes(*reinterpret_cast<const uint2*>(&sh.codes[top_row][k])),
+                      widen_codes(*reinterpret_cast<const uint2*>(&sh.codes[top_row + 8][k])),
+                      activation8);
+            acc8[0] = fmaf(chunk8[0], st, acc8[0]);
+            acc8[1] = fmaf(chunk8[1], st, acc8[1]);
+            acc8[2] = fmaf(chunk8[2], sb, acc8[2]);
+            acc8[3] = fmaf(chunk8[3], sb, acc8[3]);
+        }
     }
     sh.logits[top_row][2 * quad]         = acc[0];
     sh.logits[top_row][2 * quad + 1]     = acc[1];
     sh.logits[top_row + 8][2 * quad]     = acc[2];
     sh.logits[top_row + 8][2 * quad + 1] = acc[3];
+    if constexpr (kTwo) {
+        sh.logits[top_row][8 + 2 * quad]         = acc8[0];
+        sh.logits[top_row][8 + 2 * quad + 1]     = acc8[1];
+        sh.logits[top_row + 8][8 + 2 * quad]     = acc8[2];
+        sh.logits[top_row + 8][8 + 2 * quad + 1] = acc8[3];
+    }
     __syncthreads();
 
     // The gate mix of the item over the CTA's logits [64][8] (row s * 16 + column, token), and the
@@ -444,6 +576,21 @@ __global__ void __launch_bounds__(kUpThreads)
         mixed = fmaf(normalized, sigmoid(sh.logits[s * kCols + column][token]), mixed);
     }
     p.mixed[d + static_cast<std::int64_t>(kH) * token] = __float2bfloat16_rn(mixed * (1.0F / kS));
+    if constexpr (kTwo) {
+        if (!active8) return;
+        const int token8 = token + 8;
+        float mixed8     = 0.0F;
+#pragma unroll
+        for (int s = 0; s < kS; ++s) {
+            if (p.previous_y != nullptr)
+                p.residual[static_cast<std::int64_t>(kSH) * token8 + kH * s + d] =
+                    __float2bfloat16_rn(committed8[s]);
+            const float normalized = committed8[s] * sh.inverse_rms[token8 * kS + s] * mix_norm[s];
+            mixed8 = fmaf(normalized, sigmoid(sh.logits[s * kCols + column][token8]), mixed8);
+        }
+        p.mixed[d + static_cast<std::int64_t>(kH) * token8] =
+            __float2bfloat16_rn(mixed8 * (1.0F / kS));
+    }
 }
 
 using MixKernel = void (*)(HcFusedMaps, HcFusedMix);
@@ -455,7 +602,7 @@ constexpr auto kernels(std::integer_sequence<int, Tokens...>) {
         std::array<MixKernel, sizeof...(Tokens)>{hc_up_mix_h2048_kernel<Tokens + 1>...}};
 }
 
-constexpr auto kKernels = kernels(std::make_integer_sequence<int, kHcFusedMaxT>{});
+constexpr auto kKernels = kernels(std::make_integer_sequence<int, kMaxTokens>{});
 
 CUtensorMap encode_map(CUtensorMapDataType type, const void* base, int rank,
                        const std::uint64_t* dims, const std::uint64_t* strides,
@@ -507,7 +654,7 @@ HcFusedMaps make_maps(const HcFusedMix& p) {
 
 void hc_fused_mix_h2048_launch(const HcFusedMix& params, cudaStream_t stream) {
     if (params.hidden != kH || params.fp4 || params.bf16 || params.rows < kR ||
-        params.rows > kR + kS || params.tokens < 1 || params.tokens > kHcFusedMaxT)
+        params.rows > kR + kS || params.tokens < 1 || params.tokens > kMaxTokens)
         throw std::invalid_argument(
             "hyper_connection small-T route at H = 2048: unsupported mixer");
     const HcFusedMaps maps = make_maps(params);

@@ -53,6 +53,7 @@ struct GenerationMetrics {
     // --log-speculation-detail only: prompt_ngram_overlap of the prompt and all output tokens.
     std::optional<double> prompt_ngram_overlap;
     std::uint32_t prefix_cache_hit_tokens     = 0;
+    std::uint32_t disk_resumed_tokens         = 0;
     ninfer::PrefixReusePath prefix_reuse_path = ninfer::PrefixReusePath::Root;
     ninfer::MaterializationDiagnostics materialization;
     // --prefill-miss-dump: set when this request's prefill qualified and was dumped.

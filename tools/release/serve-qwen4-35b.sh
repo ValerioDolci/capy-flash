@@ -2,7 +2,8 @@
 # Qwen4-35B-A3B launcher for the release tarball: serve-qwen4-35b.sh <artifact.ninfer> [ninfer-serve flags...]
 # The capy-flash serving profile, `ninfer-serve --profile 35b-a3b` (two 16 GB sm_120 boards, no P2P): every routed
 # expert resident on the GPUs (each board the experts of its ID parity), no host copy of them once loaded; INT8 KV,
-# MTP with 3 draft tokens, one request at a time. Environment overrides:
+# MTP with 3 draft tokens (one per request in rounds of three or more requests, with --max-concurrency raised), one
+# request at a time. Environment overrides:
 #   NINFER_HOST (127.0.0.1)  NINFER_PORT (8080)  NINFER_DEVICES (0,1)  NINFER_MAX_CONTEXT (the profile's)
 #   NINFER_MODEL_ID (qwen4-35b-a3b: the `model` name requests must use)
 #   NINFER_CHAT_TEMPLATE: a chat template file instead of the one in the artifact.

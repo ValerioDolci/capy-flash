@@ -23,6 +23,8 @@ inline constexpr std::int32_t kHcWide      = kHcStreams * kHcHidden;
 inline constexpr std::int32_t kHcRank      = 320;
 inline constexpr std::int32_t kHcRowsCap   = kHcRank + kHcStreams;
 inline constexpr std::int32_t kHcFusedMaxT = 8;
+// Q8 at H = 2048 / R = 256 (mix_h2048.cu) runs the small-T route up to two MMA tiles of 8 tokens.
+inline constexpr std::int32_t kHcFusedH2048MaxT = 16;
 
 void grouped_offset_rmsnorm_launch(const Tensor& x, const Tensor& weight, std::int32_t groups,
                                    float eps, Tensor& out, cudaStream_t stream);
@@ -46,7 +48,8 @@ void hyper_connection_combine_launch(const Tensor& y, const Tensor& inject, Tens
 void hyper_connection_expand_launch(const Tensor& x, std::int32_t streams, Tensor& residual,
                                     cudaStream_t stream);
 
-// Small-T mix (T <= 8) over Q8 row-split, NVFP4 or BF16 Down/Up: two launches (mix_small_t.cu).
+// Small-T mix (T <= 8; T <= 16 in Q8 at H = 2048) over Q8 row-split, NVFP4 or BF16 Down/Up: two
+// launches (mix_small_t.cu, mix_h2048.cu).
 // Compiled for H = kHcHidden (every format) and for Q8 at H = 2 kHcHidden, at low rank kHcRank;
 // for Q8 at H = 2 kHcHidden also at low rank 2 kHcRank (three launches: Down on each half of the
 // Down rows, low = [2][T][kHcRank]).
@@ -108,7 +111,7 @@ void hyper_connection_fused_mix_launch(const HcFusedMix& params, std::int32_t ra
 // rank 2 kHcRank, over low = [2][T][kHcRank] (a programmatic dependent of the last Down launch).
 void hc_up_mix_rank640_launch(const HcFusedMix& params, cudaStream_t stream);
 // mix_h2048.cu: both launches (Down, then Up + mix) of the small-T route of Q8 mixers at H = 2048
-// and low rank 256.
+// and low rank 256, T <= kHcFusedH2048MaxT.
 void hc_fused_mix_h2048_launch(const HcFusedMix& params, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail
