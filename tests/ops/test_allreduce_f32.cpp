@@ -34,6 +34,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -160,6 +161,56 @@ int run_eager_case(const char* label, std::int32_t ne0, std::int32_t ne1, std::u
                            with_out ? &buffers.out_t : nullptr, ec, events);
     synchronize_both(ec);
     return buffers.verify(ec, label, oracle(a, b, 1.0), with_out);
+}
+
+// A HostExchange capacity: the one-call buffer and lanes 0 and 1.
+ops::HostExchange::Capacity exchange_capacity(std::size_t call_bytes, std::size_t lane_bytes = 0) {
+    ops::HostExchange::Capacity capacity;
+    capacity.call_bytes    = call_bytes;
+    capacity.lane_bytes[0] = lane_bytes;
+    capacity.lane_bytes[1] = lane_bytes;
+    return capacity;
+}
+
+// The page-locked capacity is fixed at construction: a one-call exchange, a copy or a lane wider
+// than it throws std::logic_error (leaving no lane open), and the exchange keeps working within it.
+int run_capacity_case(const ExecutionContext& ec, ops::HostExchange& exchange,
+                      const ops::PeerEvents& events, std::int32_t ne0, std::int32_t fitting) {
+    int failures = 0;
+    if (exchange.capacity() != static_cast<std::size_t>(ne0) * fitting * 4) {
+        std::cerr << "host exchange capacity: " << exchange.capacity() << " bytes, not the "
+                  << static_cast<std::size_t>(ne0) * fitting * 4 << " given\n";
+        ++failures;
+    }
+    const auto refused = [&](const char* what, const std::function<void()>& call) {
+        try {
+            call();
+            std::cerr << "host exchange capacity: " << what << " past the capacity was accepted\n";
+            ++failures;
+        } catch (const std::logic_error&) {}
+    };
+    RankBuffers wide(ec, ne0, fitting + 1);
+    refused("a one-call fp32 sum",
+            [&] { ops::allreduce_sum_f32(wide.partial_t, wide.staging_t, nullptr, ec, events); });
+    refused("a copy", [&] {
+        exchange.copy(0, wide.partial[0]->data(), wide.staging[1]->data(),
+                      static_cast<std::size_t>(ne0) * (fitting + 1) * 4, ec, events);
+    });
+    std::array<Tensor, 2> lane_buffer, lane_staging;
+    for (int rank = 0; rank < 2; ++rank) {
+        lane_buffer[rank]  = Tensor(wide.out[rank]->data(), DType::BF16, {ne0, fitting + 1});
+        lane_staging[rank] = Tensor(wide.staging[rank]->data(), DType::BF16, {ne0, fitting + 1});
+    }
+    refused("a lane", [&] { exchange.sum_begin(1, lane_buffer, lane_staging, ec); });
+    refused("an unsized lane", [&] { exchange.sum_begin(2, lane_buffer, lane_staging, ec); });
+    if (exchange.sum_open(1) || exchange.sum_open(2)) {
+        std::cerr << "host exchange capacity: a refused lane was left open\n";
+        ++failures;
+    }
+    synchronize_both(ec);
+    failures += run_eager_case("host exchange within its capacity after refusals", ne0, fitting,
+                               251u, true, ec, events);
+    return failures;
 }
 
 // `sites` exchanges of the same buffers in one two-device graph, replayed with fresh inputs: the
@@ -971,9 +1022,9 @@ int main(int argc, char** argv) {
     failures += run_interleaved_case(ec, events, mailbox_events, mailbox);
 
     {
-        // Eager exchanges through pinned host buffers. 4 KiB chunks: many chunks per call;
-        // the first [2560,48] call grows the buffers (both devices drained first).
-        ops::HostExchange exchange(ec, 4096);
+        // Eager exchanges through pinned host buffers sized for [2560,64] FP32 (lanes: 64 BF16
+        // columns). 4 KiB chunks: many chunks per call.
+        ops::HostExchange exchange(ec, exchange_capacity(kHidden * 64 * 4, kHidden * 64 * 2), 4096);
         ops::PeerEvents host_events(ec);
         host_events.attach_host_exchange(&exchange);
         failures += run_eager_case("host exchange [2560]", kHidden, 1, 201u, true, ec, host_events);
@@ -991,15 +1042,13 @@ int main(int argc, char** argv) {
             std::cerr << "split all-reduce available without a host exchange\n";
             ++failures;
         }
-        if (exchange.capacity() < static_cast<std::size_t>(kHidden) * 64 * 4) {
-            std::cerr << "host exchange: buffers did not grow (" << exchange.capacity() << ")\n";
-            ++failures;
-        }
+        failures += run_capacity_case(ec, exchange, host_events, kHidden, 64);
         // A capture ignores the HostExchange: the staged nodes, as without it.
         failures += run_captured_case("captured with host exchange stays staged", kHidden, 1, 5,
                                       false, ec, host_events, nullptr);
-        // Default chunk (8 MiB), a prefill-sized partial: [2560,1024] FP32 = 10 MiB, two chunks.
-        ops::HostExchange wide(ec);
+        // Default chunk (8 MiB), a prefill-sized partial: [2560,1024] FP32 = 10 MiB, two chunks;
+        // lanes of [2560,1024] BF16.
+        ops::HostExchange wide(ec, exchange_capacity(kHidden * 1024 * 4, kHidden * 1024 * 2));
         ops::PeerEvents wide_events(ec);
         wide_events.attach_host_exchange(&wide);
         failures += run_host_exchange_case("host exchange 8 MiB chunks [2560,1024] x3", kHidden,
@@ -1018,7 +1067,8 @@ int main(int argc, char** argv) {
         // peer access. [5120,2048] 1024+1024 is the 27B's chunk-2048 prefill half.
         const bool p2p = ops::enable_peer_access(ec);
         ops::PeerLanes lanes(ec, p2p);
-        ops::HostExchange exchange(ec);
+        // The closing one-call sums: [5120,2048] BF16 at most; the lanes stay unused.
+        ops::HostExchange exchange(ec, exchange_capacity(std::size_t{5120} * 2048 * 2));
         ops::PeerEvents mixed(ec);
         mixed.attach_host_exchange(&exchange);
         mixed.attach_peer_lanes(&lanes);
@@ -1107,7 +1157,8 @@ int main(int argc, char** argv) {
         // The pipelined prefill exchange, every payload, uneven per-rank groups, many 4 KiB
         // chunks per group, back to back, then a pull() through the same pinned buffers.
         using Payload = ops::HostExchange::Payload;
-        ops::HostExchange exchange(ec, 4096);
+        // [2560,100] FP32 pulls at most (and narrower payloads).
+        ops::HostExchange exchange(ec, exchange_capacity(kHidden * 100 * 4), 4096);
         ops::PeerEvents host_events(ec);
         host_events.attach_host_exchange(&exchange);
         failures += run_pipelined_case("pipelined fp16 [2560,96] groups 32+64 / 96 x2 + pull",
@@ -1142,7 +1193,8 @@ int main(int argc, char** argv) {
                                        325u, ec, exchange, host_events, {50});
         failures += run_int8_special_case(ec, exchange);
         failures += run_abandoned_case(ec, exchange, host_events);
-        ops::HostExchange wide(ec);
+        // [2560,2048] payloads and [2560,1024] FP32 pulls: 10 MiB.
+        ops::HostExchange wide(ec, exchange_capacity(kHidden * 2048 * 2));
         ops::PeerEvents wide_events(ec);
         wide_events.attach_host_exchange(&wide);
         failures += run_pipelined_case("pipelined fp16 8 MiB chunks [2560,1024] 512+512 / 1024",
@@ -1157,7 +1209,7 @@ int main(int argc, char** argv) {
     }
 
     {
-        ops::HostExchange exchange(ec, 4096);
+        ops::HostExchange exchange(ec, exchange_capacity(std::size_t{3} << 20), 4096);
         ops::PeerEvents host_events(ec);
         host_events.attach_host_exchange(&exchange);
         failures += run_host_copy_case(ec, exchange, host_events);

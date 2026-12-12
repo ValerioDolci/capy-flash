@@ -18,6 +18,8 @@
 //          linear route family (the A16 routes, whose K partition differs, start under 17);
 //   count  >= 2, else the plan is empty (count 0) and the chunk runs as one call.
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 
 namespace ninfer::models::qwen3_5::execution {
@@ -69,6 +71,25 @@ inline int prefill_overlap_split(int len) {
     constexpr int kAlign = 128, kMinHalf = 384;
     const int split = len / 2 / kAlign * kAlign;
     return split >= kMinHalf && len - split >= kMinHalf ? split : 0;
+}
+
+// The widest column count each split-exchange lane carries over every prompt chunk of 1..chunk
+// columns: lanes 0 and 1 hold the half-chunk overlap's halves, lane s slice s (slices also serve
+// multimodal chunks of any width). The HostExchange lanes are page-locked for these at startup.
+inline std::array<std::int32_t, kPrefillSliceMaxCount> prefill_lane_columns(std::int32_t chunk) {
+    std::array<std::int32_t, kPrefillSliceMaxCount> widest{};
+    for (std::int32_t len = 1; len <= chunk; ++len) {
+        if (const std::int32_t split = prefill_overlap_split(len); split > 0) {
+            widest[0] = std::max(widest[0], split);
+            widest[1] = std::max(widest[1], len - split);
+        }
+        const PrefillSlicePlan plan = prefill_slice_plan(len);
+        for (std::int32_t s = 0; s < plan.count; ++s) {
+            auto& lane = widest[static_cast<std::size_t>(s)];
+            lane       = std::max(lane, plan.columns(s, len));
+        }
+    }
+    return widest;
 }
 
 } // namespace ninfer::models::qwen3_5::execution

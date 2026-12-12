@@ -39,4 +39,26 @@ std::size_t forward_workspace_bytes(const TextConfig& config,
     return bytes;
 }
 
+ops::HostExchange::Capacity host_exchange_capacity(std::int32_t hidden, std::int32_t peer_head_rows,
+                                                   std::int32_t max_tokens,
+                                                   std::int32_t max_logit_columns) {
+    const auto H = static_cast<std::size_t>(hidden);
+    ops::HostExchange::Capacity capacity;
+    capacity.call_bytes =
+        std::max({H * static_cast<std::size_t>(max_tokens) * sizeof(std::uint16_t),
+                  H * static_cast<std::size_t>(kExactMoeExchangeMaxTokens) * sizeof(float),
+                  static_cast<std::size_t>(peer_head_rows) *
+                      static_cast<std::size_t>(max_logit_columns) * sizeof(std::uint16_t)});
+    std::int32_t first = 0, second = 0;
+    for (std::int32_t T = 1; T <= max_tokens; ++T) {
+        if (const std::int32_t split = overlap_split_columns(T); split > 0) {
+            first  = std::max(first, split);
+            second = std::max(second, T - split);
+        }
+    }
+    capacity.lane_bytes[0] = H * static_cast<std::size_t>(first) * sizeof(std::uint16_t);
+    capacity.lane_bytes[1] = H * static_cast<std::size_t>(second) * sizeof(std::uint16_t);
+    return capacity;
+}
+
 } // namespace ninfer::models::inkling2::execution

@@ -259,7 +259,11 @@ Eager calls (every prefill and warmup) are never captured, so `construct_tensor_
 them their own split transport for the prefill overlap, chosen once from peer access and
 `--elastic` ([`eager_transport.h`](../../src/models/qwen3_5/program/tp2/eager_transport.h)):
 `ops::HostExchange` (pinned-host lanes) without P2P or with `--elastic` (the lent workspace is
-VMM memory a UVA pull cannot read); `ops::PeerLanes` with P2P: at `sum_begin` both ranks record
+VMM memory a UVA pull cannot read), whose page-locked buffers are all taken there, for the widest
+prompt chunk, round and logits of the plan (`execution::host_exchange_capacity`; each lane for the
+widest half or slice of `prefill_lane_columns`): serving allocates none, an exchange wider than them
+is a logic error, and a budget too small for them (WSL2 caps page-locked memory) stops the startup
+with the sizes; `ops::PeerLanes` with P2P: at `sum_begin` both ranks record
 their operand complete, a side stream per rank waits on both and pulls the peer's operand
 device-to-device, and `sum_finish` orders the main stream after both pulls and combines with the
 one-call `residual_add`, so the pull overlaps the peer's remaining GEMM with the bits of one call.
@@ -273,8 +277,7 @@ chunks wider than one slice; each slice travels while the next ones are projecte
 projected, each slice is combined as it arrives (`HostExchange::combine_columns`) and the FFN mixer
 runs on its columns while the later slices are still on the links, `MixerTail`: 15k / 54k tokens
 NVFP4 +4.4 / +3.8 %, GSQ-RCO +1.3 / +2.3 %, identical greedy texts), both through
-`HostExchange::begin_sum_f32`, whose pinned buffers the Program reserves at startup for the widest
-prompt chunk; and the chunk's PLE rows gathered on a helper thread while the layers before the PLE
+`HostExchange::begin_sum_f32`; and the chunk's PLE rows gathered on a helper thread while the layers before the PLE
 layer run (`PendingPleRows`). Measured on two RTX 5070 Ti, A B B A, cold prompts of 3.5k / 15k / 54k
 tokens: NVFP4 +3.6 / +8.7 / +4.0 %, GSQ-RCO +4.9 / +6.8 / +5.1 %, identical greedy texts. Under the overlap the chunk's two
 halves (`PlainHalf`: column views of the residual and staging, positions, RoPE, causal envelope)

@@ -137,7 +137,10 @@ int main() {
                   << '\n';
         ops::PeerEvents events(ec);
         failures += run_all(ec, events, "uva copy");
-        ops::HostExchange exchange(ec);
+        // Rank 1's widest block: [100512,3] BF16.
+        ops::HostExchange::Capacity capacity;
+        capacity.call_bytes = std::size_t{100512} * 3 * 2;
+        ops::HostExchange exchange(ec, capacity);
         events.attach_host_exchange(&exchange);
         failures += run_all(ec, events, "host exchange");
         events.attach_host_exchange(nullptr);

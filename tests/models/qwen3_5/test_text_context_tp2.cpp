@@ -851,7 +851,18 @@ void failed_slice_closes_lanes(ExecutionContext& execution, const qwen::Model& s
                 exec::prefill_slice_plan(kTokens).count == 4,
             "the chunk no longer runs as four slices");
     ops::PeerEvents events(execution);
-    ops::HostExchange exchange(execution);
+    const auto& text         = split.config().text;
+    const std::int32_t rows1 = rank1.text.output_head.weight.n;
+    ops::HostExchange exchange(execution, exec::host_exchange_capacity(text, kTokens, 1, 1, rows1));
+    // A refused reservation names the term that sizes it most: here the prompt chunk; the round or
+    // the logits once they are wider.
+    require(exec::host_exchange_bound(text, kTokens, 1, 1, rows1) ==
+                    exec::HostExchangeBound::PromptChunk &&
+                exec::host_exchange_bound(text, kTokens, 1U << 20, 1, rows1) ==
+                    exec::HostExchangeBound::Round &&
+                exec::host_exchange_bound(text, kTokens, 1, 1U << 20, rows1) ==
+                    exec::HostExchangeBound::Logits,
+            "host_exchange_bound names the wrong term");
     events.attach_host_exchange(&exchange);
     require(ops::allreduce_sum_split_available(execution, events), "no split exchange");
 

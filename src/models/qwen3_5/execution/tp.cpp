@@ -8,6 +8,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -59,6 +61,59 @@ TextConfig shard_text_config(const TextConfig& config, int width) {
             divide(out.gdn->linear_num_value_heads, width, "linear_num_value_heads");
     }
     return out;
+}
+
+namespace {
+
+// host_exchange_capacity's terms: the one-call bytes of the widest prompt chunk, round and logits,
+// and the plain residual's lane bytes (which scale with the prompt chunk).
+struct HostExchangeTerms {
+    std::size_t prompt = 0, round = 0, logits = 0;
+    std::array<std::size_t, ops::HostExchange::kSumLanes> lanes{};
+};
+
+HostExchangeTerms host_exchange_terms(const TextConfig& config, std::uint32_t prompt_columns,
+                                      std::uint32_t round_columns, std::uint32_t logit_columns,
+                                      std::int32_t peer_head_rows) {
+    const auto hidden = static_cast<std::size_t>(config.hidden_size);
+    HostExchangeTerms terms;
+    terms.prompt = hidden * prompt_columns * sizeof(std::uint16_t);
+    terms.round = hidden * round_columns * (config.qwen4() ? sizeof(float) : sizeof(std::uint16_t));
+    terms.logits = static_cast<std::size_t>(peer_head_rows) * logit_columns * sizeof(std::uint16_t);
+    if (!config.hyper_connection) {
+        const auto lanes = prefill_lane_columns(static_cast<std::int32_t>(prompt_columns));
+        for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+            terms.lanes[lane] =
+                hidden * static_cast<std::size_t>(lanes[lane]) * sizeof(std::uint16_t);
+        }
+    }
+    return terms;
+}
+
+} // namespace
+
+ops::HostExchange::Capacity host_exchange_capacity(const TextConfig& config,
+                                                   std::uint32_t prompt_columns,
+                                                   std::uint32_t round_columns,
+                                                   std::uint32_t logit_columns,
+                                                   std::int32_t peer_head_rows) {
+    const HostExchangeTerms terms =
+        host_exchange_terms(config, prompt_columns, round_columns, logit_columns, peer_head_rows);
+    ops::HostExchange::Capacity capacity;
+    capacity.call_bytes = std::max({terms.prompt, terms.round, terms.logits});
+    capacity.lane_bytes = terms.lanes;
+    return capacity;
+}
+
+HostExchangeBound host_exchange_bound(const TextConfig& config, std::uint32_t prompt_columns,
+                                      std::uint32_t round_columns, std::uint32_t logit_columns,
+                                      std::int32_t peer_head_rows) {
+    const HostExchangeTerms terms =
+        host_exchange_terms(config, prompt_columns, round_columns, logit_columns, peer_head_rows);
+    std::size_t prompt = terms.prompt;
+    for (const std::size_t lane : terms.lanes) { prompt += lane; }
+    if (terms.logits > prompt && terms.logits >= terms.round) { return HostExchangeBound::Logits; }
+    return terms.round > prompt ? HostExchangeBound::Round : HostExchangeBound::PromptChunk;
 }
 
 std::size_t output_head_split_workspace_bytes(const LinearParameters& shard, std::int32_t first,

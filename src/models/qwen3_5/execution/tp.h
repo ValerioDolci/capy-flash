@@ -59,6 +59,28 @@ struct OrdinaryPeerFrame {
 // Views a rank-1 OrdinaryDecodeState's ingress fields; the frame must be resident on rank 1.
 [[nodiscard]] OrdinaryPeerFrame ordinary_peer_frame(const qwen3_5::OrdinaryDecodeState& frame);
 
+// Page-locked bytes of the HostExchange for the widest exchanges a Program plans: prompt chunks of
+// up to `prompt_columns` (the BF16 all-reduces of [hidden, T] - mixer and FFN closes, the MTP input
+// projection, the drafter -, the FP16/INT8 payload of the column-group exchanges and, on the plain
+// residual, the split-phase lanes of prefill_lane_columns), decode and verification rounds of up to
+// `round_columns` (FP32 partials on Qwen4Exp outside prompt chunks), and the vocabulary-split head
+// gathered over up to `logit_columns` columns (rank 1's `peer_head_rows` BF16 rows).
+[[nodiscard]] ops::HostExchange::Capacity host_exchange_capacity(const TextConfig& config,
+                                                                 std::uint32_t prompt_columns,
+                                                                 std::uint32_t round_columns,
+                                                                 std::uint32_t logit_columns,
+                                                                 std::int32_t peer_head_rows);
+
+// The part of host_exchange_capacity (same arguments) that sizes it most, so that a refused
+// allocation names what lowers it: the prompt chunk (its one-call buffer and lanes), the widest
+// round, or the gathered logits.
+enum class HostExchangeBound { PromptChunk, Round, Logits };
+[[nodiscard]] HostExchangeBound host_exchange_bound(const TextConfig& config,
+                                                    std::uint32_t prompt_columns,
+                                                    std::uint32_t round_columns,
+                                                    std::uint32_t logit_columns,
+                                                    std::int32_t peer_head_rows);
+
 // Vocabulary-split output head. Rank r projects `hidden[r]` [H,C] through its head shard
 // [V_r,H] into `partial[r]` [V_r,C]; V = V_0 + V_1, rank 0 first.
 [[nodiscard]] std::size_t output_head_split_workspace_bytes(const LinearParameters& shard,

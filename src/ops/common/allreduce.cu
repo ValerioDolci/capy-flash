@@ -46,6 +46,12 @@ void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(message); }
 }
 
+std::string mib(std::size_t bytes) {
+    char text[32];
+    std::snprintf(text, sizeof text, "%.2f MiB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    return text;
+}
+
 void require_two_devices(const ExecutionContext& ec, const char* message) {
     require(ec.tp == 2 && ec.dev[0].has_value() && ec.dev[1].has_value(), message);
     require(ec.dev[0]->device != ec.dev[1]->device, message);
@@ -414,11 +420,44 @@ cudaStream_t create_receive_stream(bool by_kernel) {
 }
 } // namespace
 
-HostExchange::HostExchange(const ExecutionContext& ec, std::size_t chunk_bytes)
+HostExchange::HostExchange(const ExecutionContext& ec, const Capacity& capacity,
+                           std::size_t chunk_bytes)
     : chunk_bytes_(chunk_bytes) {
     require_two_devices(ec, "HostExchange: requires an ExecutionContext with two distinct devices");
     require(chunk_bytes_ > 0 && chunk_bytes_ % 256 == 0,
             "HostExchange: chunk must be a multiple of 256 bytes");
+    // Every page-locked buffer first, before any stream or event exists: a refusal releases what
+    // was taken and throws with nothing else to undo.
+    std::vector<std::byte**> taken;
+    const auto take = [&](std::byte*& slot, std::size_t bytes) {
+        if (bytes == 0) { return; }
+        void* p                 = nullptr;
+        const cudaError_t error = cudaHostAlloc(&p, bytes, cudaHostAllocPortable);
+        if (error == cudaSuccess) {
+            slot = static_cast<std::byte*>(p);
+            taken.push_back(&slot);
+            return;
+        }
+        (void)cudaGetLastError();
+        for (std::byte** held : taken) {
+            (void)cudaFreeHost(*held);
+            *held = nullptr;
+        }
+        std::size_t lanes = 0;
+        for (const std::size_t lane : capacity.lane_bytes) { lanes += lane; }
+        throw std::runtime_error("HostExchange: cannot page-lock " +
+                                 mib(2 * (capacity.call_bytes + lanes)) +
+                                 " of host memory for the tensor-parallel exchange (" +
+                                 mib(capacity.call_bytes) + " one-call buffer and " + mib(lanes) +
+                                 " of prefill lanes per GPU): " + cudaGetErrorName(error) + ": " +
+                                 cudaGetErrorString(error));
+    };
+    for (std::byte*& h : host_) { take(h, capacity.call_bytes); }
+    capacity_ = capacity.call_bytes;
+    for (std::size_t i = 0; i < lanes_.size(); ++i) {
+        for (std::byte*& h : lanes_[i].host) { take(h, capacity.lane_bytes[i]); }
+        lanes_[i].capacity = capacity.lane_bytes[i];
+    }
     const CurrentDeviceGuard guard;
     receive_by_kernel_ =
         xin_kernel_enabled() && !pair_can_access_peer(ec.dev[0]->device, ec.dev[1]->device);
@@ -498,22 +537,8 @@ bool HostExchange::serves(const ExecutionContext& ec) const noexcept {
 
 void HostExchange::reserve(std::size_t bytes, std::size_t chunks, const ExecutionContext& ec) {
     if (bytes > capacity_) {
-        // Earlier exchanges may still read or write the old buffers: drain both devices.
-        for (int rank = 0; rank < 2; ++rank) {
-            CurrentDeviceGuard::set(ec.dev[rank]->device);
-            CUDA_CHECK(cudaDeviceSynchronize());
-        }
-        for (std::byte*& h : host_) {
-            if (h != nullptr) { CUDA_CHECK(cudaFreeHost(h)); }
-            h = nullptr;
-        }
-        capacity_ = 0;
-        for (std::byte*& h : host_) {
-            void* p = nullptr;
-            CUDA_CHECK(cudaHostAlloc(&p, bytes, cudaHostAllocPortable));
-            h = static_cast<std::byte*>(p);
-        }
-        capacity_ = bytes;
+        throw std::logic_error("HostExchange: an exchange of " + mib(bytes) + " exceeds the " +
+                               mib(capacity_) + " one-call buffer reserved at startup");
     }
     for (int rank = 0; rank < 2; ++rank) {
         auto& events = chunk_done_[static_cast<std::size_t>(rank)];
@@ -525,13 +550,6 @@ void HostExchange::reserve(std::size_t bytes, std::size_t chunks, const Executio
             events.push_back(e);
         }
     }
-}
-
-void HostExchange::reserve_sum_f32(std::size_t elements, const ExecutionContext& ec) {
-    require(serves(ec), "HostExchange: serves another device pair");
-    require(!pending_.active, "HostExchange: reserve_sum_f32 while a call is open");
-    const CurrentDeviceGuard guard;
-    reserve(elements * 2, 0, ec); // the 16-bit payload; the int8 payload is narrower
 }
 
 void HostExchange::pull(const std::array<const void*, 2>& source,
@@ -979,22 +997,9 @@ constexpr std::size_t kLaneChunkBytes = std::size_t{2} << 20;
 void HostExchange::reserve_lane(Lane& lane, std::size_t bytes, std::size_t chunks,
                                 const ExecutionContext& ec) {
     if (bytes > lane.capacity) {
-        // An earlier call of this lane may still read or write the old buffers.
-        for (int rank = 0; rank < 2; ++rank) {
-            CurrentDeviceGuard::set(ec.dev[rank]->device);
-            CUDA_CHECK(cudaDeviceSynchronize());
-        }
-        for (std::byte*& h : lane.host) {
-            if (h != nullptr) { CUDA_CHECK(cudaFreeHost(h)); }
-            h = nullptr;
-        }
-        lane.capacity = 0;
-        for (std::byte*& h : lane.host) {
-            void* p = nullptr;
-            CUDA_CHECK(cudaHostAlloc(&p, bytes, cudaHostAllocPortable));
-            h = static_cast<std::byte*>(p);
-        }
-        lane.capacity = bytes;
+        throw std::logic_error("HostExchange: lane " + std::to_string(&lane - lanes_.data()) +
+                               " needs " + mib(bytes) + ", " + mib(lane.capacity) +
+                               " reserved at startup");
     }
     for (int rank = 0; rank < 2; ++rank) {
         grow(lane.chunk_done[static_cast<std::size_t>(rank)], chunks, ec.dev[rank]->device);

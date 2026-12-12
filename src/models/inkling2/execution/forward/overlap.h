@@ -48,6 +48,12 @@ namespace ninfer::models::inkling2::execution {
 inline constexpr std::int32_t kOverlapAlign   = 128;
 inline constexpr std::int32_t kOverlapMinHalf = 384;
 
+// The first half's columns of a T-column call, or 0 when the call runs in one piece.
+inline constexpr std::int32_t overlap_split_columns(std::int32_t T) noexcept {
+    const std::int32_t split = T / 2 / kOverlapAlign * kOverlapAlign;
+    return split >= kOverlapMinHalf && T - split >= kOverlapMinHalf ? split : 0;
+}
+
 template <class Arena>
 struct Forward<Arena>::Half {
     enum class Open { None, Attention, Moe };
@@ -65,8 +71,8 @@ struct Forward<Arena>::Half {
 
 template <class Arena>
 std::int32_t Forward<Arena>::overlap_split(std::int32_t T) const {
-    const std::int32_t split = T / 2 / kOverlapAlign * kOverlapAlign;
-    if (width_ != 2 || split < kOverlapMinHalf || T - split < kOverlapMinHalf) { return 0; }
+    const std::int32_t split = overlap_split_columns(T);
+    if (width_ != 2 || split == 0) { return 0; }
     if constexpr (kExecute) {
         if (r_[0].record != nullptr ||
             !ops::allreduce_sum_split_available(*tp_.execution, *tp_.events)) {

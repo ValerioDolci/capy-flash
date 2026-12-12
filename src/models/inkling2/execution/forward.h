@@ -337,4 +337,14 @@ extern template class Forward<WorkspaceLayoutBuilder>;
                                                   int width, std::int32_t max_tokens,
                                                   std::int32_t max_logit_columns);
 
+// Page-locked bytes of the tp 2 HostExchange for calls of up to `max_tokens` columns and up to
+// `max_logit_columns` logit columns: the BF16 all-reduces of [hidden, T] (attention output, MoE
+// output past the exact widths, the drafters' row-parallel projections), the exact FP32 MoE
+// exchange of the narrow calls, rank 1's `peer_head_rows` BF16 logit rows gathered on rank 0, and
+// lanes 0 and 1 for the overlap's halves.
+[[nodiscard]] ops::HostExchange::Capacity host_exchange_capacity(std::int32_t hidden,
+                                                                 std::int32_t peer_head_rows,
+                                                                 std::int32_t max_tokens,
+                                                                 std::int32_t max_logit_columns);
+
 } // namespace ninfer::models::inkling2::execution

@@ -210,9 +210,22 @@ public:
             const bool peer_access = ops::enable_peer_access(execution_);
             events_.emplace(execution_);
             if (!peer_access) {
-                // Chunks of 1 MiB: each chunk's host-to-device leg overlaps the next chunk's
-                // device-to-host leg (the prefill exchanges are 4.7-9.4 MB per visit).
-                exchange_.emplace(execution_, std::size_t(1) << 20);
+                // Page-locked once, for the widest call (the prefill chunk, or a round of every
+                // lane) and the widest logits. Chunks of 1 MiB: each chunk's host-to-device leg
+                // overlaps the next chunk's device-to-host leg (the prefill exchanges are 4.7-9.4
+                // MB per visit).
+                const std::uint32_t round = lanes_ * (layout_.draft_tokens + 1U);
+                const auto capacity       = exec::host_exchange_capacity(
+                    std::int32_t(config_.hidden_size), parameters_[1]->text.output_head.weight.n,
+                    std::int32_t(std::max(layout_.forward_tokens, round)),
+                    std::int32_t(std::max(layout_.logit_columns, round)));
+                try {
+                    exchange_.emplace(execution_, capacity, std::size_t(1) << 20);
+                } catch (const std::runtime_error& error) {
+                    throw std::runtime_error(std::string(error.what()) +
+                                             ". It grows with --prefill-chunk (" +
+                                             std::to_string(layout_.prefill_chunk) + " here)");
+                }
                 events_->attach_host_exchange(&*exchange_);
             }
         }

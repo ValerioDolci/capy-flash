@@ -220,11 +220,27 @@ private:
  * inputs_ready(r); the peer's last host-to-device chunk precedes pull_done(1-r), which rank r's
  * stream waits for before its combine (so its operand is not overwritten while being read) and
  * which precedes the next call's inputs_ready(r) (so its host buffer is not overwritten while the
- * peer still reads it). The buffers grow on demand; growing synchronizes both devices first.
+ * peer still reads it).
+ *
+ * Page-locked memory: the exchange takes all of it at construction, for the Capacity its owner
+ * derives from the widest exchange it plans (prompt chunk, decode round, logits), and allocates
+ * none afterwards. A refused allocation there throws std::runtime_error with the sizes; an exchange
+ * wider than the capacity throws std::logic_error and enqueues nothing.
  */
 class HostExchange {
 public:
-    explicit HostExchange(const ExecutionContext& ec, std::size_t chunk_bytes = 8u << 20);
+    // Independent split-phase lanes (sum_begin / sum_finish).
+    static constexpr int kSumLanes = 8;
+
+    // Page-locked bytes per rank: the one-call buffer (pull, copy, begin_sum_f32) and each
+    // split-phase lane's buffer (0: the lane is never used).
+    struct Capacity {
+        std::size_t call_bytes = 0;
+        std::array<std::size_t, kSumLanes> lane_bytes{};
+    };
+
+    HostExchange(const ExecutionContext& ec, const Capacity& capacity,
+                 std::size_t chunk_bytes = 8u << 20);
     ~HostExchange();
     HostExchange(const HostExchange&)            = delete;
     HostExchange& operator=(const HostExchange&) = delete;
@@ -246,11 +262,6 @@ public:
               const ExecutionContext& ec, const PeerEvents& events);
 
     [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
-
-    // Sizes the pinned buffers for column-group exchanges (begin_sum_f32) of up to `elements`
-    // FP32 values, so the widest prompt chunk does not stop both devices to grow them on its
-    // first exchange. Call with both devices idle (startup).
-    void reserve_sum_f32(std::size_t elements, const ExecutionContext& ec);
 
     // ---- The TP2 prefill MoE exchange, by column groups, with a narrow payload ----------------
     //
@@ -341,10 +352,9 @@ public:
     // its own event recorded at begin, so finishing one lane never waits for a later lane. After
     // sum_finish, rank r's stream is ordered after every copy of the lane (the post-condition of
     // allreduce_sum()), so staged and lane calls interleave freely. Eager only (the caller checks
-    // that neither stream is capturing); the lanes' pinned buffers are their own, grown on demand
-    // (growing synchronizes both devices). Eight lanes: the 27B prefill overlap opens two (one per
-    // half-chunk); the sliced prefill one per column slice, up to eight.
-    static constexpr int kSumLanes = 8;
+    // that neither stream is capturing); the lanes' pinned buffers are their own (Capacity::
+    // lane_bytes). Eight lanes: the 27B prefill overlap opens two (one per half-chunk); the sliced
+    // prefill one per column slice, up to eight.
     void sum_begin(int lane, const std::array<Tensor, 2>& buffer,
                    const std::array<Tensor, 2>& staging, const ExecutionContext& ec);
     void sum_finish(int lane, const ExecutionContext& ec);
@@ -354,6 +364,8 @@ public:
     }
 
 private:
+    // An exchange of `bytes` in `chunks` chunks through the one-call buffers: std::logic_error past
+    // the capacity, otherwise the chunk events it needs.
     void reserve(std::size_t bytes, std::size_t chunks, const ExecutionContext& ec);
     static void grow(std::vector<cudaEvent_t>& events, std::size_t count, int device);
 
@@ -402,6 +414,7 @@ private:
         std::array<std::vector<cudaEvent_t>, 2> chunk_done;
     };
 
+    // reserve() for a lane's buffers.
     void reserve_lane(Lane& lane, std::size_t bytes, std::size_t chunks,
                       const ExecutionContext& ec);
     std::array<Lane, kSumLanes> lanes_;

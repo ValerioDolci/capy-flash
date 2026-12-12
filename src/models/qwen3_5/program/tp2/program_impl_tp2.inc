@@ -220,17 +220,46 @@ void ProgramImpl::construct_tensor_parallel(const SequencePlanImpl& plan,
                                     host_exchange_env ? host_exchange_env : "",
                                     peer_overlap_env ? peer_overlap_env : "");
             if (eager.host_exchange) {
-                host_exchange.emplace(*execution_context);
-                peer_events->attach_host_exchange(&*host_exchange);
-                // The hyper-connection residual exchanges whole prompt chunks by column groups:
-                // their pinned buffers exist before the first prompt (growing them stops both
-                // devices and pins ~0.2 s per 100 MiB in the middle of a chunk).
-                if (parameters.model.config().text.hyper_connection) {
-                    host_exchange->reserve_sum_f32(
-                        static_cast<std::size_t>(parameters.model.config().text.hidden_size) *
-                            std::min(plan.prefill_chunk, plan.inputs.capacity),
-                        *execution_context);
+                // All of its page-locked memory now, for the widest prompt chunk, round and
+                // logits the plan runs: serving allocates none, and a budget too small for it
+                // stops the startup here instead of a prompt later.
+                const std::uint32_t prompt = std::min(plan.prefill_chunk, plan.inputs.capacity);
+                const std::uint32_t round  = max_concurrency * (draft_window + 1U);
+                const std::uint32_t logits =
+                    std::max(round, causal_scoring ? kCausalScoreTile : 1U);
+                const TextConfig& text     = parameters.model.config().text;
+                const std::int32_t rows1   = peer_parameters->text.output_head.weight.n;
+                try {
+                    host_exchange.emplace(*execution_context,
+                                          execution::host_exchange_capacity(text, prompt, round,
+                                                                            logits, rows1));
+                } catch (const std::runtime_error& error) {
+                    // Name what sizes the buffers most, and a flag only where one lowers it.
+                    std::string cause;
+                    switch (execution::host_exchange_bound(text, prompt, round, logits, rows1)) {
+                    case execution::HostExchangeBound::PromptChunk:
+                        cause = plan.qwen4_base_chunk > 0
+                                    ? "the routed experts' prompt chunk of " +
+                                          std::to_string(prompt) + " columns, which no flag sets"
+                                    : "--prefill-chunk (" + std::to_string(prompt) +
+                                          " here); a smaller one lowers it";
+                        break;
+                    case execution::HostExchangeBound::Logits:
+                        if (causal_scoring) {
+                            cause = "the scoring tile of " + std::to_string(logits) +
+                                    " logit columns, which no flag sets";
+                            break;
+                        }
+                        [[fallthrough]];
+                    case execution::HostExchangeBound::Round:
+                        cause = "--max-concurrency x (--draft-tokens + 1) (" +
+                                std::to_string(round) + " columns here); fewer lower it";
+                        break;
+                    }
+                    throw std::runtime_error(std::string(error.what()) +
+                                             ". Mostly sized by " + cause);
                 }
+                peer_events->attach_host_exchange(&*host_exchange);
             }
             if (eager.peer_lanes) {
                 peer_lanes.emplace(*execution_context, eager.peer_lanes_direct);

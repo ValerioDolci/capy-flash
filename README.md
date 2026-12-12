@@ -29,7 +29,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.6**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.7**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -657,6 +657,17 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.17.7** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.7)): no crash when page-locked
+memory runs out during a prompt on two GPUs
+- On two GPUs the exchange between the cards now page-locks all its host buffers at startup, sized for the widest prompt
+  chunk and round, and never while serving. Before, a prompt that needed a wider buffer asked for a few MiB more, and on a
+  system whose page-locked memory was used up (WSL2, [#149](https://github.com/ValerioDolci/capy-flash/issues/149)) the
+  engine aborted in the middle of the prompt.
+- If the memory is not there at startup, the server exits with a message that gives the size and the flag that lowers it
+  (`--prefill-chunk`).
+- It costs page-locked memory from the start: 66 MiB on the 27B with `--prefill-chunk 1024`, 122 MiB with its launcher's
+  flags, 73 MiB on Inkling 2 Mini; Qwen4-35B-A3B and Flash-Next already reserved theirs. Tokens and speed as in v0.17.6.
 
 **v0.17.6** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.6)): Qwen4-35B-A3B decodes
 several requests together much faster

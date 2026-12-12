@@ -420,10 +420,6 @@ public:
         if (tp == 2) {
             peer_ = ops::enable_peer_access(*execution_);
             events_.emplace(*execution_);
-            if (!peer_) {
-                exchange_.emplace(*execution_, std::size_t(1) << 20);
-                events_->attach_host_exchange(&*exchange_);
-            }
         }
         reader_.emplace(artifact);
         models::LoadOptions options{};
@@ -450,6 +446,15 @@ public:
         for (int r = 0; r < tp; ++r) {
             const ScopedCurrentDevice scope(r);
             parameters_[r] = std::make_unique<exec::Parameters>(*model_, r);
+        }
+        if (tp == 2 && !peer_) {
+            // The Program's exchange (inkling2/program/execution.cpp) for these call bounds.
+            exchange_.emplace(*execution_,
+                              exec::host_exchange_capacity(
+                                  std::int32_t(config_.hidden_size),
+                                  parameters_[1]->text.output_head.weight.n, max_block, max_logits),
+                              std::size_t(1) << 20);
+            events_->attach_host_exchange(&*exchange_);
         }
         std::array<exec::ForwardRank<WorkspaceArena>, 2> plan_ranks{};
         for (int r = 0; r < tp; ++r) {
