@@ -266,8 +266,7 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
 - **What it does not do (yet):** one GPU, or the routed experts on the CPU (`--experts offload`, which implements
   Flash-Next's expert geometry only); more than one request at a time is not part of the profile (the server accepts
   up to 8 with `--max-concurrency`, the ceiling of the Qwen models, and without `--kv-capacity` they share one KV pool
-  of `--max-context` tokens; with three or more requests in a round the profile's `--round-columns 8` verifies one
-  draft per request instead of three: [measured](docs/serving/capy-flash.md#profiles)); images together with
+  of `--max-context` tokens: [speed with several requests](docs/serving/capy-flash.md#profiles)); images together with
   `--kv-ram-active` were not tried.
 
 Support for the dense Qwen4 architecture (`Qwen4ForConditionalGeneration`) ships ready for the 27B: at hidden size
@@ -660,22 +659,18 @@ The app's tests run without a GPU: `cd app && python3 -m unittest discover -s te
 ## What's new
 
 **v0.17.6** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.6)): Qwen4-35B-A3B decodes
-three to eight requests together faster
-- `--round-columns N` (MTP only, off by default) caps the columns a decode round of several requests verifies: when
-  `--draft-tokens` + 1 per request would pass N, every request in the round verifies the widest window that fits, at
-  least one draft ([options](docs/serving/options.md)). `--profile 35b-a3b` (`serve-qwen4-35b.sh`) sets 8, so with
-  `--max-concurrency` raised, rounds of three to eight requests verify one draft per request instead of three.
-- Past eight columns per round, Qwen4-35B-A3B's Q8 projections take the sliced-K MMA routes (up to 32 columns) and its
-  hyper-connections the fused route (up to 16) instead of slower general routes. Two RTX 5070 Ti, ~3.4k-token prompts,
-  2,048-token answers, `--max-concurrency 8`: 3 requests 374 → 631 tok/s, 4: 479 → 765, 5: 401 → 814, 8: 506 → 964
-  ([measured](docs/serving/capy-flash.md#profiles)). One request alone decodes at 321 tok/s instead of 330 with
-  `--max-concurrency 8`, and as before with the profile's one request at a time.
-- With three or more requests in a round the 35B's greedy texts can differ from v0.17.5: same precision, another
-  verifier batch and, past eight columns, another summation order (no loss on MMLU-Pro in our paired checks). A single
-  request decodes on the routes of v0.17.5; a prompt block of 9 to 32 tokens takes the new ones. The other models run as
-  in v0.17.5.
-- A prompt resumed from the disk tier of the context cache now counts as reused in `usage.cached_tokens` and in the
-  request log, which also reports it as `disk_resumed_tokens` ([execution behavior](docs/serving/execution.md)).
+several requests together much faster
+- `--round-columns N` (with `--spec mtp`, off by default) caps the tokens a decode round of several requests verifies: when
+  a round would pass N, every request verifies fewer drafts, never less than one ([options](docs/serving/options.md)).
+  `--profile 35b-a3b` sets 8, so with `--max-concurrency` raised three to eight requests verify one draft each instead of
+  three.
+- Past eight tokens per round, the 35B's Q8 projections and hyper-connections now stay on fast kernels instead of falling
+  back to slow general ones.
+- On two RTX 5070 Ti with `--max-concurrency 8`: four requests 479 → 765 tok/s, eight 506 → 964
+  ([measured](docs/serving/capy-flash.md#profiles)). One request at a time, the profile's default, runs as in v0.17.5;
+  with three or more requests greedy replies can differ where two tokens are almost tied (no loss on MMLU-Pro).
+- A prompt resumed from the disk tier of the context cache now counts as reused, in `usage.cached_tokens` and as
+  `disk_resumed_tokens` in the request log ([execution behavior](docs/serving/execution.md)).
 
 **v0.17.5** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.5)): a system prompt built in
 layers is reused layer by layer, a repeated request decodes at full speed again, a full KV pool no longer stops the engine
