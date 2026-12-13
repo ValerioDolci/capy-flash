@@ -171,8 +171,15 @@ ConstructedModel construct_model(const EngineOptions& options, ExecutionContext&
              device.props.name, device.props.major, device.props.minor),
                    .prefill_signature = signature},
         options.context_cost.preset_path);
+    // An automatic prefill chunk (EngineOptions::prefill_chunk 0) is 1024 here.
+    EngineOptions planned = options;
+    if (planned.prefill_chunk == 0) {
+        planned.prefill_chunk = runtime::kAutomaticPrefillChunks.back();
+    }
+    instance->prefill_chunk           = planned.prefill_chunk;
+    instance->prefill_chunk_automatic = options.prefill_chunk == 0;
     auto planner = make_sequence_planner(instance->parameters, instance->peer_parameters.get(),
-                                         execution, options);
+                                         execution, planned);
     const auto budgets = rank_free_bytes(execution);
     auto resolution    = runtime::resolve_kv_capacity_symmetric(options.kv_capacity,
                                                                 planner.capacity_curve(), budgets);

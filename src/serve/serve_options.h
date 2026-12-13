@@ -41,7 +41,7 @@ struct ServeOptions {
     std::uint32_t max_pending_requests   = 16;
     std::uint32_t pending_timeout_ms     = kDefaultPendingTimeoutMs;
     float decode_share                   = 0.0F; // --decode-share (EngineOptions::decode_share)
-    std::uint32_t prefill_chunk          = 1024;
+    std::uint32_t prefill_chunk          = 1024; // --prefill-chunk; 0 = auto
     std::uint32_t kv_lease_window_tokens = 4096; // --kv-lease-window; 0 = reserve max_tokens
     std::filesystem::path context_cost_presets;
     std::uint32_t log_stats_interval_ms  = 5000; // 0 disables periodic Engine throughput logs

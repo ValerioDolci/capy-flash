@@ -76,6 +76,16 @@ KvCapacityPolicy parse_kv_capacity(const char* text) {
     return KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(value));
 }
 
+// `auto` is 0 (EngineOptions::prefill_chunk: the Engine chooses the chunk at startup).
+std::uint32_t parse_prefill_chunk(const char* text) {
+    if (std::string_view(text) == "auto") { return 0; }
+    const int value = parse_nonnegative_int(text, "prefill-chunk");
+    if (value == 0 || value % 128 != 0) {
+        throw std::invalid_argument("--prefill-chunk must be auto or a positive multiple of 128");
+    }
+    return static_cast<std::uint32_t>(value);
+}
+
 } // namespace
 
 std::uint32_t resolve_turn_anchors(std::optional<std::uint32_t> configured,
@@ -192,7 +202,9 @@ const std::vector<ServeProfile>& serve_profiles() {
         // in NVFP4, no CPU path and no host copy once loaded), so no elastic KV (it trades KV
         // against offloaded expert slots). With --max-concurrency raised, a round of three or more
         // requests verifies one draft each (--round-columns 8): three drafts per request cost more
-        // than they save there.
+        // than they save there. The prefill chunk is the widest that fits the KV asked for (8192
+        // prefills faster than 1024, with the same greedy text, but does not fit every
+        // --max-concurrency / --kv-capacity / --vision combination).
         {"35b-a3b",
          {"--tp",
           "2",
@@ -216,7 +228,9 @@ const std::vector<ServeProfile>& serve_profiles() {
           "4096",
           "--host-state-slots",
           "8",
-          "--embedding-host"}},
+          "--embedding-host",
+          "--prefill-chunk",
+          "auto"}},
         // Qwen3.8-Flash-Next on ONE 16 GB GPU (GSQ-RCO 64 GB edition, 57 GiB of RAM): the
         // flash-next configuration at one device with small RAM caches. 8 Host StateImages
         // (+0.66 GiB pinned): at one device only 1 Device StateImage fits, and with 2 Host ones
@@ -388,8 +402,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--port N] [--api-key KEY|--api-key-file FILE] "
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--max-concurrency N] "
            "[--max-pending-requests N] [--pending-timeout-ms N] [--decode-share F] "
-           "[--prefill-chunk N] [--kv-lease-window N] [--log-stats-interval-ms N] [--device N] "
-           "[--tp 1|2 --devices A,B] "
+           "[--prefill-chunk N|auto] [--kv-lease-window N] [--log-stats-interval-ms N] "
+           "[--device N] [--tp 1|2 --devices A,B] "
            "[--context-cost-presets FILE] "
            "[--max-request-mib N] [--max-request-json-depth N] [--media-cache-mib N] "
            "[--media-live-mib N] "
@@ -749,9 +763,13 @@ std::string serve_usage_text(const char* argv0) {
            "    Reference pass, before the last (default 1).\n"
            "\n"
            "Prefill and response store:\n"
-           "  --prefill-chunk <N>\n"
-           "    Prefill chunk size in tokens, a multiple of 128.\n"
-           "    default: 1024\n"
+           "  --prefill-chunk <N|auto>\n"
+           "    Prefill chunk size in tokens, a multiple of 128. auto: the widest of 8192, 4096, "
+           "2048 and 1024 whose plan fits the KV capacity asked for (wider chunks prefill faster "
+           "and take more VRAM; with --kv-capacity auto they leave fewer KV tokens); 1024 with "
+           "routed experts offloaded to the host (wider prompt chunks run on lent expert slots) "
+           "and on Inkling 2. The startup capacity line reports the chunk.\n"
+           "    default: 1024 (--profile 35b-a3b: auto)\n"
            "  --decode-share <F>\n"
            "    While a prompt runs, the requests already decoding get F times the time of each "
            "prompt unit (at least one decode round per unit); 1 gives both equal time.\n"
@@ -1083,8 +1101,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.kv_lease_window_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--kv-lease-window"), "kv-lease-window"));
         } else if (arg == "--prefill-chunk") {
-            options.prefill_chunk = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--prefill-chunk"), "prefill-chunk"));
+            options.prefill_chunk = parse_prefill_chunk(require_value("--prefill-chunk"));
         } else if (arg == "--context-cost-presets") {
             options.context_cost_presets = require_value("--context-cost-presets");
             if (options.context_cost_presets.empty()) {
@@ -1627,9 +1644,6 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     if (options.constraint_limits.max_items == 0) {
         throw std::invalid_argument("--constraint-max-items must be positive");
-    }
-    if (options.prefill_chunk == 0 || options.prefill_chunk % 128 != 0) {
-        throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");
     }
     product::validate_speculative_cli_options(options.speculative);
     if (loopcd_omega) {

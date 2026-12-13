@@ -183,4 +183,17 @@ std::string smaller_request_hint(std::uint32_t max_concurrency, std::uint32_t ma
     return hint;
 }
 
+std::uint32_t widest_fitting(std::span<const std::uint32_t> candidates, std::uint32_t max_context,
+                             const std::function<bool(std::uint32_t)>& fits) {
+    if (candidates.empty()) { throw std::invalid_argument("no prefill chunk to choose from"); }
+    std::uint32_t tried = 0;
+    for (const std::uint32_t chunk : candidates) {
+        const std::uint32_t width = std::min(chunk, max_context);
+        if (width == tried) { continue; }
+        tried = width;
+        if (fits(chunk)) { return chunk; }
+    }
+    return candidates.back();
+}
+
 } // namespace ninfer::runtime

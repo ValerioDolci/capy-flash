@@ -47,7 +47,7 @@ unless the profile sets it. `ninfer-serve --help` prints the same expansions.
 | `flash-next-1gpu` | `--device 0 --kv-dtype int8 --elastic --max-context 262144 --max-concurrency 1 --spec mtp --draft-tokens 3 --embedding-host --host-kv-mib 1024 --host-state-slots 8` |
 | `27b` | `--tp 2 --devices 0,1 --kv-dtype int8 --max-context 196608 --device-state-slots 4 --max-concurrency 1 --spec mtp --draft-tokens 3 --vision --vision-device 0 --max-vision-tokens 4096 --host-state-slots 8 --host-kv-mib 8192 --prefill-chunk 2048`; with an artifact that carries the DFlash2 drafter (a `dflash2` component, as `qwen3_8_27b_quasar_nvfp4_dflash2.ninfer`) and no `--spec` on the command line, `--spec dflash2 --draft-tokens 7 --lm-head-draft` instead of `--spec mtp --draft-tokens 3` |
 | `27b-16gb` | `--device 0 --kv-dtype int8 --max-context 65536 --kv-capacity auto --vram-headroom-mib 384 --device-state-slots 2 --max-concurrency 1 --spec mtp --draft-tokens 3 --lm-head-draft --prompt-lookup --embedding-host --vision --vision-device 0 --max-vision-tokens 4096 --host-state-slots 8 --host-kv-mib 4096 --prefill-chunk 2048` |
-| `35b-a3b` | `--tp 2 --devices 0,1 --kv-dtype int8 --experts resident --max-context 262144 --max-concurrency 1 --spec mtp --draft-tokens 3 --round-columns 8 --host-kv-mib 4096 --host-state-slots 8 --embedding-host` (Qwen4-35B-A3B: every routed expert resident on the GPUs, no elastic KV) |
+| `35b-a3b` | `--tp 2 --devices 0,1 --kv-dtype int8 --experts resident --max-context 262144 --max-concurrency 1 --spec mtp --draft-tokens 3 --round-columns 8 --host-kv-mib 4096 --host-state-slots 8 --embedding-host --prefill-chunk auto` (Qwen4-35B-A3B: every routed expert resident on the GPUs, no elastic KV) |
 
 `flash-next-multi` is `flash-next` for two or three clients at once (agents, several chats): three requests run
 together instead of queueing, the KV of the generating conversations lives in RAM (`--kv-ram-active`) so the VRAM
@@ -84,6 +84,15 @@ decode round of three or more requests verify one MTP draft per request instead 
 
 Two requests decode at 448 or 484 tokens/s from run to run, with either setting, depending on the order in which they
 arrive. With the profile's `--max-concurrency 1` one request decodes at 321-322 tokens/s.
+
+`35b-a3b` prefills in the widest chunk of 8192, 4096, 2048 and 1024 tokens whose plan fits the KV the command line
+asks for (`--prefill-chunk auto`); the startup line `capacity | … | prefill chunk C (auto)` names it. On 2x RTX 5070 Ti,
+8192 prefills prompts of 8k to 114k tokens 16-27 % faster than 1024 with the KV in VRAM and 31-38 % faster with
+`--kv-ram-active`, with the same greedy texts, and it fits the profile at `--max-concurrency` 1 to 8, with or without
+`--vision`, and with 1,048,576 tokens in RAM. A wider chunk reserves more VRAM (0.8 GiB per card at 8192 than at
+1024), so with `--kv-capacity auto` it leaves fewer KV tokens, and a larger explicit `--kv-capacity` can leave room
+only for a narrower chunk: `--max-concurrency 8 --kv-capacity auto --vision` takes 2048 (287,040 KV tokens, 296,320
+at 1024). `--prefill-chunk N` after the profile fixes the chunk.
 
 ### Vision
 

@@ -6,6 +6,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -133,6 +134,45 @@ int main() {
                           10, 64, 64, [](std::uint32_t, std::uint32_t) { return false; })
                           .empty(),
                       "smaller request hint named a request that does not fit");
+
+    // An automatic prefill chunk: the widest candidate whose plan fits, each effective width
+    // (capped at max_context) planned once, the narrowest when none fits.
+    {
+        using ninfer::runtime::kAutomaticPrefillChunks;
+        using ninfer::runtime::widest_fitting;
+        std::vector<std::uint32_t> tried;
+        const auto up_to = [&](std::uint32_t widest) {
+            return [&tried, widest](std::uint32_t chunk) {
+                tried.push_back(chunk);
+                return chunk <= widest;
+            };
+        };
+        failures += check(widest_fitting(kAutomaticPrefillChunks, 262144, up_to(8192)) == 8192 &&
+                              tried == std::vector<std::uint32_t>{8192},
+                          "automatic prefill chunk: 8192 fits but was not chosen at once");
+        tried.clear();
+        failures += check(widest_fitting(kAutomaticPrefillChunks, 262144, up_to(2048)) == 2048 &&
+                              tried == std::vector<std::uint32_t>{8192, 4096, 2048},
+                          "automatic prefill chunk: not the widest that fits");
+        tried.clear();
+        failures += check(widest_fitting(kAutomaticPrefillChunks, 262144, up_to(512)) == 1024 &&
+                              tried == std::vector<std::uint32_t>{8192, 4096, 2048, 1024},
+                          "automatic prefill chunk: none fits and the narrowest was not chosen");
+        // max_context 3000: 8192 and 4096 are both a 3000-token chunk, planned once.
+        tried.clear();
+        failures += check(widest_fitting(kAutomaticPrefillChunks, 3000, up_to(2048)) == 2048 &&
+                              tried == std::vector<std::uint32_t>{8192, 2048},
+                          "automatic prefill chunk: one capped width was planned twice");
+        // max_context 1000: every candidate is a 1000-token chunk.
+        tried.clear();
+        failures += check(widest_fitting(kAutomaticPrefillChunks, 1000, up_to(8192)) == 8192 &&
+                              tried == std::vector<std::uint32_t>{8192},
+                          "automatic prefill chunk below 1024 tokens of context: not one plan");
+        tried.clear();
+        failures += check(widest_fitting(kAutomaticPrefillChunks, 1000, up_to(512)) == 1024 &&
+                              tried == std::vector<std::uint32_t>{8192},
+                          "automatic prefill chunk: an unfitting capped width was planned again");
+    }
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

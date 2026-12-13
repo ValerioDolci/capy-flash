@@ -437,8 +437,12 @@ Program-owned inputs and taps in `execution/forward_runtime.h`), entry points in
     runs `moe_bank_capped_swiglu` (Inkling 2's A16 expert Op) with both caps at 2^100, where its
     capped SwiGLU is SwiGLU: BF16 activations, gate/up, h and each expert's output rounded to BF16,
     FP32 sum of the weighted outputs; a call's per-token bits do not depend on T up to 47 columns.
-    The W4A4 layers (an A16 artifact's MTP layer) keep the planar pool; the offload and mapped
-    backends refuse A16 banks.
+    At tp 2 a prompt chunk wider than the 2048-column group runs the call in groups of
+    `ops::kMoeGroupedChunkColumns` columns and reports each group to the pipelined MoE exchange as
+    soon as it is enqueued (its staging overlaps the later groups' compute); a chunk whose tail
+    falls inside the op's 47-column narrow route stays one whole call, since a narrow piece would
+    compute different bits. The W4A4 layers (an A16 artifact's MTP layer) keep the planar pool; the
+    offload and mapped backends refuse A16 banks.
   - **Offload** (default): a device slot cache per layer (`ExpertCache`, slot table read by
     `moe_slots_nvfp4`, W4A4) for the hot experts, and the CPU for the routed experts the table does
     not hold (`ops/host_moe`: `HostMoeMailbox` + `HostMoeExecutor`, NVFP4 W4A8 in AVX-512

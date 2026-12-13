@@ -62,6 +62,8 @@ body:
         - Qwen3.8-Flash-Next GSQ-RCO (64 GB edition)
         - Qwen3.8-27B NVFP4
         - Qwen3.8-27B GSQ 3-bit
+        - Qwen4-35B-A3B NVFP4 experts (+ Vision)
+        - Inkling 2 Mini NVFP4 + MXFP8
         - Custom or converted artifact (give source and recipe below)
     validations:
       required: true

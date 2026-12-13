@@ -27,6 +27,8 @@ struct ModelInstance {
     const std::unique_ptr<const execution::Parameters> peer_parameters;
     Frontend frontend;
     runtime::KvCapacityResolution kv_capacity_resolution;
+    std::uint32_t prefill_chunk  = 0;
+    bool prefill_chunk_automatic = false;
     const std::uint32_t capacity;
     std::unique_ptr<Program> program;
 

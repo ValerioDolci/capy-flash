@@ -585,13 +585,14 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
     const ninfer::ContextCostSummary context_cost = service.load_summary().context_cost;
 
     logger_->info("capacity | KV {} tokens shared by the requests, {}, {} | pages {} of {} "
-                  "(max-concurrency x max-context) | runtime {} | free {}",
+                  "(max-concurrency x max-context) | runtime {} | free {} | prefill chunk {}{}",
                   product::format_pretty_count(memory.kv_capacity), kv_dtype_name(memory.kv_cache),
                   product::kv_capacity_mode_name(memory.kv_capacity_mode),
                   product::format_pretty_count(memory.kv_capacity_page_groups),
                   product::format_pretty_count(memory.kv_capacity_max_page_groups),
                   product::format_pretty_bytes(memory.runtime_reservation_bytes),
-                  product::format_pretty_bytes(memory.available_after_startup_bytes));
+                  product::format_pretty_bytes(memory.available_after_startup_bytes),
+                  memory.base_prefill_chunk, memory.prefill_chunk_automatic ? " (auto)" : "");
 
     if (engine.tp == 2) { log_tensor_parallel(*logger_, service, engine, cache, memory); }
 

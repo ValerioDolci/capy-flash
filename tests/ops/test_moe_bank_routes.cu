@@ -9,6 +9,7 @@
 #include "core/device.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/moe_bank.h"
+#include "ninfer/ops/moe_grouped.h"
 #include "ninfer/ops/moe_sigmoid_route.h"
 #include "ops/op_tester.h"
 
@@ -532,6 +533,114 @@ int run_wide(const Config& c, const std::vector<int>& widths, std::uint32_t seed
     return failures;
 }
 
+// Split invariance: a call of T tokens equals its pieces of columns called separately, in order,
+// bit for bit, Store and Accumulate (the engine reports the routed experts' column groups of
+// kMoeGroupedChunkColumns to the pipelined MoE exchange that way; Qwen4ResidentExperts::run's A16
+// route). Each piece must be at least the wide route's 48-token minimum (moe_bank.h): a narrower
+// piece would take the narrow route, whose bits differ from a wider call's, and the engine keeps
+// such a chunk whole. The pieces run on the one full-width workspace, as the engine's single
+// scratch does, and write slices of one partial.
+int run_split(const Config& c, const std::vector<std::vector<int>>& splits,
+              std::uint32_t seed) {
+    const int H = c.hidden, F = c.intermediate, K = 8;
+    const auto gu =
+        make_parent(c.nvfp4, static_cast<std::uint64_t>(c.parent_experts) * 2 * F, H,
+                    static_cast<std::uint64_t>(c.parent_experts) * c.gate_up_sources, seed);
+    const auto dn = make_parent(c.nvfp4, static_cast<std::uint64_t>(c.parent_experts) * H, F,
+                                static_cast<std::uint64_t>(c.parent_experts), seed + 1);
+    const WeightView gu_view = rows_of(*gu, static_cast<std::uint64_t>(c.view_first) * 2 * F,
+                                       static_cast<std::uint64_t>(c.bank_experts) * 2 * F);
+    const WeightView dn_view = rows_of(*dn, static_cast<std::uint64_t>(c.view_first) * H,
+                                       static_cast<std::uint64_t>(c.bank_experts) * H);
+    const ops::MoeBank bank{gu_view, dn_view, c.first_expert};
+    int failures = 0;
+    for (const auto& split : splits) {
+        int T = 0;
+        for (const int n : split) {
+            if (n < 48) { throw std::invalid_argument("a split piece below the wide minimum"); }
+            T += n;
+        }
+        std::vector<float> x(static_cast<std::size_t>(T) * H), w(static_cast<std::size_t>(T) * K),
+            init(static_cast<std::size_t>(T) * H);
+        fill_uniform(x, seed + 3 + T, -1.7F, 1.7F);
+        fill_uniform(w, seed + 4 + T, 0.1F, 2.0F);
+        fill_uniform(init, seed + 5 + T, -3.0F, 3.0F);
+        std::vector<std::uint16_t> xb(x.size());
+        for (std::size_t i = 0; i < x.size(); ++i) xb[i] = f32_to_bf16(x[i]);
+        std::vector<std::int32_t> ids(static_cast<std::size_t>(T) * K);
+        std::vector<int> all(static_cast<std::size_t>(c.total));
+        for (int e = 0; e < c.total; ++e) all[static_cast<std::size_t>(e)] = e;
+        std::mt19937 rng(seed + 6 + T);
+        for (int t = 0; t < T; ++t) {
+            std::shuffle(all.begin(), all.end(), rng);
+            for (int j = 0; j < K; ++j)
+                ids[static_cast<std::size_t>(t) * K + j] = all[static_cast<std::size_t>(j)];
+            if (t % 5 == 2) ids[static_cast<std::size_t>(t) * K + 3] = -1;
+            if (t % 7 == 3)
+                ids[static_cast<std::size_t>(t) * K + 1] = ids[static_cast<std::size_t>(t) * K];
+        }
+        const std::size_t n = static_cast<std::size_t>(T) * H;
+        DeviceBuffer dx(xb.size() * 2), dids(ids.size() * 4), dw(w.size() * 4), dwhole(n * 4),
+            dpiece(n * 4), dacc(n * 4), dacc_split(n * 4);
+        dx.copy_from_host(xb.data(), dx.bytes);
+        dids.copy_from_host(ids.data(), dids.bytes);
+        dw.copy_from_host(w.data(), w.size() * 4);
+        Tensor tx(dx.p, DType::BF16, {H, T});
+        Tensor tids(dids.p, DType::I32, {K, T});
+        Tensor tw(dw.p, DType::FP32, {K, T});
+        WorkspaceArena work(ops::moe_bank_capped_swiglu_workspace_bytes(K, F, H, T));
+        // Store: one whole call against the pieces on one partial, each piece writing its slice.
+        dwhole.fill(0x7f);
+        dpiece.fill(0x7f);
+        Tensor whole_out(dwhole.p, DType::FP32, {H, T});
+        Tensor piece_out(dpiece.p, DType::FP32, {H, T});
+        ops::moe_bank_capped_swiglu(tx, tids, tw, bank, {4.0F, 25.0F}, ops::MoeBankOutput::Store,
+                                    whole_out, work, nullptr);
+        int begin = 0;
+        for (const int count : split) {
+            Tensor out = piece_out.slice(1, begin, count);
+            ops::moe_bank_capped_swiglu(tx.slice(1, begin, count), tids.slice(1, begin, count),
+                                        tw.slice(1, begin, count), bank, {4.0F, 25.0F},
+                                        ops::MoeBankOutput::Store, out, work, nullptr);
+            begin += count;
+        }
+        // Accumulate: the same init on both, the pieces adding in column order.
+        dacc.copy_from_host(init.data(), n * 4);
+        dacc_split.copy_from_host(init.data(), n * 4);
+        Tensor acc_out(dacc.p, DType::FP32, {H, T}), acc_split_out(dacc_split.p, DType::FP32,
+                                                                   {H, T});
+        ops::moe_bank_capped_swiglu(tx, tids, tw, bank, {4.0F, 25.0F},
+                                    ops::MoeBankOutput::Accumulate, acc_out, work, nullptr);
+        begin = 0;
+        for (const int count : split) {
+            Tensor out = acc_split_out.slice(1, begin, count);
+            ops::moe_bank_capped_swiglu(tx.slice(1, begin, count), tids.slice(1, begin, count),
+                                        tw.slice(1, begin, count), bank, {4.0F, 25.0F},
+                                        ops::MoeBankOutput::Accumulate, out, work, nullptr);
+            begin += count;
+        }
+        cuda_synchronize();
+        const auto whole_bits = from_device<std::uint32_t>(dwhole.p, n),
+                   piece_bits = from_device<std::uint32_t>(dpiece.p, n),
+                   acc_bits   = from_device<std::uint32_t>(dacc.p, n),
+                   split_bits = from_device<std::uint32_t>(dacc_split.p, n);
+        std::size_t diff_store = 0, diff_acc = 0, unwritten = 0, nonzero = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            diff_store += whole_bits[i] != piece_bits[i];
+            diff_acc += acc_bits[i] != split_bits[i];
+            unwritten += piece_bits[i] == 0x7f7f7f7fU;
+            nonzero += (whole_bits[i] & 0x7FFFFFFFU) != 0U;
+        }
+        const bool ok = diff_store == 0 && diff_acc == 0 && unwritten == 0 && nonzero > 0;
+        std::cout << "CASE split " << c.label << " T=" << T << " pieces=" << split.size()
+                  << " store_bits_differ=" << diff_store
+                  << " accumulate_bits_differ=" << diff_acc << " unwritten=" << unwritten
+                  << " nonzero=" << nonzero << (ok ? " ok" : " FAIL") << '\n';
+        failures += ok ? 0 : 1;
+    }
+    return failures;
+}
+
 // An MXFP8 parent (block_scale_k32_v1) and a BF16 parent holding its exact values.
 struct ParentPair {
     std::unique_ptr<Parent> mxfp8, bf16;
@@ -699,6 +808,14 @@ int main() {
                              {512}, 37);
         failures +=
             run_wide({"real bf16 E'=64", false, 2304, 1152, 64, 0, 64, 0, 128, 1}, {64}, 38);
+        const int P = ops::kMoeGroupedChunkColumns;
+        failures += run_split({"syn nvfp4 view 8-15", true, 512, 256, 16, 8, 8, 8, 16, 2},
+                              {{2 * P + 952}, {P, P, 952}, {P, P, P}, {P, 48}}, 45);
+        failures += run_split({"syn bf16", false, 512, 256, 8, 0, 8, 0, 16, 1},
+                              {{2 * P + 77}, {P, P + 77}}, 46);
+        failures +=
+            run_split({"real nvfp4 E'=64 off 64", true, 2304, 1152, 64, 0, 64, 64, 128, 1},
+                      {{2 * P + 952}}, 47);
         failures += run_mxfp8("syn", 512, 256, 8, 8, 16, {1, 8, 47, 48, 512}, 39);
         failures += run_mxfp8("real 16 experts", 2304, 1152, 16, 0, 32, {1, 8, 64}, 40);
         for (const int t : {1, 4, 16, 63, 64, 127, 128, 131, 512, 1024}) {

@@ -344,6 +344,29 @@ ConstructedModel construct_model_on(const EngineOptions& requested, DeviceContex
         return budgets;
     };
     EngineOptions planned_options = options;
+    const std::int64_t slot_bytes =
+        models::qwen3_5::offloaded_expert_slot_bytes(instance->parameters, options);
+    if (options.prefill_chunk == 0) {
+        // The widest chunk whose plan fits the KV capacity asked for. With offloaded routed
+        // experts any chunk fits by taking expert slots, and prompt chunks wider than this one
+        // run on workspace the slot pool lends: the narrowest, without trying the others.
+        planned_options.prefill_chunk = kAutomaticPrefillChunks.back();
+        if (slot_bytes <= 0) {
+            planned_options.prefill_chunk = widest_fitting(
+                kAutomaticPrefillChunks, options.max_context, [&](std::uint32_t chunk) {
+                    EngineOptions candidate = planned_options;
+                    candidate.prefill_chunk = chunk;
+                    try {
+                        auto probe = make_planner(candidate);
+                        (void)resolve_kv_capacity_symmetric(
+                            candidate.kv_capacity, probe.capacity_curve(), budgets_of(probe));
+                        return true;
+                    } catch (const std::exception&) { return false; }
+                });
+        }
+    }
+    instance->prefill_chunk = std::min(planned_options.prefill_chunk, options.max_context);
+    instance->prefill_chunk_automatic = options.prefill_chunk == 0;
     // Elastic KV: the reservation's KV pool keeps max_context's addresses, but only its first
     // grow step is backed at startup; the rest of its bytes are address space only.
     std::size_t elastic_unbacked = 0;
@@ -354,9 +377,7 @@ ConstructedModel construct_model_on(const EngineOptions& requested, DeviceContex
         throw std::invalid_argument("elastic_kv: give both slots_per_layer and elastic_columns, or "
                                     "neither (resolved from the device memory)");
     }
-    if (const std::int64_t slot_bytes =
-            models::qwen3_5::offloaded_expert_slot_bytes(instance->parameters, options);
-        slot_bytes > 0 && options.elastic_kv.enabled) {
+    if (slot_bytes > 0 && options.elastic_kv.enabled) {
         auto probe = make_planner(planned_options);
         // The pool the Program gets: an explicit kv_capacity (above max_context with several
         // requests), else the curve's minimum.

@@ -22,6 +22,10 @@ struct ModelInstance {
     const std::unique_ptr<const models::qwen3_5::execution::Parameters> peer_parameters;
     models::qwen3_5::Frontend frontend;
     KvCapacityResolution kv_capacity_resolution;
+    // The prefill chunk the Program was planned with and whether the Engine chose it
+    // (EngineOptions::prefill_chunk 0): MemorySummary::base_prefill_chunk.
+    std::uint32_t prefill_chunk  = 0;
+    bool prefill_chunk_automatic = false;
     const std::uint32_t capacity;
     std::unique_ptr<models::qwen3_5::Program> program;
 

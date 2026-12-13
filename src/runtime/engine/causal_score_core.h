@@ -92,6 +92,8 @@ public:
         out.available_after_startup_bytes      = resolution.available_after_startup_bytes;
         out.kv_capacity_headroom_bytes         = resolution.automatic_headroom_bytes;
         out.planned_slack_bytes                = resolution.planned_slack_bytes;
+        out.base_prefill_chunk                 = instance_.prefill_chunk;
+        out.prefill_chunk_automatic            = instance_.prefill_chunk_automatic;
         return out;
     }
 

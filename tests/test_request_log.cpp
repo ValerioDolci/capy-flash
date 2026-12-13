@@ -113,7 +113,7 @@ int main() {
     options.request_log_jsonl              = "requests.jsonl";
     options.max_context                    = 262144;
     options.kv_capacity                    = ninfer::KvCapacityPolicy::explicit_capacity(524288);
-    options.prefill_chunk                  = 1024;
+    options.prefill_chunk                  = 0; // auto
     options.log_stats_interval_ms          = 2500;
     options.kv_cache                       = ninfer::KvCacheStorage::Fp8E4M3Row256;
     options.speculative.backend            = ninfer::SpeculativeBackend::Mtp;
@@ -198,6 +198,8 @@ int main() {
     memory.available_after_weights_bytes     = 1700;
     memory.available_after_startup_bytes     = 180;
     memory.planned_slack_bytes               = 100;
+    memory.base_prefill_chunk                = 4096;
+    memory.prefill_chunk_automatic           = true;
     memory.cuda_graph_allowance_bytes        = 600;
     memory.kv_payload_bytes                  = 400;
     memory.host_state_capacity_slots         = 3;
@@ -263,6 +265,8 @@ int main() {
     failures += check(server.at("artifact").at("size_bytes") == 123456, "artifact size missing");
     failures += check(server.at("engine").at("max_context") == 262144, "max context missing");
     failures += check(server.at("engine").at("kv_capacity") == 524288, "KV capacity missing");
+    failures += check(server.at("engine").at("prefill_chunk") == 4096,
+                      "the prefill chunk the Engine chose is not logged");
     failures += check(server.at("engine").at("kv_capacity_mode") == "explicit" &&
                           server.at("engine").at("kv_capacity_page_groups") == 8192 &&
                           server.at("engine").at("kv_capacity_max_page_groups") == 16384,

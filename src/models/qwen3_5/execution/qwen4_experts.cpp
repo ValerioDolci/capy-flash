@@ -49,6 +49,10 @@ constexpr std::int64_t kExtraLayerCalls = 8;
 // places on noise.
 constexpr double kExclusiveHysteresisRatio = 1.25;
 constexpr double kExclusiveHysteresisGain  = 1.5;
+// moe_bank_capped_swiglu switches its accumulation order at 48 tokens (include/ninfer/ops/
+// moe_bank.h): calls of up to 47 tokens take the narrow route, whose bits differ from a wider
+// call's. A column group narrower than that would compute different bits than one whole call.
+constexpr std::int32_t kA16WideMinColumns = 48;
 
 Tensor divisor_tensor(const float* data, std::int32_t count) {
     return Tensor(const_cast<float*>(data), DType::FP32, {count});
@@ -553,10 +557,35 @@ void Qwen4ResidentExperts::run(std::int32_t layer, const Qwen4ExpertBank& bank, 
         auto scope = work.scope();
         WorkspaceArena scratch(work.alloc_bytes(
             ops::moe_bank_capped_swiglu_workspace_bytes(g.top_k, g.intermediate, g.hidden, T)));
+        const ops::MoeBank bank{a16->gate_up_view, a16->down_view, a16->first_expert};
+        Qwen4ColumnGroups* groups = qwen4_column_groups;
+        const std::int32_t G      = groups != nullptr ? groups->group_columns : 0;
+        if (G >= kA16WideMinColumns && T > G && groups->done == 0 &&
+            (T % G == 0 || T % G >= kA16WideMinColumns)) {
+            // In column groups, each reported as soon as its call is enqueued (its exchange
+            // overlaps the later groups' compute); a group's columns keep one whole call's bits
+            // (the op's wide route splits its tokens into independent passes, and a tail narrower
+            // than the route's 48-token minimum would take the narrow route and change bits, so
+            // such a chunk stays one call and reports nothing).
+            for (std::int32_t begin = 0; begin < T; begin += G) {
+                const std::int32_t count = std::min(G, T - begin);
+                Tensor out               = partial.slice(1, begin, count);
+                ops::moe_bank_capped_swiglu(
+                    x.slice(1, begin, count), ids.slice(1, begin, count),
+                    weights.slice(1, begin, count), bank,
+                    ops::CappedSwiglu{kQwen4SwigluCap, kQwen4SwigluCap},
+                    ops::MoeBankOutput::Store, out, scratch, stream);
+                const std::int32_t end = begin + count;
+                if (end < T) {
+                    groups->ready(groups->done, end - groups->done);
+                    groups->done = end;
+                }
+            }
+            return;
+        }
         ops::moe_bank_capped_swiglu(
-            x, ids, weights, ops::MoeBank{a16->gate_up_view, a16->down_view, a16->first_expert},
-            ops::CappedSwiglu{kQwen4SwigluCap, kQwen4SwigluCap}, ops::MoeBankOutput::Store, partial,
-            scratch, stream);
+            x, ids, weights, bank, ops::CappedSwiglu{kQwen4SwigluCap, kQwen4SwigluCap},
+            ops::MoeBankOutput::Store, partial, scratch, stream);
         return;
     }
     const std::array<std::int64_t, 4> bytes = plane_bytes(g);

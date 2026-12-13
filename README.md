@@ -29,7 +29,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.7**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.8**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -222,14 +222,16 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
   ```
   The launcher runs `--profile 35b-a3b`: `--tp 2`, every routed expert resident on the GPUs (`--experts resident`:
   each card holds the half with its expert ID parity, 8.65 GiB), INT8 KV, 262,144 tokens of context in VRAM, MTP with 3
-  draft tokens, one request at a time, the token embedding and 4 GiB of idle conversations in RAM: 13,331 / 13,417 MiB
-  per card, ready in about 5 s with the artifact in the page cache and about 8 s without. The expert banks are
+  draft tokens, one request at a time, the token embedding and 4 GiB of idle conversations in RAM, prompts prefilled in
+  the widest chunk of 8192, 4096, 2048 or 1024 tokens that fits (`--prefill-chunk auto`: 8192 here; the startup line
+  `capacity` names it): 14,187 / 14,273 MiB per card, ready in about 5 s with the artifact in the page cache and about
+  8 s without. The expert banks are
   mapped from the artifact and copied to the cards through the page cache, not read into RAM first. The n-gram table is not loaded: it stays in the artifact file
   and its rows are read in place, so keep the artifact on an SSD; free RAM lets the page cache hold the rows in use.
   `NINFER_PORT`, `NINFER_DEVICES`, `NINFER_MAX_CONTEXT`, `NINFER_MODEL_ID` and `NINFER_CHAT_TEMPLATE` (a template file
   instead of the artifact's) change the launcher's flags; extra flags after the artifact win over the profile.
 - **Images:** add `--vision --vision-device 1 --max-vision-tokens 4096` after the artifact. The tower and its
-  workspace go on the second card (13,351 / 13,923 MiB per card); the text of a request without images is the same as
+  workspace go on the second card (14,203 / 14,745 MiB per card); the text of a request without images is the same as
   without `--vision`.
   ```bash
   ~/capy-flash/current/serve-qwen4-35b.sh ~/capy-flash/models/qwen4-35b/qwen4_35b_a3b_nvfp4_a16_vision.ninfer \
@@ -241,7 +243,7 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
   NINFER_MAX_CONTEXT=1048576 ~/capy-flash/current/serve-qwen4-35b.sh ~/capy-flash/models/qwen4-35b/qwen4_35b_a3b_nvfp4_a16_vision.ninfer \
     --kv-capacity 1048576 --kv-ram-active
   ```
-  11,983 / 12,071 MiB per card.
+  12,747 / 12,835 MiB per card.
 - **Chat format:** the artifact carries the release's tokenizer and chat template (from its `tokenizer-compat/`
   folder), and the server recognizes the Qwen4 format from that template: compact `<think>…</think>` reasoning, tool
   calls, the `developer` role. Prompts are tokenized as the release's reference encoder (`encoding_qwen4.py`) does,
@@ -257,7 +259,8 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
   temperature 0; 420 tok/s without the draft shortlist, 362 tok/s and 53.5 % with the MTP layer before Qwen's update);
   on ~4k-token prompts with 512-token answers, prose 317, code 501 and JSON with a schema 542 tok/s (296, 468 and 507
   without the shortlist); on a 131,027-token prompt, 503 tok/s (472 without); prefill of a 52,206-token prompt
-  8,255 tok/s.
+  8,255 tok/s in 1024-token chunks. The profile's 8192-token chunks prefill prompts of 8k to 114k tokens 16-27 % faster
+  than 1024 (31-38 % with `--kv-ram-active`), with the same greedy texts.
 - **Quality:** KL divergence against the BF16 release run by the official transformers implementation in FP32
   arithmetic: mean 0.095, median 0.010, same top token at 91.6 % of positions, perplexity ×1.011 (teacher-forced,
   texts of 1,024 tokens in English, Italian, code, math and Qwen4-format chats). On the subsets of
@@ -475,7 +478,7 @@ order. `ninfer-serve --help` and [docs/serving/capy-flash.md](docs/serving/capy-
 | `flash-next-1gpu` | the 64 GB edition on one GPU (`NINFER_DEVICES=0`) | the same on one device, 1 GiB of idle KV and 8 states in RAM |
 | `27b` | Qwen3.8-27B NVFP4 on two GPUs | `--tp 2`, INT8 KV, 196,608 tokens, DFlash2 7 (MTP 3 with an artifact without the DFlash2 drafter), Vision, 8 GiB of context cache in RAM |
 | `27b-16gb` | Qwen3.8-27B 3-bit on one GPU | INT8 KV, 65,536 tokens, MTP 3 with prompt lookup, Vision, embedding in RAM (13.9 GB of VRAM) |
-| `35b-a3b` | Qwen4-35B-A3B on two GPUs | `--tp 2`, every routed expert resident on the GPUs, INT8 KV, 262,144 tokens, MTP 3 (one draft per request in rounds of three or more requests), 4 GiB of idle KV and 8 conversation states in RAM, embedding in RAM |
+| `35b-a3b` | Qwen4-35B-A3B on two GPUs | `--tp 2`, every routed expert resident on the GPUs, INT8 KV, 262,144 tokens, MTP 3 (one draft per request in rounds of three or more requests), 4 GiB of idle KV and 8 conversation states in RAM, embedding in RAM, the widest prefill chunk that fits (`--prefill-chunk auto`) |
 
 For the 64 GB edition on two GPUs add `--host-kv-mib 1024 --host-state-slots 2` to `--profile flash-next` (smaller RAM
 caches); `install.sh --model flash-next-64gb` prints that command.
@@ -657,6 +660,19 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.17.8** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.8)): faster prompts on
+Qwen4-35B-A3B
+- `--profile 35b-a3b` now prefills in the widest chunk that fits: `--prefill-chunk auto` tries 8192, 4096, 2048 and 1024
+  tokens and keeps the widest whose plan fits the KV asked for; the startup `capacity` line names it. On two RTX 5070 Ti,
+  8192 instead of 1024 prefills prompts of 8k to 114k tokens 16-27 % faster with the KV in VRAM and 31-38 % faster with
+  `--kv-ram-active`, with the same greedy texts, for about 0.8 GiB more VRAM per card. Where 8192 does not fit (for
+  instance `--kv-capacity auto` with eight requests and vision) the server takes a narrower chunk instead of refusing to
+  start. An explicit `--prefill-chunk N` works as before; Flash-Next and Inkling 2 keep 1024.
+- With chunks wider than 2048 tokens, Qwen4-35B-A3B's routed experts hand each 2048-column group to the exchange between
+  the cards as soon as it is computed, so the exchange overlaps the rest of the chunk: 2.4-3.2 % faster prefill at 8192,
+  same bits. From [#150](https://github.com/ValerioDolci/capy-flash/issues/150).
+- The issue forms list Qwen4-35B-A3B and Inkling 2 Mini.
 
 **v0.17.7** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.7)): no crash when page-locked
 memory runs out during a prompt on two GPUs

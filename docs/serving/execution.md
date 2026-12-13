@@ -35,9 +35,10 @@ and leaves 1 GiB of sizing headroom (`--vram-headroom-mib` changes that margin, 
 startup of a Qwen model takes beyond its plan, which an explicit capacity leaves free too); omitting the option
 makes it follow `--max-context`. Capacity
 resolves once at startup. The startup line `capacity | KV T tokens shared by the requests, … | pages R of M
-(max-concurrency x max-context)` reports it: R pages hold the T tokens of every request together, and M is the
-most `--kv-capacity` can reserve. Without `--kv-capacity`, requests run together only while their KV fits in
-`--max-context` tokens; the pages of a prompt prefix they share count once.
+(max-concurrency x max-context) | … | prefill chunk C` reports it: R pages hold the T tokens of every request together,
+M is the most `--kv-capacity` can reserve, and C is the prefill chunk the Engine planned with, `C (auto)` when
+`--prefill-chunk auto` chose it (the widest that fits the KV capacity asked for). Without `--kv-capacity`, requests
+run together only while their KV fits in `--max-context` tokens; the pages of a prompt prefix they share count once.
 
 Admission reserves the prompt plus a lease of `--kv-lease-window` output tokens (default 4096),
 which grows at decode-round boundaries as the answer grows (see [Start the server](start.md));

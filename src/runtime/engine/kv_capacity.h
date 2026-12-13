@@ -2,6 +2,7 @@
 
 #include "runtime/contract/resources.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -33,5 +34,17 @@ resolve_kv_capacity_symmetric(const KvCapacityPolicy& policy, const SequenceCapa
 smaller_request_hint(std::uint32_t max_concurrency, std::uint32_t max_context,
                      std::uint32_t page_tokens,
                      const std::function<bool(std::uint32_t, std::uint32_t)>& fits);
+
+// EngineOptions::prefill_chunk 0: the chunks the Engine tries, widest first. The last one is the
+// chunk it plans without trying the others, and when none fits.
+inline constexpr std::array<std::uint32_t, 4> kAutomaticPrefillChunks{8192, 4096, 2048, 1024};
+
+// The first of `candidates` (widest first) whose plan fits, or the last candidate when none does
+// (its plan then reports why). `fits(chunk)` plans and resolves one prefill chunk and returns
+// whether it fits. The planner caps the chunk at `max_context`, so candidates that cap to the
+// same width are one plan, tried once.
+[[nodiscard]] std::uint32_t widest_fitting(std::span<const std::uint32_t> candidates,
+                                           std::uint32_t max_context,
+                                           const std::function<bool(std::uint32_t)>& fits);
 
 } // namespace ninfer::runtime

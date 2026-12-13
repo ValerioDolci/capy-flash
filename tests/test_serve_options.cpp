@@ -1316,6 +1316,33 @@ int main() {
             moe35.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
             moe35.speculative.draft_tokens == 3 && moe35.speculative.round_columns == 8,
         "--profile 35b-a3b does not apply the Qwen4-35B-A3B configuration");
+    // --prefill-chunk auto (0: the Engine picks the chunk) is the 35B profile's; an explicit
+    // number after the profile overrides it, and a number must be a positive multiple of 128.
+    failures += check(moe35.prefill_chunk == 0 &&
+                          ninfer::serve::to_engine_options(moe35).prefill_chunk == 0,
+                      "--profile 35b-a3b does not let the Engine pick the prefill chunk");
+    failures += check(
+        parse({"ninfer-serve", "model.ninfer", "--profile", "35b-a3b", "--prefill-chunk", "1024"})
+                    .prefill_chunk == 1024 &&
+            parse({"ninfer-serve", "model.ninfer", "--prefill-chunk", "8192", "--profile",
+                   "35b-a3b", "--prefill-chunk", "2048"})
+                    .prefill_chunk == 2048,
+        "an explicit --prefill-chunk does not override --profile 35b-a3b");
+    failures += check(
+        parse({"ninfer-serve", "model.ninfer", "--prefill-chunk", "auto"}).prefill_chunk == 0 &&
+            defaults.prefill_chunk == 1024 &&
+            parse({"ninfer-serve", "model.ninfer", "--prefill-chunk", "256"}).prefill_chunk == 256,
+        "--prefill-chunk auto or a multiple of 128 was not parsed, or the default "
+        "is not 1024");
+    for (const char* chunk : {"0", "100", "1000", "-128", "Auto", "auto1024", ""}) {
+        if (!rejects({"ninfer-serve", "model.ninfer", "--prefill-chunk", chunk})) {
+            std::cerr << "--prefill-chunk " << chunk << " was accepted\n";
+            ++failures;
+        }
+    }
+    failures += check(serve_usage_text("ninfer-serve").find("--prefill-chunk <N|auto>") !=
+                          std::string::npos,
+                      "serve help does not offer --prefill-chunk auto");
     // The profile's column budget is an MTP option: another --spec drops it, an explicit
     // --round-columns overrides it.
     for (const char* spec : {"off", "auto"}) {
