@@ -13,7 +13,7 @@ collects the bench results of October to December 2026 in one place. Speed is in
 - **Runs.** 3 runs per task per configuration, 80 steps and 40 minutes at most. The agent works in a sandbox with no
   network and no CUDA toolchain, so it cannot build or run anything: it has to reason from the code.
 - **Agents.** Claude models run in Claude Code. Local models run in OpenCode 1.19.3 or in pi 1.7.0, as stated in each
-  table. Through a bridge into Claude Code a local model did worse (one task, one run: 0.36 against 0.92 in OpenCode),
+  table; Qwen4-35B-A3B also in Temple Agent 3.2.0 and in Omega. Through a bridge into Claude Code a local model did worse (one task, one run: 0.36 against 0.92 in OpenCode),
   so each side runs in its own agent.
 - **Score.** Every patch is scored blind by Claude Opus 5, which sees the bug report, the code, the real fix labelled
   as "one valid solution, not the only one" and the compiler output, and gives 1 / 0.75 / 0.5 / 0.25 / 0. A patch that
@@ -125,35 +125,69 @@ differences say (none of them excludes zero at 95 %):
 
 ## Qwen4-35B-A3B (December 2026)
 
-Qwen4-35B-A3B NVFP4 on capy-flash v0.17.0, the release artifact (routed experts in NVFP4 with BF16 activations) served
-text only with `--profile 35b-a3b`, 2x RTX 5070 Ti, runs of 4 December. Effort and temperature are not sent, so the
-chat template's default thinking applies with both agents. Both agents ran on the same build, so the two rows compare
-agents and nothing else. Tokens and minutes per task as in the October table.
+Qwen4-35B-A3B NVFP4 on capy-flash, the release artifact (routed experts in NVFP4 with BF16 activations) served text
+only with `--profile 35b-a3b`, 2x RTX 5070 Ti. Effort and temperature are not sent, so the chat template's default
+thinking applies with every agent. The model and the 9 tasks are the same in every row; the agent changes. OpenCode
+and pi ran on 4-5 December (v0.17.0 and v0.17.1, which give the same tokens), Temple Agent on 7 December (v0.17.1),
+Omega (commit d8dd4cdd, `omega chat`, built from source) on 15 December on v0.17.8 with six runs at a time, the KV
+cache in host RAM sized so that it never fills, no answer reserve (as on v0.17.0 and v0.17.1) and a 2-hour limit per
+run: its minutes are not comparable with the other rows. Tokens and minutes per task as in the October table.
 
-| Agent | Score [95 %] | Runs without a patch | Patches that do not compile | Tokens per task | Minutes per task |
+| Agent | Score [95 %] | Runs | Runs without a patch | Patches that do not compile | Mean score of the patches written | Tokens per task | Minutes per task |
+|---|---|---|---|---|---|---|---|
+| Omega | 0.47 [0.33-0.61] | 27 | 0 | 2 of 27 | 0.47 | 81k | – |
+| Temple Agent | 0.42 [0.26-0.58] | 54 (2 sessions) | 6 | 3 of 48 | 0.47 | 68k | 6 |
+| OpenCode | 0.32 [0.14-0.51] | 81 (3 sessions) | 39 | 2 of 42 | 0.61 | 93k | 7 |
+| pi | 0.31 [0.16-0.48] | 27 | 8 | 3 of 19 | 0.45 | 49k | 4 |
+
+- **Sessions.** Three OpenCode sessions of the same configuration scored 0.41, 0.25 and 0.30: one session can move
+  by 0.16, more than its own interval suggests. Until 15 December this page showed only the first one (0.41).
+- **Agents against OpenCode** (bootstrap over sessions, tasks and runs): Omega +0.15 [−0.02; +0.32] (P(>0) 0.96),
+  Temple Agent +0.10 [−0.08; +0.27] (P 0.87), pi 0.00 [−0.21; +0.19]. None excludes zero; Omega is one session.
+  The automatic score gives the same order: Omega 0.52, Temple Agent 0.46, pi 0.37, OpenCode 0.28-0.36 by session.
+- **What changes is whether a patch gets written.** Temple Agent sends the model back to work when it stops without
+  finishing; Omega's system prompt and a message at every step tell it to work autonomously, not to pause for
+  confirmation and to verify the result. With OpenCode about half of the runs end without a patch; with Omega none
+  does. The patches written are not better: 0.47 on Omega and Temple Agent, 0.61 on OpenCode.
+- **Against the other models, paired on the same tasks** (OpenCode, three sessions): −0.18 against Flash-Next NVFP4
+  ([−0.32; −0.06]), −0.15 against Claude Haiku 5.5 ([−0.29; −0.03]), −0.02 against the 27B NVFP4 (P(>0) 0.38),
+  −0.06 against Inkling 2 Mini with LoopCD (P 0.23). On Omega: 0.00 against Haiku 5.5, −0.03 against Flash-Next
+  NVFP4. On pi: −0.22 against Flash-Next NVFP4 ([−0.44; −0.04]) and −0.15 against the 27B NVFP4 (P 0.10).
+- **Where the OpenCode runs go** (first session, 4 December). Of the 10 runs without a patch, 7 use up the 80 steps,
+  2 reach the 32k-token limit of a response while still reasoning, and 1 stops to ask for confirmation. Reasoning is
+  88 % of the tokens (Flash-Next 83 %). The first edit comes at step 44, median (Flash-Next 35), and 67 % of the runs
+  edit a file at least once (Flash-Next 96 %). The patches it does write match Flash-Next's: right file in 15 of 17,
+  patch precision 0.72 (Flash-Next 0.72).
+- **Omega and the prefix cache.** At every step Omega replaces one or two system messages at the end of the prompt,
+  so a new prompt does not extend the previous one. On a hybrid model the server resumes only from saved states, so
+  most of the context was computed again at every step: prefix reuse 4.6 % (OpenCode 97 % on the same server). With
+  `--turn-anchors 3 --max-long-anchors-per-continuation 3 --host-state-slots 24` it reached 45-51 %. For a model it
+  does not know, Omega assumes a 128k context window. Both reported upstream
+  ([#225](https://github.com/future-agi/omega/issues/225), [#226](https://github.com/future-agi/omega/issues/226)).
+
+## Uncensored Qwen4-35B-A3B (December 2026)
+
+Two community uncensored versions, converted with the release recipe (NVFP4 experts with BF16 activations), on
+OpenCode, v0.17.8, 15 December, same server settings as the Omega row without the turn anchors. In the converted artifacts their weights differ
+from the release only in layers 8-33 (output projections of attention and GDN, down projections of the routed
+experts; OpenUncensored also the shared expert's), checked object by object.
+
+| Model | Score [95 %] | Runs without a patch | Patches that do not compile | Mean score of the patches written | Tokens per task |
 |---|---|---|---|---|---|
-| OpenCode | 0.41 [0.19-0.64] | 10 of 27 | 0 of 17 | 101k | 8 |
-| pi | 0.31 [0.16-0.48] | 8 of 27 | 3 of 19 | 49k | 4 |
+| OpenUncensored ([OpenUncensored/Qwen4-35B-A3B-Uncensored](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored)) | 0.35 [0.14-0.58] | 11 of 27 | 0 of 16 | 0.59 | 78k |
+| Heretic ([yanauto/Qwen4-35B-A3B-Heretic](https://huggingface.co/yanauto/Qwen4-35B-A3B-Heretic)) | 0.34 [0.11-0.59] | 12 of 27 | 1 of 15 | 0.62 | 94k |
+| Release, OpenCode (above) | 0.32 [0.14-0.51] | 39 of 81 | 2 of 42 | 0.61 | 93k |
 
-Paired on the same tasks:
-
-- **Against the other local models.** On OpenCode: −0.09 against Flash-Next NVFP4 (P(>0) 0.15), +0.07 against the
-  27B NVFP4 (P 0.80), +0.03 against Inkling 2 Mini with LoopCD (P 0.59); −0.07 against Claude Haiku 5.5 (P 0.14). On
-  pi: −0.22 against Flash-Next NVFP4 ([−0.44; −0.04], P 0.01, the only one of these differences that excludes zero)
-  and −0.15 against the 27B NVFP4 (P 0.10).
-- **pi against OpenCode**: −0.09 ([−0.31; +0.09], P(>0) 0.19). It is the only model that does not score higher on pi
-  (Flash-Next +0.04, 27B +0.12). The automatic score does not see the drop (0.37 on pi, 0.36 on OpenCode). On pi it
-  uses half the tokens and half the time per task and leaves fewer runs without a patch, and 3 of its patches do not
-  compile.
-- **Where the OpenCode runs go.** Of the 10 runs without a patch, 7 use up the 80 steps, 2 reach the 32k-token limit
-  of a response while still reasoning, and 1 stops to ask for confirmation. Reasoning is 88 % of the tokens
-  (Flash-Next 83 %). The first edit comes at step 44, median (Flash-Next 35), and 67 % of the runs edit a file at
-  least once (Flash-Next 96 %). The patches it does write match Flash-Next's: right file in 15 of 17, patch
-  precision 0.72 (Flash-Next 0.72).
+- **Against the release on OpenCode**: OpenUncensored +0.03 [−0.09; +0.19], Heretic +0.03 [−0.11; +0.16]. No
+  difference shows at the resolution of the bench, and the way the runs go is the same.
+- **Style.** OpenUncensored writes shorter responses (1,047 tokens on average, against 1,346 for Heretic and 1,623
+  for the release in nine runs on the same server) and takes more, shorter steps: 81 % of its runs reach the 80-step
+  limit (Heretic 67 %, release 56 %).
 
 ## Per task
 
-Judge score, mean of 3 runs. With 3 runs the possible values are multiples of 1/12.
+Judge score, mean of 3 runs (9 for Qwen4-35B-A3B on OpenCode, 6 on Temple Agent). With 3 runs the possible values are
+multiples of 1/12.
 
 | Configuration | b6 | c3 | c5 | c6 | d3 | d4 | e2 | e3 | e4 | Mean |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -163,12 +197,16 @@ Judge score, mean of 3 runs. With 3 runs the possible values are multiples of 1/
 | Flash-Next NVFP4, OpenCode | 0.75 | 0.25 | 0.33 | 0.00 | 0.58 | 0.50 | 1.00 | 0.50 | 0.58 | 0.50 |
 | Flash-Next 64 GB edition, OpenCode | 1.00 | 0.25 | 0.25 | 0.00 | 0.58 | 0.50 | 0.75 | 0.50 | 0.50 | 0.48 |
 | Haiku 5.5 | 0.50 | 0.75 | 0.25 | 0.17 | 0.50 | 0.50 | 1.00 | 0.42 | 0.17 | 0.47 |
+| Qwen4-35B-A3B, Omega | 0.67 | 0.50 | 0.42 | 0.25 | 0.50 | 0.50 | 0.75 | 0.50 | 0.17 | 0.47 |
 | 27B NVFP4, pi | 0.50 | 0.92 | 0.50 | 0.08 | 0.42 | 0.67 | 0.67 | 0.33 | 0.08 | 0.46 |
 | Inkling 2 Mini, pi, LoopCD, effort 0.7 | 0.67 | 0.25 | 0.25 | 0.00 | 0.67 | 0.50 | 0.83 | 0.50 | 0.25 | 0.44 |
-| Qwen4-35B-A3B, OpenCode | 0.67 | 0.67 | 0.00 | 0.00 | 0.42 | 0.50 | 1.00 | 0.33 | 0.08 | 0.41 |
+| Qwen4-35B-A3B, Temple Agent | 0.83 | 0.21 | 0.38 | 0.12 | 0.50 | 0.50 | 0.67 | 0.42 | 0.12 | 0.42 |
 | 27B 3-bit, OpenCode | 1.00 | 0.92 | 0.33 | 0.00 | 0.17 | 0.50 | 0.42 | 0.17 | 0.00 | 0.39 |
 | Inkling 2 Mini, pi, LoopCD, effort none | 0.50 | 0.25 | 0.25 | 0.08 | 0.67 | 0.50 | 0.42 | 0.58 | 0.25 | 0.39 |
+| OpenUncensored Qwen4-35B-A3B, OpenCode | 0.58 | 0.50 | 0.00 | 0.00 | 0.42 | 0.50 | 1.00 | 0.17 | 0.00 | 0.35 |
+| Heretic Qwen4-35B-A3B, OpenCode | 0.83 | 0.33 | 0.00 | 0.00 | 0.25 | 0.50 | 1.00 | 0.17 | 0.00 | 0.34 |
 | 27B NVFP4, OpenCode | 0.67 | 0.67 | 0.17 | 0.00 | 0.17 | 0.67 | 0.67 | 0.08 | 0.00 | 0.34 |
+| Qwen4-35B-A3B, OpenCode | 0.61 | 0.28 | 0.00 | 0.00 | 0.28 | 0.50 | 0.89 | 0.19 | 0.11 | 0.32 |
 | Qwen4-35B-A3B, pi | 0.58 | 0.25 | 0.00 | 0.17 | 0.50 | 0.50 | 0.33 | 0.50 | 0.00 | 0.31 |
 | Sonnet 5 | 0.50 | 0.25 | 0.33 | 0.08 | 0.50 | 0.42 | 0.00 | 0.33 | 0.08 | 0.28 |
 | Inkling 2 Mini, pi, effort none | 0.50 | 0.25 | 0.00 | 0.00 | 0.00 | 0.50 | 0.83 | 0.25 | 0.00 | 0.26 |
@@ -177,7 +215,7 @@ Judge score, mean of 3 runs. With 3 runs the possible values are multiples of 1/
 | Haiku 4.5 | 0.08 | 0.08 | 0.00 | 0.08 | 0.00 | 0.50 | 0.08 | 0.17 | 0.17 | 0.13 |
 | Gemma 4 26B, thinking on | 0.25 | 0.00 | 0.00 | 0.00 | 0.08 | 0.33 | 0.00 | 0.00 | 0.00 | 0.07 |
 
-c6 scores above 0.17 only with Opus 5.5 and Sonnet 5.5. c5 is the noisiest task (spread between runs 0.43 on the
+c6 scores above 0.17 only with Opus 5.5, Sonnet 5.5 and Qwen4-35B-A3B on Omega. c5 is the noisiest task (spread between runs 0.43 on the
 October automatic score).
 
 ## Limits
@@ -188,5 +226,6 @@ October automatic score).
 - The judge is a Claude model. The automatic score is there to check it (r = 0.77), but it is still a limit.
 - No builds or tests in the sandbox: this measures diagnosis and patching from reading code, not the full
   edit-build-test loop. Patches are compiled afterwards, only to apply the 0.25 cap.
-- The runs span engine builds from October (v0.7) to v0.17.0 (December); the bench measures the model and its
-  settings, not the engine's speed.
+- The runs span engine builds from October (v0.7) to v0.17.8 (December); the bench measures the model and its
+  settings, not the engine's speed. The Omega and uncensored rows ran six at a time, the others one at a time.
+- The Omega and uncensored rows are one session each; a single session can move by 0.16.
