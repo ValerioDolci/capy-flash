@@ -284,3 +284,62 @@ constexpr Nvfp4LinearShape shape_with_tma_decode{
     a16<Geometry>,         nvfp4_down::a4_with_tma<Geometry, Tma>,
     nvfp4_down::uses_a4,   nvfp4_down::a16_decode<Geometry, a16<Geometry>>};
 } // namespace ninfer::ops::detail::nvfp4_down_half
+
+// The attention and GDN output projection, measured on [5120,6144]: its two-device input-column
+// half [5120,3072] inherits it (3072 = 6 * 512 = 12 * 256, so every instance keeps whole K tiles).
+// Both share the A4 floor kNvfp4OutputFamilyFirstA4Tokens, which the fused residual projection
+// (nvfp4_linear_add_plan.cpp) reads too: at tp 2 rank 1 runs the half's linear() and rank 0 runs
+// linear_add over the other half of the same row-parallel projection, so the two ranks take the
+// same activation route at every width, as tp 1's single linear_add [5120,6144] does. The TMA GEMM
+// from kNvfp4OutputDownFamilyFirstTmaTokens.
+namespace ninfer::ops::detail::nvfp4_output {
+using C2 = Nvfp4A16SimtSchedule<4, 1, 2, 16, 2, 1, Nvfp4SimtActivationAccess::TokenPacked,
+                                Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1,
+                                Nvfp4SimtBlockOrder::RowsContiguous, 1>;
+
+template <class Geometry>
+Nvfp4Launch a16(std::int32_t tokens) {
+    if (tokens == 1) return nvfp4_linear_a16_gemv<Geometry, nvfp4_family::Gemv>;
+    if (tokens <= 2) return nvfp4_linear_a16_simt<Geometry, 2, C2, true>;
+    if (tokens <= 8) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<8, 8, 2>>;
+    if (tokens <= 16) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<16, 8, 2>>;
+    if (tokens <= 24) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<32, 8, 1>>;
+    if (tokens <= 32) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<32, 4, 2>>;
+    if (tokens <= 48) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<32, 2, 2>>;
+    if (tokens <= 64) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<64, 2, 2>>;
+    if (tokens <= 128)
+        return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 64, 128, 32, 16, 2, 1>>;
+    return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>>;
+}
+
+// AllowA4Decode at T=1..7: the eight-K-warp sliced-K schedule of T=3..8 at every width, instead of
+// the GEMV at T=1 and the SIMT kernel at T=2. Its reduction depends on the K-warp count only
+// (nvfp4_a16_sliced_k_mma.cuh), so every width gives a column the bits of T=4. linear_add over the
+// other half does the same (nvfp4_linear_add_a16.cu).
+template <class Geometry>
+Nvfp4Launch a16_decode(std::int32_t) {
+    return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<8, 8, 2>>;
+}
+
+template <class Geometry>
+Nvfp4A4Route a4(std::int32_t tokens) {
+    if (tokens <= 128) return nvfp4_a4_mma_route<Geometry, Nvfp4A4T32R64>();
+    if (tokens <= 192) return nvfp4_a4_mma_route<Geometry, Nvfp4A4T64R128>();
+    if (tokens <= 384) return nvfp4_a4_mma_route<Geometry, Nvfp4A4T128R128Resident>();
+    if (tokens <= 512) return nvfp4_a4_mma_route<Geometry, Nvfp4A4T128R128Pipelined>();
+    return nvfp4_a4_mma_route<Geometry, Nvfp4A4T128R128Resident>();
+}
+
+inline bool uses_a4(std::int32_t, std::int32_t max_tokens) {
+    return max_tokens >= kNvfp4OutputFamilyFirstA4Tokens;
+}
+
+template <class Geometry, Nvfp4GeometryId Tma>
+constexpr Nvfp4LinearShape shape_with_tma_decode{
+    Geometry::kOutputRows,
+    Geometry::kInputRows,
+    a16<Geometry>,
+    nvfp4_family::with_tma<a4<Geometry>, kNvfp4OutputDownFamilyFirstTmaTokens, Tma>,
+    uses_a4,
+    a16_decode<Geometry>};
+} // namespace ninfer::ops::detail::nvfp4_output

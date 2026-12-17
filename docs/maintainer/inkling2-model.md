@@ -3,7 +3,8 @@
 This reference defines the mathematics of `Inkling2LoopForCausalLM` (`inkling2_loop_text`), the
 Text backbone of Inkling 2 Mini (`Inkling2LoopForConditionalGeneration`), and how the family
 `src/models/inkling2/` implements it: artifact, loading, two-rank tensor parallelism, per-sequence
-state, the forward, the DSpark drafter and speculative decoding, the Program and the frontend. The
+state, the forward, the vision tower, the DSpark drafter and speculative decoding, the Program and
+the frontend. The
 family shares no model code with
 `src/models/qwen3_5/`; it reuses the Engine cores, the Ops and the artifact layer.
 
@@ -21,7 +22,8 @@ The upstream authority is the Transformers implementation `models/inkling2_loop`
 
 | Supported | Not supported |
 |---|---|
-| Text generation and CausalScoring through the public Engine (`ninfer-serve`, `ninfer-perplexity`) | Vision (`--vision` is refused at startup) |
+| Text generation and CausalScoring through the public Engine (`ninfer-serve`, `ninfer-perplexity`) | Images in CausalScoring |
+| Images in chat prompts with `--vision` and an artifact with the [vision component](#the-vision-component) ([Images](#images)), the tower on the rank of `--vision-device` | Video |
 | `--tp 1` and `--tp 2`; the released model's weights need two 16 GB boards, synthetic checkpoints run at either width | `--kv-dtype` other than `bf16` |
 | Speculative decoding (off by default in the server; `capy-serve-inkling2-mini.sh` passes `--spec auto --draft-tokens 3`) with the checkpoint's DSpark drafter (artifact component `mtp`): `--spec mtp --draft-tokens K`, or with a DFlash2 drafter (component `dflash2`): `--spec dflash2 --draft-tokens K`, or with both and the one that proposes (or none) chosen every round: `--spec auto --draft-tokens K`; on greedy and sampled rows | `--lm-head-draft`, `--adaptive-draft` |
 | One request at a time by default (`--max-concurrency 1`); `--max-concurrency 2` to `16` with `--no-prefix-reuse` decodes the active requests together ([Several requests](#several-requests)) | More than 16 requests at a time; the context cache with more than one |
@@ -310,6 +312,46 @@ the convolutions' kernel projections and the selector's hidden projection (BF16)
 `mlp/gate|up` per layer. At tp 2 its layers split like DSpark's; the feature projection, norms,
 convolutions and selector are replicated.
 
+### The vision component
+
+The optional component `vision` is the image tower of the checkpoint (`model.visual.*`, 422 BF16
+tensors, 0.64 GB). Its config is the checkpoint's `vision_config` verbatim;
+`parse_vision_config` ([`config.cpp`](../../src/models/inkling2/config.cpp)) reads every member
+or refuses it and supports one geometry, the one of the tower's Ops and of the image processor
+(`VisionConfig`):
+
+| Quantity | Value | Config field |
+|---|---:|---|
+| Hidden width Hv; heads (of 64) | 1024; 16 | `hidden_size`, `num_attention_heads` |
+| Blocks | free (23 in Inkling 2 Mini) | `num_hidden_layers` |
+| MLP width Fv | 4 Hv | `mlp_ratio` (4) |
+| Patch; merge; frames per patch | 20 px; 2 x 2 patches per merged token (40-pixel tiles); 2 | `native_patch_size`, `adapter_merge_size`, `temporal_patch_size` |
+| Position table | 32 x 32 rows | `posemb_grid_size` |
+| Merger | 4 Hv -> 4096 -> H, no biases | `projection_hidden_dim`, `text_hidden_size` (= the Text hidden size), `projector_bias` (false) |
+| LayerNorm eps; RoPE base | 1e-5; 10000 | `layer_norm_eps`; `rope_parameters.rope_theta` (axial, 10000 without the member) |
+
+The names and shapes are in [`weights.h`](../../src/models/inkling2/weights.h): `vision/patch_embedding`
+(rows of 3 x 20 x 20 pixels in (row, column, channel) order), `position_embedding`,
+`class_embedding`, `cls_position_embedding`, `pre_norm_{weight,bias}`, per block
+`norm{1,2}_{weight,bias}`, `attention/{query,key,value,output}` and their `_bias`,
+`layer_scale{1,2}`, `mlp/fc{1,2}` and their `_bias`, then `merger/fc{1,2}`. The converter keeps the
+checkpoint's words; its only transformation is exact: each block's query, key and value rows form
+one `[3 Hv, Hv]` parent and their biases one `[3 Hv]` parent, so `Parameters` prepares one Linear
+operand `qkv` and one bias `qkv_bias` per block (`VisionParameters`,
+[`execution/parameters.h`](../../src/models/inkling2/execution/parameters.h)) and throws for an
+artifact where they are separate parents.
+
+The component's resource `processor_config.json` is checked at load against the processor this
+family implements (`parse_processor_config`): tiles of `VisionConfig::tile()` = 40 pixels, RGB,
+rescale 1/255, mean and std 0.5; `Resources::image_processor` gives the frontend the tile and the
+image placeholder token (`<|unused_200054|>`).
+
+`--components text,vision` writes the component; `tools/capy_flash/add_vision.py` adds it to an
+artifact converted without it, from the safetensors range of the tower at a pinned revision of the
+checkpoint, with the converter's function ([weight conversion](../weight-conversion.md)). With
+`options.vision` `parse_config` reads it, and refuses `--vision` for an artifact without it. The
+tower's execution: [Images](#images).
+
 ### Regenerating and checking an artifact
 
 `inkling2_mini` is an official recipe (`tools/convert/official_recipes.py`, which delegates to
@@ -323,16 +365,18 @@ python3 -B tools/ref_ink/check_conversion.py --checkpoint /path/to/Inkling-2-Min
   --artifact models/capy-flash-inkling2-mini-nvfp4.ninfer --report check.json
 ```
 
-`--components` is `text` (the default) or `text,mtp`. The converter refuses an existing output or
-report path. `check_conversion.py` runs with the Transformers of the Inkling 2 implementation and
+`--components` is `text` (the default) plus any of `mtp`, `dflash2` and `vision`. The converter
+refuses an existing output or report path. `check_conversion.py` runs with the Transformers of the Inkling 2 implementation and
 compares the artifact with the reference's own load-time transforms: MXFP8 layers must be
 bit-identical, NVFP4 layers report the distance to the reference's BF16-rounded weights, dense
 parameters must equal the checkpoint words; with an `mtp` component every drafter tensor must
 equal its words and the folded head must equal the fold recomputed in FP64.
 `tools/ref_ink/synthetic.py` writes a small synthetic checkpoint in the original format (same
 topology, NVFP4 and MXFP8 experts, a window, relative extent and log-scaling floor short enough
-for a 256-token sequence) that converts with the same recipe; `tools/ref_ink/synthetic_mtp.py`
-adds a synthetic drafter of the real topology at its widths, for the `text,mtp` test artifact.
+for a 256-token sequence, an image tower of two blocks at the real geometry) that converts with
+the same recipe; `tools/ref_ink/synthetic_mtp.py` adds a synthetic drafter of the real topology at
+its widths. `tools/ref_ink/make_synthetic.sh` runs both and converts the `text,mtp,vision` test
+artifact (`NINFER_TEST_INKLING2_SYNTH_ARTIFACT`, `tokens.txt` beside it).
 
 ## Loading and two-rank tensor parallelism
 
@@ -352,6 +396,7 @@ block in order.
 | Rows / columns by intermediate channels | `moe/experts/*`: every expert at half its intermediate width F on each rank (gate and up rows [r·F/2, (r+1)·F/2), the matching `down` columns), cut by the model at load (`load/expert_banks.h`) |
 | Replicated | embedding and norms, block-residual, message and final queries, message gates, router and bias, `relative_profile`, post-attention and post-FFN convolutions |
 | HostMapped (`--embedding-host`, at tp 1 too) | `text/token_embedding` and the DFlash2 selector's codebooks: one copy in mapped page-locked host memory that both ranks read in place |
+| Whole on the vision rank (`LoadOptions::vision_rank`, rank 0 by default) | `vision/*`: the tower and its `Parameters` on that rank only, 0.64 GB |
 
 At tp 1 every parameter is whole on device 0 and the rank holds both banks.
 `shard_text_config` ([`execution/tp.cpp`](../../src/models/inkling2/execution/tp.cpp)) halves the
@@ -440,6 +485,56 @@ instead one decode token of each of `rows` sequences (column b is batch row b, o
 [Vu, n] and, when given, `capped` FP32 [Vu, n] on rank 0. A `ForwardTap` receives
 teacher-forcing points (visit outputs and internal parts, routing ids and weights) and, at tp 2,
 both ranks' copies of each replicated value.
+
+### Images
+
+With `--vision` the vision rank holds the tower of the [vision component](#the-vision-component)
+([`execution/vision.h`](../../src/models/inkling2/execution/vision.h)). One call encodes one image
+from its patch rows (the frontend's payload,
+[`processor.h`](../../src/models/inkling2/frontend/processor.h)) to its merged embeddings, over
+the class token and the P patches (Hv = 1024, BF16 at every Op's output):
+
+```text
+x[:, 0]  = class_embedding + cls_position_embedding
+x[:, 1:] = patch_embedding · patches + posemb        # posemb added in FP32, one rounding
+x        = layer_norm(x, pre_norm)
+block:   x = x + bf16(layer_scale1 ⊙ (output · attention(rope(q|k|v · LN1(x) + bias)) + bias))
+         x = x + bf16(layer_scale2 ⊙ (fc2 · gelu(fc1 · LN2(x) + bias) + bias))
+merged   = merger_fc2 · gelu(merger_fc1 · x[:, 1:] as [4 Hv, P / 4])                 # [H, P / 4]
+```
+
+Every bias is added in its projection's FP32 accumulator (`ops::linear` with a bias), the
+attention covers the image's 1 + P rows, the LayerNorms take the config's eps and both GELUs are
+exact (erf) at their call sites. The control tables of an image
+([`program/vision_control.h`](../../src/models/inkling2/program/vision_control.h)) depend on its
+grid alone: the axial RoPE positions (`rope_axial_2d`: the class token at (0, 0), every patch at
+its 1-based row and column) and the bilinear taps of the 32 x 32 position table
+(`align_corners=False`, border), the reference's FP32 operations in its order.
+
+A prompt's images are prefilled through the common
+[`vision::PrefillSession`](../../src/models/vision/prefill_session.h): the chunks end before the
+next image's rows, the tower encodes an image when the first chunk that reads it runs, its merged
+embeddings stay in the rank's handoff for the image's chunks (at tp 2 the other rank receives a
+copy), and its patch rows are released after that chunk. The forward's prompt call puts the rows
+in the image's columns after the embedding's norm (`ForwardImage`), where the reference's
+`masked_scatter` puts them. No consumer is shifted: the drafters read the target's states, which
+hold the image.
+
+Each rank's workspace is the forward's arena followed by the image regions
+(`SequenceLayout::vision`): on the vision rank the encode overlays the arena, which no forward
+uses meanwhile, and the handoff of one image of up to `--max-vision-tokens` merged tokens (4,096
+by default) follows the arena and the merger's input; at 4,096 tokens the encode peaks at 201 MB
+and the handoff is 18.9 MB. The other rank at tp 2 adds the handoff only. The KV capacity's
+fixed bytes take the larger rank's workspace. One prompt's images are prefilled at a time: the
+Engine stages one prefill at a time and the Program ends a prompt's Vision session with its last
+chunk, so with several requests another lane's images start only after them. Because a chunk that
+reads an image's rows ends where the next image's rows begin, a prompt can take one chunk more
+per image than its length needs; the scheduler's projected service work counts them.
+
+The item ceiling without `--max-vision-tokens` is 4,096 merged tokens (Qwen's is 16,384), and
+`--max-prompt-vision-tokens` (default 32,768) must be at least the item ceiling in force: the
+command line checks it against `--max-vision-tokens` when given, the Engine against the family's
+default otherwise (`vision::validate_engine_options`).
 
 ### Routes and bits
 
@@ -745,7 +840,9 @@ reasoning and control tokens included.
 ### The contract
 
 [`program/program.h`](../../src/models/inkling2/program/program.h) declares the types the common
-cores instantiate (`RuntimeTypes`, [`program/runtime_types.h`](../../src/models/inkling2/program/runtime_types.h));
+cores instantiate (`RuntimeTypes`, [`program/runtime_types.h`](../../src/models/inkling2/program/runtime_types.h)),
+naming the values and handles every family uses alike from
+[`program_values.h`](../../src/runtime/contract/program_values.h) and [`program_handles.h`](../../src/runtime/contract/program_handles.h);
 `ProgramImpl` ([`program/program_impl.cpp`](../../src/models/inkling2/program/program_impl.cpp))
 implements them over 1 to 16 lanes (`--max-concurrency`) and `ProgramExecution` drives the forward.
 
@@ -797,6 +894,13 @@ pressure session's one target evicts it, every checkpoint reported lost with a p
 root as its recovery. One image costs the rings plus the tails, about 92 MiB per rank at tp 2,
 independent of the conversation's length.
 
+With [images](#images) a frontier's digests also hold every image whose rows end at or before it,
+mixed after its last row (modality, grid, patches, the SHA-256 of its encoded bytes and its span:
+`vision::for_each_identity_word`). The resident sequence keeps its images, and a resume needs the
+same images inside the frontier and none across it, so a prompt without images (token ids can
+spell the image placeholder) does not resume a resident whose images lie before the frontier. The
+prefill work of an admission and of a checkpoint's rebuild counts the images they encode.
+
 ### Capacity
 
 `--max-context` sizes everything at startup. At one lane the global K/V covers `max_context`
@@ -827,7 +931,18 @@ behind the Engine's frontend contract.
   message's `<|end_message|>` and the model writes its own `<|message_model|>` header. The
   reasoning effort comes from the prompt options or `chat_template_kwargs`; `enable_thinking=false`
   selects effort `none`, since reasoning cannot be switched off. Developer messages render as
-  system messages. Media parts are rejected.
+  system messages. A media part renders as the template's image block,
+  `<|content_image|><|unused_200054|><|end_message|>`, in user and tool messages only.
+- **Images** ([`processor.h`](../../src/models/inkling2/frontend/processor.h), with `--vision`):
+  the reference processor's: alpha composited onto its 204/153 checkerboard of 8-pixel cells,
+  40-pixel tiles padded with −1, the BF16 of the FP32 `(v − 127.5) / 127.5`, no resampling. One
+  tile is one merged token; the payload holds its four 20-pixel patches in the order the tower
+  embeds them. Over `--max-vision-tokens` (default 4,096) an image is resized (bicubic) by the
+  largest scale whose tiles fit, or refused with `RejectOversized`; video is refused. The
+  preparation is the common one (`models/vision/media_preparation.h`: media cache, single flight,
+  `--max-prompt-vision-tokens`, `--media-live-mib` at 9,600 bytes per merged token). The template's
+  one placeholder per image is expanded after tokenization to the image's merged tokens: client text
+  never produces the placeholder. `count_tokens` reads the grids without decoding the pixels.
 - **Output channels** ([`output_parser.h`](../../src/models/inkling2/frontend/output_parser.h)):
   the model writes messages `<|message_model|>[name]<|content_KIND|>body<|end_message|>` and ends
   its turn with `<|content_model_end_sampling|>`. `content_thinking` is reasoning;
@@ -847,7 +962,9 @@ behind the Engine's frontend contract.
 Deliberate differences from Hugging Face: client text (message content, reasoning, tool names and
 arguments) is always encoded as text, including strings that spell a special token, which the
 Hugging Face tokenizer parses as control tokens; developer messages are accepted as system
-messages; `enable_thinking=false` maps to the lowest effort.
+messages; `enable_thinking=false` maps to the lowest effort; the media decoder is FFmpeg, so a lossy
+image (JPEG) does not decode to the pixels Pillow gives, and an image over the item ceiling is
+resized where the reference never resizes.
 
 ## Numerics and validation
 
@@ -870,6 +987,7 @@ router and softmax compute in FP32 and round where the reference rounds; the MoE
 | Attention calls of more than 16 tokens (prefill) round exp(logit − m) to FP16 as the operand of the value product and sum each run of 64 keys in FP16 before the FP32 total, without rounding prob to BF16; calls of up to 16 tokens whose query sees more than 128 keys keep exp(logit − m) unrounded | `relative_sink_attention.h` |
 | V crosses FP16 in the cache, for cached and current-block rows alike | `relative_sink_attention.h` |
 | The logits are rounded to BF16 by the output head before the soft cap, as the published Transformers does with a BF16 `lm_head`; the `bf16` and `native` references of `tools/ref_ink` keep `lm_head` in FP32 | `forward/head.h` |
+| The vision tower adds the resampled position embedding to the patch projection in FP32 with one rounding; the reference rounds it to BF16 before the sum | `vision_pos_embed.h`, `execution/vision.cpp` |
 
 The first one makes bit identity with Transformers impossible: the `native` reference
 (`tools/ref_ink/native.py`, `--impl native`) is Transformers with the NVFP4 experts at their exact
@@ -898,7 +1016,9 @@ reference at visit 0.
    reference's floor; (b) top-1 disagreements no more frequent than twice the rate at which the
    engine disagrees with itself between two valid routes (for example blocks of 64 against
    blocks of 16); (c) no disagreement where the reference's top-1/top-2 margin exceeds the largest
-   margin at which the engine changes its own top-1 between two valid routes. Prompt rows are
+   margin at which the engine changes its own top-1 between two valid routes (1.31 on the released
+   model's generated rows: blocks of 256 against the prompt in one block, then one token at a
+   time). Prompt rows are
    judged against the per-row floor: near-tie router decisions amplified by the exact NVFP4
    weights move whole rows there.
 5. **Greedy**: `ninfer_inkling2_tf_driver --mode generate` against `tools/ref_ink/greedy.py
@@ -919,6 +1039,34 @@ reference at visit 0.
 8. **Loop contrast**: the `ninfer_inkling2_loopcd_*` tests and `ninfer_loop_contrast_test`
    ([above](#loop-contrast-loopcd)); with the option off the model must keep its bits.
 
+9. **Vision**: `ninfer_inkling2_vision_control_test` (CPU: the control tables byte for byte
+   against the reference's own functions, `tools/ref_ink/vision_control_fixture.py`); on the
+   synthetic artifact `ninfer_inkling2_vision_session{,_tp1}_test` (a prefill with images, cut by
+   chunks, against other chunks at tp 1 and the tower on the other rank at tp 2, bit for bit) and
+   `ninfer_inkling2_vision_splice{,_tp1}_test` (the image's columns of the normed embeddings).
+   The tower against the reference: `ninfer_inkling2_vision_driver --mode dump` writes its stages
+   for images' patch rows, compared with the reference as `from_pretrained(dtype=bfloat16)` runs
+   it and with the same module in FP64. At every stage (embeddings, pre_norm, blocks 1, 2, 12, 23,
+   merger) the tower's distance from FP64 must stay within 1.25 times the reference's; on 9 images
+   from 677 to 20,737 rows it stays within 1.07. The criterion catches structural errors (RoPE
+   axes, position taps, class token, pre_norm, merger order: factors of 2.8 and more) but not GELU
+   tanh or eps 1e-6, whose effect stays under the reference's BF16 noise: the call sites and the
+   Ops' tests fix those.
+   Through the Engine, `ninfer_inkling2_engine_vision{,_tp1}_test` on the synthetic artifact
+   (`--part`): the prompt ceiling against the item default, determinism and an image that reaches
+   the output, images that add prefill chunks, four lanes with images against each alone, and
+   prefix reuse around images (same image resumed, another image of the same grid, a frontier
+   inside an image and raw placeholder tokens not resumed) against the same prompts from the root.
+   On the released model, `ninfer_inkling2_engine_vision_tp2_real_test` runs the greedy cases of
+   `engine_greedy_fixture.json` (`tools/ref_ink/greedy.py --impl native` with the tower, written
+   by `tools/ref_ink/engine_greedy_fixture.py`) under rule (c) and the words the answer must hold:
+   a lost image can first diverge at a near-tie the rule admits. Larger sets run with `--cases`:
+   on 8 image prompts (12 to 494 image tokens, PNG, palette, RGBA, WebP, two images, a second
+   turn) the prompt ids are the reference's, every first divergence falls at a reference margin of
+   0.30 or less, the answers describe the same images, and the tower on either rank gives the same
+   ids; 3 of the 8 agree over their first 32 tokens, against 4 of 6 short text prompts, and the
+   reference itself changes its top-1 within them on 3 of the other 5 when its tower runs in FP32.
+
 A change whose produced values are bit-identical, proven by exact comparison of two dumps
 (`tools/ref_ink/bitcmp.py` compares dump trees byte for byte), needs only that proof.
 
@@ -926,26 +1074,28 @@ A change whose produced values are bit-identical, proven by exact comparison of 
 
 | Path | Responsibility |
 |---|---|
-| `src/models/inkling2/config.{h,cpp}` | Text config, layer kinds, the visit schedule, `is_inkling2` |
+| `src/models/inkling2/config.{h,cpp}` | Text and vision configs, the processor config, layer kinds, the visit schedule, `is_inkling2` |
 | `weights.h` | logical parameter names and ids |
-| `model.{h,cpp}`, `load.{h,cpp}`, `load/{bindings,text}.cpp` | load plan, bindings, materialization, resources |
+| `model.{h,cpp}`, `load.{h,cpp}`, `load/{bindings,text,vision}.cpp` | load plan, bindings, materialization, resources |
 | `load/sharding.{h,cpp}` | tp 2 placement rules and parent placements |
 | `execution/parameters.{h,cpp}` | native operands per rank, stacked attention inputs, expert banks |
 | `execution/tp.{h,cpp}` | `shard_text_config` |
 | `execution/forward.{h,cpp}`, `execution/forward/*.h` | the forward and its workspace planning |
+| `execution/vision.{h,cpp}`, `program/vision_control.{h,cpp}` | the vision tower and its workspace plan; an image's control tables |
 | `state/visit_state.{h,cpp}` | per-sequence state per rank |
-| `program/program.{h,cpp}`, `program/runtime_types.h`, `program/prepared_context.h` | the Program contract types |
+| `program/program.{h,cpp}`, `program/runtime_types.h` | the Program contract types |
 | `program/program_impl.{h,cpp}` | lanes, admission, transactions, prefix reuse, commits |
-| `program/execution.{h,cpp}` | forward calls, decode graph, anchor image, sampling, scoring, startup layout |
+| `program/execution.{h,cpp}` | forward calls, Vision prefill sessions, decode graph, anchor image, sampling, scoring, startup layout |
 | `program/speculative/round.{h,cpp}`, `state/conv_record.{h,cpp}` | the speculative verification round and its convolution record |
 | `draft/config.{h,cpp}`, `draft/parameters.{h,cpp}`, `draft/draft.{h,cpp}`, `load/draft.cpp` | the DSpark drafter: config, per-rank operands, context and proposals, bindings |
 | `instance.{h,cpp}`, `engine_family.{h,cpp}` | model instance, startup checks, KV capacity, Engine family |
-| `frontend/` | tokenizer, chat template, prompt layout, output parser and session |
+| `frontend/` | tokenizer, chat template, image processor, prompt layout, output parser and session |
 | `include/ninfer/ops/{relative_sink_attention,moe_sigmoid_route,moe_bank,short_conv,short_conv_record,depth_attention,message_gate,residual_mix,rmsnorm_f32,residual_f32,softcap,dspark_draft,loop_contrast}.h`, `tp2/concat_rows.h` | the Op contracts this family added; implementations in `src/ops/<family>/` |
 | `src/ops/linear/bf16/shapes/inkling2.cu` | the family's BF16 shard shapes (generic route's bits) |
-| `tools/convert/inkling2.py`, `inkling2_recipes.py` | checkpoint adapter and recipe (`text`, optional `mtp`) |
-| `tools/ref_ink/` | references, dumps, comparisons, synthetic checkpoint and drafter, conversion check |
-| `tests/models/inkling2/` | config, shard map, loading, frontend, forward driver (also speculative rounds and the drafter), prefix reuse |
+| `tools/convert/inkling2.py`, `inkling2_recipes.py` | checkpoint adapter and recipe (`text`, optional `mtp`, `dflash2`, `vision`) |
+| `tools/capy_flash/add_vision.py`, `inkling2_vision.py` | the tower added to an artifact from the pinned checkpoint |
+| `tools/ref_ink/` | references, dumps, comparisons, synthetic checkpoint, drafter and test artifact, conversion check |
+| `tests/models/inkling2/` | config, shard map, loading (also the tower), frontend (also images against the reference processor), forward driver (also speculative rounds and the drafter), prefix reuse, images through the Engine |
 
 ## Adding a model family
 

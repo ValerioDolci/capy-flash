@@ -41,9 +41,10 @@ private:
                                                     const StartupObserver*);
 };
 
-// Plans the Text backbone of an Inkling 2 artifact (models/inkling2/config.h) for options.tp
-// devices with the placement of load/sharding.h. Throws artifact::ArtifactError for an artifact
-// whose Text component is not Inkling 2 and for options other than the Text backbone.
+// Plans the Text backbone of an Inkling 2 artifact (models/inkling2/config.h), its drafters and,
+// with options.vision, its vision tower for options.tp devices with the placement of
+// load/sharding.h. Throws artifact::ArtifactError for an artifact whose Text component is not
+// Inkling 2 and for components the options select that it lacks or that are not supported.
 [[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options = {});
 // Requires a plan for one device.
 [[nodiscard]] std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,

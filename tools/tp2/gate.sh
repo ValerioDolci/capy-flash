@@ -9,7 +9,8 @@
 #   shards   tools/tp2/check_shard_sources.py on the source tree (no GPU): the shards compiled from
 #            their parent Ops' sources (docs/maintainer/two-gpu-layer.md 2.4) cannot go silently wrong
 #   ctest    the unit, Op and two-device tests that a tp2 change can reach, plus the tp2 *_real tests
-#            (NINFER_TEST_ARTIFACT); --attention adds ninfer_softmax_attention_test (~12 min)
+#            (NINFER_TEST_ARTIFACT); --attention adds the causal ninfer_softmax_attention_*_test
+#            (~12 min)
 #   golden   tools/golden/record.sh on the synthetic tp1 model; ids must equal the reference's
 #   ppl      ninfer-perplexity --tp 2 --quick on the QUASAR artifact, 65536/32768 and 4096/2048,
 #            INT8 KV; every printed digit of the per-source table must equal the reference's.
@@ -109,7 +110,8 @@ fi
 if has ctest; then
     t0=$(date +%s)
     exclude=$CTEST_EXCLUDE
-    [ $attention = 1 ] || exclude="${exclude:+$exclude|}ninfer_softmax_attention_test"
+    [ $attention = 1 ] ||
+        exclude="${exclude:+$exclude|}ninfer_softmax_attention_(bf16|int8|fp8|nvfp4|k8v4)_test"
     NINFER_TEST_ARTIFACT=$TEST_ARTIFACT NINFER_TEST_SCRATCH_DIR=$TEST_SCRATCH \
         ctest --test-dir "$build" -j1 --timeout 900 --output-on-failure ${exclude:+-E "$exclude"} \
         > "$out/ctest.log" 2>&1

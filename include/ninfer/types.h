@@ -56,6 +56,8 @@ inline constexpr std::uint32_t kDefaultPendingTimeoutMs = 600'000;
 // ceiling.
 inline constexpr std::uint32_t kMinimumMaxVisionTokens = 64;
 inline constexpr std::uint32_t kMaximumMaxVisionTokens = 16'384;
+// Default of EngineOptions::max_prompt_vision_tokens.
+inline constexpr std::uint32_t kDefaultMaxPromptVisionTokens = 32'768;
 
 enum class KvCacheStorage : std::uint8_t {
     BFloat16,
@@ -501,11 +503,17 @@ struct EngineOptions {
     // copy of each item's merged embeddings and holds neither the tower nor its encode workspace.
     std::optional<int> vision_device;
     // Merged-token ceiling of one image or video item, in [kMinimumMaxVisionTokens,
-    // kMaximumMaxVisionTokens]; empty keeps the maximum. Larger images and videos are resized to
-    // at most N tokens (one token per 32x32 pixels of an image or of two video frames), a video
-    // too long for N tokens is rejected, and the Vision encode workspace is planned for N tokens.
-    // Requires `enable_vision`.
+    // kMaximumMaxVisionTokens]; empty keeps the model's default (the maximum; 4,096 for Inkling 2).
+    // Larger images and videos are resized to at most N tokens (one token per 32x32 pixels of an
+    // image or of two video frames; per 40x40 pixels of an Inkling 2 image), a video too long for
+    // N tokens is rejected, and the Vision encode workspace is planned for N tokens. Requires
+    // `enable_vision`.
     std::optional<std::uint32_t> max_vision_tokens;
+    // Merged-token ceiling of all images and videos of one prompt, at least the one-item ceiling
+    // (`max_vision_tokens`); empty keeps kDefaultMaxPromptVisionTokens. A prompt over it is
+    // rejected (MediaBudgetExceeded); above `max_context` the context is the ceiling. The prepared
+    // patches of one prompt at the ceiling must fit `media_live_bytes`. Requires `enable_vision`.
+    std::optional<std::uint32_t> max_prompt_vision_tokens;
     bool use_cuda_graph = true;
     // At tp 2 with CUDA Graphs and GPUs without peer access, the captured decode all-reduces
     // exchange through pinned host memory (ops::PeerMailbox) instead of event-ordered

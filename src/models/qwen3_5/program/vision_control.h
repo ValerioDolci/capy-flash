@@ -10,8 +10,8 @@
 namespace ninfer::models::qwen3_5 {
 
 struct VisionItemControl {
-    PromptModality modality = PromptModality::Image;
-    VisionGrid grid;
+    vision::Modality modality = vision::Modality::Image;
+    vision::Grid grid;
     std::size_t patch_begin     = 0;
     std::size_t patch_count     = 0;
     std::size_t merged_count    = 0;

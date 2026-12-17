@@ -55,8 +55,4 @@ __device__ __forceinline__ void gemm_cp_async(void* dst, const void* src) {
     }
 }
 
-__device__ __forceinline__ int gemm_swz64(int row, int col) {
-    return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
-}
-
 } // namespace ninfer::ops::detail

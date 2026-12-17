@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -113,10 +114,52 @@ struct TextConfig {
     }
 };
 
+inline constexpr std::string_view kVisionModelType = "inkling2_vision";
+
+// The `vision` component: the checkpoint's vision_config. Its geometry is the one the tower's Ops
+// and the image processor implement (heads of 64, 20-pixel patches merged 2 x 2 into 40-pixel
+// tiles, a 32 x 32 position table, a 4096-wide merger); the depth is free.
+struct VisionConfig {
+    std::uint32_t depth               = 0; // num_hidden_layers
+    std::uint32_t hidden_size         = 0;
+    std::uint32_t num_heads           = 0;
+    std::uint32_t intermediate_size   = 0; // hidden_size * mlp_ratio
+    std::uint32_t patch_size          = 0; // native_patch_size
+    std::uint32_t merge_size          = 0; // adapter_merge_size
+    std::uint32_t temporal_patch_size = 0; // images only: one frame per patch
+    std::uint32_t position_grid       = 0; // posemb_grid_size: the side of the position table
+    std::uint32_t projection_hidden   = 0; // projection_hidden_dim: the merger's width
+    std::uint32_t output_hidden       = 0; // text_hidden_size: the Text component's hidden size
+    float layer_norm_eps              = 0;
+    float rope_theta                  = 0; // rope_parameters.rope_theta, 10000 without it
+
+    [[nodiscard]] std::uint32_t head_dim() const noexcept { return hidden_size / num_heads; }
+
+    // One patch row: 3 channels of patch_size x patch_size pixels.
+    [[nodiscard]] std::uint32_t patch_features() const noexcept {
+        return 3 * patch_size * patch_size;
+    }
+
+    // Pixels per side of the merge_size x merge_size patches one merged token holds.
+    [[nodiscard]] std::uint32_t tile() const noexcept { return merge_size * patch_size; }
+
+    // The merger's input: one merged token's patches side by side.
+    [[nodiscard]] std::uint32_t merged_features() const noexcept {
+        return hidden_size * merge_size * merge_size;
+    }
+};
+
+// What the frontend's image processor takes from the `vision` component's processor_config.json.
+struct ImageProcessorConfig {
+    std::uint32_t tile = 0;  // VisionConfig::tile()
+    std::string image_token; // the text of the placeholder an image's prompt rows hold
+};
+
 struct Config {
     TextConfig text;
     std::optional<draft::DraftConfig> draft; // the `mtp` component, with the speculative backend
     std::optional<draft::DFlash2Config> dflash2; // the `dflash2` component, with its backend
+    std::optional<VisionConfig> vision;          // the `vision` component, with options.vision
 };
 
 // The visits of `config` in execution order for its num_passes and contrast: parse_text_config
@@ -135,8 +178,18 @@ struct Config {
 // supports; an unknown member is an error.
 [[nodiscard]] TextConfig parse_text_config(const artifact::Json& value);
 
+// The `vision` component config, read or checked like the Text one (an unknown member is an
+// error); text_hidden_size must be `text`'s hidden size.
+[[nodiscard]] VisionConfig parse_vision_config(const artifact::Json& value, const TextConfig& text);
+
+// The `vision` component's processor_config.json, checked against `vision` and the processor this
+// family implements: tiles of VisionConfig::tile() pixels, RGB, rescale 1/255, mean and std 0.5.
+[[nodiscard]] ImageProcessorConfig parse_processor_config(std::string_view json,
+                                                          const VisionConfig& vision);
+
 // The text component of an Inkling 2 artifact and, with options.speculative = Mtp, its `mtp`
-// component (the DSpark drafter), with DFlash2 its `dflash2` component. Vision is rejected.
+// component (the DSpark drafter), with DFlash2 its `dflash2` component, with options.vision its
+// `vision` component (an artifact without one refuses --vision).
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);
 
 // Whether the artifact's Text component names this implementation (architecture and model_type).

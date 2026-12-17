@@ -2,7 +2,6 @@
 #include "models/qwen3_5/execution/vision.h"
 
 #include "core/device.h"
-#include "core/device_scope.h"
 #include "core/layout.h"
 #include "core/nvtx.h"
 #include "models/qwen3_5/program/vision_control.h"
@@ -16,15 +15,12 @@
 #include "ninfer/ops/vision_pos_embed.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <exception>
 #include <limits>
-#include <optional>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -32,62 +28,12 @@
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
-// Validation (NINFER_VISION_DUMP=<directory>): each encoded item's patches as the tower received
-// them (BF16 [patches, 1536]) and its merged embeddings (BF16 [merged, H]) with its grid, so the
-// tower can be compared with an independent reference on the same inputs. Synchronizes the
-// encoding device; off unless set.
-void dump_encoded_item(const VisionItemView& item, const Tensor& output,
-                       const DeviceContext& device) {
-    static const char* directory = std::getenv("NINFER_VISION_DUMP");
-    if (directory == nullptr || *directory == '\0' || item.control == nullptr) { return; }
-    static std::atomic<int> sequence{0};
-    const int index = sequence++;
-    device.synchronize();
-    std::vector<std::uint16_t> merged(static_cast<std::size_t>(output.numel()));
-    CUDA_CHECK(cudaMemcpy(merged.data(), output.data, output.bytes(), cudaMemcpyDeviceToHost));
-    const std::string stem = std::string(directory) + "/item" + std::to_string(index);
-    const auto write       = [](const std::string& path, const void* data, std::size_t bytes) {
-        if (FILE* file = std::fopen(path.c_str(), "wb")) {
-            (void)std::fwrite(data, 1, bytes, file);
-            (void)std::fclose(file);
-        }
-    };
-    write(stem + ".patches.bf16", item.patches.data(), item.patches.size_bytes());
-    write(stem + ".merged.bf16", merged.data(), merged.size() * sizeof(std::uint16_t));
-    if (FILE* file = std::fopen((stem + ".json").c_str(), "w")) {
-        const auto& grid = item.control->grid;
-        std::fprintf(file,
-                     "{\"grid_thw\": [%d, %d, %d], \"patches\": %zu, \"merged\": %zu, "
-                     "\"hidden\": %d}\n",
-                     grid.temporal, grid.height, grid.width, item.control->patch_count,
-                     item.control->merged_count, output.ne[0]);
-        (void)std::fclose(file);
-    }
-}
-
 std::size_t checked_mul(std::size_t a, std::size_t b, const char* label) {
     if (b != 0 && a > std::numeric_limits<std::size_t>::max() / b) {
         throw std::overflow_error(std::string("Vision ") + label + " overflows size_t");
     }
     return a * b;
 }
-
-std::size_t checked_add(std::size_t a, std::size_t b, const char* label) {
-    if (b > std::numeric_limits<std::size_t>::max() - a) {
-        throw std::overflow_error(std::string("Vision ") + label + " overflows size_t");
-    }
-    return a + b;
-}
-
-std::size_t align_up(std::size_t value, std::size_t alignment, const char* label) {
-    if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
-        throw std::invalid_argument(std::string("Vision ") + label +
-                                    " alignment must be a power of two");
-    }
-    return checked_add(value, alignment - 1, label) & ~(alignment - 1);
-}
-
-constexpr std::size_t kWorkspaceAlignment = 256;
 
 struct VisionWorkspaceLayout {
     TensorRegion position_ids;
@@ -160,12 +106,12 @@ VisionWorkspaceLayout build_workspace_layout(const VisionConfig& config,
     const auto scratch = [&](std::size_t bytes, const char* label) {
         auto scope = builder.scope();
         // A borrowed WorkspaceArena needs backing even when this Op uses no scratch.
-        return builder.add(std::max(std::size_t{1}, bytes), kWorkspaceAlignment, label);
+        return builder.add(std::max(std::size_t{1}, bytes), vision::kWorkspaceAlignment, label);
     };
     VisionWorkspaceLayout out;
     const auto add = [&](DType dtype, std::initializer_list<std::int32_t> shape,
                          const char* label) {
-        return builder.add_tensor(dtype, shape, kWorkspaceAlignment, label);
+        return builder.add_tensor(dtype, shape, vision::kWorkspaceAlignment, label);
     };
     out.x = add(DType::BF16, {dimension(config.hidden_size), patches}, "vision residual");
     {
@@ -220,27 +166,16 @@ VisionWorkspaceLayout build_workspace_layout(const VisionConfig& config,
     const auto final_scratch = std::max(std::size_t{1}, capacity(parameters.merger_fc2, 1, tokens));
     {
         LayoutBuilder finish;
-        (void)finish.add(handoff_offset_bytes, kWorkspaceAlignment, "handoff start");
+        (void)finish.add(handoff_offset_bytes, vision::kWorkspaceAlignment, "handoff start");
         (void)finish.add(
             checked_mul(checked_mul(parameters.merger_fc2.weight.n, tokens64, "output elements"), 2,
                         "output bytes"),
             1, "handoff");
         out.merger_second_scratch =
-            finish.add(final_scratch, kWorkspaceAlignment, "merger second scratch");
+            finish.add(final_scratch, vision::kWorkspaceAlignment, "merger second scratch");
         out.bytes = std::max(out.bytes, finish.finish(1, "merger call"));
     }
     return out;
-}
-
-std::size_t output_handoff_bytes(std::int32_t output_hidden, std::size_t merged_tokens) {
-    if (merged_tokens == 0 ||
-        merged_tokens > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
-        throw std::invalid_argument("Vision output handoff extent must fit positive int32");
-    }
-    LayoutBuilder layout;
-    (void)layout.add_tensor(DType::BF16, {output_hidden, static_cast<std::int32_t>(merged_tokens)},
-                            kWorkspaceAlignment, "Vision item output handoff");
-    return layout.finish(kWorkspaceAlignment, "Vision item output handoff layout");
 }
 
 std::size_t merger_hidden_bytes(const VisionConfig& config, std::size_t merged_tokens) {
@@ -267,73 +202,33 @@ VisionContext::VisionContext(DeviceContext& ctx, const Parameters& parameters)
 std::size_t VisionContext::workspace_bytes(const VisionConfig& config,
                                            const VisionParameters& parameters, std::size_t patches,
                                            std::size_t merged_tokens,
-                                           const VisionWorkspacePlan& plan) {
+                                           const vision::WorkspacePlan& plan) {
     return build_workspace_layout(config, parameters, patches, merged_tokens,
                                   plan.handoff_offset_bytes)
         .bytes;
 }
 
-VisionWorkspacePlan VisionContext::plan_workspace(const VisionConfig& config,
-                                                  const VisionParameters& parameters,
-                                                  std::uint32_t max_merged_tokens,
-                                                  std::size_t general_capacity_bytes) {
-    if (max_merged_tokens == 0 || general_capacity_bytes == 0) {
-        throw std::invalid_argument("Vision workspace extents must be positive");
-    }
-    VisionWorkspacePlan out;
-    out.output_hidden          = parameters.merger_fc2.weight.n;
-    out.max_merged_tokens      = max_merged_tokens;
-    out.general_capacity_bytes = general_capacity_bytes;
-    out.handoff_offset_bytes =
-        align_up(std::max(general_capacity_bytes, merger_hidden_bytes(config, max_merged_tokens)),
-                 kWorkspaceAlignment, "handoff offset");
-    out.handoff_capacity_bytes = output_handoff_bytes(out.output_hidden, max_merged_tokens);
-    out.encode_peak_bytes =
-        build_workspace_layout(
-            config, parameters,
-            checked_mul(max_merged_tokens,
-                        std::uint64_t(config.spatial_merge_size) * config.spatial_merge_size,
-                        "capacity patch count"),
-            max_merged_tokens, out.handoff_offset_bytes)
-            .bytes;
-    out.capacity_bytes = std::max(
-        out.encode_peak_bytes,
-        checked_add(out.handoff_offset_bytes, out.handoff_capacity_bytes, "workspace capacity"));
+vision::WorkspacePlan VisionContext::plan_workspace(const VisionConfig& config,
+                                                    const VisionParameters& parameters,
+                                                    std::uint32_t max_merged_tokens,
+                                                    std::size_t general_capacity_bytes) {
+    // The merger's hidden activations stay live while its second projection writes the handoff.
+    vision::WorkspacePlan out = vision::plan_encoder_workspace(
+        parameters.merger_fc2.weight.n, max_merged_tokens, general_capacity_bytes,
+        merger_hidden_bytes(config, max_merged_tokens));
+    vision::complete_encoder_workspace(
+        out, build_workspace_layout(
+                 config, parameters,
+                 checked_mul(max_merged_tokens,
+                             std::uint64_t(config.spatial_merge_size) * config.spatial_merge_size,
+                             "capacity patch count"),
+                 max_merged_tokens, out.handoff_offset_bytes)
+                 .bytes);
     return out;
-}
-
-VisionWorkspacePlan VisionContext::plan_receiver(const VisionWorkspacePlan& encode) {
-    if (encode.general_capacity_bytes == 0 || encode.handoff_capacity_bytes == 0) {
-        throw std::invalid_argument("Vision receiver needs a complete encode workspace plan");
-    }
-    VisionWorkspacePlan out = encode;
-    out.encode_peak_bytes   = 0;
-    out.handoff_offset_bytes =
-        align_up(encode.general_capacity_bytes, kWorkspaceAlignment, "receiver handoff offset");
-    out.capacity_bytes = checked_add(out.handoff_offset_bytes, out.handoff_capacity_bytes,
-                                     "receiver workspace capacity");
-    return out;
-}
-
-Tensor VisionContext::bind_output(DeviceSpan backing, const VisionWorkspacePlan& plan,
-                                  std::size_t merged_tokens) {
-    if (backing.data == nullptr || backing.bytes < plan.capacity_bytes || merged_tokens == 0 ||
-        merged_tokens > plan.max_merged_tokens) {
-        throw std::invalid_argument("Vision output binding exceeds its workspace plan");
-    }
-    const std::size_t bytes = output_handoff_bytes(plan.output_hidden, merged_tokens);
-    if (bytes > plan.handoff_capacity_bytes) {
-        throw std::logic_error("Vision output binding exceeds its handoff region");
-    }
-    TensorRegion region;
-    region.region = LayoutRegion{plan.handoff_offset_bytes, bytes, kWorkspaceAlignment};
-    region.dtype  = DType::BF16;
-    region.shape  = {plan.output_hidden, static_cast<std::int32_t>(merged_tokens), 1, 1};
-    return region.bind(backing);
 }
 
 void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpan backing,
-                           const VisionWorkspacePlan& plan) const {
+                           const vision::WorkspacePlan& plan) const {
     if (item.control == nullptr) { throw std::invalid_argument("Vision item control is null"); }
     const qwen3_5::VisionItemControl& control = *item.control;
     const auto patches64                      = control.patch_count;
@@ -349,7 +244,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         output.ne[3] != 1 || !output.is_contiguous() || output.data == nullptr) {
         throw std::invalid_argument("Vision output must be contiguous BF16 [H,V]");
     }
-    const Tensor planned_output = bind_output(backing, plan, tokens64);
+    const Tensor planned_output = vision::bind_handoff(backing, plan, tokens64);
     if (output.data != planned_output.data || output.bytes() != planned_output.bytes()) {
         throw std::invalid_argument("Vision output does not name the planned handoff region");
     }
@@ -471,237 +366,57 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
     }
 }
 
-namespace {
-
-// The rank that runs the encoder, after checking both ranks' bindings.
-const VisionRank& encoding_rank(const std::array<VisionRank, 2>& ranks, bool tensor_parallel,
-                                int vision_rank) {
-    const int count = tensor_parallel ? 2 : 1;
-    if (vision_rank < 0 || vision_rank >= count) {
-        throw std::invalid_argument("Vision prefill names no encoding rank");
+std::unique_ptr<vision::PrefillSession>
+start_vision_prefill(std::span<const vision::Rank> ranks, int vision_rank,
+                     const execution::Parameters* encoder_parameters,
+                     qwen3_5::PreparedPromptData& prompt, const VisionPrefillPlan& plan,
+                     std::size_t& handoff_peak_bytes) {
+    if (encoder_parameters == nullptr) {
+        throw std::invalid_argument("Vision prefill rank binding is incomplete");
     }
-    for (int rank = 0; rank < count; ++rank) {
-        const VisionRank& binding = ranks[static_cast<std::size_t>(rank)];
-        if (binding.device == nullptr || binding.parameters == nullptr ||
-            binding.workspace_plan == nullptr) {
-            throw std::invalid_argument("Vision prefill rank binding is incomplete");
-        }
-    }
-    const VisionRank& encoder = ranks[static_cast<std::size_t>(vision_rank)];
-    if (!encoder.parameters->vision) {
+    if (!encoder_parameters->vision) {
         throw std::invalid_argument("Vision prefill encoding rank holds no Vision tower");
     }
-    return encoder;
-}
-
-} // namespace
-
-VisionPrefillSession::VisionPrefillSession(
-    DeviceContext& device, const execution::Parameters& parameters, DeviceSpan workspace,
-    const VisionWorkspacePlan& workspace_plan, qwen3_5::PreparedPromptData& prompt,
-    const VisionPrefillPlan& plan, std::size_t& handoff_peak_bytes)
-    : VisionPrefillSession(
-          std::array<VisionRank, 2>{VisionRank{&device, &parameters, workspace, &workspace_plan},
-                                    VisionRank{}},
-          false, 0, prompt, plan, handoff_peak_bytes) {}
-
-VisionPrefillSession::VisionPrefillSession(const VisionRank& rank0, const VisionRank& peer,
-                                           int vision_rank, qwen3_5::PreparedPromptData& prompt,
-                                           const VisionPrefillPlan& plan,
-                                           std::size_t& handoff_peak_bytes)
-    : VisionPrefillSession(std::array<VisionRank, 2>{rank0, peer}, true, vision_rank, prompt, plan,
-                           handoff_peak_bytes) {}
-
-VisionPrefillSession::VisionPrefillSession(const std::array<VisionRank, 2>& ranks,
-                                           bool tensor_parallel, int vision_rank,
-                                           qwen3_5::PreparedPromptData& prompt,
-                                           const VisionPrefillPlan& plan,
-                                           std::size_t& handoff_peak_bytes)
-    : ranks_(ranks), tensor_parallel_(tensor_parallel), vision_rank_(vision_rank), prompt_(prompt),
-      plan_(plan), handoff_peak_bytes_(handoff_peak_bytes),
-      context_(*encoding_rank(ranks, tensor_parallel, vision_rank).device,
-               *encoding_rank(ranks, tensor_parallel, vision_rank).parameters) {
-    if (plan_.control == nullptr || plan_.control->items.empty() || plan_.uses.empty()) {
+    if (plan.control == nullptr || plan.control->items.empty() || plan.uses.empty()) {
         throw std::invalid_argument("Vision prefill plan has no suffix item spans");
     }
-    const int rank_count = tensor_parallel_ ? 2 : 1;
-    for (int rank = 0; rank < rank_count; ++rank) {
-        const VisionRank& binding = ranks_[static_cast<std::size_t>(rank)];
-        if (binding.workspace.data == nullptr ||
-            binding.workspace.bytes < binding.workspace_plan->capacity_bytes ||
-            plan_.max_merged_count == 0 ||
-            plan_.max_merged_count > binding.workspace_plan->max_merged_tokens) {
-            throw std::invalid_argument("Vision prefill workspace plan is invalid");
-        }
-    }
-    if (tensor_parallel_) {
-        // The copy moves one item output from the encoding rank's handoff into the other's.
-        const VisionWorkspacePlan& first  = *ranks_[0].workspace_plan;
-        const VisionWorkspacePlan& second = *ranks_[1].workspace_plan;
-        if (ranks_[0].device == ranks_[1].device || first.output_hidden != second.output_hidden ||
-            first.max_merged_tokens != second.max_merged_tokens ||
-            first.handoff_capacity_bytes != second.handoff_capacity_bytes) {
-            throw std::invalid_argument("tensor-parallel Vision ranks disagree on the item output");
-        }
-        const VisionRank& encoder  = ranks_[static_cast<std::size_t>(vision_rank_)];
-        const VisionRank& receiver = ranks_[static_cast<std::size_t>(1 - vision_rank_)];
-        // Each event belongs to the device of the stream that records it; creating one makes its
-        // device current, which the scope restores.
-        const ScopedCurrentDevice restore;
-        encoded_.emplace(*encoder.device);
-        copied_.emplace(*receiver.device);
-    }
-    std::uint32_t previous_end = 0;
-    std::optional<std::uint32_t> previous_item;
-    for (const VisionUseSpan& use : plan_.uses) {
-        if (use.begin >= use.end || use.begin < previous_end ||
-            use.end > prompt_.token_ids.size()) {
-            throw std::invalid_argument("Vision suffix item spans are invalid or unordered");
-        }
-        if (use.control_index >= plan_.control->items.size() ||
-            use.prepared_item_index >= prompt_.vision_items.size() ||
-            use.prepared_item_index >= prompt_.media_payloads.size() ||
-            plan_.control->prepared_item_begin + use.control_index != use.prepared_item_index ||
-            (previous_item && use.prepared_item_index <= *previous_item)) {
+    const qwen3_5::VisionControl& control = *plan.control;
+    for (const vision::UseSpan& use : plan.uses) {
+        if (use.item < control.prepared_item_begin ||
+            use.item - control.prepared_item_begin >= control.items.size() ||
+            use.item >= prompt.vision_items.size()) {
             throw std::invalid_argument("Vision suffix item indices are invalid or unordered");
         }
-        const qwen3_5::VisionItemControl& control = plan_.control->items[use.control_index];
-        const qwen3_5::VisionItem& source         = prompt_.vision_items[use.prepared_item_index];
-        if (control.scatter_indices.empty() ||
-            use.end != static_cast<std::uint32_t>(control.scatter_indices.back()) + 1U ||
-            (use.begin != static_cast<std::uint32_t>(control.scatter_indices.front()) &&
-             use.begin + 1U != static_cast<std::uint32_t>(control.scatter_indices.front())) ||
-            source.modality != control.modality || source.grid.temporal != control.grid.temporal ||
-            source.grid.height != control.grid.height || source.grid.width != control.grid.width ||
-            source.patch_begin != control.patch_begin ||
-            source.patch_count != control.patch_count) {
+        const qwen3_5::VisionItemControl& item_control =
+            control.items[use.item - control.prepared_item_begin];
+        const vision::Item& source = prompt.vision_items[use.item];
+        if (item_control.scatter_indices.empty() ||
+            use.end != static_cast<std::uint32_t>(item_control.scatter_indices.back()) + 1U ||
+            (use.begin != static_cast<std::uint32_t>(item_control.scatter_indices.front()) &&
+             use.begin + 1U != static_cast<std::uint32_t>(item_control.scatter_indices.front())) ||
+            source.modality != item_control.modality ||
+            source.grid.temporal != item_control.grid.temporal ||
+            source.grid.height != item_control.grid.height ||
+            source.grid.width != item_control.grid.width ||
+            source.patch_begin != item_control.patch_begin ||
+            source.patch_count != item_control.patch_count) {
             throw std::invalid_argument("Vision suffix plan does not describe the prepared item");
         }
-        if (control.merged_count > plan_.max_merged_count) {
-            throw std::invalid_argument("Vision suffix item exceeds its request workspace extent");
-        }
-        const std::size_t patch_elements = checked_mul(
-            control.patch_count, static_cast<std::size_t>(context_.config().patch_width()),
-            "item patch elements");
-        const auto& payload = prompt_.media_payloads[use.prepared_item_index];
-        bool handoff_fits   = true;
-        for (int rank = 0; rank < rank_count; ++rank) {
-            const Tensor output = bind_rank_output(rank, control.merged_count);
-            handoff_fits =
-                handoff_fits &&
-                output.bytes() <=
-                    ranks_[static_cast<std::size_t>(rank)].workspace_plan->handoff_capacity_bytes;
-        }
-        if (!handoff_fits || !payload || payload->patch_elements != patch_elements) {
-            throw std::invalid_argument("Vision suffix item storage has an invalid shape");
-        }
-        previous_end  = use.end;
-        previous_item = use.prepared_item_index;
     }
-    if (plan_.max_merged_count != 0 &&
-        std::none_of(plan_.control->items.begin(), plan_.control->items.end(),
-                     [&](const qwen3_5::VisionItemControl& item) {
-                         return item.merged_count == plan_.max_merged_count;
-                     })) {
-        throw std::invalid_argument("Vision request workspace extent has no matching suffix item");
-    }
-    encoded_payloads_pending_release_.reserve(plan_.uses.size());
-    timers_.reserve(plan_.uses.size());
-}
-
-Tensor VisionPrefillSession::bind_rank_output(int rank, std::size_t merged_tokens) const {
-    const VisionRank& binding = ranks_[static_cast<std::size_t>(rank)];
-    return VisionContext::bind_output(binding.workspace, *binding.workspace_plan, merged_tokens);
-}
-
-void VisionPrefillSession::encode_on_ranks(const VisionItemView& item, Tensor& rank0_output,
-                                           Tensor& peer_output) {
-    const VisionRank& encoder  = ranks_[static_cast<std::size_t>(vision_rank_)];
-    const VisionRank& receiver = ranks_[static_cast<std::size_t>(1 - vision_rank_)];
-    Tensor& encoded            = vision_rank_ == 0 ? rank0_output : peer_output;
-    const Tensor& received     = vision_rank_ == 0 ? peer_output : rank0_output;
-    // Kernel launches, events and timers follow the current device.
-    const ScopedCurrentDevice restore(encoder.device->device);
-    timers_.emplace_back(*encoder.device);
-    timers_.back().start();
-    context_.encode(item, encoded, encoder.workspace, *encoder.workspace_plan);
-    timers_.back().record_stop();
-    dump_encoded_item(item, encoded, *encoder.device);
-    encoded_->record(encoder.device->stream);
-
-    ScopedCurrentDevice::select(receiver.device->device);
-    encoded_->wait(receiver.device->stream);
-    CUDA_CHECK(::ninfer::memcpy_device_async(received.data, encoded.data, encoded.bytes(),
-                                             receiver.device->stream));
-    copied_->record(receiver.device->stream);
-
-    // The next item's encode overwrites the encoding rank's handoff only after the copy read it.
-    ScopedCurrentDevice::select(encoder.device->device);
-    copied_->wait(encoder.device->stream);
-}
-
-VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length) {
-    if (nominal_length == 0 || begin >= prompt_.token_ids.size()) {
-        throw std::invalid_argument("Vision chunk range is empty or outside the prompt");
-    }
-    const std::uint64_t nominal_end64 =
-        static_cast<std::uint64_t>(begin) + static_cast<std::uint64_t>(nominal_length);
-    std::uint32_t end = static_cast<std::uint32_t>(
-        std::min<std::uint64_t>(nominal_end64, prompt_.token_ids.size()));
-
-    while (next_use_ < plan_.uses.size() && plan_.uses[next_use_].end <= begin) { ++next_use_; }
-    const VisionUseSpan* active = nullptr;
-    if (next_use_ < plan_.uses.size() && plan_.uses[next_use_].begin < end) {
-        active = &plan_.uses[next_use_];
-        if (next_use_ + 1U < plan_.uses.size()) {
-            end = std::min(end, plan_.uses[next_use_ + 1U].begin);
-        }
-    }
-    if (end <= begin) { throw std::logic_error("Vision chunk cap made no forward progress"); }
-    if (active == nullptr) {
-        return VisionChunk{static_cast<std::int32_t>(end - begin), nullptr, {}, {}};
-    }
-    const qwen3_5::VisionItemControl& control = plan_.control->items[active->control_index];
-    Tensor output                             = bind_rank_output(0, control.merged_count);
-    Tensor peer_output = tensor_parallel_ ? bind_rank_output(1, control.merged_count) : Tensor{};
-
-    if (!active_item_ || *active_item_ != active->prepared_item_index) {
-        const auto& payload = prompt_.media_payloads[active->prepared_item_index];
-        const VisionItemView item{payload->span(), &control};
-        if (tensor_parallel_) {
-            encode_on_ranks(item, output, peer_output);
-        } else {
-            timers_.emplace_back(*ranks_[0].device);
-            timers_.back().start();
-            context_.encode(item, output, ranks_[0].workspace, *ranks_[0].workspace_plan);
-            timers_.back().record_stop();
-            dump_encoded_item(item, output, *ranks_[0].device);
-        }
-        active_item_          = active->prepared_item_index;
-        active_handoff_bytes_ = output.bytes();
-        handoff_peak_bytes_   = std::max(handoff_peak_bytes_, active_handoff_bytes_);
-        encoded_payloads_pending_release_.push_back(active->prepared_item_index);
-    }
-    return VisionChunk{static_cast<std::int32_t>(end - begin), &control, output, peer_output};
-}
-
-void VisionPrefillSession::release_encoded_media_payloads() noexcept {
-    for (const std::uint32_t item_index : encoded_payloads_pending_release_) {
-        if (item_index >= prompt_.media_payloads.size()) { std::terminate(); }
-        prompt_.media_payloads[item_index].reset();
-    }
-    encoded_payloads_pending_release_.clear();
-}
-
-void VisionPrefillSession::retire_handoff() noexcept {
-    active_item_.reset();
-    active_handoff_bytes_ = 0;
-}
-
-double VisionPrefillSession::elapsed_seconds() const {
-    double milliseconds = 0.0;
-    for (const CudaEventTimer& timer : timers_) { milliseconds += timer.elapsed_ms(); }
-    return milliseconds / 1000.0;
+    return std::make_unique<vision::PrefillSession>(
+        ranks, vision_rank, prompt.vision_items, prompt.media_payloads, prompt.token_ids.size(),
+        plan.uses,
+        static_cast<std::size_t>(encoder_parameters->model.config().vision->patch_width()),
+        [encoder_parameters, control = plan.control](std::uint32_t item,
+                                                     std::span<const std::uint16_t> patches,
+                                                     Tensor& output, const vision::Rank& encoder) {
+            const qwen3_5::VisionItemControl& item_control =
+                control->items[item - control->prepared_item_begin];
+            VisionContext(*encoder.device, *encoder_parameters)
+                .encode(VisionItemView{patches, &item_control}, output, encoder.workspace,
+                        *encoder.plan);
+        },
+        handoff_peak_bytes);
 }
 
 } // namespace ninfer::models::qwen3_5::execution

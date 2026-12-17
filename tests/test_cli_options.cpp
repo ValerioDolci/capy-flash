@@ -146,6 +146,25 @@ int main() {
     failures += check(vision.vision_device == 0 && vision.max_vision_tokens == 1024U &&
                           !split.vision_device && !split.max_vision_tokens,
                       "--vision-device and --max-vision-tokens were not parsed");
+    const ninfer::cli::Options prompt_vision =
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--vision",
+               "--max-prompt-vision-tokens", "65536"});
+    failures +=
+        check(prompt_vision.max_prompt_vision_tokens == 65536U && !vision.max_prompt_vision_tokens,
+              "--max-prompt-vision-tokens was not parsed");
+    failures += check(rejects([] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                       "--vision", "--max-vision-tokens", "2048",
+                                       "--max-prompt-vision-tokens", "1024"});
+                      }),
+                      "--max-prompt-vision-tokens below one item was accepted");
+    // Without --max-vision-tokens the item ceiling is the model's default, checked by the Engine.
+    failures += check(!rejects([] {
+        (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--vision",
+                     "--max-prompt-vision-tokens", "4096"});
+    }),
+                      "--max-prompt-vision-tokens below the Qwen item default was refused before "
+                      "the model was known");
     failures +=
         check(rejects([] {
                   (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--tp", "2",

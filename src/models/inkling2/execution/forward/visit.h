@@ -81,6 +81,19 @@ void Forward<Arena>::run(const RankTensors& ids, const ForwardColumns& columns,
                 throw std::invalid_argument("Inkling 2 forward rank " + std::to_string(r) +
                                             " has no state or positions for the columns");
             }
+            const ForwardImage* image = rank.image;
+            if ((image == nullptr) != (r_[0].image == nullptr) ||
+                (image != nullptr && (columns.rows != 1 || image->rows.dtype != DType::BF16 ||
+                                      image->rows.ne[0] != hidden() || image->rows.ne[1] < 1 ||
+                                      image->rows.ne[2] != 1 || image->rows.ne[3] != 1 ||
+                                      !image->rows.is_contiguous() || image->column < 0 ||
+                                      image->column > columns.width - image->rows.ne[1] ||
+                                      image->column != r_[0].image->column ||
+                                      image->rows.ne[1] != r_[0].image->rows.ne[1]))) {
+                throw std::invalid_argument("Inkling 2 forward rank " + std::to_string(r) +
+                                            ": image rows must be BF16 [H, n] inside the columns "
+                                            "of a one-sequence call, the same on every rank");
+            }
             const FeatureSink* sink = rank.features;
             if ((sink == nullptr) != (r_[0].features == nullptr) ||
                 (sink != nullptr &&
@@ -298,6 +311,12 @@ void Forward<Arena>::embed(const RankTensors& ids, RankTensors& x) {
             ops::embedding(ids[at(r)], embedding_[at(r)], e[at(r)], s(r));
             ops::rmsnorm(e[at(r)], text(r).embedding_norm, config_.rms_norm_eps, false, x[at(r)],
                          s(r));
+            // The image's rows enter after the norm.
+            if (const ForwardImage* image = r_[at(r)].image) {
+                const Tensor columns = x[at(r)].slice(1, image->column, image->rows.ne[1]);
+                CUDA_CHECK(::ninfer::memcpy_device_async(columns.data, image->rows.data,
+                                                         image->rows.bytes(), s(r)));
+            }
         }
     });
 }

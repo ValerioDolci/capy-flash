@@ -8,6 +8,7 @@ add_library(ninfer_core STATIC
   host_kv_arena.cpp
   disk_kv_cache.cpp
   paged_kv_cache.cpp
+  tp2/paged_kv_cache_tp2.cpp
   linear_attention_state.cpp
   layout.cpp
   tensor.cpp

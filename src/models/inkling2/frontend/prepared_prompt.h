@@ -2,7 +2,10 @@
 
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/frontend/prompt_layout.h"
+#include "models/vision/media_preparation.h"
+#include "models/vision/prompt_media.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -16,10 +19,14 @@ struct PromptIdentity {
 struct PrepareStats {
     double seconds          = 0.0;
     double tokenize_seconds = 0.0;
+    vision::MediaStats media;
 };
 
 struct PreparedPromptData {
     std::vector<TokenId> token_ids;
+    // The prompt's images in prompt order (frontend/processor.h) and one payload per image.
+    std::vector<vision::Item> vision_items;
+    std::vector<std::shared_ptr<const vision::Payload>> media_payloads;
     PromptIdentity identity;
     // Reusable-prefix frontiers of a chat prompt (empty layout for token prompts).
     frontend::PromptLayout layout;

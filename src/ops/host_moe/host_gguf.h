@@ -44,7 +44,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <string_view>
 
 namespace ninfer::ops::host::gguf {
 
@@ -122,9 +121,6 @@ struct HostGgufKernels {
 // Throws std::invalid_argument for unknown values.
 FormatInfo format_info(WeightFormat fmt);
 const char* format_name(WeightFormat fmt);
-// Accepts the manifest names ("IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "Q2_0").
-bool parse_weight_format(std::string_view name, WeightFormat* out);
-bool is_weight_format(int32_t ggml_type_id);
 
 // Bytes of one GGUF weight row of k elements (k % block_elems == 0).
 std::size_t weight_row_bytes(WeightFormat fmt, int32_t k);
@@ -182,14 +178,5 @@ void gemm_bf16(const uint16_t* weights, int32_t nrows, int32_t k, const void* co
 
 // h[i] = silu(g[i]) * u[i] (vectorized exp, max rel. error ~2 ulp; deterministic).
 void silu_mul(const float* g, const float* u, float* h, int32_t n);
-
-// ------------------------------------------------------------------ convenience
-// One GGUF row against T ggml-format activation rows (row t at acts + t * act_stride_bytes, or
-// acts[t]): out[t] = dot. `nblk` counts GGUF weight blocks. Uses thread-local scratch; meant for
-// tests and cost probes, the expert pool uses the layouts above directly.
-void cpu_dot(WeightFormat fmt, const void* row, int nblk, const void* acts, int T,
-             std::size_t act_stride_bytes, float* out);
-void cpu_dot_ptr(WeightFormat fmt, const void* row, int nblk, const void* const* acts, int T,
-                 float* out);
 
 } // namespace ninfer::ops::host::gguf

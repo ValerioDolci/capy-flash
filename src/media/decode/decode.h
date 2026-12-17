@@ -42,6 +42,13 @@ struct Image {
     std::vector<std::uint8_t> rgb;
 };
 
+// Four bytes per pixel, R, G, B, A; a source without alpha is opaque (255).
+struct RgbaImage {
+    int width  = 0;
+    int height = 0;
+    std::vector<std::uint8_t> rgba;
+};
+
 struct ImageInfo {
     int width  = 0;
     int height = 0;
@@ -75,7 +82,9 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
 VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
                         double target_fps, int min_frames, int max_frames);
 
+// The first displayed frame. decode_image drops a source's alpha; decode_image_rgba keeps it.
 Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy);
+RgbaImage decode_image_rgba(std::span<const std::uint8_t> bytes, const Policy& policy);
 Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
                    int min_frames, int max_frames);
 

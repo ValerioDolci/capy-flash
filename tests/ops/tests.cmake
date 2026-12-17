@@ -15,6 +15,8 @@ set(ninfer_op_tests
   gdn_gating
   gdn_gating_proj
   rope
+  rope_axial_2d
+  scaled_residual_add
   vision_pos_embed
   sampling
   scalar
@@ -154,11 +156,23 @@ ninfer_add_op_test(ninfer_qsa_staging_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_staging.cpp"
   LIBRARIES ninfer_ops ninfer_core)
 
-ninfer_add_op_test(ninfer_softmax_attention_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/main.cpp"
-          "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/causal_cache.cpp"
-          "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/packed.cpp"
-  LIBRARIES ninfer_ops)
+# One CTest entry per KV type of the causal cache suite and one for the packed cases (both head
+# dimensions), so that each runs alone; the executable without arguments runs them all.
+add_executable(ninfer_softmax_attention_test
+  "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/main.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/causal_cache.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/packed.cpp")
+ninfer_test_includes(ninfer_softmax_attention_test)
+ninfer_link_engine(ninfer_softmax_attention_test PRIVATE ninfer_ops)
+ninfer_op_oracle_options(ninfer_softmax_attention_test)
+foreach(kv IN ITEMS bf16 int8 fp8 nvfp4 k8v4)
+  add_test(NAME ninfer_softmax_attention_${kv}_test
+    COMMAND ninfer_softmax_attention_test --kv-dtype ${kv})
+  set_tests_properties(ninfer_softmax_attention_${kv}_test PROPERTIES SKIP_RETURN_CODE 77)
+endforeach()
+add_test(NAME ninfer_softmax_attention_packed_test
+  COMMAND ninfer_softmax_attention_test --packed-only)
+set_tests_properties(ninfer_softmax_attention_packed_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_op_test(ninfer_sliding_window_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sliding_window_attention.cpp"

@@ -217,7 +217,7 @@ void TextContext::mtp_prompt_chunk_tp2(std::span<const int> alignment_ids, std::
                                        const RankTensors& mtp_input, const RankTensors& positions,
                                        const RankTensors& rope_positions,
                                        ops::CausalAttentionExecutionEnvelope chunk_envelope,
-                                       bool multimodal, const VisionChunk& vision_chunk) {
+                                       bool multimodal, const vision::Chunk& vision_chunk) {
     const ExecutionContext& execution = *tp_->execution;
     const auto ws                     = workspaces();
     cudaStream_t s                    = ctx_.stream;
@@ -246,9 +246,9 @@ void TextContext::mtp_prompt_chunk_tp2(std::span<const int> alignment_ids, std::
     if (multimodal) {
         mtp_input_embeddings = work_.alloc(DType::BF16, {dimension(config_.hidden_size), len});
         ops::embedding(mtp_ids, *embed_, mtp_input_embeddings, s);
-        if (vision_chunk.control != nullptr) {
+        if (vision_chunk.item) {
             const qwen3_5::MtpVisualOverlap overlap = qwen3_5::shifted_visual_overlap(
-                vision_chunk.control->scatter_indices, alignment_tokens, mtp_window);
+                vision_chunk.token_positions, alignment_tokens, mtp_window);
             if (!overlap.empty()) {
                 Tensor shifted_indices = workspace::visual_scatter_indices(
                     work_, static_cast<std::int32_t>(overlap.size()));

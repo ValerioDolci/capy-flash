@@ -4,12 +4,14 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 
 #include "models/qwen3_5/frontend/chat_template.h"
-#include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/output_constraint.h"
 #include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/frontend/test_access.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "models/vision/media_cache.h"
+#include "models/vision/media_preparation.h"
+#include "models/vision/prefill_plan.h"
 #include "text/grammar.h"
 #include "text/script_mask.h"
 #include "text/unicode.h"
@@ -251,18 +253,6 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
     return fi::CompiledChatTemplate::resolve(source, std::move(name), std::move(tokens));
 }
 
-[[noreturn]] void throw_processor_error(const fi::ProcessorError& error) {
-    switch (error.kind()) {
-    case fi::ProcessorErrorKind::BudgetExceeded:
-        throw RequestError(RequestErrorKind::MediaBudgetExceeded, error.what());
-    case fi::ProcessorErrorKind::ContextLengthExceeded:
-        throw RequestError(RequestErrorKind::ContextLengthExceeded, error.what());
-    case fi::ProcessorErrorKind::InvalidMedia:
-        throw RequestError(RequestErrorKind::InvalidMedia, error.what());
-    }
-    throw std::logic_error("unknown Qwen3.5 processor error kind");
-}
-
 [[noreturn]] void throw_context_length_exceeded(std::size_t prompt_tokens,
                                                 std::uint32_t max_context, bool at_least = false) {
     throw RequestError(RequestErrorKind::ContextLengthExceeded,
@@ -393,22 +383,6 @@ void append_text_positions(PreparedPromptData& prompt, std::span<const TokenId> 
     prompt.token_types.resize(count, 0);
 }
 
-VisionItem convert_vision_item(fi::VisionItem item) {
-    VisionItem result;
-    result.modality =
-        item.modality == fi::Modality::Image ? PromptModality::Image : PromptModality::Video;
-    result.grid = VisionGrid{.temporal = item.grid.t, .height = item.grid.h, .width = item.grid.w};
-    result.patch_begin    = item.patch_begin;
-    result.patch_count    = item.patch_count;
-    result.content_digest = item.content_digest;
-    result.timestamps     = std::move(item.timestamps);
-    result.token_spans.reserve(item.token_spans.size());
-    for (const fi::TokenSpan span : item.token_spans) {
-        result.token_spans.push_back(TokenSpan{.begin = span.begin, .count = span.count});
-    }
-    return result;
-}
-
 StopPolicy merge_stop_policy(const fi::Tokenizer& tokenizer, const StopPolicy& caller) {
     StopPolicy result;
     result.publish_stop_token = caller.publish_stop_token;
@@ -450,26 +424,16 @@ std::optional<std::uint32_t> leading_instruction_boundary(std::span<const ChatRo
     return leading != 0 ? std::optional<std::uint32_t>(leading) : std::nullopt;
 }
 
-bool exact_vision_frontier(std::uint32_t frontier, std::span<const VisionItem> items) {
-    for (const VisionItem& item : items) {
-        if (item.token_spans.empty()) { return false; }
-        const TokenSpan& first = item.token_spans.front();
-        const TokenSpan& last  = item.token_spans.back();
-        if (last.count > std::numeric_limits<std::size_t>::max() - last.begin) { return false; }
-        const std::size_t end = last.begin + last.count;
-        if (first.begin < frontier && frontier < end) { return false; }
-    }
-    return true;
-}
-
-PreparedContextCache prepare_context_cache(
-    ContextCacheHints hints, std::size_t message_count,
-    std::span<const std::optional<std::uint32_t>> message_boundaries,
-    std::span<const PromptCacheMarker> rendered_markers,
-    std::span<const std::optional<std::uint32_t>> cache_boundaries,
-    std::span<const VisionItem> vision_items, std::optional<std::size_t> engine_tool_marker_index,
-    std::optional<std::uint32_t> leading_boundary, const std::vector<bool>& declared_message_ends,
-    std::uint32_t full_prompt_frontier) {
+PreparedContextCache
+prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
+                      std::span<const std::optional<std::uint32_t>> message_boundaries,
+                      std::span<const PromptCacheMarker> rendered_markers,
+                      std::span<const std::optional<std::uint32_t>> cache_boundaries,
+                      const std::vector<vision::Item>& vision_items,
+                      std::optional<std::size_t> engine_tool_marker_index,
+                      std::optional<std::uint32_t> leading_boundary,
+                      const std::vector<bool>& declared_message_ends,
+                      std::uint32_t full_prompt_frontier) {
     if (hints.markers.size() > kMaximumExplicitPromptCacheMarkers) {
         throw std::invalid_argument("PromptInput supports at most four explicit cache markers");
     }
@@ -559,7 +523,7 @@ PreparedContextCache prepare_context_cache(
     };
     const auto add_opportunity = [&](PromptCacheMarkerKind kind, SharedCandidateEvidence evidence,
                                      std::uint32_t frontier, std::uint32_t input_order) {
-        if (frontier == 0 || !exact_vision_frontier(frontier, vision_items)) { return; }
+        if (frontier == 0 || vision::splits_item(vision_items, frontier)) { return; }
         const auto duplicate = std::find_if(
             out.opportunities.begin(), out.opportunities.end(), [&](const auto& existing) {
                 return existing.kind == kind && existing.frontier == frontier;
@@ -653,9 +617,13 @@ PreparedContextCache prepare_context_cache(
 // (the text before it is what later requests repeat; the end of the turn would mark the rest of
 // the message instead). Any other capture point moves to the first execution frontier at or after
 // it (the prefix up to there is history in every later turn), or is dropped when the prompt has
-// none. `markers_inside_message` is indexed by the input order of the request's markers.
+// none, except a private anchor marked to stay at its boundary (Frontend::prepare: a turn anchor
+// where the prefill splits at captures only), which becomes no frontier of the request.
+// `markers_inside_message` and `anchors_at_boundary` are indexed by the input order of the
+// request's markers.
 void place_capture_points(PreparedPromptData& prompt, std::optional<std::uint32_t> leading_end,
-                          const std::vector<bool>& markers_inside_message) {
+                          const std::vector<bool>& markers_inside_message,
+                          const std::vector<bool>& anchors_at_boundary) {
     auto& frontiers          = prompt.identity.rewrite_execution_frontiers;
     const auto prompt_tokens = static_cast<std::uint32_t>(prompt.token_ids.size());
     std::vector<PreparedCacheOpportunity> placed;
@@ -667,6 +635,9 @@ void place_capture_points(PreparedPromptData& prompt, std::optional<std::uint32_
                                           SharedCandidateEvidence::ExplicitBoundary) &&
             opportunity.input_order < markers_inside_message.size() &&
             markers_inside_message[opportunity.input_order];
+        const bool at_boundary = opportunity.kind == PromptCacheMarkerKind::PrivateLongAnchor &&
+                                 opportunity.input_order < anchors_at_boundary.size() &&
+                                 anchors_at_boundary[opportunity.input_order];
         if ((leading_end && opportunity.frontier <= *leading_end) || inside_message) {
             const auto at =
                 std::lower_bound(frontiers.begin(), frontiers.end(), opportunity.frontier);
@@ -674,7 +645,7 @@ void place_capture_points(PreparedPromptData& prompt, std::optional<std::uint32_
                 (at == frontiers.end() || *at != opportunity.frontier)) {
                 frontiers.insert(at, opportunity.frontier);
             }
-        } else if (opportunity.frontier != prompt_tokens) {
+        } else if (!at_boundary && opportunity.frontier != prompt_tokens) {
             const auto at =
                 std::lower_bound(frontiers.begin(), frontiers.end(), opportunity.frontier);
             if (at == frontiers.end()) { continue; }
@@ -719,14 +690,17 @@ public:
           reasoning(fi::reasoning_serialization(chat_template.format())),
           tokenizer(resources.tokenizer),
           processor(options.vision_enabled ? processor_options(resources) : fi::ProcessorOptions{}),
-          vision_enabled(options.vision_enabled), max_context(options.max_context) {
+          vision_enabled(options.vision_enabled), max_context(options.max_context),
+          prefill_splits_at_rewrite_frontiers(options.prefill_splits_at_rewrite_frontiers) {
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
+        if (options.max_prompt_vision_tokens == 0) {
+            throw std::invalid_argument("frontend max_prompt_vision_tokens must be nonzero");
+        }
         const std::uint64_t vision_tokens =
-            std::min<std::uint64_t>(options.max_context, kMaximumPromptVisionTokens);
+            std::min<std::uint64_t>(options.max_context, options.max_prompt_vision_tokens);
         processor.max_vision_tokens = vision_tokens;
-        processor.max_raw_patches   = vision_tokens * kRawPatchesPerVisionToken;
         if (options.max_item_vision_tokens == 0 ||
             options.max_item_vision_tokens > kMaximumVisionItemTokens) {
             throw std::invalid_argument("frontend max_item_vision_tokens is out of range");
@@ -736,15 +710,11 @@ public:
             fi::limit_item_vision_tokens(processor, options.max_item_vision_tokens);
         }
         if (vision_enabled) {
-            const std::uint64_t minimum_live =
-                processor.max_raw_patches * kPreparedVisionPatchFeatures * sizeof(std::uint16_t);
-            if (minimum_live > options.media_live_bytes) {
-                throw std::invalid_argument(
-                    "media live-byte capacity cannot hold the maximum supported Vision prompt");
-            }
-            media_cache = std::make_shared<fi::MediaPreprocessCache>(
+            const std::size_t minimum_live = vision::require_live_capacity(
+                fi::kMediaGeometry, vision_tokens, options.media_live_bytes);
+            media_cache = std::make_shared<vision::MediaPreprocessCache>(
                 options.media_cache_bytes, options.media_live_bytes,
-                options.media_preprocess_threads, static_cast<std::size_t>(minimum_live));
+                options.media_preprocess_threads, minimum_live);
         }
         if (!tokenizer || resources.public_token_count != tokenizer->vocab_size()) {
             throw std::invalid_argument(
@@ -796,15 +766,16 @@ public:
     fi::ReasoningSerialization reasoning;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     fi::ProcessorOptions processor;
-    std::shared_ptr<fi::MediaPreprocessCache> media_cache;
+    std::shared_ptr<vision::MediaPreprocessCache> media_cache;
     StopPolicy defaults;
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
     std::vector<TokenId> format_specials;
     // Structured output: built lazily on the first constrained request (output_constraint.h).
     std::shared_ptr<fi::ConstraintCompiler> constraints;
-    bool vision_enabled       = true;
-    std::uint32_t max_context = 0;
+    bool vision_enabled                      = true;
+    std::uint32_t max_context                = 0;
+    bool prefill_splits_at_rewrite_frontiers = true;
 };
 
 std::span<const std::int32_t> PreparedPromptData::position_axis(int axis) const {
@@ -895,7 +866,7 @@ const PreparedPromptData& FrontendTestAccess::inspect(const PreparedPrompt& prom
 }
 
 PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& control) const {
-    fi::check_preparation_control(control);
+    vision::check_preparation_control(control);
     const auto start              = Clock::now();
     const PromptOptions options   = input.options;
     ContextCacheHints cache_hints = std::move(input.context_cache);
@@ -909,12 +880,44 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         options.tool_jsons, options.filtered_out_tool_names, !options.tool_jsons.empty());
     const std::optional<std::uint32_t> leading_boundary =
         leading_instruction_boundary(message_roles);
-    // Shared markers at the end of a message's text (indexed by the messages before the end) and
-    // markers before a message's last part (indexed by marker).
+    // Shared markers at the end of a message's text (indexed by the messages before the end),
+    // markers before a message's last part and private anchors kept at their boundary (indexed by
+    // marker).
     std::vector<bool> declared_message_ends(input.messages.size() + 1U, false);
     std::vector<bool> markers_inside_message(cache_hints.markers.size(), false);
+    std::vector<bool> anchors_at_boundary(cache_hints.markers.size(), false);
+    std::vector<bool> dropped_anchors(cache_hints.markers.size(), false);
     for (std::size_t index = 0; index < cache_hints.markers.size(); ++index) {
-        const PromptCacheMarker& marker = cache_hints.markers[index];
+        PromptCacheMarker& marker = cache_hints.markers[index];
+        // A private anchor past the leading instructions with a whole message after it marks where
+        // a later request branches away (a turn anchor before the final messages, which the client
+        // may replace); the first execution frontier after it lies past the branch. Where the
+        // prefill splits at every frontier, it moves to the boundary before the last reply that
+        // starts before it, and from there to that reply's header, where the turn before the branch
+        // closed: a request that only appends resumes right there and captures nothing more. With
+        // no reply before it, no turn closed there and the marker leaves the request. Where the
+        // prefill splits at captures only, no frontier keeps a resumed prefill on the cold passes,
+        // and it stays at its boundary.
+        if (marker.kind == PromptCacheMarkerKind::PrivateLongAnchor &&
+            (marker.location == PromptCacheMarkerLocation::MessageBoundary ||
+             marker.location == PromptCacheMarkerLocation::MessagePartBoundary) &&
+            marker.after_message_count > leading_boundary.value_or(0U) &&
+            marker.after_message_count < input.messages.size()) {
+            if (!impl_->prefill_splits_at_rewrite_frontiers) {
+                anchors_at_boundary[index] = true;
+                continue;
+            }
+            std::size_t reply = marker.after_message_count;
+            while (reply != 0 && message_roles[reply - 1] != ChatRole::Assistant) { --reply; }
+            if (reply == 0) {
+                dropped_anchors[index] = true;
+                continue;
+            }
+            marker.location                 = PromptCacheMarkerLocation::MessageBoundary;
+            marker.after_message_part_count = 0;
+            marker.after_message_count      = static_cast<std::uint32_t>(reply - 1);
+            continue;
+        }
         if (marker.kind != PromptCacheMarkerKind::SharedStablePrefix) { continue; }
         if (marker.location == PromptCacheMarkerLocation::LeadingInstructionBoundary &&
             !input.messages.empty()) {
@@ -933,6 +936,13 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                 markers_inside_message[index] = true;
             }
         }
+    }
+    for (std::size_t index = cache_hints.markers.size(); index-- > 0;) {
+        if (!dropped_anchors[index]) { continue; }
+        const auto at = static_cast<std::ptrdiff_t>(index);
+        cache_hints.markers.erase(cache_hints.markers.begin() + at);
+        markers_inside_message.erase(markers_inside_message.begin() + at);
+        anchors_at_boundary.erase(anchors_at_boundary.begin() + at);
     }
     std::vector<PromptCacheMarker> rendered_markers = cache_hints.markers;
     std::optional<std::size_t> engine_tool_marker_index;
@@ -969,17 +979,14 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             processed =
                 processor.process(std::move(messages), render_options(options, rendered_markers),
                                   control, impl_->max_context);
-        } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
+        } catch (const vision::MediaError& error) { vision::throw_request_error(error); }
         result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
-        result.starts_in_reasoning = processed.starts_in_reasoning;
-        result.token_types         = std::move(processed.token_types);
-        result.positions           = std::move(processed.positions);
-        result.rope_delta          = processed.rope_delta;
-        result.media_payloads      = std::move(processed.media_payloads);
-        result.vision_items.reserve(processed.vision_items.size());
-        for (fi::VisionItem& item : processed.vision_items) {
-            result.vision_items.push_back(convert_vision_item(std::move(item)));
-        }
+        result.starts_in_reasoning              = processed.starts_in_reasoning;
+        result.token_types                      = std::move(processed.token_types);
+        result.positions                        = std::move(processed.positions);
+        result.rope_delta                       = processed.rope_delta;
+        result.media_payloads                   = std::move(processed.media_payloads);
+        result.vision_items                     = std::move(processed.vision_items);
         result.prepare.media_items              = processed.stats.media_items;
         result.prepare.media_bytes              = processed.stats.media_bytes;
         result.prepare.raw_patches              = processed.stats.raw_patches;
@@ -994,7 +1001,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.prepare.media_preprocess_seconds = processed.stats.media_preprocess_seconds;
         result.prepare.media_preprocess_work_seconds =
             processed.stats.media_preprocess_work_seconds;
-        result.prepare.tokenize_seconds    = processed.stats.tokenize_seconds;
+        result.prepare.tokenize_seconds    = processed.tokenize_seconds;
         result.identity.rewrite_checkpoint = processed.rewrite_checkpoint;
         result.identity.rewrite_execution_frontiers =
             std::move(processed.rewrite_execution_frontiers);
@@ -1009,7 +1016,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             *impl_->tokenizer, rendered, static_cast<std::size_t>(impl_->max_context) + 1U);
         result.prepare.tokenize_seconds =
             std::chrono::duration<double>(Clock::now() - tokenize_started).count();
-        fi::check_preparation_control(control, "tokenization");
+        vision::check_preparation_control(control, "tokenization");
         if (encoded.input_ids.size() > impl_->max_context) {
             // Tokenization stopped past the limit: count on, up to four times it, for the message.
             const std::size_t bound = std::size_t{impl_->max_context} * 4U;
@@ -1045,13 +1052,13 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         std::move(cache_hints), message_count, message_boundaries, rendered_markers,
         cache_boundaries, result.vision_items, engine_tool_marker_index, leading_boundary,
         declared_message_ends, checked_token_count(result.token_ids.size()));
-    place_capture_points(result, leading_end, markers_inside_message);
+    place_capture_points(result, leading_end, markers_inside_message, anchors_at_boundary);
     result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
-    fi::check_preparation_control(control);
+    vision::check_preparation_control(control);
     const PromptOptions options           = input.options;
     std::vector<fi::ChatMessage> messages = convert_messages(std::move(input.messages));
     const bool has_media =
@@ -1065,7 +1072,7 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
             impl_->chat_template.render(messages, render_options(options), control);
         const std::uint32_t count = checked_token_count(
             fi::encode_rendered_chat(*impl_->tokenizer, rendered).input_ids.size());
-        fi::check_preparation_control(control, "tokenization");
+        vision::check_preparation_control(control, "tokenization");
         return count;
     }
 
@@ -1074,28 +1081,12 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
     try {
         return checked_token_count(
             processor.count_tokens(std::move(messages), render_options(options), control));
-    } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
+    } catch (const vision::MediaError& error) { vision::throw_request_error(error); }
 }
 
 MediaCacheSummary Frontend::media_cache_summary() const {
     if (impl_ == nullptr || !impl_->media_cache) { return {}; }
-    const fi::MediaCacheStats stats = impl_->media_cache->stats();
-    return MediaCacheSummary{
-        .capacity_bytes      = stats.capacity_bytes,
-        .live_capacity_bytes = stats.live_capacity_bytes,
-        .retained_bytes      = stats.retained_bytes,
-        .live_bytes          = stats.live_bytes,
-        .entries             = stats.entries,
-        .inflight            = stats.inflight,
-        .queued_tasks        = stats.queued_tasks,
-        .active_tasks        = stats.active_tasks,
-        .preprocess_threads  = stats.preprocess_threads,
-        .hits                = stats.hits,
-        .misses              = stats.misses,
-        .singleflight_waits  = stats.singleflight_waits,
-        .evictions           = stats.evictions,
-        .oversize_bypasses   = stats.oversize_bypasses,
-    };
+    return vision::media_cache_summary(impl_->media_cache->stats());
 }
 
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,

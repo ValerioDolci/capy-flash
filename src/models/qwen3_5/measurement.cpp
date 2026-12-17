@@ -1,6 +1,6 @@
 #include "models/qwen3_5/measurement.h"
 
-#include "models/qwen3_5/frontend/digest.h"
+#include "models/vision/sha256.h"
 
 #include <nlohmann/json.hpp>
 
@@ -79,7 +79,7 @@ std::string prefill_signature(const Model& model) {
         }
         inventory.push_back(std::move(item));
     }
-    return frontend::sha256_hex(frontend::sha256(facts.dump()));
+    return vision::sha256_hex(vision::sha256(facts.dump()));
 }
 
 } // namespace ninfer::models::qwen3_5

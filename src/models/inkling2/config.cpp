@@ -1,8 +1,10 @@
 #include "models/inkling2/config.h"
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <string>
+#include <utility>
 
 namespace ninfer::models::inkling2 {
 namespace {
@@ -13,6 +15,18 @@ using artifact::Json;
 // The reference derives the schedule from the layer index alone: every sixth layer attends over
 // the whole context, the others over the sliding window.
 constexpr std::uint32_t kGlobalLayerPeriod = 6;
+
+// The tower the vision Ops and the image processor implement (VisionConfig).
+constexpr std::array<std::pair<const char*, std::uint32_t>, 8> kVisionGeometry{{
+    {"hidden_size", 1024},
+    {"num_attention_heads", 16},
+    {"mlp_ratio", 4},
+    {"native_patch_size", 20},
+    {"adapter_merge_size", 2},
+    {"temporal_patch_size", 2},
+    {"posemb_grid_size", 32},
+    {"projection_hidden_dim", 4096},
+}};
 
 std::uint32_t dimension(const Json& config, const char* name) {
     const auto n = artifact::require_u64(config.at(name), name, true);
@@ -205,6 +219,74 @@ TextConfig parse_text_config(const Json& value) {
     return out;
 }
 
+VisionConfig parse_vision_config(const Json& value, const TextConfig& text) {
+    artifact::require_members(value,
+                              {"model_type", "hidden_size", "num_hidden_layers",
+                               "num_attention_heads", "mlp_ratio", "layer_norm_eps",
+                               "native_patch_size", "adapter_merge_size", "posemb_grid_size",
+                               "temporal_patch_size", "projection_hidden_dim", "text_hidden_size"},
+                              {"projector_bias", "rope_parameters"}, "Inkling 2 vision config");
+    if (value.at("model_type") != std::string(kVisionModelType)) {
+        throw ArtifactError("vision component is not " + std::string(kVisionModelType));
+    }
+    for (const auto& [name, supported] : kVisionGeometry) { fixed(value, name, supported); }
+    fixed(value, "projector_bias", false);
+    VisionConfig out;
+    out.depth               = dimension(value, "num_hidden_layers");
+    out.hidden_size         = dimension(value, "hidden_size");
+    out.num_heads           = dimension(value, "num_attention_heads");
+    out.intermediate_size   = out.hidden_size * 4; // mlp_ratio, fixed above
+    out.patch_size          = dimension(value, "native_patch_size");
+    out.merge_size          = dimension(value, "adapter_merge_size");
+    out.temporal_patch_size = dimension(value, "temporal_patch_size");
+    out.position_grid       = dimension(value, "posemb_grid_size");
+    out.projection_hidden   = dimension(value, "projection_hidden_dim");
+    out.output_hidden       = dimension(value, "text_hidden_size");
+    out.layer_norm_eps      = positive_float(value, "layer_norm_eps");
+    out.rope_theta          = 10000.0F; // the reference's default base
+    if (value.contains("rope_parameters")) {
+        const auto& rope = value.at("rope_parameters");
+        artifact::require_members(rope, {}, {"rope_type", "rope_theta"},
+                                  "Inkling 2 vision rope_parameters");
+        fixed(rope, "rope_type", "axial");
+        if (rope.contains("rope_theta")) { out.rope_theta = positive_float(rope, "rope_theta"); }
+    }
+    if (out.output_hidden != text.hidden_size) {
+        throw ArtifactError("text_hidden_size must be the Text component's hidden_size");
+    }
+    return out;
+}
+
+ImageProcessorConfig parse_processor_config(std::string_view json, const VisionConfig& vision) {
+    try {
+        const auto value = artifact::parse_json(json, "processor_config.json");
+        artifact::require_members(value, {"image_processor", "image_token"}, {"processor_class"},
+                                  "processor_config.json");
+        fixed(value, "processor_class", "Inkling2Processor");
+        const auto& image = value.at("image_processor");
+        artifact::require_members(image, {"image_processor_type", "size"},
+                                  {"do_convert_rgb", "do_rescale", "do_normalize", "rescale_factor",
+                                   "image_mean", "image_std"},
+                                  "image_processor");
+        fixed(image, "image_processor_type", "Inkling2ImageProcessor");
+        for (const char* flag : {"do_convert_rgb", "do_rescale", "do_normalize"}) {
+            fixed(image, flag, true);
+        }
+        fixed(image, "rescale_factor", 1.0 / 255.0);
+        fixed(image, "image_mean", Json::array({0.5, 0.5, 0.5}));
+        fixed(image, "image_std", Json::array({0.5, 0.5, 0.5}));
+        const auto tile = vision.tile();
+        if (image.at("size") != Json{{"height", tile}, {"width", tile}}) {
+            throw ArtifactError("image_processor.size must be the tile of merge_size x "
+                                "patch_size pixels, " +
+                                std::to_string(tile));
+        }
+        return {tile, artifact::require_id(value.at("image_token"), "image_token")};
+    } catch (const std::exception& error) {
+        throw ArtifactError(std::string("Inkling 2 processor_config.json: ") + error.what());
+    }
+}
+
 bool is_inkling2(const artifact::Directory& directory) {
     const auto found = directory.components.find("text");
     if (found == directory.components.end()) { return false; }
@@ -218,17 +300,13 @@ bool is_inkling2(const artifact::Directory& directory) {
 
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
     try {
-        if (options.vision) {
-            throw ArtifactError("only the Text backbone and its drafters are implemented (no "
-                                "Vision)");
-        }
         if (options.purpose != EnginePurpose::Generation &&
             options.purpose != EnginePurpose::CausalScoring) {
             throw ArtifactError("unknown loading purpose");
         }
         Config out{with_loop_contrast(parse_text_config(directory.component("text").config),
                                       options.loop_contrast),
-                   std::nullopt, std::nullopt};
+                   std::nullopt, std::nullopt, std::nullopt};
         // An artifact without the selected drafter decodes without it; --spec auto chooses between
         // the two and needs both.
         const bool paired = options.speculative == SpeculativeBackend::Auto;
@@ -245,6 +323,13 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             directory.components.contains("dflash2")) {
             out.dflash2 =
                 draft::parse_dflash2_config(directory.component("dflash2").config, out.text);
+        }
+        if (options.vision) {
+            if (!directory.components.contains("vision")) {
+                throw ArtifactError("--vision needs the artifact's vision component: add the tower "
+                                    "with tools/capy_flash/add_vision.py");
+            }
+            out.vision = parse_vision_config(directory.component("vision").config, out.text);
         }
         return out;
     } catch (const std::exception& error) {

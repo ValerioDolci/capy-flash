@@ -1,7 +1,7 @@
 #include "models/qwen3_5/frontend/chat_template.h"
 
-#include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
+#include "models/vision/media_cache.h"
 #include "text/unicode.h"
 
 #include <algorithm>
@@ -198,7 +198,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                                           ChatRenderOptions options,
                                           const PreparationControl& control) const {
     if (messages.empty()) throw std::invalid_argument("chat requires at least one message");
-    check_preparation_control(control, "chat template");
+    vision::check_preparation_control(control, "chat template");
     const bool continuation =
         options.continuation == PromptContinuationMode::ContinueFinalAssistant;
     Json context = template_parameters(options, special_tokens_, format_);
@@ -222,7 +222,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         return id;
     };
     std::vector<ContentSource> sources(messages.size());
-    std::vector<Modality> media;
+    std::vector<vision::Modality> media;
     for (std::size_t i = 0; i < messages.size(); ++i) {
         const auto& message = messages[i];
         if (instruction(message.role) &&
@@ -254,7 +254,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                     const bool image = part.kind == ChatPartKind::Image;
                     value["content"].push_back({{"type", image ? "image" : "video"}});
                     origin.part_media.push_back(media.size());
-                    media.push_back(image ? Modality::Image : Modality::Video);
+                    media.push_back(image ? vision::Modality::Image : vision::Modality::Video);
                     origin.part_tags.push_back(0);
                 }
             }
@@ -287,7 +287,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     std::vector<std::string> control_variables;
     for (const auto& item : special_tokens_.items()) control_variables.push_back(item.key());
     text::TemplateRenderOptions execution{
-        .checkpoint        = [&] { check_preparation_control(control, "chat template"); },
+        .checkpoint        = [&] { vision::check_preparation_control(control, "chat template"); },
         .regions           = regions,
         .control_variables = control_variables};
     auto output = compiled_.render(context, execution);

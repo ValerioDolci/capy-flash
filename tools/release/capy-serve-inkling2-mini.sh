@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Inkling 2 Mini launcher for the release tarball: capy-serve-inkling2-mini.sh <artifact> [server flags...]
-# Two 16 GB sm_120 boards in tensor parallel (no P2P needed): text only, one request at a time (more
-# requests queue), 253,952-token context. Environment overrides, as in the other launchers:
+# Two 16 GB sm_120 boards in tensor parallel (no P2P needed): one request at a time (more requests
+# queue), 253,952-token context. Images need an artifact with its tower (tools/capy_flash/add_vision.py:
+# README, Inkling 2 Mini) and --vision --vision-device 1 after it, which reserves less context (below).
+# Environment overrides, as in the other launchers:
 #   NINFER_HOST (127.0.0.1)  NINFER_PORT (8080)  NINFER_DEVICES (0,1)
-#   NINFER_MAX_CONTEXT (253952; 229376 with LoopCD and both drafters, below)
+#   NINFER_MAX_CONTEXT (253952; less with LoopCD and both drafters, or with --vision, below)
 #   NINFER_PREFILL_CHUNK (4096: prompt tokens per prefill block, a multiple of 128)
 #   NINFER_MODEL_ID (inkling-2-mini: the `model` name requests must use)
 #   NINFER_DRAFTER (auto): auto uses both of the artifact's drafters, with the one that proposes, or
@@ -30,6 +32,12 @@
 # drafters and LoopCD do not fit 253,952 tokens: unless NINFER_MAX_CONTEXT is set, the launcher then
 # reserves 229,376 (about 70 MiB free per board). With the DSpark drafter alone and LoopCD, 253,952
 # tokens leave about 30 MiB (229,376 about 500 MiB).
+# With --vision among the extra flags (the last of --vision and --no-vision counts) the tower goes on the
+# board given by --vision-device: about 0.6 GiB of it, and 18 MiB on the other. Unless NINFER_MAX_CONTEXT
+# is set, the launcher then reserves the largest multiple of 8,192 tokens that starts and answers a
+# 2560x2560 image (4,096 image tokens): 221,184 with both drafters (196,608 with LoopCD), 245,760 with the
+# DSpark drafter alone (221,184 with LoopCD), about 130-180 MiB free per board with --vision-device 1. The
+# DFlash2 drafter alone gets the context of both drafters and no drafter that of DSpark, which take more VRAM.
 # One device in NINFER_DEVICES runs at tp 1, which needs a 32 GB board (the weights are 20 GB): this
 # is not verified, and the launcher refuses a smaller board.
 # Extra flags are appended and win over these. Run it under a supervisor that restarts on a
@@ -89,6 +97,20 @@ if [ "${NINFER_LOOPCD:-0}" = 1 ]; then
   loopcd=(--loopcd adaptive)
   if [ -n "${NINFER_LOOPCD_OMEGA:-}" ]; then loopcd+=(--loopcd-omega "$NINFER_LOOPCD_OMEGA"); fi
   if [ "${drafter[1]:-}" = auto ] && [ -z "${NINFER_MAX_CONTEXT:-}" ]; then context=229376; fi
+fi
+vision=0
+for flag in "$@"; do
+  case $flag in
+    --vision) vision=1 ;;
+    --no-vision) vision=0 ;;
+  esac
+done
+if [ "$vision" = 1 ] && [ -z "${NINFER_MAX_CONTEXT:-}" ]; then
+  case ${drafter[1]:-off},${NINFER_LOOPCD:-0} in
+    auto,1 | dflash2,1) context=196608 ;;
+    auto,* | dflash2,* | *,1) context=221184 ;;
+    *) context=245760 ;;
+  esac
 fi
 export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$here/bin/ninfer-serve" "$artifact" "${parallel[@]}" "${drafter[@]}" "${loopcd[@]}" \

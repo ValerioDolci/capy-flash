@@ -85,7 +85,8 @@ ZeroFill tensor_parallel_zero_fill(const SequencePlanImpl& plan) noexcept {
     return plan.peer_persistent ? ZeroFill::Yes : ZeroFill::No;
 }
 
-// The persistent arena of one rank as an ElasticArena (null without elastic KV).
+} // namespace
+
 std::unique_ptr<ElasticArena> make_elastic_arena(const SequencePlanImpl& plan,
                                                  const PersistentLayout& layout, int device) {
     if (!plan.inputs.elastic_kv.enabled) { return nullptr; }
@@ -95,13 +96,12 @@ std::unique_ptr<ElasticArena> make_elastic_arena(const SequencePlanImpl& plan,
     return std::make_unique<ElasticArena>(device, layout.elastic_bytes, ranges);
 }
 
-} // namespace
-
 ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const SequencePlanImpl& plan,
                          DeviceContext& device_in, const StartupObserver& startup_observer,
                          ExecutionContext* execution_in,
                          const execution::Parameters* peer_parameters_in)
     : parameters(parameters_in), device(device_in), capacity(plan.inputs.capacity),
+      prompt_vision_tokens(std::min(plan.inputs.capacity, plan.inputs.max_prompt_vision_tokens)),
       kv_capacity(plan.kv_capacity), max_concurrency(plan.inputs.max_concurrency),
       context_cache(plan.inputs.context_cache),
       continuation_capacity(normalized_private_capacity(plan.inputs.context_cache)),
@@ -880,8 +880,8 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
         }
     }
     // Rank 0's workspace; at tp 2 its Vision plan is the receiver's unless rank 0 holds the tower.
-    const VisionWorkspacePlan* vision_plan = workspace_plan.rank_vision(0, vision_rank);
-    std::size_t active_workspace_bytes     = work.used();
+    const vision::WorkspacePlan* vision_plan = workspace_plan.rank_vision(0, vision_rank);
+    std::size_t active_workspace_bytes       = work.used();
     if (vision_plan != nullptr && active_handoff_bytes != 0) {
         active_workspace_bytes = std::max(active_workspace_bytes,
                                           vision_plan->handoff_offset_bytes + active_handoff_bytes);
@@ -890,15 +890,14 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
                                        std::max(work.peak_used(), workspace_logical_peak_bytes)};
     if (vision_plan != nullptr) {
         out.vision_workspace = VisionWorkspaceMemorySummary{
-            .aggregate_prompt_tokens = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(capacity, kMaximumPromptVisionTokens)),
-            .max_item_tokens        = vision_plan->max_merged_tokens,
-            .general_capacity_bytes = vision_plan->general_capacity_bytes,
-            .encode_peak_bytes      = vision_plan->encode_peak_bytes,
-            .handoff_offset_bytes   = vision_plan->handoff_offset_bytes,
-            .handoff_capacity_bytes = vision_plan->handoff_capacity_bytes,
-            .handoff_active_bytes   = active_handoff_bytes,
-            .handoff_peak_bytes     = vision_handoff_peak_bytes,
+            .aggregate_prompt_tokens = prompt_vision_tokens,
+            .max_item_tokens         = vision_plan->max_merged_tokens,
+            .general_capacity_bytes  = vision_plan->general_capacity_bytes,
+            .encode_peak_bytes       = vision_plan->encode_peak_bytes,
+            .handoff_offset_bytes    = vision_plan->handoff_offset_bytes,
+            .handoff_capacity_bytes  = vision_plan->handoff_capacity_bytes,
+            .handoff_active_bytes    = active_handoff_bytes,
+            .handoff_peak_bytes      = vision_handoff_peak_bytes,
         };
     }
     out.workspace_logical_peak_bytes = workspace_logical_peak_bytes;
@@ -935,9 +934,9 @@ void ProgramImpl::reset_memory_peaks() noexcept {
                 std::max(active_handoff_bytes, request.prefill->vision->active_handoff_bytes());
         }
     }
-    vision_handoff_peak_bytes              = active_handoff_bytes;
-    workspace_logical_peak_bytes           = work.used();
-    const VisionWorkspacePlan* vision_plan = workspace_plan.rank_vision(0, vision_rank);
+    vision_handoff_peak_bytes                = active_handoff_bytes;
+    workspace_logical_peak_bytes             = work.used();
+    const vision::WorkspacePlan* vision_plan = workspace_plan.rank_vision(0, vision_rank);
     if (vision_plan != nullptr && active_handoff_bytes != 0) {
         workspace_logical_peak_bytes = std::max(
             workspace_logical_peak_bytes, vision_plan->handoff_offset_bytes + active_handoff_bytes);
@@ -946,5 +945,3 @@ void ProgramImpl::reset_memory_peaks() noexcept {
 
 
 } // namespace ninfer::models::qwen3_5::detail
-
-#include "models/qwen3_5/program/tp2/program_impl_tp2.inc"

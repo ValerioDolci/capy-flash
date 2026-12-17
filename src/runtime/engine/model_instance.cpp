@@ -5,6 +5,7 @@
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/measurement.h"
 #include "models/qwen3_5/program/program.h"
+#include "models/vision/engine_options.h"
 #include "ninfer/ops/rope.h"
 
 #include <algorithm>
@@ -23,8 +24,21 @@ namespace ninfer::runtime {
 namespace {
 using Clock = std::chrono::steady_clock;
 
-// The Engine option checks at tp 2 (tp2/model_instance_tp2.inc).
-void validate_tensor_parallel_options(const EngineOptions& options);
+// The Engine option checks at tp 2, before the artifact is read.
+void validate_tensor_parallel_options(const EngineOptions& options) {
+    // The full output head is split by vocabulary across the ranks, and the DFlash2 candidate
+    // ranking has a vocabulary-split form only for the optimized head (ops::linear_topk_split).
+    if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
+        options.speculative.proposal_head != ProposalHead::Optimized) {
+        throw std::invalid_argument(
+            "Engine tp 2 DFlash2 requires the optimized proposal head (--lm-head-draft)");
+    }
+    if (options.kv_cache != KvCacheStorage::BFloat16 &&
+        options.kv_cache != KvCacheStorage::Int8Group64 &&
+        options.kv_cache != KvCacheStorage::Nvfp4Group16) {
+        throw std::invalid_argument("Engine tp 2 supports only bf16, int8 and nvfp4 KV caches");
+    }
+}
 
 void validate_options(const EngineOptions& options) {
     if (options.artifact_path.empty()) {
@@ -66,26 +80,7 @@ void validate_options(const EngineOptions& options) {
     if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
     }
-    if (options.enable_vision && options.media_live_bytes == 0) {
-        throw std::invalid_argument(
-            "Engine media_live_bytes must be nonzero when Vision is enabled");
-    }
-    if ((options.vision_device || options.max_vision_tokens) && !options.enable_vision) {
-        throw std::invalid_argument("Engine vision_device and max_vision_tokens require Vision");
-    }
-    if (options.vision_device && std::find(options.devices.begin(), options.devices.end(),
-                                           *options.vision_device) == options.devices.end()) {
-        throw std::invalid_argument("Engine vision_device must be one of devices");
-    }
-    if (options.max_vision_tokens && (*options.max_vision_tokens < kMinimumMaxVisionTokens ||
-                                      *options.max_vision_tokens > kMaximumMaxVisionTokens)) {
-        throw std::invalid_argument("Engine max_vision_tokens must be in [" +
-                                    std::to_string(kMinimumMaxVisionTokens) + "," +
-                                    std::to_string(kMaximumMaxVisionTokens) + "]");
-    }
-    if (options.media_preprocess_threads > 64) {
-        throw std::invalid_argument("Engine media_preprocess_threads must be in [0,64]");
-    }
+    models::vision::validate_engine_options(options, kMaximumMaxVisionTokens);
     if (options.tp == 2) { validate_tensor_parallel_options(options); }
 }
 
@@ -143,6 +138,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         options.enable_vision        = false;
         options.vision_device.reset();
         options.max_vision_tokens.reset();
+        options.max_prompt_vision_tokens.reset();
         options.use_cuda_graph = false;
         options.context_cache  = ContextCacheOptions{.enabled = false};
         break;
@@ -268,8 +264,12 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
            .media_live_bytes         = options.media_live_bytes,
            .media_preprocess_threads = options.media_preprocess_threads,
            .max_item_vision_tokens   = options.max_vision_tokens.value_or(kMaximumMaxVisionTokens),
-           .grammar_cache_bytes      = options.constraint_limits.cache_bytes,
-           .constraint_limits        = options.constraint_limits})),
+           .max_prompt_vision_tokens =
+               options.max_prompt_vision_tokens.value_or(kDefaultMaxPromptVisionTokens),
+           .prefill_splits_at_rewrite_frontiers =
+               model->config().text.prefill_splits_at_rewrite_frontiers(),
+           .grammar_cache_bytes = options.constraint_limits.cache_bytes,
+           .constraint_limits   = options.constraint_limits})),
       capacity(options.max_context) {}
 
 ModelInstance::~ModelInstance() = default;
@@ -621,5 +621,3 @@ ConstructedModel construct_model(const EngineOptions& options, ExecutionContext&
 }
 
 } // namespace ninfer::runtime
-
-#include "runtime/engine/tp2/model_instance_tp2.inc"

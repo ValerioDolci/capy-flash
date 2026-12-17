@@ -1,6 +1,8 @@
 #pragma once
 
+#include "text/bpe.h"
 #include "text/byte_span.h"
+#include "text/utf8_stream.h"
 
 #include <array>
 #include <cstddef>
@@ -46,64 +48,6 @@ struct TokenizerResources {
     std::string_view generation_config_json;
 };
 
-struct BpeMergeRule {
-    int rank   = 0;
-    int result = -1;
-};
-
-struct BpeMergeEntry {
-    std::uint64_t key = 0;
-    int rank          = 0;
-    int result        = -1;
-};
-
-// Merge table of the BPE encoder, open addressed with linear probing: one power-of-two array of
-// 16-byte entries, so a lookup of an adjacent symbol pair reads a single cache line. An empty slot
-// is recognised by result < 0; stored token ids are never negative.
-class BpeMergeTable {
-public:
-    // Capacity is the smallest power of two above twice rule_count, so every probe chain ends.
-    void reset(std::size_t rule_count) {
-        std::size_t capacity = 1;
-        while (capacity < rule_count * 2U) { capacity <<= 1U; }
-        slots_.assign(capacity, BpeMergeEntry{});
-        mask_ = capacity - 1U;
-    }
-
-    // Returns false when the key is already present.
-    bool insert(std::uint64_t key, BpeMergeRule rule) {
-        std::uint64_t index = mix(key) & mask_;
-        while (slots_[index].result >= 0) {
-            if (slots_[index].key == key) { return false; }
-            index = (index + 1U) & mask_;
-        }
-        slots_[index] = BpeMergeEntry{.key = key, .rank = rule.rank, .result = rule.result};
-        return true;
-    }
-
-    [[nodiscard]] const BpeMergeEntry* find(std::uint64_t key) const noexcept {
-        std::uint64_t index = mix(key) & mask_;
-        while (true) {
-            const BpeMergeEntry& entry = slots_[index];
-            if (entry.result < 0) { return nullptr; }
-            if (entry.key == key) { return &entry; }
-            index = (index + 1U) & mask_;
-        }
-    }
-
-private:
-    // splitmix64 finalizer: a key is two token ids packed into one word.
-    static std::uint64_t mix(std::uint64_t key) noexcept {
-        key += 0x9e3779b97f4a7c15ULL;
-        key = (key ^ (key >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-        key = (key ^ (key >> 27U)) * 0x94d049bb133111ebULL;
-        return key ^ (key >> 31U);
-    }
-
-    std::vector<BpeMergeEntry> slots_ = std::vector<BpeMergeEntry>(1);
-    std::uint64_t mask_               = 0;
-};
-
 // Inkling 2 tokenizer: byte-level BPE over the o200k pre-tokenization, no normalizer, whole
 // pre-tokenized words found in the vocabulary emitted directly (ignore_merges), special tokens
 // split out before pre-tokenization (leftmost-longest).
@@ -141,7 +85,7 @@ private:
     std::vector<bool> special_token_ids_;
     // Vocabulary entries by their raw bytes (ignore_merges lookup of a whole word).
     std::unordered_map<std::string, int> bytes_to_id_;
-    BpeMergeTable bpe_merge_rules_;
+    text::BpeMergeTable bpe_merge_rules_;
     std::array<int, 256> byte_token_ids_{};
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<std::size_t>, 256> added_token_candidates_;
@@ -160,11 +104,11 @@ public:
     [[nodiscard]] std::string push_bytes(std::string_view bytes);
     [[nodiscard]] std::string finish();
 
-    [[nodiscard]] bool pending() const noexcept { return !pending_.empty(); }
+    [[nodiscard]] bool pending() const noexcept { return utf8_.pending(); }
 
 private:
     const Tokenizer* tokenizer_;
-    std::string pending_;
+    text::Utf8Stream utf8_;
 };
 
 } // namespace ninfer::models::inkling2::frontend

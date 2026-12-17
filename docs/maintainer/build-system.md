@@ -69,7 +69,7 @@ package export or configure-time dependency download.
 `cmake/Dependencies.cmake` discovers system CUDA, Threads, FFmpeg and conditional curl, and
 exposes the repository-pinned JSON/HTTP headers and conditional spdlog library. External include
 requirements follow their consuming targets. `cmake/NinferTargets.cmake` provides private
-project includes and the two CUDA archive policies.
+project includes, the two CUDA archive policies and the engine link of tests and benchmarks.
 
 `src/CMakeLists.txt` explicitly enters the component directories. Each component's
 `CMakeLists.txt` owns its targets, dependency visibility and compile properties:
@@ -117,6 +117,13 @@ dispatch remain in C++; CMake only selects translation units.
 `ninfer_core` and `ninfer_ops` enable separable compilation (RDC) and resolve device symbols in
 the static archive build. Keep this device-link boundary explicit.
 
+All code is position independent (`-fPIC` for libraries), in every configuration, with
+`-fno-semantic-interposition` so that functions stay bound and inlinable within their translation
+unit as in an executable. When tests or benchmarks are enabled, `src/CMakeLists.txt` adds
+`ninfer_shared`: one shared library holding, whole, every static library of `src/` and
+`third_party/`. It does not device-link again; each RDC archive brings the device link it
+resolved. The product executables keep linking the archives.
+
 `ninfer_nvfp4_non_rdc` disables separable compilation and device-symbol resolution. It contains
 the warp-specialized Linear, LinearSwiGLU and causal-attention NVFP4 sources that depend on
 `setmaxnreg` register transfer. Their owning family manifests register these sources into the
@@ -134,6 +141,16 @@ include their domain registrations without creating new CMake subdirectories, pr
 `build/tests/`, `build/bench/` and CTest working directories. The helpers are local to those
 consumers. Tests explicitly name their linked libraries; public-header and pure-host checks keep
 their isolated include/link requirements.
+
+Tests and benchmarks link engine libraries with `ninfer_link_engine` (`ninfer_add_test` and
+`ninfer_add_op_bench` call it). When the named libraries bring in device code, the engine archives
+among them are replaced by `ninfer_shared` and keep only their compile requirements, so the device
+code exists once instead of once per executable, and an engine change relinks only the shared
+library and the product executables. CPU-only libraries keep their static link. A test that
+replaces engine symbols at link time names them with `WRAP` in `ninfer_add_test`: wrappers reach
+only code linked into the executable, so it links its libraries statically. At the end of
+`tests/` and `bench/`, `ninfer_check_engine_links` stops the configuration if an executable would
+get the device code twice, statically without `WRAP`, or wrap symbols through the shared library.
 
 Linear, LinearAdd and LinearSwiGLU reuse compiled test support libraries. Oracle options apply
 to those libraries themselves as well as the test executables. Test variants, skip return codes,

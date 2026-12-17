@@ -117,9 +117,10 @@ this as "FP8 or NVFP4 split projections, MTP in Q8 (its MLP and attention output
 
 **Loading slices at load time.** `plan_load` ([`load.cpp`](../../src/models/qwen3_5/load.cpp))
 builds an `artifact::Binder` for `options.tp` devices and calls `loading::install_shard_resolver`.
-For every parent, `parent_placements` combines the placements of all parameters bound to it: row
-ranges map through the Binding parts and must partition the parent, and column ranges must agree
-across its parameters. `artifact::tensor_slice` ([`slices.h`](../../src/artifact/slices.h)) turns a
+For every parent, `parent_placements` combines the placements of all parameters bound to it
+(`artifact::ParentPlacements`, [`shard_projection.h`](../../src/artifact/shard_projection.h), shared
+with Inkling 2): row ranges map through the Binding parts and must partition the parent, and column
+ranges must agree across its parameters. `artifact::tensor_slice` ([`slices.h`](../../src/artifact/slices.h)) turns a
 Rows or Columns placement into a shard geometry plus `PlaneCopy` byte ranges of the encoded parent;
 nothing is repacked. Layouts bound the cuts (`BlockScaleK16M128x4` rows in 128-row tiles and columns
 in multiples of 64, `RowSplit` columns in multiples of 128, several column ranges only for
@@ -224,7 +225,7 @@ it published. No warp waits on another, so the peer starts reading a warp's chun
 chunks are still being written, and the kernel needs no co-residency of its blocks.
 
 The `ProgramImpl` constructor ([`program_impl.cpp`](../../src/models/qwen3_5/program/program_impl.cpp))
-(`construct_tensor_parallel`, `program/tp2/program_impl_tp2.inc`) sizes the ordinary slot for
+(`construct_tensor_parallel`, `program/tp2/program_impl_tp2.cpp`) sizes the ordinary slot for
 the widest single-request exchange, `hidden × (K+1)` BF16 (10 KiB for ordinary decode, 40 KiB for
 MTP3, 80 KiB for DFlash2 K=7 at hidden 5120), and adds **wide slots** for a full batch,
 `hidden × (K+1) × C` (C = `--max-concurrency`; 160 KiB for MTP3 and 320 KiB for DFlash2 K=7 at
@@ -591,8 +592,8 @@ The tower is not split. `vision/*` is placed SingleDevice on `LoadOptions::visio
 of `--vision-device` in `--devices` (default rank 0; [`load_options.h`](../../src/models/load_options.h)),
 and `--vision-device` must be one of `--devices`. The encoding rank's workspace follows the
 single-device Vision plan; the other rank's (`WorkspacePlan::vision_receiver`) is its general prefix
-plus a handoff of the same extent, with no encode region. `VisionPrefillSession`
-([`vision.cpp`](../../src/models/qwen3_5/execution/vision.cpp)) encodes each item once on the
+plus a handoff of the same extent, with no encode region. `vision::PrefillSession`
+([`prefill_session.cpp`](../../src/models/vision/prefill_session.cpp)) encodes each item once on the
 encoding rank; the other rank's stream waits on an event, copies the `[H, V]` merged embeddings into
 its own handoff (an eager, host-staged copy without P2P), and records a second event before the
 encoder may reuse its handoff. Each rank scatters its copy into its own residual.
@@ -722,9 +723,9 @@ The `tp2/` directories below hold only two-device code; the other files keep the
 |---|---|
 | `include/ninfer/types.h` | `EngineOptions::{tp,devices,vision_device,tp_mailbox}`, `LoadSummary::{devices,peer_access,tp_transport,…}`, graph observation |
 | `src/product/tensor_parallel_options.h`, `apps/cli/options.cpp`, `apps/perplexity/options.cpp`, `src/serve/serve_options.cpp` | `--tp`, `--devices`, `--no-tp-mailbox`, Host-tier defaults at tp 2 |
-| `src/runtime/engine/engine.cpp`, `model_instance.cpp`, `tp2/model_instance_tp2.inc`, `kv_capacity.*` | `ExecutionContext` and peer access, tp 2 checks and defaults, per-rank budgets, symmetric KV resolution, `LoadSummary` |
+| `src/runtime/engine/engine.cpp`, `model_instance.cpp`, `kv_capacity.*` | `ExecutionContext` and peer access, tp 2 checks and defaults, per-rank budgets, symmetric KV resolution, `LoadSummary` |
 | `src/runtime/engine/engine_core.h`, `context_cache/resource_manager.h` | Host-less private-capture reclaim |
-| `src/core/device.h`, `src/core/tp2/{decode_graph_peer.h,decode_graph_tp2.inc,paged_kv_cache_tp2.inc}` | `ExecutionContext`; two-device capture bridge, launch gate, update diagnostic; KV mirrors and mirror leases |
+| `src/core/device.h`, `src/core/tp2/{decode_graph_peer.h,decode_graph_tp2.inc,paged_kv_cache_tp2.cpp}` | `ExecutionContext`; two-device capture bridge, launch gate, update diagnostic; KV mirrors and mirror leases |
 | `src/core/tp2/device_tuning.h` | per-GPU values: graph allowances, attention SM count, shard tile bounds |
 | `src/artifact/slices.*`, `binder.*`, `materializer.*`, `views.cpp` | shard geometry and plane copies, per-device placement, upload and views |
 | `src/models/load_options.h`, `src/models/qwen3_5/load/sharding.*`, `load.cpp` | `LoadOptions::{tp,vision_rank}`, placement rules, tp load checks |
@@ -732,7 +733,7 @@ The `tp2/` directories below hold only two-device code; the other files keep the
 | `src/models/qwen3_5/execution/tp2/` | TextContext's tp 2 bindings and split MTP head (`text_tp2.inc`, `text_context_{public,private}.inc`), the prefill overlap and slices plan (`prefill_slices.h`), split attention/GDN/FFN/MTP forms, the split DFlash2 drafter (`draft_split.{h,cpp}`, `draft_tp2.inc`), split projection helpers, tp2 workspace recipes |
 | `src/models/qwen3_5/execution/{draft,vision,parameters}.cpp` | DFlash2 and Vision two-device branches, `Parameters(model, rank)` |
 | `src/models/qwen3_5/state/state_image.h` | StateImage mirror |
-| `src/models/qwen3_5/program/tp2/` | `PeerRuntime`, mirrors, mailbox, probe, step-down (`program_impl_tp2.inc`, `program_impl_{public,private}.inc`); tp2 workspace plan and rejections (`startup_tp2.inc`); MTP bridge, split verification, split prefill head |
+| `src/models/qwen3_5/program/tp2/` | `PeerRuntime`, mirrors, mailbox, probe, step-down (`program_impl_tp2.cpp`, `program_impl_{public,private}.inc`); tp2 workspace plan and rejections (`startup_tp2.inc`); MTP bridge, split verification, split prefill head |
 | `src/models/qwen3_5/program/{graphs,prefill,decode,storage/context,transactions/commit}.cpp`, `graph_execution.h`, `planning/startup.*`, `speculative/mtp.cpp` | two-device branches: capture and launch, row publication, rank 1 retained hidden, ingress upload, forced tokens, per-rank layouts, the MTP round |
 | `include/ninfer/ops/tp2/`, the tp2 sections of `src/ops/wrapper/*.cpp` and `src/ops/linear/linear.cpp` | column/row-parallel Op forms (`linear`, `linear_add`, `linear_swiglu`, `attn_input_proj`, `gdn_input_proj`, `gdn_gating_proj`) and the split argmax |
 | `src/ops/{attn_input_proj,gdn_input_proj,linear_swiglu}/tp2/` | shard and half problems served by the parent Ops' launcher sources ([Two-GPU layer §2.4](two-gpu-layer.md#24-shards-compiled-from-the-parent-ops-own-sources-srcopstp2_shard_cu)) |

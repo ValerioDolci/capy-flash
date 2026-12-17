@@ -79,7 +79,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_grouped
                 const int k8     = item - column * (kTileK / 8);
                 const int source = column < columns ? column : 0;
                 cp_async_zfill<16, Schedule::kActivationCache>(
-                    &x_shared[warp][column * kTileK + q8_sliced_k_swizzle_64(column, k8 * 8)],
+                    &x_shared[warp][column * kTileK + gemm_swz64(column, k8 * 8)],
                     hidden + static_cast<std::int64_t>(source) * kHidden + group_k0 +
                         warp * kTileK + k8 * 8,
                     column < columns ? 16 : 0);
@@ -164,9 +164,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_grouped
                         const int row = token_mma * 8 + b_row;
                         ldmatrix_x2(
                             b0, b1,
-                            smem_addr(
-                                &x_shared[k_split][row * kTileK + q8_sliced_k_swizzle_64(
-                                                                      row, k_step * 16 + b_koff)]));
+                            smem_addr(&x_shared[k_split][row * kTileK +
+                                                         gemm_swz64(row, k_step * 16 + b_koff)]));
                         mma_bf16(group_acc[token_mma][0], group_acc[token_mma][1],
                                  group_acc[token_mma][2], group_acc[token_mma][3], a0, a1, a2, a3,
                                  b0, b1);

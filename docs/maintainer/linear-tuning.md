@@ -64,7 +64,9 @@ current list, which a commit that changes a route carries as the reviewed differ
 problems follow the same rule with
 [fp8_shape_families.cuh](../../src/ops/linear/fp8/fp8_shape_families.cuh): an inherited shape
 instantiates its family's `launch_a16` and `launch_a8` and keeps its own A8 floor and split-K
-reserve, which depend on its row tiles.
+reserve, which depend on its row tiles. A Q8 Linear problem that inherits a selection instantiates
+its family's `select_q8_<family><Geometry>` from
+[q8_shape_families.cuh](../../src/ops/linear/q8/q8_shape_families.cuh) in its own shape file.
 
 CTA-local sliced-K reduces partial sums within a block. Cross-CTA split-K requires caller-owned
 workspace and a final reduction; apply the epilogue once, after the complete reduction.

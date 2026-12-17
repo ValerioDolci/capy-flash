@@ -93,15 +93,16 @@ def native_forward(self, hidden_states, top_k_index, top_k_weights):
     return slots.sum(dim=1).to(dt)
 
 
-def install(model, checkpoint):
-    """Replaces the NVFP4 expert layers of a loaded model with the native variant. Returns the layer indices."""
+def install(layers, checkpoint):
+    """Replaces the NVFP4 expert layers among the Text backbone's `layers` of a loaded model with the native variant.
+    Returns the layer indices."""
     from safetensors import safe_open
 
     files = sorted(Path(checkpoint).glob("model-*.safetensors"))
     done = []
     for path in files:
         with safe_open(str(path), framework="pt") as f:
-            for i, layer in enumerate(model.model.layers):
+            for i, layer in enumerate(layers):
                 r = read_layer(f, i)
                 if r is None:
                     continue

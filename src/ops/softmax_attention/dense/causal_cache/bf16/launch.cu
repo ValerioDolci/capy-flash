@@ -10,24 +10,13 @@ namespace {
 template <class G, Bf16KvInstance Instance, bool Writable, class Input>
 void grouped(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache, Input input,
              const Bf16KvCausalPlan& plan, CausalPartialView partial, cudaStream_t stream) {
-    using S           = typename Bf16KvInstanceTraits<Instance>::Schedule;
-    const auto invoke = [&]<bool MultiBatch, bool Masked>() {
+    using S = typename Bf16KvInstanceTraits<Instance>::Schedule;
+    dispatch_causal_batch_mask(p, cache.valid_columns, [&]<bool MultiBatch, bool Masked>() {
         launch_bf16_kv_grouped_mma<G, S, MultiBatch, Masked>(p, cache, input, plan.partition,
                                                              partial, stream);
         launch_bf16_kv_merge<G, Bf16KvMergeSchedule<256>, MultiBatch, Masked>(
             p, cache, plan.partition, partial, stream);
-    };
-    if (p.batch == 1) {
-        if (cache.valid_columns)
-            invoke.template operator()<false, true>();
-        else
-            invoke.template operator()<false, false>();
-    } else {
-        if (cache.valid_columns)
-            invoke.template operator()<true, true>();
-        else
-            invoke.template operator()<true, false>();
-    }
+    });
 }
 
 template <class G, bool Writable, class Input>

@@ -65,7 +65,7 @@ Enable uniform floating-point error records when establishing or reviewing an Op
 
 ```bash
 NINFER_OP_REPORT_STATS=1 \
-  ctest --test-dir build -V -R '^ninfer_(rmsnorm|softmax_attention)_test$'
+  ctest --test-dir build -V -R '^ninfer_(rmsnorm|softmax_attention_[a-z0-9]+)_test$'
 ```
 
 Every participating comparison emits one `OP_ERROR_STATS` record containing the stable case label,
@@ -73,7 +73,9 @@ actual error, active limit, and error-to-limit ratio. The switch changes reporti
 statistics still drive the normal verdict. Passing tests remain quiet without it.
 
 `ninfer_softmax_attention_test --causal-only` runs both D256 geometries and all five KV types;
-`--kv-dtype bf16|int8|fp8|nvfp4|k8v4` selects the same complete causal suite for one type.
+`--kv-dtype bf16|int8|fp8|nvfp4|k8v4` selects the same complete causal suite for one type, and
+`--packed-only` the packed cases. CTest runs each as its own entry:
+`ninfer_softmax_attention_{bf16,int8,fp8,nvfp4,k8v4,packed}_test`.
 The suite covers prefill, decode/spec widths, batched prefixes, cache effects, and Graph replay and
 updates with changing live lengths. Numerical cases include small, unit-RMS and RMS1.8 Q/K inputs.
 The FP64 oracle retains internal Q quantization error; the INT8/FP8 compute budgets account for

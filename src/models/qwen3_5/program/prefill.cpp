@@ -1,6 +1,7 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
+#include "models/qwen3_5/program/tp2/prefill_tp2.h"
 #include "models/qwen3_5/execution/linear.h"
 #include "models/qwen3_5/execution/reasoning_eos_guard.h"
 #include "core/device.h"
@@ -47,9 +48,6 @@ DFlashFeatureSink make_dflash_prefill_sink(PrefillContext& state) {
             (void)rewrite_checkpoint;
         });
 }
-
-// The vocabulary-split output head over one retained hidden column (program/tp2/prefill_tp2.inc).
-void project_split_output_head(PrefillContext& state, const Tensor& hidden, Tensor& logits);
 
 } // namespace
 
@@ -103,7 +101,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
 }
 
 PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt,
-                                            VisionPrefillSession& vision,
+                                            vision::PrefillSession& session,
                                             std::uint32_t nominal_length,
                                             std::optional<std::uint32_t> split_frontier,
                                             bool finalize_at_end) {
@@ -127,14 +125,14 @@ PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const Prepare
                                                  state.dflash_prefill_host_ingress);
             card.set_peer_feature_sink(&*peer_sink);
         }
-        return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, vision,
+        return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, session,
                                   finalize_at_end, &sink);
     }
-    return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, vision, finalize_at_end);
+    return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, session, finalize_at_end);
 }
 
 void mtp_bridge_multimodal(PrefillContext& state, const PreparedPromptData& prompt,
-                           VisionPrefillSession& vision, const MtpBridgeInput& bridge) {
+                           vision::PrefillSession& session, const MtpBridgeInput& bridge) {
     if (!state.mtp_kv.valid() || bridge.previous_hidden == nullptr || state.text_kv_base == 0 ||
         bridge.position < 0 ||
         static_cast<std::uint32_t>(bridge.position) + 1 != state.text_kv_base) {
@@ -149,15 +147,13 @@ void mtp_bridge_multimodal(PrefillContext& state, const PreparedPromptData& prom
     Tensor visual_embedding;
     const Tensor* composed_embedding = nullptr;
     if (prompt.token_types[state.text_kv_base] != 0) {
-        const VisionChunk chunk = vision.prepare_chunk(state.text_kv_base, 1);
-        if (chunk.control == nullptr) {
-            throw std::logic_error("visual MTP bridge has no encoded Vision item");
-        }
-        const auto& scatter = chunk.control->scatter_indices;
-        const auto column   = std::lower_bound(scatter.begin(), scatter.end(),
-                                               static_cast<std::int32_t>(state.text_kv_base));
+        const vision::Chunk chunk = session.prepare_chunk(state.text_kv_base, 1);
+        if (!chunk.item) { throw std::logic_error("visual MTP bridge has no encoded Vision item"); }
+        const std::span<const std::int32_t> scatter = chunk.token_positions;
+        const auto column = std::lower_bound(scatter.begin(), scatter.end(),
+                                             static_cast<std::int32_t>(state.text_kv_base));
         if (column == scatter.end() || *column != static_cast<std::int32_t>(state.text_kv_base) ||
-            static_cast<std::uint8_t>(chunk.control->modality) !=
+            static_cast<std::uint8_t>(prompt.vision_items[*chunk.item].modality) !=
                 prompt.token_types[state.text_kv_base]) {
             throw std::logic_error("visual MTP bridge does not match Vision scatter metadata");
         }
@@ -1301,22 +1297,19 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 const auto rewrite_split                    = std::upper_bound(
                     staged.prompt.identity.rewrite_execution_frontiers.begin(),
                     staged.prompt.identity.rewrite_execution_frontiers.end(), staged.cursor);
-                // Routed experts cost each prefill call an expert pass (streamed over PCIe,
-                // or the CPU path below 2 048 columns): splitting at every rewrite frontier (one
-                // per assistant turn) makes a multi-turn prompt over twice as slow. Rewrite
-                // frontiers only keep resumed and root GDN decompositions
-                // bit-identical (they are not captures), so a routed-expert model splits at
-                // capture frontiers only.
+                // Rewrite frontiers only keep resumed and root GDN decompositions bit-identical
+                // (they are not captures); TextConfig::prefill_splits_at_rewrite_frontiers says
+                // which models split there.
                 if (rewrite_split != staged.prompt.identity.rewrite_execution_frontiers.end() &&
                     (!split_frontier || *rewrite_split < *split_frontier) &&
-                    !parameters.model.config().text.qwen4_routed_experts()) {
+                    parameters.model.config().text.prefill_splits_at_rewrite_frontiers()) {
                     split_frontier   = *rewrite_split;
                     content_frontier = true;
                 }
                 execution::PrefillChunkResult result;
                 timing.pause();
                 if (staged.vision) {
-                    const VisionWorkspacePlan* vision_plan =
+                    const vision::WorkspacePlan* vision_plan =
                         workspace_plan.rank_vision(0, vision_rank);
                     if (vision_plan == nullptr) {
                         throw std::logic_error("active Vision prefill lost its workspace plan");
@@ -1335,7 +1328,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 if (result.processed_tokens == 0 || result.processed_tokens > remaining) {
                     throw std::logic_error("ordinary prefill chunk made invalid progress");
                 }
-                if (staged.vision) { staged.vision->release_encoded_media_payloads(); }
+                if (staged.vision) { staged.vision->release_encoded_payloads(); }
                 staged.cursor += result.processed_tokens;
                 processed_prompt_tokens += result.processed_tokens;
                 remaining -= result.processed_tokens;
@@ -1517,5 +1510,3 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
 
 
 } // namespace ninfer::models::qwen3_5::detail
-
-#include "models/qwen3_5/program/tp2/prefill_tp2.inc"

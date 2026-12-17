@@ -6,16 +6,20 @@
 
 namespace ninfer::models::inkling2::loading {
 
-Resources bind_resources(artifact::Binder& binder) {
-    const auto resource = [&](std::string_view role) {
-        const auto bytes = binder.host_object(binder.resource("text", role));
+Resources bind_resources(artifact::Binder& binder, const Config& config) {
+    const auto resource = [&](std::string_view component, std::string_view role) {
+        const auto bytes = binder.host_object(binder.resource(component, role));
         return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     };
     Resources out;
-    out.tokenizer_json         = resource("tokenizer.json");
-    out.tokenizer_config_json  = resource("tokenizer_config.json");
-    out.chat_template_jinja    = resource("chat_template.jinja");
-    out.generation_config_json = resource("generation_config.json");
+    out.tokenizer_json         = resource("text", "tokenizer.json");
+    out.tokenizer_config_json  = resource("text", "tokenizer_config.json");
+    out.chat_template_jinja    = resource("text", "chat_template.jinja");
+    out.generation_config_json = resource("text", "generation_config.json");
+    if (config.vision) {
+        out.image_processor =
+            parse_processor_config(resource("vision", "processor_config.json"), *config.vision);
+    }
     return out;
 }
 

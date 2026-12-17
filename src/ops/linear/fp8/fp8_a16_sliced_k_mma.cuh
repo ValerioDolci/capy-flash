@@ -73,10 +73,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sl
         constexpr int kStageTokens = kPadded ? kBlockTokens : ActiveTokens;
         constexpr int kItems       = kStageTokens * (kTileK / 8);
         for (int item = lane; item < kItems; item += 32) {
-            const int token = item / (kTileK / 8);
-            const int k8    = item - token * (kTileK / 8);
-            auto* destination =
-                &x_shared[stage][warp][token * kTileK + fp8_a16_shared_col_64(token, k8 * 8)];
+            const int token   = item / (kTileK / 8);
+            const int k8      = item - token * (kTileK / 8);
+            auto* destination = &x_shared[stage][warp][token * kTileK + gemm_swz64(token, k8 * 8)];
             if constexpr (!MaskedColumns && (!kPadded || ActiveTokens == kBlockTokens)) {
                 cp_async<16, kActivationCache>(
                     destination, x + static_cast<std::int64_t>(token_begin + token) * kHidden +
@@ -150,9 +149,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sl
                 const int row = token_mma * 8 + b_row;
                 ldmatrix_x2(
                     b0, b1,
-                    smem_addr(
-                        &x_shared[stage][warp][row * kTileK + fp8_a16_shared_col_64(
-                                                                  row, k_step * 16 + b_k_offset)]));
+                    smem_addr(&x_shared[stage][warp]
+                                       [row * kTileK + gemm_swz64(row, k_step * 16 + b_k_offset)]));
                 mma_bf16(accumulators[token_mma][0], accumulators[token_mma][1],
                          accumulators[token_mma][2], accumulators[token_mma][3], a0, a1, a2, a3, b0,
                          b1);

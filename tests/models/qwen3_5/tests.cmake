@@ -78,6 +78,13 @@ ninfer_add_test(ninfer_qwen3_5_frontend_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
 
+# The host values the Qwen Vision path derives from media (prepared prompts, control tables,
+# prefix and disk identities), pinned as recorded hashes (CPU only).
+ninfer_add_test(ninfer_qwen3_5_vision_identity_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_identity.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_engine ninfer_core ninfer::json)
+
 ninfer_add_test(ninfer_qwen3_5_runtime_mechanisms_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_runtime_mechanisms.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
@@ -121,6 +128,16 @@ set_tests_properties(
   PROPERTIES SKIP_RETURN_CODE 77
   ENVIRONMENT "NINFER_PREFIX_REAL_SCENARIO=consumed-suffix;NINFER_TEST_ARTIFACT=${NINFER_TEST_QWEN4_ARTIFACT}")
 
+# The `private-long-anchor` scenario of the prefix test (anchors before a later message captured,
+# reused by a branch and replaced at the per-continuation limit) on the synthetic Flash-Next
+# artifact, which fits one board. Skips (77) without NINFER_TEST_QWEN4_ARTIFACT.
+add_test(NAME ninfer_qwen3_5_prefix_private_long_anchor_test
+  COMMAND ninfer_qwen3_5_prefix_real_test)
+set_tests_properties(
+  ninfer_qwen3_5_prefix_private_long_anchor_test
+  PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "NINFER_PREFIX_REAL_SCENARIO=private-long-anchor;NINFER_TEST_ARTIFACT=${NINFER_TEST_QWEN4_ARTIFACT}")
+
 # Qwen4Exp at tp 2 against tp 1 through the Engine. Skips (77) without
 # NINFER_TEST_QWEN4_ARTIFACT (the synthetic fn4) or without two devices.
 ninfer_add_test(ninfer_qwen4_tp2_engine_test
@@ -144,12 +161,11 @@ set_tests_properties(
 # production hooks. Skips (77) without NINFER_TEST_QWEN4_ARTIFACT or without two devices.
 ninfer_add_test(ninfer_qwen4_tp2_moe_abandon_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_qwen4_tp2_moe_abandon.cpp"
-  LIBRARIES ninfer_engine ninfer_core CUDA::cudart)
-target_link_options(ninfer_qwen4_tp2_moe_abandon_test PRIVATE
-  "LINKER:--wrap=_ZN6ninfer3ops21moe_accumulate_sharedERKNS_6TensorES3_RS1_P11CUstream_st"
-  "LINKER:--wrap=_ZN6ninfer3ops12HostExchange13begin_sum_f32ERKSt5arrayINS_6TensorELm2EES6_PS5_NS1_7PayloadERKNS_16ExecutionContextE"
-  "LINKER:--wrap=_ZN6ninfer3ops12HostExchange14finish_sum_f32Ev"
-  "LINKER:--wrap=_ZN6ninfer3ops12HostExchange15abandon_sum_f32Ev")
+  LIBRARIES ninfer_engine ninfer_core CUDA::cudart
+  WRAP _ZN6ninfer3ops21moe_accumulate_sharedERKNS_6TensorES3_RS1_P11CUstream_st
+       _ZN6ninfer3ops12HostExchange13begin_sum_f32ERKSt5arrayINS_6TensorELm2EES6_PS5_NS1_7PayloadERKNS_16ExecutionContextE
+       _ZN6ninfer3ops12HostExchange14finish_sum_f32Ev
+       _ZN6ninfer3ops12HostExchange15abandon_sum_f32Ev)
 
 set_tests_properties(
   ninfer_qwen4_tp2_moe_abandon_test
@@ -165,10 +181,9 @@ set_tests_properties(
 # synthetic Flash-Next artifact. Skips (77) without NINFER_TEST_QWEN4_ARTIFACT.
 ninfer_add_test(ninfer_qwen3_5_kv_pool_full_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_kv_pool_full.cpp"
-  LIBRARIES ninfer_engine ninfer_model_loading)
-target_link_options(ninfer_qwen3_5_kv_pool_full_test PRIVATE
-  "LINKER:--wrap=_ZN6ninfer16DeviceKVPagePool18resize_reservationERNS_23DeviceKVPageReservationEj"
-  "LINKER:--wrap=_ZN6ninfer6models7qwen3_57Program28progress_context_transactionENS_7runtime20CancellationFlagViewE")
+  LIBRARIES ninfer_engine ninfer_model_loading
+  WRAP _ZN6ninfer16DeviceKVPagePool18resize_reservationERNS_23DeviceKVPageReservationEj
+       _ZN6ninfer6models7qwen3_57Program28progress_context_transactionENS_7runtime20CancellationFlagViewE)
 set_tests_properties(
   ninfer_qwen3_5_kv_pool_full_test
   PROPERTIES SKIP_RETURN_CODE 77)
@@ -341,7 +356,7 @@ ninfer_add_test(ninfer_qwen3_5_ple_gather_test
 # Qwen4Exp validation driver (not a CTest): Engine scoring / greedy generation over fixed ids for
 # a teacher-forcing harness (tfdump/1 format, src/models/qwen3_5/execution/qwen4_tfdump.h).
 add_executable(ninfer_qwen4_tf_driver "${CMAKE_CURRENT_LIST_DIR}/qwen4_tf_driver.cpp")
-target_link_libraries(ninfer_qwen4_tf_driver PRIVATE ninfer_engine)
+ninfer_link_engine(ninfer_qwen4_tf_driver PRIVATE ninfer_engine)
 
 # The GGUF slot arena of the offload backend against the expert cache's slot
 # numbering (CPU only).

@@ -16,6 +16,7 @@
 #include "ops/attn_input_proj/tp2/fp8_attn_input_shard.h"
 #include "ops/attn_input_proj/tp2/nvfp4_attn_input_shard.h"
 #include "ops/common/split_launch.h"
+#include "ops/common/validate.h"
 
 #include <array>
 #include <cstddef>
@@ -26,9 +27,7 @@
 namespace ninfer::ops {
 namespace {
 
-bool aligned_to(const void* pointer, std::uintptr_t alignment) {
-    return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
-}
+using detail::aligned_to;
 
 void require_matrix(const Tensor& tensor, std::int32_t rows, std::int32_t cols, const char* label) {
     if (tensor.dtype != DType::BF16 || tensor.ne[0] != rows || tensor.ne[1] != cols ||
@@ -82,14 +81,8 @@ void require_bf16_contiguous(const Weight& weight, std::int32_t rows, std::int32
 }
 
 void validate_policy(LinearPolicy policy) {
-    switch (policy) {
-    case LinearPolicy::A16Only:
-    case LinearPolicy::AllowA8:
-    case LinearPolicy::AllowA4:
-    case LinearPolicy::AllowA4Decode:
-        return;
-    }
-    throw std::invalid_argument("attn_input_proj: invalid compute policy");
+    if (!valid_linear_policy(policy))
+        throw std::invalid_argument("attn_input_proj: invalid compute policy");
 }
 
 // The registered single-parent problem: the q|k|gate|v parent [14336,5120] of 24 query / 4 KV

@@ -1052,12 +1052,15 @@ int exercise_shared_rewrite_materialization(const char* artifact) {
 int exercise_private_long_anchor_capture_and_replacement(const char* artifact) {
     ninfer::Engine engine(private_long_anchor_engine_options(artifact));
 
+    // Turns alternate user and assistant: an anchor captures the last execution frontier before its
+    // message boundary, inside the reply before it, which every branch from there still shares.
     const auto input = [](std::vector<std::string> turns,
                           std::optional<std::uint32_t> marker_after) {
         ninfer::PromptInput prompt;
         for (std::string& text : turns) {
             ninfer::ChatMessage message;
-            message.role = ninfer::ChatRole::User;
+            message.role = prompt.messages.size() % 2 == 0 ? ninfer::ChatRole::User
+                                                           : ninfer::ChatRole::Assistant;
             message.parts.push_back(ninfer::MessagePart{
                 .kind = ninfer::MessagePartKind::Text, .text = std::move(text), .media = {}});
             prompt.messages.push_back(std::move(message));
@@ -1080,8 +1083,11 @@ int exercise_private_long_anchor_capture_and_replacement(const char* artifact) {
 
     constexpr std::string_view stable =
         "This is the stable conversation prefix retained for a later branch.";
+    constexpr std::string_view reply      = "Noted.";
     const ninfer::GenerationResult source = engine.generate(
-        engine.prepare(input({std::string(stable), "Follow the original branch."}, 1)), request);
+        engine.prepare(
+            input({std::string(stable), std::string(reply), "Follow the original branch."}, 2)),
+        request);
     if (source.generated_token_ids.size() != 1 ||
         source.prefix_reuse_path != ninfer::PrefixReusePath::Root) {
         std::cerr << "first private long-anchor capture did not complete from Root\n";
@@ -1089,9 +1095,9 @@ int exercise_private_long_anchor_capture_and_replacement(const char* artifact) {
     }
 
     ninfer::PromptInput replacement_input =
-        input({std::string(stable), "Follow the replacement branch.",
-               "This suffix belongs only to the replacement source."},
-              2);
+        input({std::string(stable), std::string(reply), "Follow the replacement branch.",
+               std::string(reply), "This suffix belongs only to the replacement source."},
+              4);
     // Name the replacement lineage so the final request selects this continuation rather than
     // legitimately preferring the older anonymous branch when the private catalog is full.
     replacement_input.context_cache.session_key = "private-long-anchor-replacement";
@@ -1110,8 +1116,8 @@ int exercise_private_long_anchor_capture_and_replacement(const char* artifact) {
     }
 
     ninfer::PromptInput replaced_input =
-        input({std::string(stable), "Follow the replacement branch.",
-               "Continue through a different branch suffix."},
+        input({std::string(stable), std::string(reply), "Follow the replacement branch.",
+               std::string(reply), "Continue through a different branch suffix."},
               std::nullopt);
     replaced_input.context_cache.session_key = "private-long-anchor-replacement";
     replaced_input.context_cache.retention   = ninfer::CacheRetentionHint::LiveSession;
@@ -2616,10 +2622,17 @@ int main() {
     }
     const char* selected            = std::getenv("NINFER_PREFIX_REAL_SCENARIO");
     const std::string_view scenario = selected ? selected : "all";
-    // The scenarios load the text model with MTP and Vision on one device; `attention` and
-    // `consumed-suffix` select their own components (an artifact may lack MTP or Vision) and check
-    // their own fit.
-    if (scenario == "consumed-suffix") {
+    // The scenarios load the text model with MTP and Vision on one device; `attention`,
+    // `consumed-suffix` and `private-long-anchor` select their own components (an artifact may lack
+    // MTP or Vision, and Qwen4Exp has no proposal head) and check their own fit.
+    if (scenario == "private-long-anchor") {
+        if (const auto shortfall = ninfer::test::single_device_shortfall(
+                artifact,
+                ninfer::models::load_options(private_long_anchor_engine_options(artifact)))) {
+            std::cout << "skip: " << *shortfall << '\n';
+            return 77;
+        }
+    } else if (scenario == "consumed-suffix") {
         for (const ninfer::SpeculativeBackend backend : consumed_source_suffix_backends()) {
             std::optional<std::string> shortfall;
             try {

@@ -37,4 +37,33 @@ void context_kv_materialize_launch(
     ContextKVMaterializeExecutionEnvelope envelope, ContextKVMaterializeRoute route,
     const Tensor& key_scratch, cudaStream_t stream);
 
+// The same kernels compiled for four KV heads (tp2/materialize_shard_h4.cu).
+void context_kv_materialize_h4_launch(
+    const Tensor& context, const Tensor& positions, const Tensor& counts, const Tensor& state_slots,
+    const std::array<ContextKVMaterializeLayerView, kContextKVMaterializeLayers>& layers,
+    ContextKVMaterializeExecutionEnvelope envelope, ContextKVMaterializeRoute route,
+    const Tensor& key_scratch, cudaStream_t stream);
+
+// The KV heads one call materializes: all eight of the layer (context_kv_materialize) or a tp 2
+// rank's block of four (context_kv_materialize_head_block), with the Op's name for errors and the
+// launch of the kernels built for that head count.
+struct ContextKVMaterializeHeads {
+    std::int32_t kv_heads;
+    const char* op;
+    decltype(&context_kv_materialize_launch) launch;
+};
+
+// The Op's checks with the shapes of `heads`, its workspace and its launch
+// (context_kv_materialize.cpp).
+[[nodiscard]] std::size_t
+context_kv_materialize_workspace_bytes(const ContextKVMaterializeHeads& heads,
+                                       std::int32_t batch_size, std::int32_t min_width,
+                                       std::int32_t max_width);
+
+void context_kv_materialize_heads(
+    const ContextKVMaterializeHeads& heads, const Tensor& context, const Tensor& positions,
+    const Tensor& counts, const Tensor& state_slots,
+    const std::array<ContextKVMaterializeLayerView, kContextKVMaterializeLayers>& layers,
+    ContextKVMaterializeExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

@@ -9,7 +9,6 @@
 1 src/models/qwen3_5/execution/text_forward/qsa.h
 1 src/models/qwen3_5/execution/text_forward_context.cpp
 15 src/models/qwen3_5/execution/qwen4_tfdump.cpp
-1 src/models/qwen3_5/execution/vision.cpp
 1 src/models/qwen3_5/load/sharding.cpp
 1 src/models/qwen3_5/program/grammar_masks.cpp
 1 src/models/qwen3_5/program/graphs.cpp
@@ -17,10 +16,11 @@
 1 src/models/qwen3_5/program/program_impl.cpp
 7 src/models/qwen3_5/program/qwen4_routed_expert_runtime.cpp
 1 src/models/qwen3_5/program/storage/context.cpp
-4 src/models/qwen3_5/program/tp2/program_impl_tp2.inc
-1 src/models/qwen3_5/program/tp2/target_verification_tp2.inc
+4 src/models/qwen3_5/program/tp2/program_impl_tp2.cpp
+1 src/models/qwen3_5/program/tp2/target_verification_tp2.cpp
 9 src/models/qwen3_5/program/validation_hooks.cpp
 1 src/models/qwen3_5/qwen4_layer_profile.h
+1 src/models/vision/prefill_session.cpp
 1 src/ops/common/allreduce.cu
 1 src/ops/hyper_connection/hyper_connection.cpp
 1 src/ops/linear/q3/q3_linear.cu

@@ -14,7 +14,9 @@
 
 namespace ninfer::models::inkling2::loading {
 
-[[nodiscard]] Resources bind_resources(artifact::Binder& binder);
+// The Text component's frontend files and, with the tower, the vision component's processor
+// config (parse_processor_config).
+[[nodiscard]] Resources bind_resources(artifact::Binder& binder, const Config& config);
 
 struct PendingWeight {
     artifact::ParameterReference reference;
@@ -53,6 +55,9 @@ private:
 // The DFlash2 drafter of the `dflash2` component (weights.h, dflash2/ names).
 [[nodiscard]] DFlash2Weights bind_dflash2(Bindings& bindings, const draft::DFlash2Config& config,
                                           const TextConfig& text);
+
+// The tower of the `vision` component (weights.h, vision/ names).
+[[nodiscard]] VisionWeights bind_vision(Bindings& bindings, const VisionConfig& config);
 
 // The views of one device; a HostFile parameter keeps an empty view, as below.
 [[nodiscard]] std::vector<BoundWeight>

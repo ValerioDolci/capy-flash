@@ -157,4 +157,17 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
  */
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 
+/**
+ * @brief Applies the matrix projection with a bias added before its single output rounding.
+ *
+ * @details The ideal result is the bias-free ideal above plus `FP32(bias_n)`; `out` stores one
+ * BF16 rounding of the FP32 accumulation of the projection and the bias, not a rounded projection
+ * to which the bias is added afterwards. `bias` is contiguous, non-null BF16 `[N]` and overlaps
+ * neither `x` nor `out`. Weights are contiguous BF16 of any positive `[N,K]`, registered or not;
+ * every other format is rejected by name. The tensor, alignment and aliasing rules of the
+ * A16-only bias-free overload apply, the oracle is the bias-free oracle plus the bias, and the
+ * Op needs no workspace.
+ */
+void linear(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out, cudaStream_t stream);
+
 } // namespace ninfer::ops

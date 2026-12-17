@@ -53,11 +53,14 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     if (options.tp < 1 || options.tp > static_cast<int>(artifact::kMaximumDevices)) {
         throw std::invalid_argument("tensor parallelism must be 1 or 2");
     }
+    if (options.vision && (options.vision_rank < 0 || options.vision_rank >= options.tp)) {
+        throw std::invalid_argument("vision_rank must name a tensor-parallel rank");
+    }
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
     artifact::Binder binder(reader, options.tp);
-    out->resources = loading::bind_resources(binder);
+    out->resources = loading::bind_resources(binder, out->config);
     loading::Bindings bindings(binder);
     out->weights.text = loading::bind_text(bindings, out->config.text);
     if (out->config.draft) {
@@ -66,6 +69,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     if (out->config.dflash2) {
         out->weights.dflash2 =
             loading::bind_dflash2(bindings, *out->config.dflash2, out->config.text);
+    }
+    if (out->config.vision) {
+        out->weights.vision = loading::bind_vision(bindings, *out->config.vision);
     }
     loading::install_shard_resolver(binder, bindings.weights, out->config.text, options,
                                     out->config.draft ? &*out->config.draft : nullptr,

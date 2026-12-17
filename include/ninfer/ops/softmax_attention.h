@@ -60,13 +60,18 @@ struct CausalAttentionExecutionEnvelope {
 /**
  * Packed block-diagonal dense, non-causal attention over equal-length segments.
  *
- * The registered profile is D=72, Hq=Hkv=16, scale=1/sqrt(72). q/k/v are BF16 [72,16,T]
- * with contiguous feature and head dimensions; their token stride may be padded. out is contiguous
- * BF16 [72,16,T]. T is divisible by segment_length and consecutive ranges
+ * The registered profiles are Hq=Hkv=16 with D=72, scale=1/sqrt(72), and D=64, scale=1/8.
+ * q/k/v are BF16 [D,16,T] with contiguous feature and head dimensions; their token stride may be
+ * padded. out is contiguous BF16 [D,16,T]. T is divisible by segment_length and consecutive ranges
  * [s*segment_length,(s+1)*segment_length) are independent segments: each query attends every key
  * of its segment and no score crosses a segment boundary. q/k/v/out are mutually non-overlapping,
  * inputs are unchanged, out is completely overwritten, and the Op has no persistent state side
  * effect or transient workspace.
+ *
+ * Both profiles share one implementation profile: FP32 scores of the BF16 inputs, exponentials
+ * relative to a running row maximum in FP32, rounded to BF16 for the product with V while the
+ * denominator sums them unrounded, FP32 accumulation of that product, and one BF16 rounding of
+ * the normalized output. The suite's criterion covers this profile against the oracle above.
  */
 void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               AttentionHeadGeometry geometry, float scale,

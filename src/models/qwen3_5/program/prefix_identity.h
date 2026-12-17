@@ -38,7 +38,7 @@ public:
         return token_types_;
     }
 
-    [[nodiscard]] const std::vector<VisionItem>& vision_items() const noexcept {
+    [[nodiscard]] const std::vector<vision::Item>& vision_items() const noexcept {
         return vision_items_;
     }
 
@@ -49,7 +49,7 @@ public:
 private:
     std::vector<std::uint8_t> token_types_;
     std::array<std::vector<std::int32_t>, 3> positions_;
-    std::vector<VisionItem> vision_items_;
+    std::vector<vision::Item> vision_items_;
     std::vector<std::uint32_t> rewrite_execution_frontiers_;
 };
 

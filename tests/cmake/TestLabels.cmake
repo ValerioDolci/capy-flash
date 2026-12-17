@@ -41,6 +41,9 @@ set(NINFER_CPU_TESTS
   ninfer_inkling2_shard_map_test
   ninfer_inkling2_frontend_contract_test
   ninfer_inkling2_frontend_test
+  ninfer_inkling2_loading_vision_plan_test
+  ninfer_inkling2_vision_control_test
+  ninfer_inkling2_vision_processor_test
   ninfer_jinja_test
   ninfer_json_schema_oracle_test
   ninfer_json_schema_test
@@ -67,6 +70,7 @@ set(NINFER_CPU_TESTS
   ninfer_qwen3_5_runtime_mechanisms_test
   ninfer_qwen3_5_shard_map_test
   ninfer_qwen3_5_state_image_layout_test
+  ninfer_qwen3_5_vision_identity_test
   ninfer_qwen4_draft_head_test
   ninfer_qwen4_gguf_pool_test
   ninfer_qwen4_shard_map_test
@@ -86,6 +90,8 @@ set(NINFER_CPU_TESTS
   ninfer_tp2_eager_transport_test
   ninfer_tp2_prefill_slices_test
   ninfer_turn_anchors_test
+  ninfer_vision_media_preparation_test
+  ninfer_vision_prefill_plan_test
   ninfer_yarn_test
 )
 

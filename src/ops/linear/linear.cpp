@@ -2,6 +2,7 @@
 #include "ninfer/ops/linear.h"
 
 #include "ops/linear/bf16/bf16_dispatch.h"
+#include "ops/linear/bf16/bf16_shapes.h"
 #include "ops/linear/fp8/fp8_dispatch.h"
 #include "ops/linear/mxfp8/mxfp8_dispatch.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
@@ -15,6 +16,7 @@
 #include "ninfer/ops/tp2/linear.h"
 #include "ops/common/split_launch.h"
 #include "ops/linear/linear_dispatch.h"
+#include "ops/common/validate.h"
 
 #include <array>
 #include <cstddef>
@@ -41,19 +43,55 @@ std::int64_t checked_numel(const Tensor& tensor, const char* label) {
     return total;
 }
 
-bool aligned_to(const void* pointer, std::uintptr_t alignment) {
-    return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
-}
+using detail::aligned_to;
 
 void validate_linear_policy(LinearPolicy policy) {
-    switch (policy) {
-    case LinearPolicy::A16Only:
-    case LinearPolicy::AllowA8:
-    case LinearPolicy::AllowA4:
-    case LinearPolicy::AllowA4Decode:
-        return;
+    if (!valid_linear_policy(policy)) {
+        throw std::invalid_argument("linear: invalid compute policy");
     }
-    throw std::invalid_argument("linear: invalid compute policy");
+}
+
+// The name of a weight format, for the bias form's rejection message.
+const char* qtype_name(QType qtype) {
+    switch (qtype) {
+    case QType::Q4_G64_FP16:
+        return "Q4_G64_FP16";
+    case QType::Q5_G64_FP16:
+        return "Q5_G64_FP16";
+    case QType::Q6_G64_FP16:
+        return "Q6_G64_FP16";
+    case QType::Q8_G32_FP16:
+        return "Q8_G32_FP16";
+    case QType::BF16:
+        return "BF16";
+    case QType::FP32:
+        return "FP32";
+    case QType::INT32:
+        return "INT32";
+    case QType::NVFP4:
+        return "NVFP4";
+    case QType::FP8_E4M3FN_ROW_BF16:
+        return "FP8_E4M3FN_ROW_BF16";
+    case QType::MXFP8_E4M3FN_G32_UE8M0:
+        return "MXFP8_E4M3FN_G32_UE8M0";
+    case QType::NVFP4_ROW_E4M3_G16:
+        return "NVFP4_ROW_E4M3_G16";
+    case QType::GGUF_IQ3_XXS:
+        return "GGUF_IQ3_XXS";
+    case QType::GGUF_IQ4_NL:
+        return "GGUF_IQ4_NL";
+    case QType::GGUF_IQ3_S:
+        return "GGUF_IQ3_S";
+    case QType::GGUF_IQ2_S:
+        return "GGUF_IQ2_S";
+    case QType::GGUF_IQ4_XS:
+        return "GGUF_IQ4_XS";
+    case QType::GGUF_Q2_0:
+        return "GGUF_Q2_0";
+    case QType::Q3_G128_FP16:
+        return "Q3_G128_FP16";
+    }
+    return "an unknown format";
 }
 
 } // namespace
@@ -208,6 +246,27 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     detail::validate_linear_semantics(x, w, out, LinearPolicy::A16Only);
     detail::dispatch_linear(x, w, out, LinearPolicy::A16Only, nullptr, stream);
+}
+
+void linear(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out,
+            cudaStream_t stream) {
+    detail::validate_linear_semantics(x, w, out, LinearPolicy::A16Only);
+    if (w.qtype != QType::BF16) {
+        throw std::invalid_argument(
+            std::string("linear: the bias operand takes BF16 weights only, not ") +
+            qtype_name(w.qtype));
+    }
+    if (w.layout != QuantLayout::Contiguous) {
+        throw std::invalid_argument("linear: the bias operand needs contiguous BF16 weights");
+    }
+    if (bias.dtype != DType::BF16 || bias.ne[0] != w.n || bias.ne[1] != 1 || bias.ne[2] != 1 ||
+        bias.ne[3] != 1 || !bias.is_contiguous() || bias.data == nullptr) {
+        throw std::invalid_argument("linear: bias must be non-null contiguous BF16 [N]");
+    }
+    if (detail::overlaps(bias, x) || detail::overlaps(bias, out)) {
+        throw std::invalid_argument("linear: bias must not overlap x or out");
+    }
+    detail::launch_bf16_generic_bias(x, w, bias, out, stream);
 }
 
 // Two-device (tp 2) column- and row-parallel linear, declared in ninfer/ops/tp2/linear.h.

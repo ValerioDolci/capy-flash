@@ -3,8 +3,8 @@
 capy-flash serves four models with the same `ninfer-serve` binary: **Qwen3.8-Flash-Next** (MoE; the routed
 experts that do not fit in VRAM stay in host RAM and run on the CPU), the dense **Qwen3.8-27B**, on one or
 two 16 GB `sm_120` boards, **Qwen4-35B-A3B** (MoE, every routed expert resident on two 16 GB boards, Vision with `--vision`:
-[Qwen4-35B-A3B](../../README.md#qwen4-35b-a3b)) and **Inkling 2 Mini** (MoE, entirely on two 16 GB boards; text only:
-[On Inkling 2 Mini](#on-inkling-2-mini)). The rest of this page is NInfer's general server reference; this section is what is
+[Qwen4-35B-A3B](../../README.md#qwen4-35b-a3b)) and **Inkling 2 Mini** (MoE, entirely on two 16 GB boards; the published artifact is text only, images with its tower added:
+[On Inkling 2 Mini](#on-inkling-2-mini), [Vision](#vision)). The rest of this page is NInfer's general server reference; this section is what is
 specific to capy-flash: launchers, profiles, RAM, chat template, CPU threads and client setup.
 
 ## Launchers and profiles
@@ -21,7 +21,7 @@ the profile:
 | `27b` | `Feyd89/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer` | `serve-tp2.sh` | `27b` | 2 |
 | `27b-16gb` | `Feyd89/Qwen3.8-27B-GSQ-3bit-capy-flash` | `serve-27b-16gb.sh` | `27b-16gb` | 1 |
 | `qwen4-35b` | `Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash` | `serve-qwen4-35b.sh` (the artifact's chat template; `NINFER_CHAT_TEMPLATE` names another file) | `35b-a3b` | 2 |
-| `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` | `capy-serve-inkling2-mini.sh` (text only, one request at a time; both drafters (`--spec auto`), `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none; `NINFER_LOOPCD=1` turns LoopCD on; `NINFER_DEVICES=0` = one 32 GB GPU, not verified) | none (flags in the launcher) | 2 |
+| `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` | `capy-serve-inkling2-mini.sh` (one request at a time; [images](#vision) need an artifact with its tower and `--vision --vision-device 1`, with which the launcher reserves a smaller context; both drafters (`--spec auto`), `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none; `NINFER_LOOPCD=1` turns LoopCD on; `NINFER_DEVICES=0` = one 32 GB GPU, not verified) | none (flags in the launcher) | 2 |
 
 RAM, disk and download size of each model: [Pick a model](../../README.md#pick-a-model).
 
@@ -100,7 +100,11 @@ at 1024). `--prefill-chunk N` after the profile fixes the chunk.
   `serve-27b-16gb.sh`) turn Vision on. It costs VRAM that would otherwise go to the KV pool. To turn it off:
   `NINFER_VISION=0` with the launchers, or `--no-vision` after the profile (it also drops the profile's
   `--vision-device` and `--max-vision-tokens`).
-- Inkling 2 Mini is text only: `--vision` stops the start.
+- The Inkling 2 Mini artifact is text only; with its tower added (`tools/capy_flash/add_vision.py`) `--vision` serves
+  images (`--vision-device 1` puts the tower on the second card; `--max-vision-tokens`, 4,096 by default;
+  `--max-prompt-vision-tokens`, 32,768, at least the item ceiling in force). The tower takes about 0.6 GiB of its card
+  and 18 MiB of the other, so `capy-serve-inkling2-mini.sh` given `--vision` reserves a smaller context
+  ([On Inkling 2 Mini](#on-inkling-2-mini)).
 - The Flash-Next artifacts that `install.sh` downloads are text only, and the Flash-Next profiles leave Vision off.
 - The Qwen4-35B-A3B artifact carries its tower (Q8); `--profile 35b-a3b` leaves Vision off. Add `--vision --vision-device 1
   --max-vision-tokens 4096` after the artifact: the tower and its encoder workspace go on the second board.
@@ -252,11 +256,15 @@ On Qwen3.8-Flash-Next:
   the CPU is cheaper than copying at tp 2). On one GPU, prompt chunks of 256-2,047 tokens leave part of each
   layer's non-resident experts to the CPU, sized by a cost model so that the CPU and the copies of the others end
   together (`--gguf-hybrid-cost`, [diagnostics](../capy-flash/diagnostics.md)); wider chunks copy them all.
-- `--turn-anchors` is 0 by default at tp 2 (any model) and on Flash-Next. On Flash-Next each anchor costs one more
-  prefill pass per agentic turn (about 0.8 s on the test machine); at tp 2 it also holds one more StateImage per turn
-  on both ranks, in the checkpoint pools the turn closures need (with it, an agentic replay of three sessions on the
-  27B lost every turn closure after the first session). The cost is that a cancelled or edited turn re-reads more of
-  the conversation (`--turn-anchors 1` restores the anchor). On one GPU the 27B keeps the anchor by default.
+- `--turn-anchors` is 0 by default at tp 2 (any model) and on the Qwen4 models (Flash-Next, Qwen4-35B-A3B). On
+  Flash-Next each anchor costs one more prefill pass per agentic turn (about 0.8 s on the test machine); at tp 2 it also
+  holds one more StateImage per turn on both ranks, in the checkpoint pools the turn closures need (with it, an agentic
+  replay of three sessions on the 27B lost every turn closure after the first session). On Flash-Next the cost is that
+  a cancelled or edited turn re-reads more of the conversation (`--turn-anchors 1` restores the anchor). On one GPU the
+  27B keeps the anchor by default, at the header of the last reply: it serves a client that replaces the messages
+  after that reply on every request (an agent harness that rewrites a final system message), whose next request
+  resumes there; a conversation that only appends gets nothing from it, and an edited final message re-reads the
+  conversation as without the anchor ([`--turn-anchors`](options.md)).
 - NVIDIA's FP4-Local checkpoint runs too (recipe `qwen3_8_flash_next_fp4_local`), about 19 % slower than the default
   artifact.
 - Empty-reply guards (v0.7, the Qwen models, on by default): a terminal token drawn right after `<think>` is redrawn
@@ -292,6 +300,11 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   host memory (`--embedding-host`, which the launcher passes) leave about 130 MiB free per GPU with both drafters
   (`--spec auto`, the launcher's), about 570 MiB with the DSpark drafter alone; a GPU that also drives a display needs
   a smaller context (229,376 tokens leave about 570 MiB with both drafters).
+  With `--vision --vision-device 1` (an artifact with its tower: [Vision](#vision)) the launcher reserves, unless
+  `NINFER_MAX_CONTEXT` is set, 221,184 tokens with both drafters (196,608 with LoopCD) and 245,760 with the DSpark
+  drafter alone (221,184 with LoopCD): each the largest multiple of 8,192 that starts and answers a 2560x2560 image
+  (4,096 image tokens), with about 130-180 MiB free per GPU. The DFlash2 drafter alone gets the context of both
+  drafters, no drafter that of DSpark alone.
   Without `--embedding-host` each GPU keeps its own 0.9 GB copy of the embedding: then 253,952 tokens fit with
   2048-token blocks (about 300 MiB free) and 4096-token blocks need a context of at most 229,376. Larger blocks
   prefill faster. A `--kv-capacity` that does not match it stops the start.
@@ -352,7 +365,7 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
 - The context cache keeps the previous conversation on the GPUs (its end and the end of its prompt), so the next
   turn of the same conversation resumes instead of re-reading it; there is no RAM or disk tier (`--disk-cache-dir`
   stops the start) and no prefix shared between conversations. `--no-prefix-reuse` turns it off.
-- Stops the start: `--vision`, `--lm-head-draft`, `--draft-tokens` above 7, `--spec auto` on an artifact without
+- Stops the start: `--vision` on an artifact without the tower, `--lm-head-draft`, `--draft-tokens` above 7, `--spec auto` on an artifact without
   both drafters, `--max-concurrency` above 1, `--disk-cache-dir`, a `--kv-dtype` other than `bf16` (the cache keeps
   K in BF16 and V in FP16). `--embedding-host` keeps the token embedding (0.86 GiB) in one copy in host RAM instead
   of on each GPU, with identical results. Refused per request:

@@ -2,6 +2,7 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/planning/rebuild_work.h"
 #include "models/qwen3_5/program/context.h"
+#include "models/vision/prefill_plan.h"
 #include <algorithm>
 #include <cmath>
 #include <iterator>
@@ -128,29 +129,10 @@ runtime::PrefillWork rebuild_work_at_frontier(const PreparedPromptData& prompt,
                                               std::uint32_t frontier, std::uint32_t prefill_chunk,
                                               std::span<const CaptureGroup> captures,
                                               std::span<const std::uint32_t> rewrite_frontiers) {
-    std::uint64_t vision_items   = 0;
-    std::uint64_t vision_patches = 0;
-    for (const qwen3_5::VisionItem& item : prompt.vision_items) {
-        bool fully_consumed = !item.token_spans.empty();
-        for (const qwen3_5::TokenSpan& span : item.token_spans) {
-            if (span.begin > std::numeric_limits<std::size_t>::max() - span.count ||
-                span.begin + span.count > frontier) {
-                fully_consumed = false;
-                break;
-            }
-        }
-        if (!fully_consumed) { continue; }
-        if (vision_items == std::numeric_limits<std::uint64_t>::max()) {
-            throw std::overflow_error("Vision rebuild item count exceeds uint64");
-        }
-        ++vision_items;
-        if (item.patch_count > std::numeric_limits<std::uint64_t>::max() - vision_patches) {
-            throw std::overflow_error("Vision rebuild work exceeds uint64");
-        }
-        vision_patches += static_cast<std::uint64_t>(item.patch_count);
-    }
-    return scheduled_prefill_work(0, frontier, vision_items, vision_patches, prefill_chunk,
-                                  captures, rewrite_frontiers);
+    const vision::PrefillVisionWork vision_work =
+        vision::rebuild_work(prompt.vision_items, frontier);
+    return scheduled_prefill_work(0, frontier, vision_work.items, vision_work.patches,
+                                  prefill_chunk, captures, rewrite_frontiers);
 }
 
 detail::PhysicalDeviceResources
@@ -291,18 +273,14 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
         if (!workspace_plan.vision) {
             throw std::logic_error("Vision prompt has no startup workspace plan");
         }
-        auto vision = std::make_shared<qwen3_5::VisionControlPlan>(
+        auto control_plan = std::make_shared<qwen3_5::VisionControlPlan>(
             qwen3_5::plan_vision_control(prompt, *parameters.model.config().vision));
-        std::uint32_t previous_end = 0;
-        for (std::size_t index = 0; index < vision->items.size(); ++index) {
-            const qwen3_5::VisionItemControlPlan& item = vision->items[index];
-            const std::uint32_t begin =
-                speculative_backend == SpeculativeBackend::Mtp && item.token_begin != 0
-                    ? item.token_begin - 1
-                    : item.token_begin;
-            if (begin < previous_end) {
-                throw std::invalid_argument("vision item consumer spans overlap");
-            }
+        // Refuses items whose consumers overlap: under MTP an item's first consumer is the column
+        // before it.
+        (void)vision::suffix_uses(prompt.vision_items, 0,
+                                  speculative_backend == SpeculativeBackend::Mtp);
+        for (std::size_t index = 0; index < control_plan->items.size(); ++index) {
+            const qwen3_5::VisionItemControlPlan& item = control_plan->items[index];
             if (item.merged_count > workspace_plan.vision->max_merged_tokens ||
                 execution::VisionContext::workspace_bytes(
                     *parameters.model.config().vision, *vision_parameters().vision,
@@ -310,9 +288,8 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
                     *workspace_plan.vision) > workspace_plan.vision->encode_peak_bytes) {
                 throw std::invalid_argument("vision item exceeds the Program workspace envelope");
             }
-            previous_end = item.token_end;
         }
-        base->vision_control_plan = std::move(vision);
+        base->vision_control_plan = std::move(control_plan);
     }
 
     if (prompt.identity.rewrite_checkpoint) {
@@ -722,57 +699,22 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     }
 
     if (base.vision_control_plan) {
-        VisionPrefillPlan vision;
-        vision.control_plan = base.vision_control_plan;
-        vision.uses.reserve(base.vision_control_plan->items.size());
-        std::size_t max_merged = 0;
-        for (std::size_t index = 0; index < base.vision_control_plan->items.size(); ++index) {
-            const qwen3_5::VisionItemControlPlan& item = base.vision_control_plan->items[index];
-            if (item.token_end <= plan->reuse_base) { continue; }
-            const std::uint32_t begin = plan->prepare_mtp && item.token_begin != 0
-                                            ? item.token_begin - 1
-                                            : item.token_begin;
-            vision.uses.push_back(VisionUseSpan{
-                .begin               = begin,
-                .end                 = item.token_end,
-                .prepared_item_index = static_cast<std::uint32_t>(index),
-            });
-            max_merged = std::max(max_merged, item.merged_count);
-        }
-        if (!vision.uses.empty()) {
-            vision.max_merged_count = max_merged;
-            plan->vision            = std::move(vision);
-        }
+        VisionPrefillPlan suffix;
+        suffix.control_plan = base.vision_control_plan;
+        suffix.uses = vision::suffix_uses(prompt.vision_items, plan->reuse_base, plan->prepare_mtp);
+        if (!suffix.uses.empty()) { plan->vision = std::move(suffix); }
     }
 
     const std::size_t prefill_splits = plan->vision ? plan->vision->uses.size() : 0ULL;
     plan->summary.service_work_quanta =
         projected_service_work(plan->summary, plan->reuse_base, prefill_chunk, prefill_splits,
                                plan->capture_groups, prompt.identity.rewrite_execution_frontiers);
-    std::uint64_t remaining_vision_items   = 0;
-    std::uint64_t remaining_vision_patches = 0;
-    if (plan->vision) {
-        std::vector<bool> counted(prompt.vision_items.size(), false);
-        for (const VisionUseSpan& use : plan->vision->uses) {
-            if (use.prepared_item_index >= counted.size()) {
-                throw std::logic_error("Vision cost input references a missing item");
-            }
-            if (counted[use.prepared_item_index]) { continue; }
-            counted[use.prepared_item_index] = true;
-            if (remaining_vision_items == std::numeric_limits<std::uint64_t>::max()) {
-                throw std::overflow_error("Vision prefill item count exceeds uint64");
-            }
-            ++remaining_vision_items;
-            const std::size_t patches = prompt.vision_items[use.prepared_item_index].patch_count;
-            if (patches > std::numeric_limits<std::uint64_t>::max() - remaining_vision_patches) {
-                throw std::overflow_error("Vision prefill cost input exceeds uint64");
-            }
-            remaining_vision_patches += static_cast<std::uint64_t>(patches);
-        }
-    }
+    const vision::PrefillVisionWork remaining_vision =
+        plan->vision ? vision::suffix_work(prompt.vision_items, plan->vision->uses)
+                     : vision::PrefillVisionWork{};
     plan->remaining_prefill_work =
         scheduled_prefill_work(plan->reuse_base, plan->summary.prompt_tokens,
-                               remaining_vision_items, remaining_vision_patches, prefill_chunk,
+                               remaining_vision.items, remaining_vision.patches, prefill_chunk,
                                plan->capture_groups, prompt.identity.rewrite_execution_frontiers);
     plan->transfer_requirements.reserve(4);
     const auto add_state_transfer = [&](runtime::ContextTransferDirection direction,
@@ -1292,27 +1234,13 @@ void ProgramImpl::select_shared_captures(AdmissionCandidate& candidate,
     plan.summary.service_work_quanta =
         projected_service_work(plan.summary, plan.reuse_base, prefill_chunk, prefill_splits,
                                plan.capture_groups, prompt.identity.rewrite_execution_frontiers);
-    std::uint64_t vision_items   = 0;
-    std::uint64_t vision_patches = 0;
-    if (plan.vision) {
-        std::vector<bool> counted(prompt.vision_items.size(), false);
-        for (const VisionUseSpan& use : plan.vision->uses) {
-            if (use.prepared_item_index >= counted.size()) {
-                throw std::logic_error("selected shared capture Vision use is invalid");
-            }
-            if (counted[use.prepared_item_index]) { continue; }
-            counted[use.prepared_item_index] = true;
-            ++vision_items;
-            const std::size_t patches = prompt.vision_items[use.prepared_item_index].patch_count;
-            if (patches > std::numeric_limits<std::uint64_t>::max() - vision_patches) {
-                throw std::overflow_error("selected shared capture Vision work exceeds uint64");
-            }
-            vision_patches += patches;
-        }
-    }
-    plan.remaining_prefill_work = scheduled_prefill_work(
-        plan.reuse_base, plan.summary.prompt_tokens, vision_items, vision_patches, prefill_chunk,
-        plan.capture_groups, prompt.identity.rewrite_execution_frontiers);
+    const vision::PrefillVisionWork remaining_vision =
+        plan.vision ? vision::suffix_work(prompt.vision_items, plan.vision->uses)
+                    : vision::PrefillVisionWork{};
+    plan.remaining_prefill_work =
+        scheduled_prefill_work(plan.reuse_base, plan.summary.prompt_tokens, remaining_vision.items,
+                               remaining_vision.patches, prefill_chunk, plan.capture_groups,
+                               prompt.identity.rewrite_execution_frontiers);
 }
 
 runtime::PrefillWork

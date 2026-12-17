@@ -4,6 +4,8 @@
 #include "models/inkling2/program/execution.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/program/program.h"
+#include "models/vision/prefill_session.h"
+#include "models/vision/prompt_media.h"
 
 #include <array>
 #include <chrono>
@@ -26,7 +28,7 @@ struct SequenceLayout {
     std::uint32_t page_tokens         = 0;
     std::size_t fixed_bytes           = 0; // per rank, independent of the KV page count
     std::size_t page_group_bytes      = 0; // per rank, one Main KV page group
-    std::size_t workspace_bytes       = 0; // per rank, included in fixed_bytes
+    std::size_t workspace_bytes       = 0; // per rank, the forward's; in fixed_bytes
     std::size_t image_bytes           = 0; // per rank, the anchor image; included in fixed_bytes
     std::size_t graph_allowance_bytes = 0; // per rank, warmup and decode graph; in fixed_bytes
     bool context_cache                = false;
@@ -43,6 +45,19 @@ struct SequenceLayout {
     // More than one lane: the Main KV page groups the lanes share (the plan's), each request
     // holding the pages of its positions from admission to release; 0 at one lane.
     std::uint32_t pool_pages = 0;
+    // With --vision: the image regions of each rank's workspace past the forward's (the encoding
+    // rank `vision_rank` encodes over the forward's part; at tp 2 the other rank only receives
+    // each image's merged embeddings).
+    std::array<std::optional<vision::WorkspacePlan>, 2> vision;
+    int vision_rank                    = 0;
+    std::uint32_t vision_prompt_tokens = 0; // the merged tokens of one prompt's items, at most
+
+    // Rank `rank`'s workspace: the forward's and its image regions; the larger of the ranks' is in
+    // fixed_bytes.
+    [[nodiscard]] std::size_t rank_workspace_bytes(int rank) const noexcept {
+        const auto& plan = vision[static_cast<std::size_t>(rank)];
+        return plan ? plan->capacity_bytes : workspace_bytes;
+    }
 };
 
 struct SequencePlannerImpl {
@@ -57,12 +72,15 @@ struct SequencePlanImpl {
     std::size_t device_reservation_bytes = 0;
 };
 
-// Prefix identity of a token sequence: two independent 64-bit polynomial hashes per frontier.
+// Prefix identity of a token sequence and its Vision items: two independent 64-bit polynomial
+// hashes per frontier.
 using PrefixDigest                                = std::array<std::uint64_t, 2>;
 inline constexpr std::uint32_t kPrefixIdentityTag = 1;
 
-// digests[f] = digest of tokens[0..f).
-[[nodiscard]] std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens);
+// digests[f] = digest of tokens[0..f) and of the items among them: an item enters after its last
+// row, so the digest of a frontier inside an item holds its rows but not the item.
+[[nodiscard]] std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens,
+                                                       std::span<const vision::Item> items);
 
 struct RequestBasePlanImpl {
     runtime::RequestPlanSummary summary;
@@ -176,6 +194,14 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
 
+    // The Vision items of a prompt during its prefill: the session that encodes each item the
+    // prefill reads once, on the items and patch rows it holds.
+    struct VisionPrefill {
+        std::vector<vision::Item> items;
+        std::vector<std::shared_ptr<const vision::Payload>> payloads;
+        std::unique_ptr<vision::PrefillSession> session;
+    };
+
     struct Lane {
         bool occupied       = false;
         bool poisoned       = false; // a discarded round left execution state ahead of tokens
@@ -196,6 +222,9 @@ private:
         std::uint32_t kv_pages = 0;     // pool pages the lane holds (more than one lane)
         Clock::time_point started;
         Clock::time_point first_token;
+        std::vector<vision::Item> vision_items; // the prompt's items (their identity)
+        // While the prompt's items before its end are prefilled: their encoding.
+        std::unique_ptr<VisionPrefill> vision_prefill;
     };
 
     // The sequence whose state stays on the device after its request finished: catalogued as one
@@ -205,6 +234,7 @@ private:
         std::vector<TokenId> tokens;
         std::uint32_t executed = 0;
         std::uint32_t anchor   = 0;
+        std::vector<vision::Item> vision_items;
     };
 
     struct OpenMaterialization {
@@ -246,13 +276,16 @@ private:
     [[nodiscard]] SequenceHandle handle_of(std::uint32_t lane) const noexcept;
     void bump_revision() noexcept;
     void release_lane(Lane& lane) noexcept;
+    // The admission's work: the prompt's suffix past the reused tokens and the items it encodes.
     [[nodiscard]] runtime::IdentityMaterializationAssessment
-    assessment(const runtime::RequestPlanSummary& summary) const;
+    assessment(const runtime::RequestPlanSummary& summary,
+               const std::vector<vision::Item>& items) const;
     [[nodiscard]] bool resident_matches(const ContinuationHandle& handle) const noexcept;
     [[nodiscard]] CheckpointSummary checkpoint(runtime::CheckpointKind kind, std::uint32_t ordinal,
                                                std::uint32_t frontier) const;
     [[nodiscard]] ContinuationSummary resident_summary() const;
-    [[nodiscard]] std::uint64_t service_work(const runtime::RequestPlanSummary& summary) const;
+    [[nodiscard]] std::uint64_t service_work(const runtime::RequestPlanSummary& summary,
+                                             const std::vector<vision::Item>& items) const;
 
     SequencePlanImpl plan_;
     std::unique_ptr<ProgramExecution> execution_;

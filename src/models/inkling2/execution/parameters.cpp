@@ -35,7 +35,58 @@ public:
         return out;
     }
 
+    VisionParameters vision(const VisionWeights& w) const {
+        const auto in = [&](WeightId id) { return model_.input(id, device_); };
+        VisionParameters out;
+        out.patch_embedding        = linear(w.patch_embedding);
+        out.position_embedding     = tensor(w.position_embedding);
+        out.class_embedding        = tensor(w.class_embedding);
+        out.cls_position_embedding = tensor(w.cls_position_embedding);
+        out.pre_norm_weight        = tensor(w.pre_norm_weight);
+        out.pre_norm_bias          = tensor(w.pre_norm_bias);
+        out.layers.reserve(w.layers.size());
+        for (const auto& l : w.layers) {
+            out.layers.push_back({.norm1_weight = tensor(l.norm1_weight),
+                                  .norm1_bias   = tensor(l.norm1_bias),
+                                  .norm2_weight = tensor(l.norm2_weight),
+                                  .norm2_bias   = tensor(l.norm2_bias),
+                                  .qkv          = stacked({in(l.query), in(l.key), in(l.value)}),
+                                  .qkv_bias     = joined({l.query_bias, l.key_bias, l.value_bias}),
+                                  .output       = linear(l.output),
+                                  .fc1          = linear(l.fc1),
+                                  .fc2          = linear(l.fc2),
+                                  .output_bias  = tensor(l.output_bias),
+                                  .fc1_bias     = tensor(l.fc1_bias),
+                                  .fc2_bias     = tensor(l.fc2_bias),
+                                  .layer_scale1 = tensor(l.layer_scale1),
+                                  .layer_scale2 = tensor(l.layer_scale2)});
+        }
+        out.merger_fc1 = linear(w.merger_fc1);
+        out.merger_fc2 = linear(w.merger_fc2);
+        return out;
+    }
+
 private:
+    // Vectors stored one after the other in one parent as one Tensor (throws otherwise).
+    Tensor joined(std::initializer_list<WeightId> ids) const {
+        WeightView view;
+        std::uint64_t count = 0;
+        for (const auto id : ids) {
+            const auto& bound = model_.weight(id, device_);
+            count += weight_element_count(bound.view.shape);
+            for (const auto& part : bound.view.parts) {
+                if (!view.parts.empty() && (view.parts.back().parent != part.parent ||
+                                            view.parts.back().end != part.begin)) {
+                    throw std::invalid_argument(bound.name +
+                                                ": not stored after the previous vector");
+                }
+                view.parts.push_back(part);
+            }
+        }
+        view.shape = {count};
+        return weight_tensor(view, {extent(count)});
+    }
+
     // A contiguous BF16/FP32 parameter as a Tensor with ne = the logical shape reversed.
     Tensor tensor(WeightId id) const {
         const auto& bound = model_.weight(id, device_);
@@ -134,6 +185,11 @@ private:
 } // namespace
 
 Parameters::Parameters(const Model& source, int device)
-    : model(source), device(device), text(Prepare(source, device).text()) {}
+    : model(source), device(device), text(Prepare(source, device).text()) {
+    const auto& tower = source.weights().vision;
+    if (tower && source.resident(tower->patch_embedding, device)) {
+        vision = Prepare(source, device).vision(*tower);
+    }
+}
 
 } // namespace ninfer::models::inkling2::execution

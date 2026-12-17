@@ -2,8 +2,10 @@
 
 #include "ninfer/types.h"
 #include "runtime/contract/execution.h"
+#include "runtime/contract/prepared_context.h"
+#include "runtime/contract/program_handles.h"
+#include "runtime/contract/program_values.h"
 #include "runtime/contract/resources.h"
-#include "models/inkling2/program/prepared_context.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -37,108 +39,42 @@ struct CaptureAssessmentImpl;
 
 } // namespace detail
 
-// Read-only diagnostics sampled from the real Program stores.  This is not an accounting input.
-// The `_lease_pages` fields split the un-written growth reservation of active requests out of the
-// corresponding `device_*_kv_pages` totals: KV that exists versus KV a request may still write.
-struct PhysicalUsageSnapshot {
-    runtime::ProgramResourceRevision resource_revision;
-    std::uint32_t device_state_slots            = 0;
-    std::uint32_t host_state_slots              = 0;
-    std::uint32_t device_main_kv_pages          = 0;
-    std::uint32_t device_backend_kv_pages       = 0;
-    std::uint32_t device_main_kv_lease_pages    = 0;
-    std::uint32_t device_backend_kv_lease_pages = 0;
-    std::size_t host_kv_bytes                   = 0;
+// The family-independent values and handles of the Program contract
+// (runtime/contract/program_values.h, program_handles.h).
+using runtime::AbortResult;
+using runtime::ActiveCaptureResult;
+using runtime::CaptureOffer;
+using runtime::CaptureStatePlacement;
+using runtime::CheckpointSummary;
+using runtime::CommitRowResult;
+using runtime::ContinuationHandle;
+using runtime::ContinuationSummary;
+using runtime::DeviceKVCompaction;
+using runtime::DeviceKVLeaseShortfall;
+using runtime::DeviceKVPages;
+using runtime::DiscardResult;
+using runtime::DiskCacheSave;
+using runtime::FinishResult;
+using runtime::MaterializationSharedSourceResult;
+using runtime::MaterializationSharedVictimResult;
+using runtime::MaterializationSourceResult;
+using runtime::MaterializationVictimResult;
+using runtime::PhysicalUsageSnapshot;
+using runtime::PrefixShortlistKey;
+using runtime::ReleaseResult;
+using runtime::SequenceHandle;
+using runtime::SharedPrefixHandle;
+using runtime::SharedPrefixPublication;
+using runtime::SharedPrefixSummary;
+using runtime::StartResult;
+using runtime::TargetKVRequirement;
 
-    [[nodiscard]] friend constexpr bool operator==(const PhysicalUsageSnapshot&,
-                                                   const PhysicalUsageSnapshot&) noexcept = default;
-};
-
-// Device KV pages a settled lease still needs beyond what its pools can currently reserve.
-struct DeviceKVLeaseShortfall {
-    std::uint32_t main_pages            = 0; // the full growth step
-    std::uint32_t backend_pages         = 0;
-    std::uint32_t minimum_main_pages    = 0; // the smallest growth step
-    std::uint32_t minimum_backend_pages = 0;
-};
-
-struct DeviceKVPages {
-    std::uint32_t main    = 0;
-    std::uint32_t backend = 0;
-};
-
-// Program::disk_cache_save_one (disk tier of the context cache).
-enum class DiskCacheSave : std::uint8_t {
-    NothingToSave,
-    Saved,
-    Aborted,
-    Failed,
-};
-
-// Program::compact_device_kv (idle KV to the Host).
-struct DeviceKVCompaction {
-    bool ran                    = false;
-    std::uint32_t moved_pages   = 0; // Device replicas packed into lower physical pages
-    std::int32_t columns_before = 0; // active elastic expert columns
-    std::int32_t columns_after  = 0;
-};
-
-struct GraphExecutionProfile {
-    std::uint32_t min            = 0;
-    std::uint32_t max            = 0;
-    std::uint32_t topology_class = 0;
-};
-
-// Program-minted shortlist metadata. It only narrows catalog inspection; Program still performs
-// exact token, position, media and runtime-mode verification before a checkpoint can be selected.
-struct PrefixShortlistKey {
-    std::array<std::uint64_t, 2> digests{};
-    std::uint32_t frontier     = 0;
-    std::uint32_t identity_tag = 0;
-
-    [[nodiscard]] friend constexpr bool operator==(PrefixShortlistKey,
-                                                   PrefixShortlistKey) noexcept = default;
-};
-
-struct TargetKVRequirement {
-    std::uint32_t main_frontier    = 0;
-    std::uint32_t backend_frontier = 0;
-    std::uint32_t main_pages       = 0;
-    std::uint32_t backend_pages    = 0;
-
-    [[nodiscard]] friend constexpr bool operator==(TargetKVRequirement,
-                                                   TargetKVRequirement) noexcept = default;
-};
-
-struct CheckpointSummary {
-    runtime::CheckpointRef ref;
-    runtime::CheckpointScope scope = runtime::CheckpointScope::Private;
-    PrefixShortlistKey shortlist_key;
-    runtime::ReplicaResidency state_residency = runtime::ReplicaResidency::DeviceOnly;
-    TargetKVRequirement required_kv;
-    runtime::PrefillWork rebuild_work;
-
-    [[nodiscard]] friend bool operator==(const CheckpointSummary&,
-                                         const CheckpointSummary&) noexcept = default;
-};
-
-struct ContinuationSummary {
-    std::optional<CheckpointSummary> endpoint;
-    std::optional<CheckpointSummary> rewrite;
-    std::vector<CheckpointSummary> long_anchors;
-    std::uint32_t active_references = 0;
-
-    [[nodiscard]] friend bool operator==(const ContinuationSummary&,
-                                         const ContinuationSummary&) noexcept = default;
-};
-
-struct SharedPrefixSummary {
-    CheckpointSummary checkpoint;
-    std::uint32_t active_references = 0;
-
-    [[nodiscard]] friend bool operator==(const SharedPrefixSummary&,
-                                         const SharedPrefixSummary&) noexcept = default;
-};
+// The context-cache identity of a prepared prompt (runtime/contract/prepared_context.h). The
+// Inkling 2 Program resumes only from its one resident sequence, matched by token identity, so it
+// plans with the empty value: no session key, no opportunity.
+using runtime::PreparedCacheOpportunity;
+using runtime::PreparedContextCache;
+using runtime::PreparedSessionKey;
 
 namespace detail {
 
@@ -382,62 +318,6 @@ private:
     friend class Program;
 };
 
-class SequenceHandle {
-public:
-    SequenceHandle() noexcept                                 = default;
-    SequenceHandle(const SequenceHandle&) noexcept            = default;
-    SequenceHandle& operator=(const SequenceHandle&) noexcept = default;
-
-private:
-    const void* owner_ = nullptr;
-    runtime::LaneId lane_{};
-    std::uint64_t epoch_ = 0;
-
-    friend struct detail::RuntimeContractAccess;
-};
-
-class ContinuationHandle {
-public:
-    ContinuationHandle() noexcept = default;
-    ~ContinuationHandle()         = default;
-
-    ContinuationHandle(ContinuationHandle&& other) noexcept
-        : owner_(std::exchange(other.owner_, nullptr)), index_(other.index_),
-          generation_(std::exchange(other.generation_, 0)) {}
-
-    ContinuationHandle& operator=(ContinuationHandle&&)      = delete;
-    ContinuationHandle(const ContinuationHandle&)            = delete;
-    ContinuationHandle& operator=(const ContinuationHandle&) = delete;
-
-private:
-    const void* owner_        = nullptr;
-    std::uint32_t index_      = 0;
-    std::uint64_t generation_ = 0;
-
-    friend struct detail::RuntimeContractAccess;
-};
-
-class SharedPrefixHandle {
-public:
-    SharedPrefixHandle() noexcept = default;
-    ~SharedPrefixHandle()         = default;
-
-    SharedPrefixHandle(SharedPrefixHandle&& other) noexcept
-        : owner_(std::exchange(other.owner_, nullptr)), index_(other.index_),
-          generation_(std::exchange(other.generation_, 0)) {}
-
-    SharedPrefixHandle& operator=(SharedPrefixHandle&&)      = delete;
-    SharedPrefixHandle(const SharedPrefixHandle&)            = delete;
-    SharedPrefixHandle& operator=(const SharedPrefixHandle&) = delete;
-
-private:
-    const void* owner_        = nullptr;
-    std::uint32_t index_      = 0;
-    std::uint64_t generation_ = 0;
-
-    friend struct detail::RuntimeContractAccess;
-};
-
 class PressureTargetHandle {
 public:
     PressureTargetHandle() noexcept = default;
@@ -678,28 +558,6 @@ private:
     friend class Program;
 };
 
-class CaptureOffer {
-public:
-    CaptureOffer() noexcept = default;
-    ~CaptureOffer()         = default;
-
-    CaptureOffer(CaptureOffer&& other) noexcept
-        : owner_(std::exchange(other.owner_, nullptr)), lane_(other.lane_), epoch_(other.epoch_),
-          id_(std::exchange(other.id_, 0)) {}
-
-    CaptureOffer& operator=(CaptureOffer&&)      = delete;
-    CaptureOffer(const CaptureOffer&)            = delete;
-    CaptureOffer& operator=(const CaptureOffer&) = delete;
-
-private:
-    const void* owner_ = nullptr;
-    runtime::LaneId lane_{};
-    std::uint64_t epoch_ = 0;
-    std::uint64_t id_    = 0;
-
-    friend struct detail::RuntimeContractAccess;
-};
-
 class PendingBatch {
 public:
     PendingBatch() noexcept = default;
@@ -761,11 +619,6 @@ struct PrefillProgress {
     std::optional<CaptureOffer> capture;
 };
 
-enum class CaptureStatePlacement : std::uint8_t {
-    DeviceFork,
-    HostSnapshot,
-};
-
 struct CaptureAssessment {
     CaptureAssessment();
 
@@ -786,52 +639,6 @@ struct CaptureAssessment {
     CaptureStatePlacement state_placement = CaptureStatePlacement::DeviceFork;
 };
 
-struct SharedPrefixPublication {
-    SharedPrefixHandle handle;
-    SharedPrefixSummary summary;
-};
-
-struct MaterializationVictimResult;
-struct MaterializationSharedVictimResult;
-
-struct ActiveCaptureResult {
-    runtime::ContextTransactionStatus status = runtime::ContextTransactionStatus::Aborted;
-    bool capacity_preparation_committed      = false;
-    ContinuationSummary active_summary;
-    std::optional<SharedPrefixPublication> shared;
-    std::vector<MaterializationVictimResult> victims;
-    std::vector<MaterializationSharedVictimResult> shared_victims;
-    std::vector<runtime::ContextTransferObservation> transfer_observations;
-    runtime::ContextOperationCounts operations;
-};
-
-struct StartResult {
-    SequenceHandle sequence;
-};
-
-struct MaterializationVictimResult {
-    runtime::PlanningOwnerId owner;
-    runtime::VictimDisposition disposition = runtime::VictimDisposition::Retained;
-    bool pressure_committed                = false;
-    std::optional<ContinuationSummary> final_summary;
-};
-
-struct MaterializationSharedVictimResult {
-    runtime::PlanningOwnerId owner;
-    runtime::VictimDisposition disposition = runtime::VictimDisposition::Retained;
-    bool pressure_committed                = false;
-    std::optional<SharedPrefixSummary> final_summary;
-};
-
-struct MaterializationSourceResult {
-    runtime::PrivateSourceMode mode = runtime::PrivateSourceMode::Retain;
-    std::optional<ContinuationSummary> final_summary;
-};
-
-struct MaterializationSharedSourceResult {
-    std::optional<SharedPrefixSummary> final_summary;
-};
-
 struct MaterializationResult {
     runtime::ContextTransactionStatus status = runtime::ContextTransactionStatus::Aborted;
     std::optional<StartResult> published;
@@ -849,12 +656,6 @@ struct MaterializationResult {
 using ContextTransactionProgress =
     std::variant<runtime::ContextTransactionInProgress, MaterializationResult, ActiveCaptureResult>;
 
-struct CommitRowResult {
-    runtime::CommitDisposition disposition = runtime::CommitDisposition::Active;
-    GenerationTimings timings;
-    SpeculativeStats speculative;
-};
-
 struct CommitResult {
     std::array<CommitRowResult, kMaximumEngineConcurrency> rows{};
     // A prompt-frontier capture becomes valid only after the generated Begin token is committed.
@@ -862,30 +663,6 @@ struct CommitResult {
     std::array<std::optional<CaptureOffer>, kMaximumEngineConcurrency> captures{};
     std::size_t row_count = 0;
     runtime::ExecutionTiming timing;
-};
-
-struct DiscardResult {
-    runtime::ConsumeStatus status = runtime::ConsumeStatus::InvariantMismatch;
-    std::size_t row_count         = 0;
-};
-
-struct FinishResult {
-    runtime::ConsumeStatus status          = runtime::ConsumeStatus::InvariantMismatch;
-    runtime::FinishDisposition disposition = runtime::FinishDisposition::Released;
-    GenerationTimings timings;
-    SpeculativeStats speculative;
-    ContinuationSummary summary;
-    std::optional<ContinuationHandle> continuation;
-};
-
-struct AbortResult {
-    runtime::ConsumeStatus status = runtime::ConsumeStatus::InvariantMismatch;
-    GenerationTimings timings;
-    SpeculativeStats speculative;
-};
-
-struct ReleaseResult {
-    runtime::ConsumeStatus status = runtime::ConsumeStatus::InvariantMismatch;
 };
 
 // The transport of the tp 2 all-reduces; see LoadSummary::tp_transport. Empty at tp 1.
@@ -1128,109 +905,10 @@ private:
 
 namespace detail {
 
-struct RuntimeContractAccess {
-    [[nodiscard]] static SequenceHandle make_sequence(const void* owner, runtime::LaneId lane,
-                                                      std::uint64_t epoch) noexcept {
-        SequenceHandle out;
-        out.owner_ = owner;
-        out.lane_  = lane;
-        out.epoch_ = epoch;
-        return out;
-    }
-
-    [[nodiscard]] static ContinuationHandle
-    make_continuation(const void* owner, std::uint32_t index, std::uint64_t generation) noexcept {
-        ContinuationHandle out;
-        out.owner_      = owner;
-        out.index_      = index;
-        out.generation_ = generation;
-        return out;
-    }
-
-    [[nodiscard]] static SharedPrefixHandle
-    make_shared_prefix(const void* owner, std::uint32_t index, std::uint64_t generation) noexcept {
-        SharedPrefixHandle out;
-        out.owner_      = owner;
-        out.index_      = index;
-        out.generation_ = generation;
-        return out;
-    }
-
-    [[nodiscard]] static CaptureOffer make_capture_offer(const void* owner, runtime::LaneId lane,
-                                                         std::uint64_t epoch,
-                                                         std::uint64_t id) noexcept {
-        CaptureOffer out;
-        out.owner_ = owner;
-        out.lane_  = lane;
-        out.epoch_ = epoch;
-        out.id_    = id;
-        return out;
-    }
-
-    [[nodiscard]] static const void* owner(const SequenceHandle& handle) noexcept {
-        return handle.owner_;
-    }
-
-    [[nodiscard]] static const void* owner(const CaptureOffer& offer) noexcept {
-        return offer.owner_;
-    }
-
-    [[nodiscard]] static runtime::LaneId lane(const CaptureOffer& offer) noexcept {
-        return offer.lane_;
-    }
-
-    [[nodiscard]] static std::uint64_t epoch(const CaptureOffer& offer) noexcept {
-        return offer.epoch_;
-    }
-
-    [[nodiscard]] static std::uint64_t id(const CaptureOffer& offer) noexcept { return offer.id_; }
-
-    static void consume(CaptureOffer& offer) noexcept {
-        offer.owner_ = nullptr;
-        offer.id_    = 0;
-    }
-
-    [[nodiscard]] static runtime::LaneId lane(const SequenceHandle& handle) noexcept {
-        return handle.lane_;
-    }
-
-    [[nodiscard]] static std::uint64_t epoch(const SequenceHandle& handle) noexcept {
-        return handle.epoch_;
-    }
-
-    [[nodiscard]] static const void* owner(const ContinuationHandle& handle) noexcept {
-        return handle.owner_;
-    }
-
-    [[nodiscard]] static std::uint32_t index(const ContinuationHandle& handle) noexcept {
-        return handle.index_;
-    }
-
-    [[nodiscard]] static std::uint64_t epoch(const ContinuationHandle& handle) noexcept {
-        return handle.generation_;
-    }
-
-    static void consume(ContinuationHandle& handle) noexcept {
-        handle.owner_      = nullptr;
-        handle.generation_ = 0;
-    }
-
-    [[nodiscard]] static const void* owner(const SharedPrefixHandle& handle) noexcept {
-        return handle.owner_;
-    }
-
-    [[nodiscard]] static std::uint32_t index(const SharedPrefixHandle& handle) noexcept {
-        return handle.index_;
-    }
-
-    [[nodiscard]] static std::uint64_t epoch(const SharedPrefixHandle& handle) noexcept {
-        return handle.generation_;
-    }
-
-    static void consume(SharedPrefixHandle& handle) noexcept {
-        handle.owner_      = nullptr;
-        handle.generation_ = 0;
-    }
+// The handles' fields (runtime::detail::ProgramHandleAccess) and the PendingBatch's.
+struct RuntimeContractAccess : runtime::detail::ProgramHandleAccess {
+    using ProgramHandleAccess::consume;
+    using ProgramHandleAccess::owner;
 
     [[nodiscard]] static PendingBatch
     make_pending(const void* owner, std::uint64_t transaction, std::span<const SequenceHandle> rows,

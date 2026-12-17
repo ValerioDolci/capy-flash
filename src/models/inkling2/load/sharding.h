@@ -1,11 +1,10 @@
 #pragma once
 
 #include "artifact/binder.h"
+#include "artifact/shard_projection.h"
 #include "models/inkling2/config.h"
 #include "models/inkling2/load/bindings.h"
 
-#include <array>
-#include <functional>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -13,8 +12,7 @@
 
 namespace ninfer::models::inkling2::loading {
 
-// Tensor-parallel placement of one logical parameter, in the parameter's own coordinates:
-// `ranges[d]` are the rows (Rows) or columns (Columns) device d computes with. At tp 1 every
+// Tensor-parallel placement of one logical parameter (artifact::LogicalShard). At tp 1 every
 // parameter is whole on device 0. At tp 2, heads split into contiguous per-rank blocks (24/8 ->
 // 12/4 for the released model), so a rank's query heads keep their KV heads:
 //
@@ -45,29 +43,21 @@ namespace ninfer::models::inkling2::loading {
 // markov/{token_embedding,recurrence,recurrence_bias} Replicated. The DFlash2 drafter (dflash2/,
 // given its config) splits its layers the same way (attention/{query,key,value}, mlp/{gate,up},
 // attention/output, mlp/down); feature_projection, the norms, the convolutions and the candidate
-// selector are Replicated (its codebooks HostMapped with options.embedding_host).
-struct LogicalShard {
-    artifact::ShardAxis axis = artifact::ShardAxis::Replicated;
-    int device               = 0; // Holder under SingleDevice.
-    std::array<std::vector<artifact::SliceRange>, artifact::kMaximumDevices> ranges;
-};
-
+// selector are Replicated (its codebooks HostMapped with options.embedding_host). The vision tower
+// (vision/) is SingleDevice on options.vision_rank, the rank that encodes the images.
+//
 // Throws std::invalid_argument unless options.tp is 1 or 2, for a parameter without a rule, and
 // for a head count or expert count that does not divide by options.tp.
-[[nodiscard]] LogicalShard logical_shard(std::string_view name, const artifact::Shape& shape,
-                                         const TextConfig& config, const LoadOptions& options,
-                                         const draft::DraftConfig* draft     = nullptr,
-                                         const draft::DFlash2Config* dflash2 = nullptr);
+[[nodiscard]] artifact::LogicalShard
+logical_shard(std::string_view name, const artifact::Shape& shape, const TextConfig& config,
+              const LoadOptions& options, const draft::DraftConfig* draft = nullptr,
+              const draft::DFlash2Config* dflash2 = nullptr);
 
-using GeometryLookup = std::function<const WeightGeometry&(artifact::ObjectHandle)>;
-
-// Combines the logical placements of every parameter bound to one parent. Row ranges map
-// through the Binding parts to whole parent rows and must partition the parent; column ranges
-// must agree across parameters and partition its columns; complete-parent kinds must agree.
-// Indexed by object; parents that no parameter demands stay empty.
+// The parent placements (artifact::ParentPlacements) of every parameter but the HostFile routed
+// experts. Indexed by object; parents that no parameter demands stay empty.
 [[nodiscard]] std::vector<std::optional<artifact::ShardPlacement>>
 parent_placements(std::span<const PendingWeight> weights, std::size_t object_count,
-                  const GeometryLookup& geometry, const TextConfig& config,
+                  const artifact::GeometryLookup& geometry, const TextConfig& config,
                   const LoadOptions& options, const draft::DraftConfig* draft = nullptr,
                   const draft::DFlash2Config* dflash2 = nullptr);
 

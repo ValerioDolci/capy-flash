@@ -272,15 +272,15 @@ struct Qwen4VisualChunk {
 };
 
 Qwen4VisualChunk visual_chunk(std::span<const std::int32_t> positions, std::size_t prompt_tokens,
-                              const VisionChunk& vision, std::uint32_t base, std::int32_t len) {
+                              const vision::Chunk& chunk, std::uint32_t base, std::int32_t len) {
     Qwen4VisualChunk out;
     out.rope_rows.resize(static_cast<std::size_t>(3) * static_cast<std::size_t>(len));
     for (std::size_t axis = 0; axis < 3; ++axis) {
         std::copy_n(positions.data() + axis * prompt_tokens + base, len,
                     out.rope_rows.data() + axis * static_cast<std::size_t>(len));
     }
-    if (vision.control != nullptr) {
-        const auto scatter = std::span<const std::int32_t>(vision.control->scatter_indices);
+    if (chunk.item) {
+        const std::span<const std::int32_t> scatter = chunk.token_positions;
         const auto begin =
             std::lower_bound(scatter.begin(), scatter.end(), static_cast<std::int32_t>(base));
         const auto end =
@@ -535,7 +535,7 @@ struct TextContext::Qwen4ChunkInputs {
 auto TextContext::qwen4_chunk_inputs(std::span<const int> ids, int len, int base_i,
                                      std::span<const std::int32_t> rope_rows,
                                      std::span<const std::int32_t> visual_columns,
-                                     std::int32_t merged_begin, const VisionChunk& vision_chunk,
+                                     std::int32_t merged_begin, const vision::Chunk& vision_chunk,
                                      std::uint32_t ple_width, PendingPleRows* pending_ple)
     -> Qwen4ChunkInputs {
     const int width   = qwen4_width();
@@ -653,15 +653,14 @@ PrefillChunkResult TextContext::forward_prefill(std::span<const int> ids,
     // (on the tower's rank, copying the merged embeddings to the other rank's handoff at tp 2),
     // outside the arenas: the encode and the merged embeddings live past their general capacity,
     // so a chunk on lent workspace reads them in place.
-    VisionChunk vision_chunk;
+    vision::Chunk vision_chunk;
     Qwen4VisualChunk visual;
     if (multimodal != nullptr) {
         vision_chunk = multimodal->vision->prepare_chunk(base, static_cast<std::uint32_t>(len));
         if (vision_chunk.length <= 0 || vision_chunk.length > len) {
             throw std::logic_error("Vision chunk length is outside the prefill chunk");
         }
-        if (width == 2 && vision_chunk.control != nullptr &&
-            vision_chunk.peer_embeddings.data == nullptr) {
+        if (width == 2 && vision_chunk.item && vision_chunk.peer_embeddings.data == nullptr) {
             throw std::logic_error("tensor-parallel Vision chunk has no rank 1 embeddings");
         }
         len    = vision_chunk.length;
@@ -932,7 +931,7 @@ void TextContext::qwen4_mtp_prompt_chunk(std::span<const int> prompt, std::uint3
                                          bool is_last, const RankTensors& xf,
                                          const RankTensors& positions,
                                          const RankTensors& rope_positions,
-                                         const VisionChunk& vision_chunk) {
+                                         const vision::Chunk& vision_chunk) {
     cudaStream_t s              = ctx_.stream;
     const auto alignment_tokens = static_cast<std::uint32_t>(prompt.size());
     const qwen3_5::MtpAlignmentWindow window =
@@ -950,9 +949,9 @@ void TextContext::qwen4_mtp_prompt_chunk(std::span<const int> prompt, std::uint3
                                                  sizeof(std::int32_t), s));
     }
     qwen3_5::MtpVisualOverlap overlap;
-    if (vision_chunk.control != nullptr) {
-        overlap = qwen3_5::shifted_visual_overlap(vision_chunk.control->scatter_indices,
-                                                  alignment_tokens, window);
+    if (vision_chunk.item) {
+        overlap =
+            qwen3_5::shifted_visual_overlap(vision_chunk.token_positions, alignment_tokens, window);
     }
     const Qwen4MtpVisual mtp_visual{
         .merged       = {vision_chunk.embeddings, vision_chunk.peer_embeddings},

@@ -417,7 +417,7 @@ Totals place(const qwen::Config& config, const std::vector<ParentSpec>& parents,
         }
         require(first == parent.shape.front(), ("parent rows of " + parent.id).c_str());
     }
-    const loading::GeometryLookup lookup =
+    const artifact::GeometryLookup lookup =
         [&](artifact::ObjectHandle object) -> const WeightGeometry& {
         return geometry.at(object.index);
     };

@@ -30,7 +30,8 @@
 
 namespace {
 
-namespace q36 = ninfer::models::qwen3_5;
+namespace q36    = ninfer::models::qwen3_5;
+namespace vision = ninfer::models::vision;
 
 int failures = 0;
 
@@ -252,24 +253,24 @@ void test_mtp_alignment() {
 void test_vision_control() {
     q36::PreparedPromptData prompt;
     prompt.token_ids.resize(7);
-    prompt.token_types           = {0, static_cast<std::uint8_t>(q36::PromptModality::Image),
-                                    0, static_cast<std::uint8_t>(q36::PromptModality::Video),
-                                    0, static_cast<std::uint8_t>(q36::PromptModality::Video),
+    prompt.token_types           = {0, static_cast<std::uint8_t>(vision::Modality::Image),
+                                    0, static_cast<std::uint8_t>(vision::Modality::Video),
+                                    0, static_cast<std::uint8_t>(vision::Modality::Video),
                                     0};
     prompt.prepare.media_items   = 2;
     prompt.prepare.raw_patches   = 12;
     prompt.prepare.vision_tokens = 3;
     prompt.vision_items          = {
-        q36::VisionItem{.modality    = q36::PromptModality::Image,
-                                 .grid        = {.temporal = 1, .height = 2, .width = 2},
-                                 .patch_begin = 0,
-                                 .patch_count = 4,
-                                 .token_spans = {{.begin = 1, .count = 1}}},
-        q36::VisionItem{.modality    = q36::PromptModality::Video,
-                                 .grid        = {.temporal = 2, .height = 2, .width = 2},
-                                 .patch_begin = 4,
-                                 .patch_count = 8,
-                                 .token_spans = {{.begin = 3, .count = 1}, {.begin = 5, .count = 1}}},
+        vision::Item{.modality    = vision::Modality::Image,
+                              .grid        = {.temporal = 1, .height = 2, .width = 2},
+                              .patch_begin = 0,
+                              .patch_count = 4,
+                              .token_spans = {{.begin = 1, .count = 1}}},
+        vision::Item{.modality    = vision::Modality::Video,
+                              .grid        = {.temporal = 2, .height = 2, .width = 2},
+                              .patch_begin = 4,
+                              .patch_count = 8,
+                              .token_spans = {{.begin = 3, .count = 1}, {.begin = 5, .count = 1}}},
     };
 
     const q36::VisionControlPlan plan =
@@ -304,15 +305,15 @@ void test_vision_control() {
 q36::PreparedPromptData identity_prompt(std::uint8_t digest_byte = 1) {
     q36::PreparedPromptData prompt;
     prompt.token_ids   = {10, 248056, 248056, 11};
-    prompt.token_types = {0, static_cast<std::uint8_t>(q36::PromptModality::Image),
-                          static_cast<std::uint8_t>(q36::PromptModality::Image), 0};
+    prompt.token_types = {0, static_cast<std::uint8_t>(vision::Modality::Image),
+                          static_cast<std::uint8_t>(vision::Modality::Image), 0};
     prompt.positions   = {0, 1, 1, 3, 0, 1, 1, 3, 0, 1, 2, 3};
     prompt.rope_delta  = 0;
-    q36::VisionItem item{.modality    = q36::PromptModality::Image,
-                         .grid        = {.temporal = 1, .height = 2, .width = 4},
-                         .patch_begin = 0,
-                         .patch_count = 8,
-                         .token_spans = {{.begin = 1, .count = 2}}};
+    vision::Item item{.modality    = vision::Modality::Image,
+                      .grid        = {.temporal = 1, .height = 2, .width = 4},
+                      .patch_begin = 0,
+                      .patch_count = 8,
+                      .token_spans = {{.begin = 1, .count = 2}}};
     item.content_digest.fill(digest_byte);
     prompt.vision_items.push_back(std::move(item));
     return prompt;

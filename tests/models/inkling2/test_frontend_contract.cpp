@@ -3,21 +3,27 @@
 // by recorded token sequences: the real greedy turns of the model
 // (tests/models/inkling2/greedy_fixture.json, tools/ref_ink/frontend_greedy_fixture.py), two tool
 // calls in one turn, a truncated call, a budget cut inside a character, stop strings, the thinking
-// budget, preview/discard/commit and continuation. Needs the files of an Inkling 2 Mini
-// checkpoint in NINFER_TEST_INKLING2_TOKENIZER_DIR; skips (77) without them. CPU only.
+// budget, preview/discard/commit and continuation; prompts with images against the reference
+// processor's ids (tests/models/inkling2/vision_fixture.json, tools/ref_ink/vision_fixture.py), the
+// image refusals and the media budgets. Needs the files of an Inkling 2 Mini checkpoint in
+// NINFER_TEST_INKLING2_TOKENIZER_DIR; skips (77) without them. CPU only.
 
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/frontend/prepared_prompt.h"
+#include "models/inkling2/vision_fixture.h"
+#include "models/vision/sha256.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <iterator>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -40,6 +46,8 @@ constexpr TokenId kContentText  = 200'004;
 constexpr TokenId kEndSampling  = 200'006;
 constexpr TokenId kThinking     = 200'008;
 constexpr TokenId kEndMessage   = 200'010;
+// <|unused_200054|>, the image placeholder of processor_config.json.
+constexpr TokenId kImagePlaceholder = 200'054;
 
 int failures = 0;
 
@@ -70,7 +78,8 @@ ChatRole parse_role(const std::string& role) {
     throw std::invalid_argument("fixture role " + role);
 }
 
-PromptInput prompt_input(const Json& item) {
+// The image parts of vision_fixture.json conversations name an image of its `images`.
+PromptInput prompt_input(const Json& item, const Json* vision = nullptr) {
     PromptInput input;
     for (const Json& source : item.at("messages")) {
         ChatMessage message;
@@ -81,7 +90,14 @@ PromptInput prompt_input(const Json& item) {
                 message.parts.push_back({.text = content.get<std::string>()});
             } else {
                 for (const Json& part : content) {
-                    message.parts.push_back({.text = part.at("text").get<std::string>()});
+                    if (part.value("type", "text") != "image") {
+                        message.parts.push_back({.text = part.at("text").get<std::string>()});
+                        continue;
+                    }
+                    message.parts.push_back(
+                        {.kind  = ninfer::MessagePartKind::Media,
+                         .media = {.bytes = inkling2_vision_fixture::image_bytes(
+                                       *vision, part.at("name").get<std::string>())}});
                 }
             }
         }
@@ -522,6 +538,160 @@ void contract(const ink::Frontend& frontend) {
     check(!ink::PreparedPrompt() && frontend.media_cache_summary().entries == 0, "empty values");
 }
 
+using MakeFrontend = std::function<ink::Frontend(const ink::FrontendOptions&)>;
+
+std::string payload_sha256(const ninfer::models::vision::Payload& payload) {
+    namespace vision  = ninfer::models::vision;
+    const auto values = payload.span();
+    return vision::sha256_hex(vision::sha256(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(values.data()), values.size_bytes())));
+}
+
+std::vector<std::string> image_names(const Json& item) {
+    std::vector<std::string> names;
+    for (const Json& message : item.at("messages")) {
+        if (!message.at("content").is_array()) { continue; }
+        for (const Json& part : message.at("content")) {
+            if (part.value("type", "text") == "image") { names.push_back(part.at("name")); }
+        }
+    }
+    return names;
+}
+
+// Prompts with images (vision_fixture.json, the reference processor's ids): every placeholder of
+// the template expanded at the token level to its image's merged tokens, the items' spans and
+// payloads, count_tokens, the prefix frontiers; then the refusals and the media budgets.
+void images(const MakeFrontend& make) {
+    const Json fixture           = inkling2_vision_fixture::fixture();
+    const ink::Frontend frontend = make({.max_context = 4096, .vision_enabled = true});
+    std::size_t identical        = 0;
+    for (const Json& item : fixture.at("conversations")) {
+        const std::string name  = item.at("name").get<std::string>();
+        const PromptInput input = prompt_input(item, &fixture);
+        const auto prompt       = frontend.prepare(input);
+        const std::vector<TokenId> ids(prompt.token_ids().begin(), prompt.token_ids().end());
+        bool same = ids == item.at("ids").get<std::vector<TokenId>>();
+        check(same, name + ": prepare ids");
+        check(frontend.count_tokens(input) == ids.size(), name + ": count_tokens");
+        check(prompt.summary().has_media, name + ": summary without media");
+        const auto& data                     = ink::PreparedPromptAccess::view(prompt);
+        const std::vector<std::string> names = image_names(item);
+        check(data.vision_items.size() == names.size() &&
+                  data.media_payloads.size() == names.size(),
+              name + ": one item and payload per image");
+        std::size_t cursor = 0;
+        for (std::size_t k = 0; k < names.size() && k < data.vision_items.size(); ++k) {
+            const auto& image = data.vision_items[k];
+            while (cursor < ids.size() && ids[cursor] != kImagePlaceholder) { ++cursor; }
+            std::size_t end = cursor;
+            while (end < ids.size() && ids[end] == kImagePlaceholder) { ++end; }
+            const bool span = image.token_spans.size() == 1 &&
+                              image.token_spans[0].begin == cursor &&
+                              image.token_spans[0].count == end - cursor &&
+                              image.patch_count == 4 * (end - cursor);
+            std::string want;
+            for (const Json& entry : fixture.at("images")) {
+                if (entry.at("name") == names[k]) { want = entry.at("payload_sha256"); }
+            }
+            const bool payload = payload_sha256(*data.media_payloads[k]) == want;
+            check(span, name + ": span of image " + std::to_string(k));
+            check(payload, name + ": payload of image " + std::to_string(k));
+            same   = same && span && payload;
+            cursor = end;
+        }
+        const auto& layout = data.layout;
+        for (std::size_t n = 1; n < input.messages.size(); ++n) {
+            PromptInput shorter = input;
+            shorter.messages.resize(n);
+            const auto prefix = frontend.prepare(shorter);
+            const std::vector<TokenId> head(prefix.token_ids().begin(), prefix.token_ids().end());
+            const bool is_prefix =
+                head.size() <= ids.size() && std::equal(head.begin(), head.end(), ids.begin());
+            const auto& frontier = layout.message_frontiers[n];
+            check(frontier ? (is_prefix && *frontier == head.size()) : !is_prefix,
+                  name + ": frontier after " + std::to_string(n) + " messages");
+        }
+        if (same) { ++identical; }
+    }
+    std::cout << "images: " << identical << "/" << fixture.at("conversations").size()
+              << " conversations identical to the reference processor\n";
+
+    // count_tokens refuses what preparation refuses, except a prompt over the context.
+    const auto refused = [&](const ink::Frontend& with, PromptInput input, RequestErrorKind kind,
+                             const std::string& text, const std::string& what) {
+        for (const bool count : {false, true}) {
+            if (count && kind == RequestErrorKind::ContextLengthExceeded) { continue; }
+            try {
+                if (count) {
+                    (void)with.count_tokens(input);
+                } else {
+                    (void)with.prepare(input);
+                }
+                check(false, what + " accepted");
+            } catch (const RequestError& error) {
+                check(error.kind() == kind &&
+                          std::string(error.what()).find(text) != std::string::npos,
+                      what + ": " + error.what());
+            }
+        }
+    };
+    const Json& two_images = fixture.at("conversations").at(1);
+    refused(make({.max_context = 4096, .vision_enabled = true, .max_prompt_vision_tokens = 15}),
+            prompt_input(two_images, &fixture), RequestErrorKind::MediaBudgetExceeded,
+            "--max-prompt-vision-tokens", "16 image tokens over 15");
+    PromptInput oversized = prompt_input(two_images, &fixture);
+    oversized.messages[1].parts[1].media.image_resize_policy =
+        ninfer::ImageResizePolicy::RejectOversized;
+    const ink::Frontend small_items =
+        make({.max_context = 4096, .vision_enabled = true, .max_item_vision_tokens = 5});
+    refused(small_items, oversized, RequestErrorKind::InvalidMedia, "--max-vision-tokens",
+            "an image of 6 tokens over 5 with RejectOversized");
+    const PromptInput downsized = prompt_input(two_images, &fixture);
+    check(small_items.prepare(downsized).token_ids().size() ==
+                  small_items.count_tokens(downsized) &&
+              small_items.count_tokens(downsized) < frontend.count_tokens(downsized),
+          "Downsize within 5 tokens per image");
+    PromptInput video = prompt_input(fixture.at("conversations").at(0), &fixture);
+    video.messages[0].parts[0].media.kind = ninfer::MediaKind::Video;
+    refused(frontend, video, RequestErrorKind::InvalidMedia, "video", "video");
+    // Over the context only once expanded: the text fits, the image's six tokens do not.
+    PromptInput gray;
+    gray.messages.push_back({.role  = ChatRole::User,
+                             .parts = {{.kind  = ninfer::MessagePartKind::Media,
+                                        .media = {.bytes = inkling2_vision_fixture::image_bytes(
+                                                      fixture, "gray_83x61")}}}});
+    const std::uint32_t expanded = frontend.count_tokens(gray);
+    refused(make({.max_context = expanded - 1, .vision_enabled = true}), gray,
+            RequestErrorKind::ContextLengthExceeded, "too long",
+            "expanded prompt over the context");
+    bool assistant = false;
+    try {
+        PromptInput history      = gray;
+        history.messages[0].role = ChatRole::Assistant;
+        (void)frontend.prepare(history);
+    } catch (const std::invalid_argument& error) {
+        assistant = std::string(error.what()).find("user and tool") != std::string::npos;
+    }
+    check(assistant, "an image in an assistant message accepted");
+    // The prepared patches of one prompt at the ceiling must fit the live media memory: 9,600 bytes
+    // per merged token (four rows of 1200 BF16 values), 9.6 MB for 1000 tokens.
+    const auto live = [&](std::size_t mib) {
+        try {
+            (void)make({.max_context              = 4096,
+                        .vision_enabled           = true,
+                        .media_live_bytes         = mib << 20,
+                        .max_item_vision_tokens   = 1000,
+                        .max_prompt_vision_tokens = 1000});
+            return std::string();
+        } catch (const std::invalid_argument& error) { return std::string(error.what()); }
+    };
+    const std::string tight = live(9);
+    check(tight.find("--media-live-mib") != std::string::npos &&
+              tight.find("--max-prompt-vision-tokens") != std::string::npos,
+          "1000 tokens in 9 MiB of live media memory: " + tight);
+    check(live(10).empty(), "1000 tokens refused in 10 MiB: " + live(10));
+}
+
 } // namespace
 
 int main() {
@@ -536,17 +706,23 @@ int main() {
         const std::string tokenizer_config_json  = read_file(dir + "/tokenizer_config.json");
         const std::string chat_template          = read_file(dir + "/chat_template.jinja");
         const std::string generation_config_json = read_file(dir + "/generation_config.json");
-        const ink::Frontend frontend =
-            ink::make_frontend({.tokenizer_json         = tokenizer_json,
-                                .tokenizer_config_json  = tokenizer_config_json,
-                                .chat_template_jinja    = chat_template,
-                                .generation_config_json = generation_config_json},
-                               {.max_context = 4096});
-        const std::string base = std::string(NINFER_SOURCE_DIR) + "/tests/models/inkling2/";
+        const std::string image_token =
+            Json::parse(read_file(dir + "/processor_config.json")).at("image_token");
+        const MakeFrontend make = [&](const ink::FrontendOptions& options) {
+            return ink::make_frontend({.tokenizer_json         = tokenizer_json,
+                                       .tokenizer_config_json  = tokenizer_config_json,
+                                       .chat_template_jinja    = chat_template,
+                                       .generation_config_json = generation_config_json,
+                                       .image_token            = image_token},
+                                      options);
+        };
+        const ink::Frontend frontend = make({.max_context = 4096});
+        const std::string base       = std::string(NINFER_SOURCE_DIR) + "/tests/models/inkling2/";
         contract(frontend);
         preparation(frontend, Json::parse(read_file(base + "tokenizer_fixture.json")));
         greedy_turns(frontend, Json::parse(read_file(base + "greedy_fixture.json")));
         synthetic_turns(frontend);
+        images(make);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
         return 1;
@@ -557,7 +733,7 @@ int main() {
     }
     std::cout
         << "inkling2 frontend contract: preparation, frontiers, real greedy turns, tool calls, "
-           "truncation, split UTF-8, stop strings, thinking budget, preview, continuation "
-           "passed\n";
+           "truncation, split UTF-8, stop strings, thinking budget, preview, continuation, "
+           "images passed\n";
     return 0;
 }

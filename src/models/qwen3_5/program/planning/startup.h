@@ -10,6 +10,7 @@
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/state/state_image.h"
 #include "models/load_options.h"
+#include "models/vision/prefill_session.h"
 
 #include <algorithm>
 #include <array>
@@ -124,16 +125,6 @@ struct PersistentLayout {
     std::size_t elastic_bytes = 0;
 };
 
-struct VisionWorkspacePlan {
-    std::int32_t output_hidden         = 0;
-    std::uint32_t max_merged_tokens    = 0;
-    std::size_t general_capacity_bytes = 0;
-    std::size_t encode_peak_bytes      = 0;
-    std::size_t handoff_offset_bytes   = 0;
-    std::size_t handoff_capacity_bytes = 0;
-    std::size_t capacity_bytes         = 0;
-};
-
 struct WorkspacePlan {
     std::size_t text_prefill     = 0;
     std::size_t ordinary_round   = 0;
@@ -151,16 +142,17 @@ struct WorkspacePlan {
     std::vector<std::pair<std::uint32_t, std::size_t>> qwen4_prompt_steps;
     // The encoding rank's Vision plan: every tp 1 Program's, and at tp 2 the plan of the rank that
     // holds the tower.
-    std::optional<VisionWorkspacePlan> vision;
+    std::optional<vision::WorkspacePlan> vision;
     // At tp 2 with Vision, the other rank's plan: its general prefix followed only by the item
     // output handoff the encoding rank copies the merged embeddings into.
-    std::optional<VisionWorkspacePlan> vision_receiver;
+    std::optional<vision::WorkspacePlan> vision_receiver;
     // The encoding rank's workspace, which bounds the other rank's `receiver_capacity`.
     std::size_t capacity          = 0;
     std::size_t receiver_capacity = 0;
 
     // `rank`'s Vision plan and workspace when rank `vision_rank` holds the tower.
-    [[nodiscard]] const VisionWorkspacePlan* rank_vision(int rank, int vision_rank) const noexcept {
+    [[nodiscard]] const vision::WorkspacePlan* rank_vision(int rank,
+                                                           int vision_rank) const noexcept {
         if (vision_receiver && rank != vision_rank) { return &*vision_receiver; }
         return vision ? &*vision : nullptr;
     }
@@ -180,10 +172,12 @@ struct SequencePlanningInputs {
     const execution::Parameters* peer_parameters = nullptr;
     // Merged-token ceiling of one Vision item; the encode workspace is planned for it.
     std::uint32_t max_vision_item_tokens = static_cast<std::uint32_t>(kMaximumVisionItemTokens);
-    std::uint32_t capacity               = 0;
-    std::uint32_t max_concurrency        = 1;
-    std::uint32_t prefill_chunk          = 0;
-    std::uint32_t kv_lease_window_tokens = 0; // 0: whole max_tokens reserved at admission
+    // Merged-token ceiling of all media of one prompt (reported in the memory summary).
+    std::uint32_t max_prompt_vision_tokens = kDefaultMaxPromptVisionTokens;
+    std::uint32_t capacity                 = 0;
+    std::uint32_t max_concurrency          = 1;
+    std::uint32_t prefill_chunk            = 0;
+    std::uint32_t kv_lease_window_tokens   = 0; // 0: whole max_tokens reserved at admission
     // The widest verified window past its anchor (every round buffer is sized for it).
     std::uint32_t draft_window = 0;
     // MTP: the drafts the MTP layer proposes each round (0 = draft_window). Below draft_window

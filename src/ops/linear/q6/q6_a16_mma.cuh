@@ -7,13 +7,6 @@
 
 namespace ninfer::ops::detail {
 
-// XOR swizzle for a [rows][64] BF16 tile. The eight 16-byte column groups are
-// permuted by the low row bits so ldmatrix reads do not repeatedly hit the same
-// shared-memory bank group.
-__device__ __forceinline__ int q6_mma_swizzle_k64(int row, int col) {
-    return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
-}
-
 // clang-format off
 template <class Schedule, bool Full, class Output, class Epilogue>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm)
@@ -89,7 +82,7 @@ void q6_a16_mma_kernel(
             const int k8        = item - local_col * (BK / 8);
             const int kk        = k0 + k8 * 8;
             const int col       = col0 + local_col;
-            auto* dst = &Bs[stage][local_col * BK + q6_mma_swizzle_k64(local_col, k8 * 8)];
+            auto* dst           = &Bs[stage][local_col * BK + gemm_swz64(local_col, k8 * 8)];
             if constexpr (kFull) {
                 cp_async<16, Schedule::kActivationCache>(
                     dst, &x[static_cast<std::int64_t>(col) * k + kk]);
@@ -238,7 +231,7 @@ void q6_a16_mma_kernel(
                 const __nv_bfloat162 weights = Q6MmaDecodeAtom::decode_pair(
                     Cr[stage], Hr[stage], scale_ptr, staged_group, lane);
                 const int shared_col =
-                    q6_mma_swizzle_k64(local_row, group * Q6RowSplitStorage::kGroupK + 2 * lane);
+                    gemm_swz64(local_row, group * Q6RowSplitStorage::kGroupK + 2 * lane);
                 store_vec(&dst[shared_col], weights);
             }
         }
@@ -285,15 +278,14 @@ void q6_a16_mma_kernel(
                 const int row = warp_row * WM + mi * 16 + a_row_offset;
                 const int col = k_step + a_col_offset;
                 ldmatrix_x4(a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
-                            smem_addr(&As[row * BK + q6_mma_swizzle_k64(row, col)]));
+                            smem_addr(&As[row * BK + gemm_swz64(row, col)]));
             }
 #pragma unroll
             for (int ni = 0; ni < NT; ++ni) {
                 const int row = warp_col * WN + ni * 8 + b_inner_row;
                 const int col = k_step + b_k_offset;
-                ldmatrix_x2(
-                    b_frag[ni][0], b_frag[ni][1],
-                    smem_addr(&Bs[BS == 1 ? 0 : stage][row * BK + q6_mma_swizzle_k64(row, col)]));
+                ldmatrix_x2(b_frag[ni][0], b_frag[ni][1],
+                            smem_addr(&Bs[BS == 1 ? 0 : stage][row * BK + gemm_swz64(row, col)]));
             }
         };
 

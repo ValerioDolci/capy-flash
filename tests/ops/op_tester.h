@@ -35,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace ninfer::test {
@@ -366,6 +367,30 @@ inline int verify_reduction(std::string_view label, std::span<const double> got,
               << " actual=" << stats.actual_at_maximum
               << " reference=" << stats.reference_at_maximum << '\n';
     return 1;
+}
+
+// 0 when `call` throws std::invalid_argument whose message contains `needle`; otherwise 1, with the
+// reason on stderr (accepted, another exception, or a message without `needle`).
+template <class Call>
+int expect_invalid_argument(std::string_view label, std::string_view needle, Call&& call) {
+    try {
+        std::forward<Call>(call)();
+    } catch (const std::invalid_argument& error) {
+        if (std::string_view(error.what()).find(needle) != std::string_view::npos) return 0;
+        std::cerr << label << ": message does not name " << needle << ": " << error.what() << '\n';
+        return 1;
+    } catch (const std::exception& error) {
+        std::cerr << label << ": expected invalid_argument, got " << error.what() << '\n';
+        return 1;
+    }
+    std::cerr << label << ": accepted\n";
+    return 1;
+}
+
+// 0 when `call` throws std::invalid_argument; otherwise 1, with the reason on stderr.
+template <class Call>
+int expect_invalid_argument(std::string_view label, Call&& call) {
+    return expect_invalid_argument(label, std::string_view{}, std::forward<Call>(call));
 }
 
 } // namespace ninfer::test

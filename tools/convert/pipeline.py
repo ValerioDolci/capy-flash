@@ -10,7 +10,7 @@ from typing import Callable
 
 import torch
 
-from tools.artifact.schema import ResourceSpec
+from tools.artifact.schema import ResourceSpec, plan_objects
 from tools.artifact.tensor_output import TensorOutput
 from tools.artifact.writer import ArtifactWriter, DEFAULT_MAX_FILE_BYTES
 
@@ -22,6 +22,27 @@ def _json_default(value):
     if isinstance(value, Path):
         return str(value)
     raise TypeError(f"conversion report cannot serialize {type(value).__name__}")
+
+
+class _ObjectBuffer:
+    """One object's bytes in memory, written through TensorOutput as an ArtifactWriter is."""
+
+    def __init__(self, spec) -> None:
+        self.by_id = {spec.id: plan_objects([spec])[0]}
+        self.data = bytearray(self.by_id[spec.id].bytes)
+
+    def write_region(self, object_id: str, offset: int, data) -> None:
+        self.data[offset : offset + len(data)] = data
+
+    def write_zeros(self, object_id: str, offset: int, length: int) -> None:
+        self.data[offset : offset + length] = bytes(length)
+
+
+def object_bytes(job: WeightJob) -> bytes:
+    """The bytes of a prepared parent object, as convert() writes them."""
+    buffer = _ObjectBuffer(job.spec)
+    job.prepared.produce(TensorOutput(buffer, job.spec.id))
+    return bytes(buffer.data)
 
 
 def convert(

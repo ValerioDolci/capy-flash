@@ -11,5 +11,5 @@ target_include_directories(ninfer_context_cost_bench PRIVATE
   ${CMAKE_CURRENT_LIST_DIR})
 target_compile_definitions(ninfer_context_cost_bench PRIVATE
   NINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-target_link_libraries(ninfer_context_cost_bench PRIVATE
+ninfer_link_engine(ninfer_context_cost_bench PRIVATE
   ninfer_engine ninfer_core CUDA::cudart ninfer::json)

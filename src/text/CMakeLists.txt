@@ -1,10 +1,16 @@
 add_library(ninfer_text STATIC
   unicode.cpp
   script_mask.cpp
+  bpe.cpp
+  utf8_stream.cpp
+  tokenizer_json.cpp
   ${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c
 )
 ninfer_internal_includes(ninfer_text)
 target_include_directories(ninfer_text PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
+# text/bpe_merges.h and text/tokenizer_json.h read tokenizer files; their users link ninfer::json
+# themselves.
+target_link_libraries(ninfer_text PRIVATE ninfer::json)
 # utf8proc is compiled in, not imported from a DLL (its header defaults to dllimport on Windows).
 target_compile_definitions(ninfer_text PUBLIC UTF8PROC_STATIC)
 

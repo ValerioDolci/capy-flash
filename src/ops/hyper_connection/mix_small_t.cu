@@ -37,6 +37,7 @@
 // matrix divisor divides the reduced projection). Both decode exactly (E2M1 and int8 are FP16
 // values); the staged activations (normalized lane, low rank) are bounded, so FP16 is safe.
 #include "ops/hyper_connection/launch.h"
+#include "ops/hyper_connection/mix_device.cuh"
 
 #include "core/device.h" // CUDA_CHECK
 #include "core/pdl.cuh"
@@ -67,23 +68,6 @@ constexpr int kDownChunks = kDownWarpK / 32; // 10 Q8 groups per warp
 constexpr int kUpKPad     = 384;             // row-split K_pad of K = 320
 constexpr int kUpGroups   = kUpKPad / 32;    // 12 scale words per Up row
 static_assert(kH % (kWarps * 32) == 0 && kR % 64 == 0);
-
-// Eight signed Q8 codes widened exactly to FP16 without the conversion pipe: with u = code + 128
-// in [1, 255], the FP16 word 0x6400 | u is 1024 + u, and subtracting 1152 leaves the code.
-__device__ __forceinline__ std::uint32_t half2_minus_1152(std::uint32_t word) {
-    const __half2 value =
-        __hsub2(*reinterpret_cast<const __half2*>(&word),
-                __halves2half2(__ushort_as_half(0x6480U), __ushort_as_half(0x6480U)));
-    return *reinterpret_cast<const std::uint32_t*>(&value);
-}
-
-__device__ __forceinline__ uint4 widen_codes(const uint2 codes) {
-    const std::uint32_t x = codes.x ^ 0x80808080U, y = codes.y ^ 0x80808080U;
-    return make_uint4(half2_minus_1152(__byte_perm(x, 0x64646464U, 0x5140)),
-                      half2_minus_1152(__byte_perm(x, 0x64646464U, 0x7362)),
-                      half2_minus_1152(__byte_perm(y, 0x64646464U, 0x5140)),
-                      half2_minus_1152(__byte_perm(y, 0x64646464U, 0x7362)));
-}
 
 __device__ __forceinline__ std::uint32_t pack_f16(float low, float high) {
     const __half2 value = __floats2half2_rn(low, high);
@@ -178,65 +162,6 @@ template <bool Fp4>
 __device__ __forceinline__ int down_code_offset(int row, int byte) {
     const int line = row * (HcLayout<Fp4>::kRowBytes / 128) + byte / 128;
     return line * 128 + ((((byte >> 4) & 7) ^ (line & 7)) << 4) + (byte & 15);
-}
-
-__device__ __forceinline__ unsigned shared_address(const void* pointer) {
-    return static_cast<unsigned>(__cvta_generic_to_shared(pointer));
-}
-
-__device__ __forceinline__ void barrier_init(unsigned barrier) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\n" ::"r"(barrier) : "memory");
-}
-
-__device__ __forceinline__ void barrier_init_fence() {
-    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-}
-
-__device__ __forceinline__ void barrier_expect(unsigned barrier, unsigned bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(barrier),
-                 "r"(bytes)
-                 : "memory");
-}
-
-__device__ __forceinline__ void barrier_wait(unsigned barrier) {
-    asm volatile("{\n .reg .pred done;\n WAIT_%=:\n"
-                 " mbarrier.try_wait.parity.shared::cta.b64 done, [%0], 0;\n"
-                 " @!done bra WAIT_%=;\n}\n" ::"r"(barrier)
-                 : "memory");
-}
-
-__device__ __forceinline__ void bulk_copy(void* destination, const void* source, unsigned bytes,
-                                          unsigned barrier) {
-    asm volatile(
-        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];\n" ::
-            "r"(shared_address(destination)),
-        "l"(source), "r"(bytes), "r"(barrier)
-        : "memory");
-}
-
-__device__ __forceinline__ void tensor_load_2d(void* destination, const CUtensorMap* map, int x,
-                                               int y, unsigned barrier) {
-    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
-                 "[%0], [%1, {%2, %3}], [%4];\n" ::"r"(shared_address(destination)),
-                 "l"(map), "r"(x), "r"(y), "r"(barrier)
-                 : "memory");
-}
-
-__device__ __forceinline__ void tensor_load_3d(void* destination, const CUtensorMap* map, int x,
-                                               int y, int z, unsigned barrier) {
-    asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
-                 "[%0], [%1, {%2, %3, %4}], [%5];\n" ::"r"(shared_address(destination)),
-                 "l"(map), "r"(x), "r"(y), "r"(z), "r"(barrier)
-                 : "memory");
-}
-
-__device__ __forceinline__ float bf16_low(std::uint32_t pair) {
-    return __uint_as_float(pair << 16);
-}
-
-__device__ __forceinline__ float bf16_high(std::uint32_t pair) {
-    return __uint_as_float(pair & 0xFFFF0000U);
 }
 
 __device__ __forceinline__ float committed_value(float residual, float inject, float y) {

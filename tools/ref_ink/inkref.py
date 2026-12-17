@@ -58,9 +58,13 @@ class Promote64(TorchFunctionMode):
         return super().__exit__(*exc)
 
 
-def load_model(checkpoint, impl, device="cpu"):
-    """Returns (model, info). info: load seconds, dtype of the expert weights, loading report."""
-    from transformers import Inkling2LoopForCausalLM
+def load_model(checkpoint, impl, device="cpu", vision=False):
+    """Returns (model, info). info: load seconds, dtype of the expert weights, loading report.
+
+    vision: Inkling2LoopForConditionalGeneration, the Text backbone as above and the vision tower as it runs in
+    transformers (the checkpoint's BF16 weights, SDPA attention, no hub kernels); its forward splices the tower's
+    merged embeddings into the normed token embeddings at the image placeholders."""
+    from transformers import Inkling2LoopForCausalLM, Inkling2LoopForConditionalGeneration
 
     dtype = {
         "bf16": torch.bfloat16,
@@ -76,14 +80,19 @@ def load_model(checkpoint, impl, device="cpu"):
         kwargs["experts_implementation"] = "eager"
     if device == "auto":
         kwargs["device_map"] = "auto"
-    model, report = Inkling2LoopForCausalLM.from_pretrained(str(checkpoint), **kwargs)
+    if vision:
+        kwargs["attn_implementation"] = {"text_config": "eager", "vision_config": "sdpa"}
+        kwargs["use_kernels"] = False
+    model_class = Inkling2LoopForConditionalGeneration if vision else Inkling2LoopForCausalLM
+    model, report = model_class.from_pretrained(str(checkpoint), **kwargs)
+    text = model.model.language_model if vision else model.model
     if impl == "fp64":
         model = model.double()
     native_layers = []
     if impl.startswith("native"):
         import native
 
-        native_layers = native.install(model, checkpoint)
+        native_layers = native.install(text.layers, checkpoint)
     if impl in ("bf16", "native"):
         model.lm_head.float()
         model.lm_head.register_forward_pre_hook(lambda module, args: (args[0].float(),))
@@ -91,7 +100,7 @@ def load_model(checkpoint, impl, device="cpu"):
         model = model.to(device)
     model.eval()
     report = {k: sorted(v) if isinstance(v, (set, list)) else str(v) for k, v in report.items()}
-    experts = model.model.layers[0].mlp.experts.gate_up_proj
+    experts = text.layers[0].mlp.experts.gate_up_proj
     info = {
         "load_s": round(time.time() - t0, 1),
         "impl": impl,

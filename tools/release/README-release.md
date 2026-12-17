@@ -2,7 +2,7 @@
 
 capy-flash (formerly ninfer-tp2) serves **Qwen3.8-Flash-Next** (MoE, NVFP4 experts, CPU offload) and **Qwen3.8-27B**
 on two 16 GB Blackwell GeForce boards; since v0.7 also Flash-Next on 64 GB of RAM and the 27B (3-bit) on one board;
-since v0.16 also **Inkling 2 Mini** (text only) on two 16 GB boards; since v0.17 also **Qwen4-35B-A3B** on two 16 GB
+since v0.16 also **Inkling 2 Mini** on two 16 GB boards; since v0.17 also **Qwen4-35B-A3B** on two 16 GB
 boards. Source and documentation: https://github.com/ValerioDolci/capy-flash.
 `COMMIT` records the exact commit.
 
@@ -19,7 +19,7 @@ boards. Source and documentation: https://github.com/ValerioDolci/capy-flash.
 | `serve-tp2.sh` | launcher with the Qwen3.8-27B two-GPU production profile (as in ninfer-tp2) |
 | `serve-27b-16gb.sh` | launcher for the 3-bit Qwen3.8-27B on one 16 GB board (`--profile 27b-16gb`) |
 | `serve-qwen4-35b.sh` | launcher for Qwen4-35B-A3B on two 16 GB boards (`--profile 35b-a3b`: every routed expert resident on the GPUs) |
-| `capy-serve-inkling2-mini.sh` | launcher for Inkling 2 Mini on two 16 GB boards (text only, one request at a time, 253,952-token context with 4096-token prefill blocks, both of its drafters (`--spec auto`); `NINFER_DRAFTER=1` uses the DSpark drafter alone; `NINFER_LOOPCD=1` adds LoopCD) |
+| `capy-serve-inkling2-mini.sh` | launcher for Inkling 2 Mini on two 16 GB boards (one request at a time, 253,952-token context with 4096-token prefill blocks, both of its drafters (`--spec auto`); `NINFER_DRAFTER=1` uses the DSpark drafter alone; `NINFER_LOOPCD=1` adds LoopCD; `--vision --vision-device 1` after an artifact with its tower serves images and reserves less context, 221,184 tokens with both drafters) |
 | `chat_templates/` | `qwen3_8.jinja` (NInfer's Qwen3.8 chat template, which the launchers pass with `--chat-template`; it accepts the `developer` role and Responses `instructions`, needed by Codex CLI) and its `LICENSE` |
 | `SHA256SUMS` | digests of every file above; check with `sha256sum -c SHA256SUMS` |
 

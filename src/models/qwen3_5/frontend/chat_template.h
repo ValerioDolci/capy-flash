@@ -4,6 +4,7 @@
 #include "text/jinja.h"
 
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/vision/prompt_media.h"
 #include <ninfer/types.h>
 
 #include <cstddef>
@@ -43,22 +44,17 @@ enum class ChatPartKind {
     Video,
 };
 
-enum class Modality : std::uint8_t {
-    Image = 1,
-    Video = 2,
-};
-
 struct MediaPlaceholderByteSpec {
     text::ByteSpan bytes;
-    Modality modality      = Modality::Image;
-    std::size_t item_index = 0;
+    vision::Modality modality = vision::Modality::Image;
+    std::size_t item_index    = 0;
 };
 
 struct MediaTokenRunByteSpec {
     text::ByteSpan bytes;
-    Modality modality       = Modality::Image;
-    std::size_t item_index  = 0;
-    std::size_t frame_index = 0;
+    vision::Modality modality = vision::Modality::Image;
+    std::size_t item_index    = 0;
+    std::size_t frame_index   = 0;
 };
 
 struct MediaData {

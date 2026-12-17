@@ -1,11 +1,10 @@
 #pragma once
 
 #include "artifact/binder.h"
+#include "artifact/shard_projection.h"
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/load/bindings.h"
 
-#include <array>
-#include <functional>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -13,9 +12,7 @@
 
 namespace ninfer::models::qwen3_5::loading {
 
-// Tensor-parallel placement of one logical parameter, in the parameter's own coordinates:
-// `ranges[d]` are the rows (Rows) or columns (Columns) device d computes with. The artifact
-// objects stay opaque; parent_placements() maps these ranges through each Binding part.
+// Tensor-parallel placement of one logical parameter (artifact::LogicalShard).
 //
 // Dense Qwen3.5 at tp > 1 (heads always split into contiguous per-rank blocks, which keeps every
 // GDN value head with its key head and every query head with its KV head):
@@ -68,32 +65,26 @@ namespace ninfer::models::qwen3_5::loading {
 // vocabulary-split text/output_head or combines the argmax of the split proposal head; the
 // rank-0 drafter requires the whole optimized proposal head (plan_load rejects a masked draft
 // with the full head at tp > 1).
-struct LogicalShard {
-    artifact::ShardAxis axis = artifact::ShardAxis::Replicated;
-    int device               = 0; // Holder under SingleDevice.
-    std::array<std::vector<artifact::SliceRange>, artifact::kMaximumDevices> ranges;
-};
+//
+// Throws std::invalid_argument for a parameter without a tensor-parallel rule, for a head or
+// width that does not divide by options.tp, and for options validate_tensor_parallel_ranks()
+// rejects.
+[[nodiscard]] artifact::LogicalShard logical_shard(std::string_view name,
+                                                   const artifact::Shape& shape,
+                                                   const Config& config,
+                                                   const LoadOptions& options);
 
 // Throws std::invalid_argument unless options.tp is in [1, 2] and options.vision_rank names one
 // of its ranks. plan_load() checks this once before binding; logical_shard() and
 // parent_placements() check it again for their direct callers.
 void validate_tensor_parallel_ranks(const LoadOptions& options);
 
-// Throws std::invalid_argument for a parameter without a tensor-parallel rule, for a head or
-// width that does not divide by options.tp, and for options validate_tensor_parallel_ranks()
-// rejects.
-[[nodiscard]] LogicalShard logical_shard(std::string_view name, const artifact::Shape& shape,
-                                         const Config& config, const LoadOptions& options);
-
-using GeometryLookup = std::function<const WeightGeometry&(artifact::ObjectHandle)>;
-
-// Combines the logical placements of every parameter bound to one parent. Row ranges map
-// through the Binding parts to whole parent rows and must partition the parent; column ranges
-// must agree across parameters and partition its columns; complete-parent kinds must agree.
-// Indexed by object; parents that no parameter demands on a device stay empty.
+// The parent placements (artifact::ParentPlacements) of every parameter. Indexed by object;
+// parents that no parameter demands on a device stay empty.
 [[nodiscard]] std::vector<std::optional<artifact::ShardPlacement>>
 parent_placements(std::span<const PendingWeight> weights, std::size_t object_count,
-                  const GeometryLookup& geometry, const Config& config, const LoadOptions& options);
+                  const artifact::GeometryLookup& geometry, const Config& config,
+                  const LoadOptions& options);
 
 // Installs the combined placements on a Binder planned for options.tp devices. No-op at tp 1
 // unless options.embedding_host or a Qwen4Exp model, whose HostMapped parents need the resolver

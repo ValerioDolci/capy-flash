@@ -641,13 +641,16 @@ cmake --build build --parallel --target ninfer_sliding_window_attention_bench
 ```
 
 `ninfer_packed_softmax_attention_bench` measures the public dense Attention over `--segments`
-independent segments of `--length` tokens each (the Vision tower's equal-length form).
+independent segments of `--length` tokens each (the Vision tower's equal-length form), at either
+registered profile: `--head-dim 72` (the default, Qwen's tower) or `--head-dim 64` (Inkling 2's,
+one segment of 1 + P rows per image).
 
 ```bash
 cmake --build build --parallel --target ninfer_packed_softmax_attention_bench
 ./build/bench/ninfer_packed_softmax_attention_bench \
   --segments 16 --length 256 \
   --execution graph --cache cold --warmup 10 --repeat 61
+./build/bench/ninfer_packed_softmax_attention_bench --head-dim 64 --segments 1 --length 4097
 ```
 
 The bandwidth and FLOP fields are semantic useful-work models. They do not infer private scratch
@@ -803,6 +806,18 @@ cmake --build build --parallel --target ninfer_bf16_linear_add_bench
   --t-sweep 1024,1536,2048 --route production --warmup 10 --repeat 50
 ./build/bench/ninfer_bf16_linear_add_bench \
   --t-sweep 1024 --route production --profile
+```
+
+## BF16 Linear with bias benchmark
+
+`ninfer_bf16_linear_bias_bench` measures `ops::linear` with its bias operand at the Inkling 2 vision
+tower's four biased projections (`qkv`, `output`, `fc1`, `fc2`) over T = 1 + P rows, against the
+bias-free generic BF16 route of the same shape (arms alternated A B B A, one call per sample after
+an L2 flush).
+
+```bash
+cmake --build build --parallel --target ninfer_bf16_linear_bias_bench
+./build/bench/ninfer_bf16_linear_bias_bench [--tokens T]... [--shape qkv|output|fc1|fc2]... [--repeats N]
 ```
 
 ## FP8 LinearAdd Op benchmark
@@ -1003,6 +1018,15 @@ cmake --build build --parallel --target \
   [--tokens T[,T...]] [--candidate-block B] [--cold-graph] [--warmup N] [--repeat N]
 ./build/bench/ninfer_gelu_bench [--mode tanh|exact --columns C] [--control]
 ./build/bench/ninfer_add_bias_bench [--d D --columns C] [--control]
+```
+
+The Inkling 2 tower's LayerScale update and axial RoPE have their own benchmarks at its geometry
+(D = 1024, 16 heads of 64, T = 1 + P rows; P of 16, 1024, 4096 and 16384 patches by default):
+
+```bash
+cmake --build build --parallel --target ninfer_scaled_residual_add_bench ninfer_rope_axial_2d_bench
+./build/bench/ninfer_scaled_residual_add_bench [--d D] [--tokens T[,T...]] [--control]
+./build/bench/ninfer_rope_axial_2d_bench [--patches P[,P...]]
 ```
 
 Aligned registered shapes use 16-byte BF16 packs in the cache-sized regime. GELU and AddBias

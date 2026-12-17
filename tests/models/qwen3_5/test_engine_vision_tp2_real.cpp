@@ -223,6 +223,16 @@ int exercise_rejections(const char* artifact) {
            "a vision_device without Vision was accepted");
     expect(rejected([](ninfer::EngineOptions& o) { o.max_vision_tokens = 32; }, artifact),
            "a max_vision_tokens below 64 was accepted");
+    expect(rejected(
+               [](ninfer::EngineOptions& o) {
+                   o.enable_vision            = false;
+                   o.max_vision_tokens        = std::nullopt;
+                   o.max_prompt_vision_tokens = 65'536;
+               },
+               artifact),
+           "a max_prompt_vision_tokens without Vision was accepted");
+    expect(rejected([](ninfer::EngineOptions& o) { o.max_prompt_vision_tokens = 255; }, artifact),
+           "a max_prompt_vision_tokens below max_vision_tokens was accepted");
     return failures;
 }
 

@@ -3,6 +3,7 @@ add_library(ninfer_artifact STATIC
   formats.cpp
   layouts.cpp
   slices.cpp
+  shard_projection.cpp
   file_io.cpp
   reader.cpp
   binder.cpp

@@ -32,6 +32,15 @@ if(MSVC)
                       "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/Zc:preprocessor,/Zc:__cplusplus>")
 endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)        # clangd / IDE tooling
+# The engine archives also go whole into the shared library of the tests and benchmarks
+# (src/CMakeLists.txt), so all code is position independent, whether or not those are built.
+# Functions stay bound within their translation unit, as in an executable, so the compiler keeps
+# inlining them.
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fno-semantic-interposition>"
+                      "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-semantic-interposition>")
+endif()
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()

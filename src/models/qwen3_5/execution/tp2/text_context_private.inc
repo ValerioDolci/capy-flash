@@ -53,7 +53,7 @@ void mtp_prompt_chunk_tp2(std::span<const int> alignment_ids, std::uint32_t base
                           int base_i, bool is_last, const RankTensors& mtp_input,
                           const RankTensors& positions, const RankTensors& rope_positions,
                           ops::CausalAttentionExecutionEnvelope chunk_envelope, bool multimodal,
-                          const VisionChunk& vision_chunk);
+                          const vision::Chunk& vision_chunk);
 void mtp_prefill_chunk_tp2(const Tensor& ids, const RankTensors& hidden,
                            const Tensor* input_embeddings, const RankTensors& positions,
                            const RankTensors& rope_positions,

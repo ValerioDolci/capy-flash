@@ -858,6 +858,17 @@ int main() {
     failures += check(serve_usage_text("ninfer-serve").find("--turn-anchors") != std::string::npos,
                       "serve help omits --turn-anchors");
     {
+        // Each anchor option's default sits under its own name.
+        const std::string usage   = serve_usage_text("ninfer-serve");
+        const std::size_t limit   = usage.find("  --max-long-anchors-per-continuation <N>\n");
+        const std::size_t anchors = usage.find("  --turn-anchors <N>\n");
+        const std::size_t next    = usage.find("  --no-endpoint-reuse\n");
+        failures += check(limit < anchors && anchors < next &&
+                              usage.find("    default: 2\n", limit) < anchors &&
+                              usage.find("    default: 0 at tp 2", anchors) < next,
+                          "serve help does not give each anchor option its own default");
+    }
+    {
         const auto off = parse({"ninfer-serve", "model.ninfer", "--no-endpoint-reuse"});
         failures +=
             check(defaults.context_cache.resume_session_endpoints &&
@@ -1286,6 +1297,27 @@ int main() {
             rejects({"ninfer-serve", "model.ninfer", "--vision", "--max-vision-tokens", "16385"}) &&
             !rejects({"ninfer-serve", "model.ninfer", "--vision", "--max-vision-tokens", "64"}),
         "--max-vision-tokens accepted a value outside [64,16384]");
+    const ServeOptions prompt_vision =
+        parse({"ninfer-serve", "model.ninfer", "--vision", "--max-vision-tokens", "4096",
+               "--max-prompt-vision-tokens", "65536"});
+    failures +=
+        check(prompt_vision.max_prompt_vision_tokens == 65536U && !vision.max_prompt_vision_tokens,
+              "--max-prompt-vision-tokens was not parsed");
+    failures +=
+        check(rejects({"ninfer-serve", "model.ninfer", "--max-prompt-vision-tokens", "65536"}) &&
+                  rejects({"ninfer-serve", "model.ninfer", "--vision", "--max-vision-tokens",
+                           "4096", "--max-prompt-vision-tokens", "4095"}) &&
+                  !rejects({"ninfer-serve", "model.ninfer", "--vision", "--max-vision-tokens",
+                            "4096", "--max-prompt-vision-tokens", "4096"}) &&
+                  rejects({"ninfer-serve", "model.ninfer", "--vision", "--max-prompt-vision-tokens",
+                           "-1"}),
+              "--max-prompt-vision-tokens was accepted without --vision or below one item");
+    // Without --max-vision-tokens the item ceiling is the model's default (16384 on Qwen, 4096 on
+    // Inkling 2): the Engine checks the prompt ceiling against it once the artifact is known.
+    failures += check(!rejects({"ninfer-serve", "model.ninfer", "--vision",
+                                "--max-prompt-vision-tokens", "4096"}),
+                      "--max-prompt-vision-tokens below the Qwen item default was refused before "
+                      "the model was known");
 
     // --profile: the launcher configuration, overridden by explicit flags in any position.
     const ServeOptions flash = parse({"ninfer-serve", "model.ninfer", "--profile", "flash-next"});
@@ -1424,6 +1456,10 @@ int main() {
         parse({"ninfer-serve", "model.ninfer", "--profile", "27b", "--no-vision"});
     failures += check(!blind.enable_vision && !blind.vision_device && !blind.max_vision_tokens,
                       "--no-vision does not drop the profile's Vision options");
+    failures += check(!parse({"ninfer-serve", "model.ninfer", "--profile", "27b",
+                              "--max-prompt-vision-tokens", "65536", "--no-vision"})
+                           .max_prompt_vision_tokens,
+                      "--no-vision does not drop --max-prompt-vision-tokens");
     failures += check(rejects({"ninfer-serve", "model.ninfer", "--profile", "huge"}) &&
                           rejects({"ninfer-serve", "model.ninfer", "--profile"}),
                       "an unknown or missing --profile was accepted");

@@ -32,6 +32,7 @@ struct Options {
     bool enable_vision = false;
     std::optional<int> vision_device;
     std::optional<std::uint32_t> max_vision_tokens;
+    std::optional<std::uint32_t> max_prompt_vision_tokens;
     bool use_cuda_graph = true;
     bool tp_mailbox     = true;
     bool embedding_host = false;

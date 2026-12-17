@@ -3,6 +3,7 @@
 
 #include "ops/linear_pair/q8/q8_pair_kernels.h"
 #include "ops/common/token_slices.h"
+#include "ops/common/validate.h"
 
 #include <array>
 #include <cstdint>
@@ -81,10 +82,6 @@ void require_pair_weights(const Weight& first_weight, const Weight& second_weigh
         first_weight.padded_shape[1] != second_weight.padded_shape[1]) {
         throw std::invalid_argument("q8 pair: weights must be matching Q8G32 RowSplit matrices");
     }
-}
-
-bool aligned_to(const void* pointer, std::uintptr_t alignment) {
-    return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
 }
 
 void require_pair_operands(const Tensor& x, const Weight& first_weight, const Weight& second_weight,

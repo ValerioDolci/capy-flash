@@ -40,17 +40,15 @@ Json history_tool_arguments(const ToolCall& call) {
 
 Json message_value(const ChatMessage& message) {
     Json value{{"role", role_name(message.role)}};
-    for (const MessagePart& part : message.parts) {
-        if (part.kind != MessagePartKind::Text) {
-            throw std::invalid_argument("the Inkling 2 frontend does not accept media input yet");
-        }
-    }
-    if (message.parts.size() <= 1) {
+    if (message.parts.size() <= 1 &&
+        (message.parts.empty() || message.parts.front().kind == MessagePartKind::Text)) {
         value["content"] = message.parts.empty() ? std::string() : message.parts.front().text;
     } else {
         value["content"] = Json::array();
         for (const MessagePart& part : message.parts) {
-            value["content"].push_back({{"type", "text"}, {"text", part.text}});
+            value["content"].push_back(part.kind == MessagePartKind::Media
+                                           ? Json{{"type", "image"}}
+                                           : Json{{"type", "text"}, {"text", part.text}});
         }
     }
     if (!message.reasoning_content.empty()) {

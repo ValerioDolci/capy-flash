@@ -33,10 +33,6 @@ __device__ __forceinline__ unsigned q5_sliced_k_integer_pair(std::uint8_t code, 
     return result.bits;
 }
 
-__device__ __forceinline__ int q5_sliced_k_swizzle(int row, int col) {
-    return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
-}
-
 template <class Schedule, bool Full, bool FullTokens, class Output, class Epilogue, class RowPolicy>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_sliced_k_mma_kernel(
@@ -134,7 +130,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_sli
                 valid ? std::int64_t(token0 + token) * logical_k + (first_group + warp) * 64 + k8
                       : 0;
             cp_async_zfill<16, Schedule::kActivationCache>(
-                &shared.staging.x[slot][warp][token][q5_sliced_k_swizzle(token, k8)], x + index,
+                &shared.staging.x[slot][warp][token][gemm_swz64(token, k8)], x + index,
                 valid ? 16 : 0);
         }
         cp_commit();
@@ -175,9 +171,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_sli
                     const int br = ni * 8 + (lane & 7);
                     const int bk = ks * 16 + (((lane >> 3) & 1) * 8);
                     unsigned b0, b1;
-                    ldmatrix_x2(
-                        b0, b1,
-                        smem_addr(&shared.staging.x[slot][warp][br][q5_sliced_k_swizzle(br, bk)]));
+                    ldmatrix_x2(b0, b1,
+                                smem_addr(&shared.staging.x[slot][warp][br][gemm_swz64(br, bk)]));
                     mma_bf16(group_acc[mi][ni][0], group_acc[mi][ni][1], group_acc[mi][ni][2],
                              group_acc[mi][ni][3], a0, a1, a2, a3, b0, b1);
                 }

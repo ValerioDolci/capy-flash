@@ -14,26 +14,12 @@ namespace {
 using ninfer::test::linear_add::ShapeCase;
 using ninfer::test::linear_add::WeightFormat;
 
-template <class Callable>
-int expect_invalid(Callable&& callable, const char* label) {
-    try {
-        callable();
-    } catch (const std::invalid_argument&) { return 0; } catch (const std::exception& error) {
-        std::cerr << label << ": expected invalid_argument, got " << error.what() << '\n';
-        return 1;
-    }
-    std::cerr << label << ": expected invalid_argument\n";
-    return 1;
-}
-
 int bf16_a16_rejections() {
     int failures = 0;
-    failures += expect_invalid(
-        [] {
-            (void)ninfer::ops::linear_add_workspace_capacity_bytes(ninfer::QType::BF16, 5120, 6143,
-                                                                   1, 32);
-        },
-        "BF16_A16 LinearAdd workspace shape");
+    failures += ninfer::test::expect_invalid_argument("BF16_A16 LinearAdd workspace shape", [] {
+        (void)ninfer::ops::linear_add_workspace_capacity_bytes(ninfer::QType::BF16, 5120, 6143, 1,
+                                                               32);
+    });
 
     ninfer::DeviceBuffer input(static_cast<std::size_t>(6144) * sizeof(std::uint16_t));
     ninfer::DeviceBuffer residual(static_cast<std::size_t>(5120) * sizeof(std::uint16_t));
@@ -47,8 +33,9 @@ int bf16_a16_rejections() {
     ninfer::Tensor x(input.p, ninfer::DType::BF16, {6144, 1});
     ninfer::Tensor out(residual.p, ninfer::DType::BF16, {5120, 1});
     ninfer::WorkspaceArena workspace(1);
-    failures += expect_invalid([&] { ninfer::ops::linear_add(x, weight, out, workspace, nullptr); },
-                               "BF16_A16 LinearAdd weight layout");
+    failures += ninfer::test::expect_invalid_argument("BF16_A16 LinearAdd weight layout", [&] {
+        ninfer::ops::linear_add(x, weight, out, workspace, nullptr);
+    });
     return failures;
 }
 

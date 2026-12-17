@@ -15,6 +15,9 @@ void rope_launch(const Tensor& positions, int rotary_dim, float theta, Tensor& q
 void rope_single_launch(const Tensor& positions, int rotary_dim, float theta, Tensor& x,
                         cudaStream_t stream);
 
+void rope_axial_2d_launch(const Tensor& positions, float theta, Tensor& q, Tensor& k,
+                          cudaStream_t stream);
+
 // The YaRN table of rope_install_text_yarn: inverse frequency of each rotary pair and the
 // factor on cos and sin.
 struct TextRopeYarn {

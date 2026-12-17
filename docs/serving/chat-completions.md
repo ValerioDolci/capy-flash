@@ -308,9 +308,10 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 OpenAI image and video sources may be HTTP(S) URLs or base64 data URLs.
 
 Text and media requests use one complete-prompt context contract. After chat-template rendering and
-media-token expansion, the result must fit Engine `--max-context`. The current Vision runtime also
-has a 32,768 merged-token envelope (131,072 raw patches); the effective Vision limit is therefore
-`min(--max-context, 32768)`. There is no fixed image/video item-count limit: item count is admitted
+media-token expansion, the result must fit Engine `--max-context`. All media of one prompt also
+share a merged-token ceiling, `--max-prompt-vision-tokens` (default 32,768, 131,072 raw patches);
+the effective Vision limit is `min(--max-context, --max-prompt-vision-tokens)`, and the rejection
+message gives the prompt's tokens and the ceiling. There is no fixed image/video item-count limit: item count is admitted
 through aggregate source-byte, decoded-pixel, raw-patch, Vision-token, and live-memory budgets.
 
 Media cache misses run as independent decode → resize → BF16-pack tasks on a bounded host worker

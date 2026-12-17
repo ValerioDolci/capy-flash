@@ -5,6 +5,7 @@
 #include "ops/linear_topk/linear_topk_launch.h"
 #include "ops/linear_topk/linear_topk_workspace.h"
 #include "ninfer/ops/tp2/linear_topk.h"
+#include "ops/common/validate.h"
 
 #include <cstddef>
 #include <algorithm>
@@ -21,9 +22,7 @@ enum class HeadProfile : std::uint8_t {
     Q4Optimized,
 };
 
-bool aligned_to(const void* pointer, std::uintptr_t alignment) {
-    return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
-}
+using detail::aligned_to;
 
 bool overlaps(const void* lhs, std::size_t lhs_bytes, const void* rhs, std::size_t rhs_bytes) {
     if (lhs == nullptr || rhs == nullptr || lhs_bytes == 0 || rhs_bytes == 0) { return false; }

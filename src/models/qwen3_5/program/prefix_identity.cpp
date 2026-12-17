@@ -1,4 +1,7 @@
 #include "models/qwen3_5/program/prefix_identity.h"
+
+#include "models/vision/prefill_plan.h"
+
 #include <algorithm>
 #include <bit>
 #include <iterator>
@@ -7,52 +10,6 @@
 
 namespace ninfer::models::qwen3_5::detail {
 namespace {
-
-bool same_grid(const VisionGrid& left, const VisionGrid& right) {
-    return left.temporal == right.temporal && left.height == right.height &&
-           left.width == right.width;
-}
-
-bool same_spans(const std::vector<TokenSpan>& left, const std::vector<TokenSpan>& right) {
-    return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin(),
-                                                     [](const TokenSpan& a, const TokenSpan& b) {
-                                                         return a.begin == b.begin &&
-                                                                a.count == b.count;
-                                                     });
-}
-
-bool same_item(const VisionItem& left, const VisionItem& right) {
-    return left.modality == right.modality && same_grid(left.grid, right.grid) &&
-           left.patch_begin == right.patch_begin && left.patch_count == right.patch_count &&
-           left.content_digest == right.content_digest && left.timestamps == right.timestamps &&
-           same_spans(left.token_spans, right.token_spans);
-}
-
-bool prefix_item_count(const std::vector<VisionItem>& items, std::size_t tokens,
-                       std::size_t* count) {
-    *count          = 0;
-    bool saw_suffix = false;
-    for (const VisionItem& item : items) {
-        if (item.token_spans.empty()) { return false; }
-        const TokenSpan& first = item.token_spans.front();
-        const TokenSpan& last  = item.token_spans.back();
-        if (first.count == 0 || last.count == 0 ||
-            last.begin > std::numeric_limits<std::size_t>::max() - last.count) {
-            return false;
-        }
-        const std::size_t end = last.begin + last.count;
-        if (end <= tokens) {
-            if (saw_suffix) { return false; }
-            ++*count;
-        } else if (first.begin >= tokens) {
-            saw_suffix = true;
-        } else {
-            // A reusable frontier may not divide the consumers of one Vision item.
-            return false;
-        }
-    }
-    return true;
-}
 
 using DigestPair = std::array<std::uint64_t, 2>;
 
@@ -73,24 +30,10 @@ void mix_digest(DigestPair& digest, std::uint64_t value) noexcept {
     }
 }
 
-void mix_vision_item(DigestPair& digest, const VisionItem& item) noexcept {
+void mix_vision_item(DigestPair& digest, const vision::Item& item) noexcept {
     mix_digest(digest, kVisionDigestDomain);
-    mix_digest(digest, static_cast<std::uint8_t>(item.modality));
-    mix_digest(digest, static_cast<std::uint32_t>(item.grid.temporal));
-    mix_digest(digest, static_cast<std::uint32_t>(item.grid.height));
-    mix_digest(digest, static_cast<std::uint32_t>(item.grid.width));
-    mix_digest(digest, item.patch_begin);
-    mix_digest(digest, item.patch_count);
-    for (const std::uint8_t byte : item.content_digest) { mix_digest(digest, byte); }
-    mix_digest(digest, item.timestamps.size());
-    for (const double timestamp : item.timestamps) {
-        mix_digest(digest, std::bit_cast<std::uint64_t>(timestamp));
-    }
-    mix_digest(digest, item.token_spans.size());
-    for (const TokenSpan& span : item.token_spans) {
-        mix_digest(digest, span.begin);
-        mix_digest(digest, span.count);
-    }
+    vision::for_each_identity_word(item,
+                                   [&digest](std::uint64_t word) { mix_digest(digest, word); });
 }
 
 void append_digest(std::vector<DigestPair>& digests, TokenId token, std::uint8_t token_type,
@@ -115,12 +58,12 @@ void append_digest(std::vector<DigestPair>& digests, TokenId token, std::uint8_t
     digests.push_back(digest);
 }
 
-std::size_t checked_vision_end(const VisionItem& item, std::size_t prompt_tokens) {
+std::size_t checked_vision_end(const vision::Item& item, std::size_t prompt_tokens) {
     if (item.token_spans.empty()) {
         throw std::invalid_argument("Vision shortlist item has no token spans");
     }
     std::size_t previous_end = 0;
-    for (const TokenSpan& span : item.token_spans) {
+    for (const vision::TokenSpan& span : item.token_spans) {
         if (span.count == 0 || span.begin > prompt_tokens ||
             span.count > prompt_tokens - span.begin || span.begin < previous_end) {
             throw std::invalid_argument("Vision shortlist item has invalid token spans");
@@ -203,13 +146,13 @@ void ResidentPrefixIdentity::truncate(std::size_t tokens) {
     if (tokens > size()) {
         throw std::out_of_range("cannot extend resident prefix identity by truncation");
     }
-    std::size_t retained_items = 0;
-    if (!prefix_item_count(vision_items_, tokens, &retained_items)) {
+    const std::optional<std::size_t> retained_items = vision::covered_items(vision_items_, tokens);
+    if (!retained_items) {
         throw std::logic_error("resident prefix truncation divides a Vision item");
     }
     token_types_.resize(tokens);
     for (auto& axis : positions_) { axis.resize(tokens); }
-    vision_items_.resize(retained_items);
+    vision_items_.resize(*retained_items);
     rewrite_execution_frontiers_.erase(std::upper_bound(rewrite_execution_frontiers_.begin(),
                                                         rewrite_execution_frontiers_.end(), tokens),
                                        rewrite_execution_frontiers_.end());
@@ -235,15 +178,12 @@ bool ResidentPrefixIdentity::matches(const PreparedPromptData& prompt, std::size
         }
     }
 
-    std::size_t incoming_items = 0;
-    std::size_t resident_items = 0;
-    if (!prefix_item_count(prompt.vision_items, count, &incoming_items) ||
-        !prefix_item_count(vision_items_, count, &resident_items) ||
-        incoming_items != resident_items) {
-        return false;
-    }
-    for (std::size_t i = 0; i < incoming_items; ++i) {
-        if (!same_item(prompt.vision_items[i], vision_items_[i])) { return false; }
+    const std::optional<std::size_t> incoming_items =
+        vision::covered_items(prompt.vision_items, count);
+    const std::optional<std::size_t> resident_items = vision::covered_items(vision_items_, count);
+    if (!incoming_items || !resident_items || *incoming_items != *resident_items) { return false; }
+    for (std::size_t i = 0; i < *incoming_items; ++i) {
+        if (!vision::same_item(prompt.vision_items[i], vision_items_[i])) { return false; }
     }
     const auto incoming_end =
         std::upper_bound(prompt.identity.rewrite_execution_frontiers.begin(),
@@ -274,14 +214,12 @@ bool ResidentPrefixIdentity::prefix_equals(const ResidentPrefixIdentity& other,
             return false;
         }
     }
-    std::size_t left_items  = 0;
-    std::size_t right_items = 0;
-    if (!prefix_item_count(vision_items_, count, &left_items) ||
-        !prefix_item_count(other.vision_items_, count, &right_items) || left_items != right_items) {
-        return false;
-    }
-    for (std::size_t index = 0; index < left_items; ++index) {
-        if (!same_item(vision_items_[index], other.vision_items_[index])) { return false; }
+    const std::optional<std::size_t> left_items = vision::covered_items(vision_items_, count);
+    const std::optional<std::size_t> right_items =
+        vision::covered_items(other.vision_items_, count);
+    if (!left_items || !right_items || *left_items != *right_items) { return false; }
+    for (std::size_t index = 0; index < *left_items; ++index) {
+        if (!vision::same_item(vision_items_[index], other.vision_items_[index])) { return false; }
     }
     const auto left_end  = std::upper_bound(rewrite_execution_frontiers_.begin(),
                                             rewrite_execution_frontiers_.end(), count);

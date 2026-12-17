@@ -11,6 +11,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <span>
 #include <string>
@@ -24,6 +25,7 @@ struct Resources {
     std::string_view tokenizer_config_json;
     std::string_view chat_template_jinja;
     std::string_view generation_config_json;
+    std::optional<ImageProcessorConfig> image_processor; // the vision component's, with --vision
 };
 
 struct InstanceInfo {

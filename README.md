@@ -20,7 +20,8 @@ Anthropic-compatible HTTP API, so agent tools such as Claude Code, Codex CLI and
 - **Inkling 2 Mini** is a mixture-of-experts model whose weights fit two GPUs: it runs entirely on them, split over
   two 16 GB cards, with the checkpoint's own weights and nothing requantized, and two drafters for speculative
   decoding (a fine-tuned DSpark drafter and Inco's DFlash2; its launcher's `--spec auto` picks one, or none, at every
-  step). Text only, up to sixteen requests decoded together ([what it does and does not do](#inkling-2-mini)).
+  step). Images once its tower is added to the artifact, up to sixteen requests decoded together
+  ([what it does and does not do](#inkling-2-mini)).
 - For agents: a prefix cache across turns, idle conversations moved to RAM (and optionally to disk) instead of being
   recomputed, and the expert cache follows the conversation. For long contexts Flash-Next can also keep the KV cache
   of the conversations being generated in RAM (`--kv-ram-active`), with one request or several at once.
@@ -29,7 +30,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.8**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.9**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA or Thinking Machines.
 
@@ -119,8 +120,9 @@ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   [Vision artifact](https://huggingface.co/Feyd89/Qwen3.8-Flash-Next-NVFP4-Vision-capy-flash), which `install.sh` does
   not fetch, and `--vision`. The Qwen4-35B-A3B artifact includes its tower; its launcher loads it with `--vision
   --vision-device 1 --max-vision-tokens 4096` after the artifact. For the 64 GB edition, `python tools/capy_flash/add_vision.py --text <GSQ-RCO dir> --out
-  <dir>` copies that tower into a new artifact beside it (it fetches only the tower's 0.45 GiB). Inkling 2 Mini is
-  text only: `--vision` is refused at startup.
+  <dir>` copies that tower into a new artifact beside it (it fetches only the tower's 0.45 GiB). The Inkling 2 Mini
+  artifact is text only; `add_vision.py` adds its tower the same way (0.64 GB), and `--vision --vision-device 1` after
+  the artifact loads it (its launcher then reserves a smaller context: [Inkling 2 Mini](#inkling-2-mini)).
 - **Keep it running.** `ninfer-serve` exits with status 2 when the Engine fails, so run it under a supervisor that
   restarts it: a systemd unit and a llama-swap entry are in [examples/serving](examples/serving).
 - By hand: download a [release](https://github.com/ValerioDolci/capy-flash/releases) tarball
@@ -283,7 +285,7 @@ tensor headers, converts and runs a synthetic checkpoint of the exact geometry a
 ## Inkling 2 Mini
 
 Inkling 2 Mini (`Inkling2LoopForConditionalGeneration`) is a 128-expert mixture-of-experts model with a looped core.
-capy-flash runs its text part on two 16 GB GPUs from the original checkpoint: the NVFP4
+capy-flash runs it on two 16 GB GPUs from the original checkpoint: the NVFP4
 experts of layers 0-19 and the MXFP8 experts of layers 20-23 are copied into the artifact as they are, the dense
 weights keep their BF16 values, and nothing is requantized. The published artifact carries two drafters for
 speculative decoding, which leave the generated text unchanged
@@ -402,9 +404,27 @@ its projections stored in 8 bits). `--spec auto`, the launcher's default, choose
   [serving guide](docs/serving/capy-flash.md#on-inkling-2-mini).
 - **What it does:** chat over the same OpenAI and Anthropic endpoints, streaming, reasoning in its own field, tool
   calls, thinking budgets, stop strings, temperature / top-k (up to 20) / top-p / min-p and penalties, reuse of
-  the previous conversation's prefix (on the GPUs only), and speculative decoding with either drafter or both.
-  Reasoning cannot be switched off: `enable_thinking=false` selects the lowest effort. The chat template is the
-  checkpoint's own.
+  the previous conversation's prefix (on the GPUs only), speculative decoding with either drafter or both, and
+  images (below). Reasoning cannot be switched off: `enable_thinking=false` selects the lowest effort. The chat
+  template is the checkpoint's own.
+- **Images:** the published artifact is text only. `python tools/capy_flash/add_vision.py --text <artifact> --out
+  <dir>` (from the repository root, with PyTorch and NumPy as for the conversion) writes a copy with the
+  checkpoint's image tower (0.64 GB, fetched alone from the pinned checkpoint; 21.0 GB from the published 20.3 GB
+  artifact, which stays as it is), and `--vision --vision-device 1` after it loads the tower on the second card
+  (about 0.6 GiB of its VRAM: the tower and an 18 MiB handoff, which the first card holds as well):
+  ```bash
+  python3 tools/capy_flash/add_vision.py --out ~/capy-flash/models/inkling2-mini-vision \
+    --text ~/capy-flash/models/inkling2-mini/capy-flash-inkling2-mini-nvfp4.ninfer
+  ~/capy-flash/current/capy-serve-inkling2-mini.sh \
+    ~/capy-flash/models/inkling2-mini-vision/capy-flash-inkling2-mini-nvfp4_vision.ninfer --vision --vision-device 1
+  ```
+  With `--vision` among its flags the launcher reserves less context, unless `NINFER_MAX_CONTEXT` is set: 221,184
+  tokens with both drafters (196,608 with LoopCD), 245,760 with the DSpark drafter alone (221,184 with LoopCD). Each
+  is the largest multiple of 8,192 that starts on two 16 GB cards and answers a 2560x2560 image, with about 130-180
+  MiB free per card; `--max-context` after the artifact wins. Images arrive as `image_url` parts, as for the other
+  models; one image takes one merged token per 40x40 pixels, up to `--max-vision-tokens` (4,096 by default: a larger
+  image is resized to fit), and the images of one prompt up to `--max-prompt-vision-tokens` (32,768; over it the
+  request gets HTTP 400 `media_budget_exceeded`). Video and images in `ninfer-perplexity` are not supported.
 - **Reasoning effort:** `reasoning_effort` in a Chat Completions request (`reasoning.effort` on Responses,
   `output_config.effort` on Anthropic Messages) selects it: none 0.0, minimal 0.1, low 0.2, medium 0.7, high 0.9,
   xhigh and max 0.99; other names are refused. Chat Completions also takes a number in [0, 0.99]. A request without
@@ -420,7 +440,7 @@ its projections stored in 8 bits). `--spec auto`, the launcher's default, choose
   only one decoding. On two RTX 5070 Ti with LoopCD, 300-token prompts and 512-token answers: 186 tok/s for one
   request, 270, 373, 473 and 551 tok/s in total for 2, 4, 8 and 16 decoding together. Each request of 16 takes about
   90 MiB of fixed state per card besides its KV (`--max-context 32768` leaves a pool of 163,840 tokens with LoopCD).
-- **What it does not do (yet):** images (`--vision` is refused); `--lm-head-draft` (refused);
+- **What it does not do (yet):** video; `--lm-head-draft` (refused);
   the context cache with more than one request at a time; more than sixteen; one 16 GB card; structured
   output and grammars; `tool_choice` other than automatic; the RAM and disk tiers of the context cache
   (`--disk-cache-dir` is refused) and shared prefixes between conversations; a
@@ -637,7 +657,7 @@ Claude Opus 5): [agentic coding bench](docs/reports/agentic-bench.md).
   and long streamed prefills differ in the last bits; quality is measured with that in place.
 - Decode of Flash-Next is bound by host-RAM bandwidth for the experts computed on the CPU (about 270-300 per MTP
   window), so a slower CPU or RAM decodes slower.
-- Inkling 2 Mini: text only, up to sixteen requests at a time (no context cache above one), no structured output, two
+- Inkling 2 Mini: images need its tower added to the published artifact; up to sixteen requests at a time (no context cache above one), no structured output, two
   16 GB GPUs (one 32 GB card not
   verified), quality not measured with benchmarks; a drafter can decode slower than none when few of its drafts are
   accepted; `--spec auto`, the launcher's default, stays a few per cent below the better of the two drafters on
@@ -660,6 +680,19 @@ greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/READM
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.17.9** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.9)): images on Inkling 2 Mini,
+a smaller engine
+- Inkling 2 Mini reads images with `--vision`, off by default. `tools/capy_flash/add_vision.py --text <artifact> --out <dir>`
+  adds the tower to the artifact you have (one 636.5 MB range request, not the 19.5 GB checkpoint). The tower's output is
+  as close to FP64 as the reference's own; the prepared pixels are the reference processor's, bit for bit. Based on the
+  branch of @chavdarb ([#154](https://github.com/ValerioDolci/capy-flash/issues/154)).
+- The Vision code Qwen and Inkling share lives in `src/models/vision/`; Qwen's Vision path gives the same bits.
+- `--max-prompt-vision-tokens N` caps the Vision tokens of one prompt (default 32,768), from
+  [#152](https://github.com/ValerioDolci/capy-flash/issues/152).
+- With `--turn-anchors 1`, clients that rewrite the last messages at every step reuse their prompt again.
+- About 1,700 lines of engine code less, with the same kernels; tests and benchmarks link one shared library, so a full
+  build takes 5.2 GB instead of 61 GB.
 
 **v0.17.8** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.8)): faster prompts on
 Qwen4-35B-A3B

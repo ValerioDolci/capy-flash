@@ -12,9 +12,12 @@
 #include "models/inkling2/execution/parameters.h"
 #include "models/inkling2/execution/prefetch_lane.h"
 #include "models/inkling2/execution/tp.h"
+#include "models/inkling2/execution/vision.h"
 #include "models/inkling2/program/program_impl.h"
 #include "models/inkling2/program/speculative/round.h"
+#include "models/inkling2/program/vision_control.h"
 #include "models/inkling2/state/visit_state.h"
+#include "models/load_options.h"
 #include "ninfer/ops/allreduce.h"
 #include "core/decode_graph.h"
 #include "ninfer/ops/argmax.h"
@@ -240,7 +243,11 @@ public:
             CUDA_CHECK(cudaMemset(backing_[at(r)]->p, 0, backing_[at(r)]->bytes));
             state_[at(r)] = std::make_unique<VisitState>(
                 DeviceSpan{backing_[at(r)]->p, backing_[at(r)]->bytes}, state_layout_[at(r)]);
-            work_[at(r)]              = std::make_unique<WorkspaceArena>(layout_.workspace_bytes);
+            // The forward's arena is the workspace's first workspace_bytes; the Vision regions
+            // follow (SequenceLayout::vision).
+            workspace_[at(r)] = std::make_unique<DeviceBuffer>(layout_.rank_workspace_bytes(r));
+            work_[at(r)]      = std::make_unique<WorkspaceArena>(
+                DeviceSpan{workspace_[at(r)]->p, layout_.workspace_bytes});
             const std::size_t columns = std::max(layout_.prefill_chunk, lanes_);
             ids_[at(r)]               = std::make_unique<DeviceBuffer>(columns * 4);
             positions_[at(r)]         = std::make_unique<DeviceBuffer>(columns * 4);
@@ -510,14 +517,43 @@ public:
     }
 
     std::optional<TokenId> prefill(std::uint32_t lane, std::span<const TokenId> tokens,
-                                   std::uint32_t position,
-                                   const ResolvedSamplingParameters* select) override {
+                                   std::uint32_t position, const ResolvedSamplingParameters* select,
+                                   const vision::Chunk* vision) override {
         require_lane(lane);
         bind(lane);
         run(tokens, position, select != nullptr ? 1 : 0, select != nullptr && host_choice(*select),
-            drafts(lane));
+            drafts(lane), vision);
         if (select == nullptr) { return std::nullopt; }
         return choose(*select, {}, position + std::uint32_t(tokens.size()) - 1U);
+    }
+
+    std::unique_ptr<vision::PrefillSession>
+    start_vision(const std::vector<vision::Item>& items,
+                 std::vector<std::shared_ptr<const vision::Payload>>& payloads,
+                 std::size_t prompt_tokens, std::vector<vision::UseSpan> uses) override {
+        const int encoder = layout_.vision_rank;
+        if (!layout_.vision[at(encoder)] || !parameters_[at(encoder)]->vision) {
+            throw std::logic_error("Inkling 2 execution has no Vision tower");
+        }
+        std::array<vision::Rank, 2> ranks{};
+        for (int r = 0; r < tp_; ++r) {
+            ranks[at(r)] = {&*execution_.dev[at(r)],
+                            DeviceSpan{workspace_[at(r)]->p, workspace_[at(r)]->bytes},
+                            &*layout_.vision[at(r)]};
+        }
+        const VisionConfig& config          = *parameters_[0]->model.config().vision;
+        const exec::VisionParameters& tower = *parameters_[at(encoder)]->vision;
+        return std::make_unique<vision::PrefillSession>(
+            std::span<const vision::Rank>(ranks.data(), at(tp_)), encoder, items, payloads,
+            prompt_tokens, std::move(uses), config.patch_features(),
+            [&config, &tower, &items](std::uint32_t item, std::span<const std::uint16_t> patches,
+                                      Tensor& output, const vision::Rank& rank) {
+                exec::encode_image(
+                    config, tower,
+                    build_vision_control(items[item].grid, config.merge_size, config.position_grid),
+                    patches, output, rank.workspace, *rank.plan, rank.device->stream);
+            },
+            handoff_peak_bytes_);
     }
 
     TokenId decode(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
@@ -599,11 +635,22 @@ public:
         if (drafter_) { sequence_bytes += drafter_->state_bytes() + drafter_->workspace_bytes(); }
         out.sequence = ArenaMemorySummary{sequence_bytes, sequence_bytes, sequence_bytes};
         out.workspace =
-            ArenaMemorySummary{work_[0]->capacity(), work_[0]->used(), work_[0]->peak_used()};
+            ArenaMemorySummary{workspace_[0]->bytes, work_[0]->used(), work_[0]->peak_used()};
         out.workspace_logical_peak_bytes = work_[0]->peak_used();
-        out.cuda_graph_allowance_bytes   = layout_.graph_allowance_bytes;
-        out.cuda_graph_observed_bytes    = graph_observed_bytes_;
-        out.kv_payload_bytes             = layout_.page_group_bytes *
+        if (const auto& plan = layout_.vision[0]) {
+            out.vision_workspace = VisionWorkspaceMemorySummary{
+                .aggregate_prompt_tokens = layout_.vision_prompt_tokens,
+                .max_item_tokens         = plan->max_merged_tokens,
+                .general_capacity_bytes  = plan->general_capacity_bytes,
+                .encode_peak_bytes       = plan->encode_peak_bytes,
+                .handoff_offset_bytes    = plan->handoff_offset_bytes,
+                .handoff_capacity_bytes  = plan->handoff_capacity_bytes,
+                .handoff_peak_bytes      = handoff_peak_bytes_,
+            };
+        }
+        out.cuda_graph_allowance_bytes = layout_.graph_allowance_bytes;
+        out.cuda_graph_observed_bytes  = graph_observed_bytes_;
+        out.kv_payload_bytes           = layout_.page_group_bytes *
                                (layout_.pool_pages != 0
                                     ? std::size_t(layout_.pool_pages)
                                     : std::size_t(state_layout_[0].pages) * state_layout_[0].lanes);
@@ -613,6 +660,7 @@ public:
 
     void reset_memory_peaks() noexcept override {
         for (int r = 0; r < tp_; ++r) { work_[at(r)]->reset_peak(); }
+        handoff_peak_bytes_ = 0;
     }
 
     std::vector<std::uint8_t> snapshot(std::uint32_t lane) const override {
@@ -845,13 +893,36 @@ private:
 
     // Runs `tokens` at `position` on every rank; the head writes the last `logit_columns` columns
     // (BF16, and FP32 after the soft cap when `capped`). With `feed` and a drafter, the call's
-    // states become the drafter's context.
+    // states become the drafter's context. With `vision`, the rows of its item among the tokens
+    // take the item's merged embeddings.
     void run(std::span<const TokenId> tokens, std::uint32_t position, std::int32_t logit_columns,
-             bool capped, bool feed = false) {
+             bool capped, bool feed = false, const vision::Chunk* vision = nullptr) {
         const auto T = static_cast<std::int32_t>(tokens.size());
         if (T == 0 || T > std::int32_t(layout_.prefill_chunk) || logit_columns > max_logits_ ||
             position + tokens.size() > layout_.capacity) {
             throw std::logic_error("Inkling 2 forward call exceeds its planned extent");
+        }
+        // The item's rows among the columns: one run, since an image is one span of the prompt.
+        std::array<exec::ForwardImage, 2> image{};
+        bool spliced = false;
+        if (vision != nullptr && vision->item) {
+            const std::span<const std::int32_t> rows = vision->token_positions;
+            const auto first = std::lower_bound(rows.begin(), rows.end(), std::int32_t(position));
+            const auto last  = std::lower_bound(first, rows.end(), std::int32_t(position) + T);
+            const auto count = std::int32_t(last - first);
+            if (count > 0) {
+                if (*(last - 1) - *first != count - 1) {
+                    throw std::logic_error("Inkling 2 image rows are not one run of the prompt");
+                }
+                const auto merged = std::int32_t(first - rows.begin());
+                const std::array<const Tensor*, 2> handoff{&vision->embeddings,
+                                                           &vision->peer_embeddings};
+                for (int r = 0; r < tp_; ++r) {
+                    image[at(r)] = {*first - std::int32_t(position),
+                                    handoff[at(r)]->slice(1, merged, count)};
+                }
+                spliced = true;
+            }
         }
         std::vector<std::int32_t> positions(tokens.size());
         std::iota(positions.begin(), positions.end(), std::int32_t(position));
@@ -872,7 +943,8 @@ private:
                                        .device     = execution_.dev[at(r)]->device,
                                        .state      = state_[at(r)].get(),
                                        .positions  = &position_tensors[at(r)],
-                                       .prefetch   = prefetch_[at(r)].get()};
+                                       .prefetch   = prefetch_[at(r)].get(),
+                                       .image      = spliced ? &image[at(r)] : nullptr};
         }
         // The drafter's context of the last calls first: this call's features replace them.
         if (feed && drafter_ && pending_width_ > 0) { catch_up(position); }
@@ -1276,7 +1348,12 @@ private:
     std::array<VisitStateLayout, 2> state_layout_;
     std::array<std::unique_ptr<DeviceBuffer>, 2> backing_, ids_, positions_, image_;
     std::array<std::unique_ptr<VisitState>, 2> state_;
+    // Each rank's workspace (SequenceLayout::rank_workspace_bytes) and the forward's arena over
+    // its first part.
+    std::array<std::unique_ptr<DeviceBuffer>, 2> workspace_;
     std::array<std::unique_ptr<WorkspaceArena>, 2> work_;
+    // The largest item output the Vision prefills held in the handoff.
+    std::size_t handoff_peak_bytes_ = 0;
     std::array<std::unique_ptr<exec::PrefetchLane>, 2> prefetch_;
     std::unique_ptr<DeviceBuffer> logits_mem_, capped_mem_, argmax_mem_;
     Tensor logits_, capped_;
@@ -1361,6 +1438,28 @@ SequenceLayout plan_sequence_layout(const exec::Parameters& parameters,
     const auto max_logits  = static_cast<std::int32_t>(layout.logit_columns);
     layout.workspace_bytes = exec::forward_workspace_bytes(
         logical, ranks, tp, std::int32_t(layout.forward_tokens), max_logits);
+    if (options.enable_vision) {
+        // One image of up to the item ceiling in the handoff; the encoding rank encodes over the
+        // forward's part of its workspace, which no forward uses meanwhile.
+        const auto& tower = parameters.model.config().vision;
+        if (!tower) {
+            throw std::logic_error("Inkling 2 Vision layout without the vision component");
+        }
+        const int encoder          = models::vision_rank(options);
+        layout.vision_rank         = encoder;
+        layout.vision[at(encoder)] = exec::plan_vision_workspace(
+            *tower,
+            std::min(options.max_context,
+                     options.max_vision_tokens.value_or(kDefaultMaxVisionTokens)),
+            layout.workspace_bytes);
+        if (tp == 2) {
+            layout.vision[at(1 - encoder)] =
+                vision::plan_receiver_workspace(*layout.vision[at(encoder)]);
+        }
+        layout.vision_prompt_tokens =
+            std::min(options.max_context,
+                     options.max_prompt_vision_tokens.value_or(kDefaultMaxPromptVisionTokens));
+    }
     const std::size_t V = logical.unpadded_vocab_size;
     const std::size_t io =
         std::size_t(options.prefill_chunk) * 8 + V * std::size_t(max_logits) * 6 + 4;
@@ -1403,9 +1502,12 @@ SequenceLayout plan_sequence_layout(const exec::Parameters& parameters,
                 options.max_context, layout.context_cache) +
             kRoundAllowanceBytes;
     }
-    layout.fixed_bytes = state.bytes - std::min(state.bytes, global_kv) + layout.workspace_bytes +
-                         io + layout.image_bytes + layout.graph_allowance_bytes +
-                         layout.draft_bytes;
+    std::size_t workspace = 0;
+    for (int r = 0; r < tp; ++r) {
+        workspace = std::max(workspace, layout.rank_workspace_bytes(r));
+    }
+    layout.fixed_bytes = state.bytes - std::min(state.bytes, global_kv) + workspace + io +
+                         layout.image_bytes + layout.graph_allowance_bytes + layout.draft_bytes;
     return layout;
 }
 

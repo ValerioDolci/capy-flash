@@ -119,7 +119,7 @@ note above). Variables marked *eager* need `--no-cuda-graph`.
 | `NINFER_QWEN4_TFDUMP_COMPACT` | `1` | Smaller tfdump records (no wide residuals beyond what the layers list asks). |
 | `NINFER_QWEN4_TFDUMP_TOPK` | n (0 = all) | Keep only the top-n logits per position. |
 | `NINFER_LEASE_DEBUG` | set | Log lines for the KV lease demotions run by admission pressure. |
-| `NINFER_VISION_DUMP` | directory | Each encoded image/video item: `itemN.patches.bf16` (the patches the tower received, BF16 [patches, 1536]), `itemN.merged.bf16` (its merged embeddings, BF16 [merged, H]) and `itemN.json` (grid, counts). Synchronizes the encoding device per item. Compare with an independent tower reference on the same patches. |
+| `NINFER_VISION_DUMP` | directory | Each encoded image/video item: `itemN.patches.bf16` (the patches the tower received, BF16 [patches, patch features]: 1536 on the Qwen models, 1200 on Inkling 2), `itemN.merged.bf16` (its merged embeddings, BF16 [merged, H]) and `itemN.json` (grid, counts). Synchronizes the encoding device per item. Compare with an independent tower reference on the same patches. |
 | `NINFER_QWEN4_XDUMP` | directory | The two rank partials of each TP2 prefill exchange, before the sum. |
 | `NINFER_QWEN4_XDUMP_STRIDE` | `16` (default), n | Column stride of the exchange taps. |
 | `NINFER_QWEN4_REPLAY_RECORD` | file | Records `req` / `win` lines (prompt, MTP rounds) for the deterministic fast bench. |

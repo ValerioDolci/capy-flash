@@ -1,11 +1,14 @@
 #include "media/decode/decode.h"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -136,11 +139,130 @@ void test_issue_20_unaligned_jpeg() {
     }
 }
 
+// A PAM (P7) image of `channels` bytes per pixel, the bytes `(x * 37 + y * 11 + c * 71) & 255` and
+// an alpha (fourth channel) running over 0..255. FFmpeg's probe recognizes P7 by the comment line.
+std::vector<std::uint8_t> pam(int width, int height, int channels, std::string_view tuple) {
+    const std::string header = "P7\n#\nWIDTH " + std::to_string(width) + "\nHEIGHT " +
+                               std::to_string(height) + "\nDEPTH " + std::to_string(channels) +
+                               "\nMAXVAL 255\nTUPLTYPE " + std::string(tuple) + "\nENDHDR\n";
+    std::vector<std::uint8_t> out(header.begin(), header.end());
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            for (int c = 0; c < channels; ++c) {
+                const int value = c == 3 ? (y * width + x) * 255 / (width * height - 1)
+                                         : (x * 37 + y * 11 + c * 71) & 255;
+                out.push_back(static_cast<std::uint8_t>(value));
+            }
+        }
+    }
+    return out;
+}
+
+// The JPEG with an EXIF APP1 segment right after its start marker that sets `orientation`.
+std::vector<std::uint8_t> with_exif_orientation(std::vector<std::uint8_t> jpeg, int orientation) {
+    const std::vector<std::uint8_t> app1{0xff,
+                                         0xe1,
+                                         0x00,
+                                         0x22,
+                                         'E',
+                                         'x',
+                                         'i',
+                                         'f',
+                                         0,
+                                         0, // marker, length 34, "Exif"
+                                         'I',
+                                         'I',
+                                         42,
+                                         0,
+                                         8,
+                                         0,
+                                         0,
+                                         0, // little-endian TIFF, IFD at 8
+                                         1,
+                                         0, // one entry
+                                         0x12,
+                                         0x01,
+                                         3,
+                                         0,
+                                         1,
+                                         0,
+                                         0,
+                                         0, // Orientation, SHORT, count 1
+                                         static_cast<std::uint8_t>(orientation),
+                                         0,
+                                         0,
+                                         0, // value
+                                         0,
+                                         0,
+                                         0,
+                                         0}; // no next IFD
+    jpeg.insert(jpeg.begin() + 2, app1.begin(), app1.end());
+    return jpeg;
+}
+
+void test_rgba() {
+    namespace decode = ninfer::media::decode;
+    // An RGBA source keeps its alpha in decode_image_rgba; decode_image drops it.
+    const std::vector<std::uint8_t> rgba_source = pam(7, 5, 4, "RGB_ALPHA");
+    const std::size_t header                    = rgba_source.size() - 7 * 5 * 4;
+    const decode::RgbaImage rgba                = decode::decode_image_rgba(rgba_source, {});
+    const decode::Image rgb                     = decode::decode_image(rgba_source, {});
+    if (rgba.width != 7 || rgba.height != 5 ||
+        !std::equal(rgba.rgba.begin(), rgba.rgba.end(), rgba_source.begin() + header,
+                    rgba_source.end())) {
+        throw std::runtime_error("RGBA source does not decode to its pixels");
+    }
+    for (std::size_t pixel = 0; pixel < 7 * 5; ++pixel) {
+        for (std::size_t c = 0; c < 3; ++c) {
+            if (rgb.rgb[pixel * 3 + c] != rgba.rgba[pixel * 4 + c]) {
+                throw std::runtime_error("decode_image of an RGBA source changes its colors");
+            }
+        }
+    }
+    // RGB and gray sources are opaque; a gray level fills the three channels.
+    for (const auto& [channels, tuple] : {std::pair<int, std::string_view>{3, "RGB"},
+                                          std::pair<int, std::string_view>{1, "GRAYSCALE"}}) {
+        const std::vector<std::uint8_t> source = pam(6, 4, channels, tuple);
+        const std::size_t offset      = source.size() - 6 * 4 * static_cast<std::size_t>(channels);
+        const decode::RgbaImage image = decode::decode_image_rgba(source, {});
+        for (std::size_t pixel = 0; pixel < 6 * 4; ++pixel) {
+            for (std::size_t c = 0; c < 4; ++c) {
+                const int want = c == 3
+                                     ? 255
+                                     : source[offset + pixel * static_cast<std::size_t>(channels) +
+                                              (channels == 1 ? 0 : c)];
+                if (image.rgba[pixel * 4 + c] != want) {
+                    throw std::runtime_error(std::string(tuple) + " source does not decode opaque");
+                }
+            }
+        }
+    }
+    // The EXIF orientation turns the RGBA pixels as it turns the RGB ones.
+    const std::vector<std::uint8_t> rotated =
+        with_exif_orientation(decode_base64(issue_20_jpeg_base64), 6);
+    const decode::Image turned_rgb      = decode::decode_image(rotated, {});
+    const decode::RgbaImage turned_rgba = decode::decode_image_rgba(rotated, {});
+    const decode::ImageInfo turned_info = decode::inspect_image(rotated, {});
+    if (turned_rgb.width != 200 || turned_rgb.height != 300 || turned_rgba.width != 200 ||
+        turned_rgba.height != 300 || turned_info.width != 200 || turned_info.height != 300) {
+        throw std::runtime_error("EXIF orientation 6 does not swap the sides");
+    }
+    for (std::size_t pixel = 0; pixel < 200 * 300; ++pixel) {
+        for (std::size_t c = 0; c < 3; ++c) {
+            if (turned_rgb.rgb[pixel * 3 + c] != turned_rgba.rgba[pixel * 4 + c] ||
+                turned_rgba.rgba[pixel * 4 + 3] != 255) {
+                throw std::runtime_error("oriented RGBA pixels differ from the RGB ones");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         test_issue_20_unaligned_jpeg();
+        test_rgba();
         std::cout << "ok\n";
         return 0;
     } catch (const std::exception& error) {

@@ -33,9 +33,7 @@
 namespace ninfer::ops {
 namespace {
 
-bool aligned_to(const void* pointer, std::uintptr_t alignment) {
-    return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
-}
+using detail::aligned_to;
 
 void require_matrix(const Tensor& tensor, std::int32_t rows, std::int32_t cols, const char* label) {
     if (tensor.dtype != DType::BF16 || tensor.ne[0] != rows || tensor.ne[1] != cols ||
@@ -65,6 +63,17 @@ struct ConvGeometry {
     std::int32_t batch;
     std::int32_t aggregate_columns;
 };
+
+// The query, key, value and z outputs of the conv: [rows, width, batch] BF16 each.
+void require_conv_outputs(const Tensor& query, const Tensor& key, const Tensor& value,
+                          const Tensor& z, std::int32_t query_rows, std::int32_t key_rows,
+                          std::int32_t value_rows, std::int32_t z_rows, ConvGeometry geometry,
+                          const char* op) {
+    require_conv_tensor(query, query_rows, geometry.width, geometry.batch, op, "query");
+    require_conv_tensor(key, key_rows, geometry.width, geometry.batch, op, "key");
+    require_conv_tensor(value, value_rows, geometry.width, geometry.batch, op, "value");
+    require_conv_tensor(z, z_rows, geometry.width, geometry.batch, op, "z");
+}
 
 ConvGeometry require_snapshot_input(const Tensor& x, std::int32_t hidden) {
     constexpr std::int32_t kMaximumBatch = 8;
@@ -269,14 +278,8 @@ void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows, cons
 }
 
 void validate_policy(LinearPolicy policy) {
-    switch (policy) {
-    case LinearPolicy::A16Only:
-    case LinearPolicy::AllowA8:
-    case LinearPolicy::AllowA4:
-    case LinearPolicy::AllowA4Decode:
-        return;
-    }
-    throw std::invalid_argument("gdn_input_proj: invalid compute policy");
+    if (!valid_linear_policy(policy))
+        throw std::invalid_argument("gdn_input_proj: invalid compute policy");
 }
 
 // The registered single-parent problem: the Q|K|V|Z parent [16384,5120] in Q3, NVFP4 and FP8.
@@ -452,14 +455,8 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
         }
         require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
                                   snapshot_base_slots, kChannels, geometry);
-        require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_snapshot", "query");
-        require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_snapshot", "key");
-        require_conv_tensor(value, kValueRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_snapshot", "value");
-        require_conv_tensor(z, kZRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_snapshot", "z");
+        require_conv_outputs(query, key, value, z, kQueryRows, kKeyRows, kValueRows, kZRows,
+                             geometry, "gdn_input_proj_conv_snapshot");
         compose_batched_snapshot(
             x, conv_weight, conv_states, valid_columns, initial_state_slots, snapshot_base_slots,
             query, key, value, z, kQueryRows, kKeyRows, kValueRows, geometry, workspace, stream,
@@ -485,14 +482,8 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
         }
         require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
                                   snapshot_base_slots, kChannels, geometry);
-        require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_snapshot", "query");
-        require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_snapshot", "key");
-        require_conv_tensor(value, kValueRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_snapshot", "value");
-        require_conv_tensor(z, kZRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_snapshot", "z");
+        require_conv_outputs(query, key, value, z, kQueryRows, kKeyRows, kValueRows, kZRows,
+                             geometry, "gdn_input_proj_conv_snapshot");
         const detail::Nvfp4GdnConvPlan plan =
             detail::nvfp4_gdn_conv_resolve_plan(policy, geometry.width, geometry.batch);
         if (geometry.batch > 1) {
@@ -530,14 +521,8 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
         }
         require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
                                   snapshot_base_slots, kChannels, geometry);
-        require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_snapshot", "query");
-        require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_snapshot", "key");
-        require_conv_tensor(value, kValueRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_snapshot", "value");
-        require_conv_tensor(z, kZRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_snapshot", "z");
+        require_conv_outputs(query, key, value, z, kQueryRows, kKeyRows, kValueRows, kZRows,
+                             geometry, "gdn_input_proj_conv_snapshot");
         require_snapshot_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                                     snapshot_base_slots, query, key, value, z, workspace);
         const std::array<const Tensor*, 10> tensors{&x,
@@ -588,14 +573,8 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
                                 kChannels, geometry);
         require_conv_tensor(conv_record, kChannels, geometry.width, geometry.batch,
                             "gdn_input_proj_conv_record", "conv record");
-        require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_record", "query");
-        require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_record", "key");
-        require_conv_tensor(value, kValueRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_record", "value");
-        require_conv_tensor(z, kZRows, geometry.width, geometry.batch, "gdn_input_proj_conv_record",
-                            "z");
+        require_conv_outputs(query, key, value, z, kQueryRows, kKeyRows, kValueRows, kZRows,
+                             geometry, "gdn_input_proj_conv_record");
         require_record_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                                   conv_record, query, key, value, z, workspace);
         compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record,
@@ -625,14 +604,8 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
                                 kChannels, geometry);
         require_conv_tensor(conv_record, kChannels, geometry.width, geometry.batch,
                             "gdn_input_proj_conv_record", "conv record");
-        require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_record", "query");
-        require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_record", "key");
-        require_conv_tensor(value, kValueRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_record", "value");
-        require_conv_tensor(z, kZRows, geometry.width, geometry.batch, "gdn_input_proj_conv_record",
-                            "z");
+        require_conv_outputs(query, key, value, z, kQueryRows, kKeyRows, kValueRows, kZRows,
+                             geometry, "gdn_input_proj_conv_record");
         require_record_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                                   conv_record, query, key, value, z, workspace);
 
@@ -678,14 +651,8 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
                                 kChannels, geometry);
         require_conv_tensor(conv_record, kChannels, geometry.width, geometry.batch,
                             "gdn_input_proj_conv_record", "conv record");
-        require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_record", "query");
-        require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_record", "key");
-        require_conv_tensor(value, kValueRows, geometry.width, geometry.batch,
-                            "gdn_input_proj_conv_record", "value");
-        require_conv_tensor(z, kZRows, geometry.width, geometry.batch, "gdn_input_proj_conv_record",
-                            "z");
+        require_conv_outputs(query, key, value, z, kQueryRows, kKeyRows, kValueRows, kZRows,
+                             geometry, "gdn_input_proj_conv_record");
         require_record_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                                   conv_record, query, key, value, z, workspace);
         const std::array<const Tensor*, 10> tensors{
@@ -901,14 +868,8 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
     require_rowsplit(value_z_weight, QType::Q5_G64_FP16, kParentRows, "value/z weight");
     require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
                               snapshot_base_slots, kChannels, geometry);
-    require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
-                        "gdn_input_proj_conv_snapshot", "query");
-    require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch,
-                        "gdn_input_proj_conv_snapshot", "key");
-    require_conv_tensor(value, kValueRows, geometry.width, geometry.batch,
-                        "gdn_input_proj_conv_snapshot", "value");
-    require_conv_tensor(z, kZRows, geometry.width, geometry.batch, "gdn_input_proj_conv_snapshot",
-                        "z");
+    require_conv_outputs(query, key, value, z, kQueryRows, kKeyRows, kValueRows, kZRows, geometry,
+                         "gdn_input_proj_conv_snapshot");
 
     if (geometry.batch > 1) {
         compose_batched_snapshot(
@@ -957,14 +918,8 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                             geometry);
     require_conv_tensor(conv_record, kChannels, geometry.width, geometry.batch,
                         "gdn_input_proj_conv_record", "conv record");
-    require_conv_tensor(query, kQueryRows, geometry.width, geometry.batch,
-                        "gdn_input_proj_conv_record", "query");
-    require_conv_tensor(key, kKeyRows, geometry.width, geometry.batch, "gdn_input_proj_conv_record",
-                        "key");
-    require_conv_tensor(value, kValueRows, geometry.width, geometry.batch,
-                        "gdn_input_proj_conv_record", "value");
-    require_conv_tensor(z, kZRows, geometry.width, geometry.batch, "gdn_input_proj_conv_record",
-                        "z");
+    require_conv_outputs(query, key, value, z, kQueryRows, kKeyRows, kValueRows, kZRows, geometry,
+                         "gdn_input_proj_conv_record");
     require_record_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                               conv_record, query, key, value, z, workspace);
 
@@ -1328,14 +1283,8 @@ void gdn_input_proj_conv_snapshot_column_parallel(
         require_snapshot_operands(conv_weight[slot], conv_states[slot], valid_columns[slot],
                                   initial_state_slots[slot], snapshot_base_slots[slot],
                                   kShardChannels, geometry[slot]);
-        require_conv_tensor(query[slot], kShardKeyRows, geometry[slot].width, geometry[slot].batch,
-                            kOp, "query");
-        require_conv_tensor(key[slot], kShardKeyRows, geometry[slot].width, geometry[slot].batch,
-                            kOp, "key");
-        require_conv_tensor(value[slot], kShardValueRows, geometry[slot].width,
-                            geometry[slot].batch, kOp, "value");
-        require_conv_tensor(z[slot], kShardValueRows, geometry[slot].width, geometry[slot].batch,
-                            kOp, "z");
+        require_conv_outputs(query[slot], key[slot], value[slot], z[slot], kShardKeyRows,
+                             kShardKeyRows, kShardValueRows, kShardValueRows, geometry[slot], kOp);
         require_snapshot_nonoverlap(x[slot], conv_weight[slot], conv_states[slot],
                                     valid_columns[slot], initial_state_slots[slot],
                                     snapshot_base_slots[slot], query[slot], key[slot], value[slot],
@@ -1411,14 +1360,8 @@ void gdn_input_proj_conv_record_column_parallel(
                                 initial_state_slots[slot], kShardChannels, geometry[slot]);
         require_conv_tensor(conv_record[slot], kShardChannels, geometry[slot].width,
                             geometry[slot].batch, kOp, "conv record");
-        require_conv_tensor(query[slot], kShardKeyRows, geometry[slot].width, geometry[slot].batch,
-                            kOp, "query");
-        require_conv_tensor(key[slot], kShardKeyRows, geometry[slot].width, geometry[slot].batch,
-                            kOp, "key");
-        require_conv_tensor(value[slot], kShardValueRows, geometry[slot].width,
-                            geometry[slot].batch, kOp, "value");
-        require_conv_tensor(z[slot], kShardValueRows, geometry[slot].width, geometry[slot].batch,
-                            kOp, "z");
+        require_conv_outputs(query[slot], key[slot], value[slot], z[slot], kShardKeyRows,
+                             kShardKeyRows, kShardValueRows, kShardValueRows, geometry[slot], kOp);
         require_record_nonoverlap(x[slot], conv_weight[slot], conv_states[slot],
                                   valid_columns[slot], initial_state_slots[slot], conv_record[slot],
                                   query[slot], key[slot], value[slot], z[slot], *workspace[slot]);

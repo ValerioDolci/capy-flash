@@ -2,12 +2,11 @@
 #include "models/qwen3_5/frontend/resources.h"
 
 #include "models/qwen3_5/frontend/chat_template.h"
-#include "models/qwen3_5/frontend/digest.h"
-#include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/frontend/test_access.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
-#include "text/unicode.h"
+#include "models/qwen3_5/frontend_fixture.h"
+#include "models/vision/media_cache.h"
 
 #include <nlohmann/json.hpp>
 
@@ -33,87 +32,17 @@
 
 namespace {
 
-using Frontend        = ninfer::models::qwen3_5::Frontend;
+using namespace qwen3_5_fixture;
 using FrontendFactory = ninfer::models::qwen3_5::FrontendTestAccess;
-
-struct FrontendResources {
-    std::string tokenizer_json, tokenizer_config_json, chat_template_jinja, generation_config_json;
-    std::string preprocessor_config_json, video_preprocessor_config_json;
-};
-
-Frontend make_frontend(const FrontendResources& source,
-                       ninfer::models::qwen3_5::FrontendOptions options) {
-    ninfer::models::qwen3_5::FrontendResources parsed{
-        source.tokenizer_json,           source.tokenizer_config_json,
-        source.chat_template_jinja,      source.generation_config_json,
-        source.preprocessor_config_json, source.video_preprocessor_config_json};
-    parsed.tokenizer = std::make_shared<const ninfer::models::qwen3_5::frontend::Tokenizer>(
-        ninfer::models::qwen3_5::frontend::TokenizerResources{
-            source.tokenizer_json, source.tokenizer_config_json, source.generation_config_json});
-    parsed.public_token_count = static_cast<std::uint32_t>(parsed.tokenizer->vocab_size());
-    return ninfer::models::qwen3_5::make_frontend(parsed, options);
-}
-
-Frontend make_frontend(const FrontendResources& source, bool vision = true) {
-    ninfer::models::qwen3_5::FrontendOptions options;
-    options.vision_enabled = vision;
-    options.max_context    = std::numeric_limits<std::uint32_t>::max();
-    return make_frontend(source, options);
-}
 
 using PublishedOutput = ninfer::models::qwen3_5::PublishedOutput;
 namespace fi          = ninfer::models::qwen3_5::frontend;
+namespace vision      = ninfer::models::vision;
 
-constexpr std::string_view kThinkingControlGuidance =
-    "\n\n Considering the limited time by the user, I have to give the solution based on the "
-    "thinking directly now.\n";
 constexpr std::string_view kThinkingControl =
     "\n\n Considering the limited time by the user, I have to give the solution based on the "
     "thinking directly now.\n</think>\n\n";
 constexpr std::string_view kUtf8Replacement = "\xef\xbf\xbd";
-
-constexpr ninfer::TokenId kFixtureByteTokenBase = 1'000;
-
-constexpr ninfer::TokenId fixture_byte_token(std::uint8_t byte) {
-    // Preserve IDs already used by the output-session fixtures. All other bytes live outside the
-    // added-token range so the synthetic tokenizer can encode arbitrary UTF-8 test input.
-    switch (byte) {
-    case static_cast<std::uint8_t>('x'):
-        return 0;
-    case 0xe4:
-        return 10;
-    case 0xb8:
-        return 11;
-    case 0xad:
-        return 12;
-    case 0x80:
-        return 13;
-    case 0xe0:
-        return 14;
-    case 0xed:
-        return 15;
-    case 0xa0:
-        return 16;
-    case 0xf4:
-        return 17;
-    case 0x90:
-        return 18;
-    case 0xf5:
-        return 19;
-    case 0xf0:
-        return 20;
-    case 0x9f:
-        return 21;
-    case 0x98:
-        return 22;
-    case 0xc2:
-        return 23;
-    case 0xa2:
-        return 24;
-    default:
-        return kFixtureByteTokenBase + byte;
-    }
-}
 
 constexpr ninfer::TokenId kByte80Token = fixture_byte_token(0x80);
 constexpr ninfer::TokenId kByteE0Token = fixture_byte_token(0xe0);
@@ -144,120 +73,10 @@ std::uint16_t bf16_bits(float value) {
     return static_cast<std::uint16_t>(bits >> 16U);
 }
 
-std::string read_file(const char* path) {
-    std::ifstream stream(path, std::ios::binary);
-    if (!stream) { throw std::runtime_error(std::string("failed to open test resource: ") + path); }
-    return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
-}
-
-// These integration fixtures explicitly select the maintained template files.
-// Rendering semantics belong to those files, not to Frontend construction.
-std::string read_template_fixture(const char* path) { return read_file(path); }
-
-const std::string& thinking_toggle_template_source() {
-    static const std::string source =
-        read_template_fixture(NINFER_SOURCE_DIR "/tools/chat_templates/qwen3_6.jinja");
-    return source;
-}
-
-const std::string& reasoning_effort_template_source() {
-    static const std::string source =
-        read_template_fixture(NINFER_SOURCE_DIR "/tools/chat_templates/qwen3_8.jinja");
-    return source;
-}
-
-const std::string& qwen4_template_source() {
-    static const std::string source =
-        read_template_fixture(NINFER_SOURCE_DIR "/tools/chat_templates/qwen4.jinja");
-    return source;
-}
-
 const fi::CompiledChatTemplate& thinking_toggle_template() {
     static const fi::CompiledChatTemplate value =
         fi::CompiledChatTemplate::resolve(thinking_toggle_template_source());
     return value;
-}
-
-nlohmann::json added(int id, std::string content, bool special = false) {
-    return nlohmann::json{{"id", id},
-                          {"content", std::move(content)},
-                          {"single_word", false},
-                          {"lstrip", false},
-                          {"rstrip", false},
-                          {"normalized", false},
-                          {"special", special}};
-}
-
-nlohmann::json decoder_added(std::string content, bool special = false) {
-    nlohmann::json value = added(0, std::move(content), special);
-    value.erase("id");
-    return value;
-}
-
-std::string byte_level_symbol(std::uint8_t target) {
-    std::uint32_t next = 256;
-    for (int value = 0; value <= 255; ++value) {
-        const bool visible = (value >= 33 && value <= 126) || (value >= 161 && value <= 172) ||
-                             (value >= 174 && value <= 255);
-        const std::uint32_t codepoint = visible ? static_cast<std::uint32_t>(value) : next++;
-        if (value == target) {
-            return ninfer::text::unicode_internal::codepoint_to_utf8(
-                static_cast<std::int32_t>(codepoint));
-        }
-    }
-    throw std::logic_error("byte-level test symbol is outside one byte");
-}
-
-FrontendResources resources(const std::string& chat_template = thinking_toggle_template_source()) {
-    FrontendResources result;
-    result.chat_template_jinja  = chat_template;
-    const nlohmann::json tokens = nlohmann::json::array(
-        {added(1, "helloST"), added(2, "OPtail"), added(3, "thought</thi"),
-         added(4, "nk>\n\nanswer"), added(6, "<eos>", true), added(7, "<0.0 seconds>"),
-         added(8, std::string(kThinkingControlGuidance)), added(30, "user\n"),
-         added(31, "assistant\n"), added(32, "\n"), added(248045, "<|im_start|>", true),
-         added(248046, "<|im_end|>", true), added(248053, "<|vision_start|>", true),
-         added(248054, "<|vision_end|>", true), added(248056, "<|image_pad|>", true),
-         added(248057, "<|video_pad|>", true), added(248068, "<think>"),
-         added(248069, "</think>")});
-    nlohmann::json vocab = nlohmann::json::object();
-    for (int value = 0; value <= 255; ++value) {
-        const auto byte                = static_cast<std::uint8_t>(value);
-        vocab[byte_level_symbol(byte)] = fixture_byte_token(byte);
-    }
-    result.tokenizer_json = nlohmann::json{
-        {"model",
-         {{"type", "BPE"}, {"vocab", std::move(vocab)}, {"merges", nlohmann::json::array()}}},
-        {"added_tokens",
-         tokens}}.dump();
-
-    nlohmann::json decoder = nlohmann::json::object();
-    for (const nlohmann::json& token : tokens) {
-        nlohmann::json value = token;
-        const std::string id = std::to_string(value.at("id").get<int>());
-        value.erase("id");
-        decoder[id] = std::move(value);
-    }
-    decoder["248070"]            = decoder_added("<|audio_start|>", true);
-    decoder["248071"]            = decoder_added("<|audio_end|>", true);
-    decoder["248072"]            = decoder_added("<tts_pad>", true);
-    decoder["248073"]            = decoder_added("<tts_text_bos>", true);
-    decoder["248074"]            = decoder_added("<tts_text_eod>", true);
-    decoder["248075"]            = decoder_added("<tts_text_bos_single>", true);
-    decoder["248076"]            = decoder_added("<|audio_pad|>", true);
-    result.tokenizer_config_json = nlohmann::json{
-        {"add_bos_token", false},
-        {"add_prefix_space", false},
-        {"pad_token", "<|endoftext|>"},
-        {"chat_template", result.chat_template_jinja},
-        {"added_tokens_decoder",
-         std::move(decoder)}}.dump();
-    result.generation_config_json = R"({"eos_token_id":[6]})";
-    result.preprocessor_config_json =
-        R"({"patch_size":16,"temporal_patch_size":2,"merge_size":2,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"size":{"shortest_edge":4096,"longest_edge":16777216}})";
-    result.video_preprocessor_config_json =
-        R"({"patch_size":16,"temporal_patch_size":2,"merge_size":2,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"size":{"shortest_edge":4096,"longest_edge":25165824}})";
-    return result;
 }
 
 const fi::Tokenizer& fixture_tokenizer() {
@@ -267,34 +86,6 @@ const fi::Tokenizer& fixture_tokenizer() {
          .tokenizer_config_json  = fixture.tokenizer_config_json,
          .generation_config_json = fixture.generation_config_json});
     return tokenizer;
-}
-
-std::vector<std::uint8_t> gradient_ppm() {
-    std::vector<std::uint8_t> ppm;
-    const std::string header = "P6\n64 64\n255\n";
-    for (const char byte : header) {
-        ppm.push_back(static_cast<std::uint8_t>(static_cast<unsigned char>(byte)));
-    }
-    for (int index = 0; index < 64 * 64; ++index) {
-        ppm.push_back(static_cast<std::uint8_t>(index & 0xff));
-        ppm.push_back(static_cast<std::uint8_t>((index * 3) & 0xff));
-        ppm.push_back(static_cast<std::uint8_t>((index * 7) & 0xff));
-    }
-    return ppm;
-}
-
-std::vector<std::uint8_t> block_ppm(int width, int height, std::uint8_t value) {
-    const std::string header =
-        "P6\n" + std::to_string(width) + ' ' + std::to_string(height) + "\n255\n";
-    std::vector<std::uint8_t> ppm;
-    ppm.reserve(header.size() +
-                static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3);
-    for (const char byte : header) {
-        ppm.push_back(static_cast<std::uint8_t>(static_cast<unsigned char>(byte)));
-    }
-    ppm.insert(ppm.end(), static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3,
-               value);
-    return ppm;
 }
 
 ninfer::PromptInput image_text_input(std::vector<std::uint8_t> bytes, std::string text,
@@ -404,8 +195,8 @@ template <class Callable>
 bool throws_processor_budget(Callable&& callable) {
     try {
         callable();
-    } catch (const fi::ProcessorError& error) {
-        return error.kind() == fi::ProcessorErrorKind::BudgetExceeded;
+    } catch (const vision::MediaError& error) {
+        return error.kind() == vision::MediaErrorKind::BudgetExceeded;
     }
     return false;
 }
@@ -1913,6 +1704,156 @@ int test_anthropic_breakpoint_inside_a_message_stays_there() {
                  "an Anthropic breakpoint inside the user message moved to the end of the turn");
 }
 
+// The request of an agent harness that rewrites the system message at the end of every step, with a
+// turn anchor (--turn-anchors) before that message, and the next step's request: the history up to
+// that message, the reply, the tool result and a new system message. Beside them, the request whose
+// answer is the last reply, and the same conversation without the system message at the end (a
+// client that only appends: the anchor goes before the tool result).
+struct TurnAnchorBranch {
+    std::vector<std::uint32_t> anchors;        // the first request's private anchors
+    std::vector<std::uint32_t> frontiers;      // its rewrite execution frontiers
+    std::uint32_t shared       = 0;            // tokens the next request shares with it
+    std::uint32_t reply_header = 0;            // turn closure of the request before the last reply
+    std::vector<std::uint32_t> append_anchors; // the anchors of the conversation that appends
+};
+
+TurnAnchorBranch prepare_turn_anchor_branch(bool prefill_splits_at_rewrite_frontiers) {
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled                      = false;
+    options.max_context                         = std::numeric_limits<std::uint32_t>::max();
+    options.prefill_splits_at_rewrite_frontiers = prefill_splits_at_rewrite_frontiers;
+    const Frontend frontend = make_frontend(resources(qwen4_template_source()), options);
+    const auto message      = [](ninfer::ChatRole role, std::string text) {
+        ninfer::ChatMessage result;
+        result.role = role;
+        result.parts.push_back(ninfer::MessagePart{
+                 .kind = ninfer::MessagePartKind::Text, .text = std::move(text), .media = {}});
+        return result;
+    };
+    const auto step = [&](std::vector<ninfer::ChatMessage>& messages, const std::string& id) {
+        ninfer::ChatMessage call = message(ninfer::ChatRole::Assistant, "y");
+        call.reasoning_content   = "r";
+        call.tool_calls.push_back(
+            ninfer::ToolCall{.id = id, .name = "inspect", .arguments_json = "{}"});
+        messages.push_back(std::move(call));
+        ninfer::ChatMessage result = message(ninfer::ChatRole::Tool, "result " + id);
+        result.tool_call_id        = id;
+        messages.push_back(std::move(result));
+    };
+    const auto prepare = [&](std::vector<ninfer::ChatMessage> messages,
+                             std::optional<std::string> memory, bool anchor) {
+        ninfer::PromptInput input;
+        input.messages = std::move(messages);
+        if (memory) { input.messages.push_back(message(ninfer::ChatRole::System, *memory)); }
+        input.options.tool_jsons.push_back(
+            R"({"type":"function","function":{"name":"inspect","parameters":{"type":"object"}}})");
+        if (anchor) {
+            input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+                .after_message_count = static_cast<std::uint32_t>(input.messages.size() - 1),
+                .kind                = ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
+                .evidence            = ninfer::SharedCandidateEvidence::None,
+                .location            = ninfer::PromptCacheMarkerLocation::MessageBoundary,
+            });
+        }
+        return frontend.prepare(std::move(input));
+    };
+    std::vector<ninfer::ChatMessage> history = {message(ninfer::ChatRole::System, "base"),
+                                                message(ninfer::ChatRole::User, "task")};
+    const auto before_reply                  = prepare(history, std::nullopt, false);
+    step(history, "a");
+    const auto appended                           = prepare(history, std::nullopt, true);
+    std::vector<ninfer::ChatMessage> next_history = history;
+    step(next_history, "b");
+    const auto current  = prepare(std::move(history), "memory one", true);
+    const auto next     = prepare(std::move(next_history), "memory two", false);
+    const auto ids      = current.token_ids();
+    const auto next_ids = next.token_ids();
+    TurnAnchorBranch branch;
+    while (branch.shared < ids.size() && branch.shared < next_ids.size() &&
+           ids[branch.shared] == next_ids[branch.shared]) {
+        ++branch.shared;
+    }
+    const auto anchors = [](const ninfer::models::qwen3_5::PreparedPrompt& prompt) {
+        std::vector<std::uint32_t> out;
+        for (const auto& opportunity :
+             FrontendFactory::inspect(prompt).context_cache.opportunities) {
+            if (opportunity.kind == ninfer::PromptCacheMarkerKind::PrivateLongAnchor) {
+                out.push_back(opportunity.frontier);
+            }
+        }
+        return out;
+    };
+    branch.frontiers      = FrontendFactory::inspect(current).identity.rewrite_execution_frontiers;
+    branch.anchors        = anchors(current);
+    branch.append_anchors = anchors(appended);
+    const auto& closure   = FrontendFactory::inspect(before_reply).identity.rewrite_checkpoint;
+    branch.reply_header   = closure ? closure->frontier : 0U;
+    return branch;
+}
+
+// Where the prefill splits at every execution frontier, the anchor stands on the header of the last
+// reply before its boundary, where the turn before the branch closed: the next request still
+// shares it (not the generation prompt after the branch), and a request that only appends resumes
+// at that very frontier, so its anchor is no capture of its own.
+int test_turn_anchor_stays_before_the_branch() {
+    const TurnAnchorBranch branch = prepare_turn_anchor_branch(true);
+    return check(branch.reply_header != 0 && branch.reply_header <= branch.shared &&
+                     branch.anchors == std::vector<std::uint32_t>{branch.reply_header} &&
+                     branch.append_anchors == branch.anchors,
+                 "a turn anchor left the header of the last reply before the branch");
+}
+
+// Where the prefill splits at captures only (routed experts), no frontier keeps a resumed prefill
+// on the cold passes: the anchor keeps the boundary before the replaced message (the next request
+// shares its <|im_start|>), and it is no frontier of the request, whose identity stays the one
+// later requests have.
+int test_turn_anchor_keeps_its_boundary_where_frontiers_do_not_split() {
+    const TurnAnchorBranch branch = prepare_turn_anchor_branch(false);
+    return check(branch.anchors.size() == 1 && branch.anchors.front() + 1 == branch.shared &&
+                     std::find(branch.frontiers.begin(), branch.frontiers.end(),
+                               branch.anchors.front()) == branch.frontiers.end(),
+                 "a turn anchor left the boundary before the replaced message without frontier "
+                 "splits");
+}
+
+// Where the prefill splits at every execution frontier, a turn anchor with no reply before its
+// boundary (the first request of a harness that ends each step with a system message) has no turn
+// closure to stand on: the request carries no anchor, also under a template that renders its own
+// system preamble for zero messages, as the Qwen4 template does.
+int test_turn_anchor_without_a_reply_is_dropped() {
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled                      = false;
+    options.max_context                         = std::numeric_limits<std::uint32_t>::max();
+    options.prefill_splits_at_rewrite_frontiers = true;
+    const Frontend frontend = make_frontend(resources(qwen4_template_source()), options);
+    const auto message      = [](ninfer::ChatRole role, std::string text) {
+        ninfer::ChatMessage result;
+        result.role = role;
+        result.parts.push_back(ninfer::MessagePart{
+                 .kind = ninfer::MessagePartKind::Text, .text = std::move(text), .media = {}});
+        return result;
+    };
+    ninfer::PromptInput input;
+    input.messages = {message(ninfer::ChatRole::System, "base"),
+                      message(ninfer::ChatRole::User, "task"),
+                      message(ninfer::ChatRole::System, "memory")};
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"inspect","parameters":{"type":"object"}}})");
+    input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+        .after_message_count = 2,
+        .kind                = ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
+        .evidence            = ninfer::SharedCandidateEvidence::None,
+        .location            = ninfer::PromptCacheMarkerLocation::MessageBoundary,
+    });
+    const auto prepared      = frontend.prepare(std::move(input));
+    const auto opportunities = FrontendFactory::inspect(prepared).context_cache.opportunities;
+    const auto anchors =
+        std::count_if(opportunities.begin(), opportunities.end(), [](const auto& opportunity) {
+            return opportunity.kind == ninfer::PromptCacheMarkerKind::PrivateLongAnchor;
+        });
+    return check(anchors == 0, "a turn anchor with no reply before it was kept");
+}
+
 // Many system messages: the request keeps at most kMaximumSharedCacheCandidates shared candidates,
 // the deepest messages.
 int test_leading_message_candidates_stay_within_the_bound() {
@@ -1961,8 +1902,8 @@ int test_media_admission_uses_aggregate_resources(const Frontend& frontend) {
 
     fi::ProcessorOptions options;
     options.max_encoded_media_bytes = bytes.size() * 2 - 1;
-    auto cache = std::make_shared<fi::MediaPreprocessCache>(ninfer::kDefaultMediaCacheBytes,
-                                                            ninfer::kDefaultMediaLiveBytes);
+    auto cache = std::make_shared<vision::MediaPreprocessCache>(ninfer::kDefaultMediaCacheBytes,
+                                                                ninfer::kDefaultMediaLiveBytes);
     fi::Processor processor(fixture_tokenizer(), thinking_toggle_template(), options,
                             std::move(cache));
     fi::ChatMessage internal_message;
@@ -1999,6 +1940,93 @@ int test_multimodal_prompt_over_removed_32k_cap(const Frontend& frontend) {
                       "multimodal token counting mutated the prepared-media cache");
     failures += check(data.has_media() && data.vision_items.size() == 1,
                       "long multimodal prompt lost its Vision item");
+    return failures;
+}
+
+template <class Callable>
+bool throws_media_budget(Callable&& callable) {
+    try {
+        callable();
+    } catch (const ninfer::RequestError& error) {
+        return error.kind() == ninfer::RequestErrorKind::MediaBudgetExceeded;
+    }
+    return false;
+}
+
+int test_prompt_vision_ceiling_is_configurable(const FrontendResources& owned) {
+    // gradient_ppm() is 4 merged tokens: 16 images fill a 64-token ceiling, 17 exceed it.
+    const auto images = [](std::size_t count, const std::vector<std::uint8_t>& bytes) {
+        ninfer::ChatMessage message;
+        message.role = ninfer::ChatRole::User;
+        for (std::size_t index = 0; index < count; ++index) {
+            ninfer::OwnedMedia media;
+            media.kind        = ninfer::MediaKind::Image;
+            media.bytes       = bytes;
+            media.media_type  = "image/x-portable-pixmap";
+            media.source_name = "ceiling-" + std::to_string(index) + ".ppm";
+            message.parts.push_back(ninfer::MessagePart{
+                .kind = ninfer::MessagePartKind::Media, .text = {}, .media = std::move(media)});
+        }
+        ninfer::PromptInput input;
+        input.messages.push_back(std::move(message));
+        return input;
+    };
+    constexpr std::uint32_t kCeiling = ninfer::kMinimumMaxVisionTokens;
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.vision_enabled           = true;
+    options.max_context              = std::numeric_limits<std::uint32_t>::max();
+    options.max_item_vision_tokens   = kCeiling;
+    options.max_prompt_vision_tokens = kCeiling;
+    const Frontend frontend          = make_frontend(owned, options);
+
+    const auto prepared = frontend.prepare(images(16, gradient_ppm()));
+    const auto& data    = FrontendFactory::inspect(prepared);
+    int failures = check(data.prepare.vision_tokens == kCeiling && data.vision_items.size() == 16,
+                         "a prompt exactly at max_prompt_vision_tokens was rejected");
+    try {
+        (void)frontend.prepare(images(17, gradient_ppm()));
+        failures += check(false, "a prompt over max_prompt_vision_tokens was accepted");
+    } catch (const ninfer::RequestError& error) {
+        const std::string_view message = error.what();
+        failures += check(error.kind() == ninfer::RequestErrorKind::MediaBudgetExceeded &&
+                              message.find("68 merged tokens") != std::string_view::npos &&
+                              message.find("--max-prompt-vision-tokens") != std::string_view::npos,
+                          "a prompt over max_prompt_vision_tokens was not rejected by name");
+    }
+
+    // Above the default of 32,768: eleven 2048x1536 images (3,072 tokens each, 33,792 in all) are
+    // rejected by the default ceiling and admitted by a raised one.
+    ninfer::models::qwen3_5::FrontendOptions wide;
+    wide.vision_enabled = true;
+    wide.max_context    = std::numeric_limits<std::uint32_t>::max();
+    failures +=
+        check(throws_media_budget([&] {
+                  (void)make_frontend(owned, wide).prepare(images(11, block_ppm(2048, 1536, 127)));
+              }),
+              "the default max_prompt_vision_tokens admitted 33,792 Vision tokens");
+    wide.max_prompt_vision_tokens = 65'536;
+    const Frontend wide_frontend  = make_frontend(owned, wide);
+    const auto wide_prepared      = wide_frontend.prepare(images(11, block_ppm(2048, 1536, 127)));
+    failures += check(FrontendFactory::inspect(wide_prepared).prepare.vision_tokens == 33'792,
+                      "a raised max_prompt_vision_tokens did not admit the prompt");
+
+    // One prompt's prepared patches at the ceiling (12 KiB per merged token) must fit the live
+    // media memory.
+    constexpr std::size_t kCeilingBytes            = std::size_t{kCeiling} * 12 * 1024;
+    ninfer::models::qwen3_5::FrontendOptions tight = options;
+    tight.media_live_bytes                         = kCeilingBytes;
+    failures += check(!throws_invalid_argument([&] { (void)make_frontend(owned, tight); }),
+                      "live media memory exactly at one prompt's ceiling was rejected");
+    tight.media_live_bytes = kCeilingBytes - 1;
+    try {
+        (void)make_frontend(owned, tight);
+        failures += check(false, "live media memory below one prompt's ceiling was accepted");
+    } catch (const std::invalid_argument& error) {
+        const std::string_view message = error.what();
+        failures += check(message.find("--max-prompt-vision-tokens") != std::string_view::npos &&
+                              message.find("--media-live-mib") != std::string_view::npos,
+                          "the live media check does not name the two options");
+    }
     return failures;
 }
 
@@ -2045,7 +2073,7 @@ int test_video_prepare(const Frontend& frontend) {
     if (!prepared_data.vision_items.empty()) {
         const auto& item = prepared_data.vision_items.front();
         failures +=
-            check(item.modality == ninfer::models::qwen3_5::PromptModality::Video &&
+            check(item.modality == ninfer::models::vision::Modality::Video &&
                       item.grid.temporal == 1 && item.grid.height == 4 && item.grid.width == 4 &&
                       item.patch_count == 16 && item.content_digest == kGradientDigest &&
                       item.timestamps.size() == 1 && item.timestamps.front() == 0.0 &&
@@ -3055,7 +3083,7 @@ int test_media_payload_outlives_frontend_cache() {
 }
 
 int test_media_live_bytes_follow_last_payload_reference() {
-    fi::MediaPreprocessCache cache(0, 1ULL << 20, 1);
+    vision::MediaPreprocessCache cache(0, 1ULL << 20, 1);
     auto payload = cache.allocate_payload(1536, {});
     int failures = check(cache.stats().live_bytes == 1536 * sizeof(std::uint16_t),
                          "media live-byte account did not charge the allocated payload");
@@ -3066,8 +3094,8 @@ int test_media_live_bytes_follow_last_payload_reference() {
 }
 
 int test_media_cache_singleflight() {
-    auto cache = std::make_shared<fi::MediaPreprocessCache>(1ULL << 20, 2ULL << 20);
-    fi::MediaCacheKey key;
+    auto cache = std::make_shared<vision::MediaPreprocessCache>(1ULL << 20, 2ULL << 20);
+    vision::MediaCacheKey key;
     key.digest.front() = 0x5a;
 
     std::promise<void> producer_started;
@@ -3075,9 +3103,9 @@ int test_media_cache_singleflight() {
     std::promise<void> release_producer;
     std::shared_future<void> release_future = release_producer.get_future().share();
     std::atomic<int> builders{0};
-    std::array<fi::PreparedMedia, 2> results;
+    std::array<vision::PreparedMedia, 2> results;
     std::array<std::exception_ptr, 2> errors;
-    std::array<fi::MediaCacheRequestStats, 2> request_stats;
+    std::array<vision::MediaCacheRequestStats, 2> request_stats;
 
     const auto builder = [&]() {
         const int count = ++builders;
@@ -3085,9 +3113,9 @@ int test_media_cache_singleflight() {
         release_future.wait();
         auto payload                    = cache->allocate_payload(1536, {});
         payload->mutable_span().front() = 42;
-        fi::VisionItem item;
+        vision::Item item;
         item.grid = {1, 1, 1};
-        return fi::PreparedMedia{std::move(item), std::move(payload)};
+        return vision::PreparedMedia{std::move(item), std::move(payload)};
     };
     const auto run = [&](std::size_t index) {
         try {
@@ -3114,14 +3142,14 @@ int test_media_cache_singleflight() {
 }
 
 int test_media_cache_runs_independent_misses_in_parallel() {
-    auto cache = std::make_shared<fi::MediaPreprocessCache>(1ULL << 20, 2ULL << 20, 4);
-    std::array<fi::PendingMedia, 4> pending;
+    auto cache = std::make_shared<vision::MediaPreprocessCache>(1ULL << 20, 2ULL << 20, 4);
+    std::array<vision::PendingMedia, 4> pending;
     std::atomic<int> started{0};
     std::atomic<int> active{0};
     std::atomic<int> maximum_active{0};
 
     for (std::size_t index = 0; index < pending.size(); ++index) {
-        fi::MediaCacheKey key;
+        vision::MediaCacheKey key;
         key.digest.front() = static_cast<std::uint8_t>(index + 1);
         pending[index]     = cache->begin_prepare(key, {}, [&, index] {
             ++started;
@@ -3136,14 +3164,14 @@ int test_media_cache_runs_independent_misses_in_parallel() {
             auto payload                    = cache->allocate_payload(1536, {});
             payload->mutable_span().front() = static_cast<std::uint16_t>(index);
             --active;
-            fi::VisionItem item;
+            vision::Item item;
             item.grid = {1, 1, 1};
-            return fi::PreparedMedia{std::move(item), std::move(payload)};
+            return vision::PreparedMedia{std::move(item), std::move(payload)};
         });
     }
 
-    fi::MediaCacheRequestStats request_stats;
-    std::array<fi::PreparedMedia, 4> results;
+    vision::MediaCacheRequestStats request_stats;
+    std::array<vision::PreparedMedia, 4> results;
     for (std::size_t index = 0; index < pending.size(); ++index) {
         results[index] = cache->await(pending[index], {}, request_stats);
     }
@@ -3397,9 +3425,13 @@ int main(int argc, char** argv) {
     failures += test_declared_single_system_keeps_its_engine_candidate();
     failures += test_breakpoint_inside_a_message_stays_there();
     failures += test_anthropic_breakpoint_inside_a_message_stays_there();
+    failures += test_turn_anchor_stays_before_the_branch();
+    failures += test_turn_anchor_keeps_its_boundary_where_frontiers_do_not_split();
+    failures += test_turn_anchor_without_a_reply_is_dropped();
     failures += test_leading_message_candidates_stay_within_the_bound();
     failures += test_media_admission_uses_aggregate_resources(frontend);
     failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
+    failures += test_prompt_vision_ceiling_is_configurable(owned);
     failures += test_attention_pairs_are_diagnostic(frontend);
     failures += test_video_prepare(frontend);
     failures += test_cross_round_stop(frontend);

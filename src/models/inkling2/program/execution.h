@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/vision/prefill_session.h"
 #include "ninfer/types.h"
 
 #include <array>
@@ -69,10 +70,21 @@ public:
     virtual void save_image(std::uint32_t lane)    = 0;
     virtual void restore_image(std::uint32_t lane) = 0;
     // Runs tokens [position, position + tokens.size()) of the lane through the forward. With
-    // `select`, returns the token chosen from the logits of the last one.
+    // `select`, returns the token chosen from the logits of the last one. With `vision`, the
+    // tokens' Vision chunk (PrefillSession::prepare_chunk), the rows of its item among the tokens
+    // take the item's merged embeddings.
     [[nodiscard]] virtual std::optional<TokenId>
     prefill(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
-            const ResolvedSamplingParameters* select) = 0;
+            const ResolvedSamplingParameters* select, const vision::Chunk* vision = nullptr) = 0;
+    // With the Vision tower (SequenceLayout::vision): the Vision prefill of a prompt of
+    // `prompt_tokens` tokens whose items are `items` with their `payloads` (both kept by the
+    // caller while the session lives) and whose prefill reads the items of `uses`. The tower
+    // encodes each item on the encoding rank over that rank's workspace when the first chunk that
+    // reads it runs; at tp 2 the other rank receives the merged embeddings.
+    [[nodiscard]] virtual std::unique_ptr<vision::PrefillSession>
+    start_vision(const std::vector<vision::Item>& items,
+                 std::vector<std::shared_ptr<const vision::Payload>>& payloads,
+                 std::size_t prompt_tokens, std::vector<vision::UseSpan> uses) = 0;
     // Runs the lane's committed tokens not yet executed (the last generated one, after forced
     // control tokens all of them) from `position` and returns the token chosen from the logits of
     // the last; `generated` are the lane's committed output tokens (the penalties' counts).

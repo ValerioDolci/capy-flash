@@ -1196,6 +1196,8 @@ Public defaults and startup commands are maintained by `EngineOptions`, [CLI](..
 | machine cost model | `src/runtime/engine/context_cache/context_cost.cpp` |
 | prefill measurement signature | `src/models/qwen3_5/measurement.cpp` |
 | common resource summaries | `src/runtime/contract/resources.h` |
+| checkpoint summaries and plain results every Program returns | `src/runtime/contract/program_values.h` |
+| handles every Program issues; the context-cache identity of a prepared prompt | `src/runtime/contract/program_handles.h`, `src/runtime/contract/prepared_context.h` |
 | unique-object projection contract | `src/models/qwen3_5/program/planning/resource_projection.h` |
 | target domain, projection and transaction | `src/models/qwen3_5/program/planning/`, `src/models/qwen3_5/program/transactions/` |
 | State stores | `src/models/qwen3_5/program/storage/state_store.h` |

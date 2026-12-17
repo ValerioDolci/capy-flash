@@ -67,8 +67,9 @@ struct ServeOptions {
     LoopContrastOptions loop_contrast; // --loopcd (Inkling 2)
     ContextCacheOptions context_cache;
     bool enable_vision = false;
-    std::optional<int> vision_device;               // CUDA device of the Vision tower
-    std::optional<std::uint32_t> max_vision_tokens; // merged-token ceiling of one media item
+    std::optional<int> vision_device;                      // CUDA device of the Vision tower
+    std::optional<std::uint32_t> max_vision_tokens;        // merged-token ceiling of one media item
+    std::optional<std::uint32_t> max_prompt_vision_tokens; // ... of all media of one prompt
     bool use_cuda_graph = true;
     bool tp_mailbox     = true;
     bool embedding_host = false; // token embedding table in mapped pinned host memory
@@ -89,10 +90,10 @@ struct ServeOptions {
     // Token-identical when it does not fire.
     bool reasoning_eos_guard = true;
     // Private long-anchor opportunities at the message boundaries before the final message: the
-    // last N of them (0 disables). They keep a checkpoint at the point where a cancelled or edited
-    // turn branches from the conversation; see to_prompt_input.
-    // Unset = the default (resolve_turn_anchors): 0 at tp 2, otherwise the model's registered
-    // default (0 on Qwen4Exp, 1 elsewhere).
+    // last N of them (0 disables). Where they are captured and which requests resume there:
+    // serve/turn_anchors.h.
+    // Unset = the default (resolve_turn_anchors): 0 at tp 2, otherwise the model's default (0 on
+    // Qwen4Exp and Inkling 2, 1 on Qwen3_5).
     // On Qwen3.8-Flash-Next every prefill pass reads the non-resident experts from host RAM
     // (~0.8 s fixed), and the anchor splits one pass more per agentic turn (TTFT 2.67 s instead of
     // 1.82 s); a cancelled or edited turn then re-prefills the conversation. On models whose

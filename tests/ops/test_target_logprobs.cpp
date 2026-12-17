@@ -161,18 +161,6 @@ int run_case(const std::string& label, std::int32_t physical_rows, std::int32_t 
     return failures;
 }
 
-template <class Function>
-int expect_invalid(const char* label, Function&& function) {
-    try {
-        function();
-    } catch (const std::invalid_argument&) { return 0; } catch (const std::exception& error) {
-        std::cerr << label << ": expected invalid_argument, got " << error.what() << '\n';
-        return 1;
-    }
-    std::cerr << label << ": expected invalid_argument\n";
-    return 1;
-}
-
 int run_validation_cases() {
     DeviceBuffer logits_data(8 * 3 * sizeof(std::uint16_t));
     DeviceBuffer targets_data(3 * sizeof(std::int32_t));
@@ -182,32 +170,34 @@ int run_validation_cases() {
     Tensor output(output_data.p, DType::FP32, {3});
 
     int failures = 0;
-    failures += expect_invalid("target_logprobs rejects valid_rows=0",
-                               [&] { ops::target_logprobs(logits, targets, 0, output, nullptr); });
-    failures += expect_invalid("target_logprobs rejects valid_rows>physical_rows",
-                               [&] { ops::target_logprobs(logits, targets, 9, output, nullptr); });
-    failures += expect_invalid("target_logprobs rejects target shape mismatch", [&] {
+    failures += expect_invalid_argument("target_logprobs rejects valid_rows=0", [&] {
+        ops::target_logprobs(logits, targets, 0, output, nullptr);
+    });
+    failures += expect_invalid_argument("target_logprobs rejects valid_rows>physical_rows", [&] {
+        ops::target_logprobs(logits, targets, 9, output, nullptr);
+    });
+    failures += expect_invalid_argument("target_logprobs rejects target shape mismatch", [&] {
         Tensor wrong_targets(targets_data.p, DType::I32, {2});
         ops::target_logprobs(logits, wrong_targets, 8, output, nullptr);
     });
-    failures += expect_invalid("target_logprobs rejects output dtype", [&] {
+    failures += expect_invalid_argument("target_logprobs rejects output dtype", [&] {
         Tensor wrong_output(output_data.p, DType::BF16, {3});
         ops::target_logprobs(logits, targets, 8, wrong_output, nullptr);
     });
-    failures += expect_invalid("target_logprobs rejects non-contiguous logits", [&] {
+    failures += expect_invalid_argument("target_logprobs rejects non-contiguous logits", [&] {
         Tensor strided_logits = logits;
         strided_logits.nb[1] += 2;
         ops::target_logprobs(strided_logits, targets, 8, output, nullptr);
     });
-    failures += expect_invalid("target_logprobs rejects null output", [&] {
+    failures += expect_invalid_argument("target_logprobs rejects null output", [&] {
         Tensor null_output(nullptr, DType::FP32, {3});
         ops::target_logprobs(logits, targets, 8, null_output, nullptr);
     });
-    failures += expect_invalid("target_logprobs rejects output alias", [&] {
+    failures += expect_invalid_argument("target_logprobs rejects output alias", [&] {
         Tensor alias_output(logits_data.p, DType::FP32, {3});
         ops::target_logprobs(logits, targets, 8, alias_output, nullptr);
     });
-    failures += expect_invalid("target_logprobs rejects non-matrix logits", [&] {
+    failures += expect_invalid_argument("target_logprobs rejects non-matrix logits", [&] {
         Tensor rank_three = logits;
         rank_three.ne[2]  = 2;
         ops::target_logprobs(rank_three, targets, 8, output, nullptr);

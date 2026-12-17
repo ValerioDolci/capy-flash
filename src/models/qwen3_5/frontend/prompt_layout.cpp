@@ -52,7 +52,7 @@ std::optional<std::size_t> source_boundary(const text::TemplateOutput& output, s
 }
 
 PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
-                                   std::span<const Modality> media, ChatFormat format) {
+                                   std::span<const vision::Modality> media, ChatFormat format) {
     const ReasoningSerialization reasoning = reasoning_serialization(format);
     PromptLayout result;
     const std::string_view source = output.text;
@@ -119,9 +119,9 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         const auto video = find_marker(output, "<|video_pad|>", pos);
         const auto pad   = std::min(image, video);
         if (pad == std::string::npos) break;
-        const auto modality = pad == image ? Modality::Image : Modality::Video;
+        const auto modality = pad == image ? vision::Modality::Image : vision::Modality::Video;
         const std::string_view token =
-            modality == Modality::Image ? "<|image_pad|>" : "<|video_pad|>";
+            modality == vision::Modality::Image ? "<|image_pad|>" : "<|video_pad|>";
         if (pad < kVisionStart.size() ||
             source.substr(pad - kVisionStart.size(), kVisionStart.size()) != kVisionStart ||
             source.substr(pad + token.size(), kVisionEnd.size()) != kVisionEnd ||

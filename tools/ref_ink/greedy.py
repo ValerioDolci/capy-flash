@@ -6,7 +6,10 @@
 
 prompts.json: [{"name", "messages", "tools"?, "effort"?, "max_new_tokens"?, "long_text"?, "long_chars"?}]; "long_text"
 names a text file (next to prompts.json) appended to the last user message (cut at the last newline before
-"long_chars" characters if given), for the prompt above 8192 tokens.
+"long_chars" characters if given), for the prompt above 8192 tokens. A message's content may be a list of parts
+{"type": "text", "text"} and {"type": "image", "path"} (a file next to prompts.json): with images among the prompts
+the model loads with its vision tower (inkref.load_model vision) and those prompts go through the checkpoint's
+processor, which expands every image's placeholder and prepares its pixels.
 --prefill-chunk N: the prompt (but its last token) goes through the cache in chunks of N tokens before generate(); the
 eager attention of a one-pass prefill holds several [heads, T, T] tensors (~8 GB each in FP32 at T = 9000).
 Per prompt, DIR/<name>.json: prompt ids (chat template, add_generation_prompt, fixed thinking effort), generated ids,
@@ -49,6 +52,38 @@ class Clock:
         return scores
 
 
+def has_images(p):
+    return any(
+        isinstance(m["content"], list) and any(c["type"] == "image" for c in m["content"]) for m in p["messages"]
+    )
+
+
+def image_inputs(processor, p, base):
+    """(prompt ids, pixel inputs of the model) of a prompt with images: the chat template with a bare image part per
+    image, then the processor on the rendered text and the images."""
+    from PIL import Image
+
+    images = [
+        Image.open(base / c["path"])
+        for m in p["messages"]
+        if isinstance(m["content"], list)
+        for c in m["content"]
+        if c["type"] == "image"
+    ]
+    plain = [
+        {**m, "content": [{"type": "image"} if c["type"] == "image" else c for c in m["content"]]}
+        if isinstance(m["content"], list)
+        else m
+        for m in p["messages"]
+    ]
+    kw = {"add_generation_prompt": True, "tokenize": False, "reasoning_effort": p.get("effort", 0.0)}
+    if p.get("tools"):
+        kw["tools"] = p["tools"]
+    rendered = processor.apply_chat_template(plain, **kw)
+    out = processor(text=[rendered], images=images, return_tensors="pt")
+    return [int(i) for i in out["input_ids"][0]], {k: out[k] for k in ("pixel_values", "image_grid_thw")}
+
+
 def prompt_ids(tok, p, base):
     messages = [dict(m) for m in p["messages"]]
     if p.get("long_text"):
@@ -59,15 +94,21 @@ def prompt_ids(tok, p, base):
     return inkref.chat_ids(tok, messages, effort=p.get("effort", 0.0), tools=p.get("tools"))
 
 
-def run_one(model, tok, p, base, a):
+def run_one(model, tok, processor, p, base, a):
     from transformers import LogitsProcessorList
 
-    ids = prompt_ids(tok, p, base)
+    extra = {}
+    if has_images(p):
+        ids, extra = image_inputs(processor, p, base)
+        if a.prefill_chunk and len(ids) > a.prefill_chunk:
+            raise SystemExit(f"{p['name']}: --prefill-chunk does not take prompts with images")
+    else:
+        ids = prompt_ids(tok, p, base)
+    pixels = dict(extra)
     n_new = p.get("max_new_tokens", a.max_new_tokens)
     dev = next(model.parameters()).device
     x = torch.tensor([ids], device=dev)
     clock = Clock()
-    extra = {}
     t0 = time.time()
     with torch.no_grad():
         if a.prefill_chunk and len(ids) > a.prefill_chunk:
@@ -127,7 +168,7 @@ def run_one(model, tok, p, base, a):
     if a.check_tf:
         seq = torch.tensor([ids + gen], device=dev)
         with torch.no_grad():
-            lg = model(seq, use_cache=False).logits[0]
+            lg = model(seq, use_cache=False, **pixels).logits[0]
         am = lg[len(ids) - 1 : len(ids) + len(gen) - 1].argmax(-1).tolist()
         diff = [k for k, (g, t) in enumerate(zip(gen, am)) if g != t]
         rec["tf_check"] = {
@@ -169,7 +210,13 @@ def main():
         want = a.names.split(",")
         prompts = [q for q in prompts if q["name"] in want]
     tok = AutoTokenizer.from_pretrained(a.checkpoint)
-    model, info = inkref.load_model(a.checkpoint, a.impl, a.device)
+    vision = any(has_images(q) for q in prompts)
+    processor = None
+    if vision:
+        from transformers import AutoProcessor
+
+        processor = AutoProcessor.from_pretrained(a.checkpoint)
+    model, info = inkref.load_model(a.checkpoint, a.impl, a.device, vision=vision)
     print(
         "load:",
         json.dumps(info),
@@ -184,7 +231,7 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     for q in prompts:
-        rec = run_one(model, tok, q, base, a)
+        rec = run_one(model, tok, processor, q, base, a)
         rec.update(
             {"impl": a.impl, "threads": threads, "load": info, "env": inkref.env_info(), "checkpoint": a.checkpoint}
         )

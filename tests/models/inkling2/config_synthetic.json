@@ -80,7 +80,7 @@
     "projection_hidden_dim": 4096,
     "projector_bias": false,
     "hidden_size": 1024,
-    "num_hidden_layers": 23,
+    "num_hidden_layers": 2,
     "num_attention_heads": 16,
     "mlp_ratio": 4.0,
     "posemb_grid_size": 32,

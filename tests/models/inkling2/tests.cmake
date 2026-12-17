@@ -1,12 +1,12 @@
-# Inkling 2 Text config on the released and the synthetic checkpoint's config.json (copies in
-# this directory), and the 48-visit schedule (CPU only).
+# Inkling 2 Text and vision configs on the released and the synthetic checkpoint's config.json
+# (copies in this directory), the processor config, and the 48-visit schedule (CPU only).
 ninfer_add_test(ninfer_inkling2_config_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_config.cpp"
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_loading)
 
 # Tensor-parallel placement of every logical parameter of the released and the synthetic
-# geometry (CPU only).
+# geometry and of the vision tower (CPU only).
 ninfer_add_test(ninfer_inkling2_shard_map_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_shard_map.cpp"
   NEEDS_SOURCE_DIR
@@ -41,13 +41,36 @@ add_test(NAME ninfer_inkling2_loading_embedding_host_tp2_test
   COMMAND ninfer_inkling2_loading_tp2_test ${inkling2_synth_args} --tp 2 --embedding-host)
 add_test(NAME ninfer_inkling2_loading_embedding_host_tp1_test
   COMMAND ninfer_inkling2_loading_tp2_test ${inkling2_synth_args} --tp 1 --embedding-host)
+# The vision tower of the synthetic artifact (its text, mtp and vision components,
+# tools/ref_ink/make_synthetic.sh): the plan binds exactly the artifact's tower on the vision rank
+# (host only), then the tower materialized on rank 1, on rank 0 and at tp 1.
+add_test(NAME ninfer_inkling2_loading_vision_plan_test
+  COMMAND ninfer_inkling2_loading_tp2_test ${inkling2_synth_args} --tp 2 --vision --vision-rank 1
+  --plan-only)
+add_test(NAME ninfer_inkling2_loading_vision_tp2_test
+  COMMAND ninfer_inkling2_loading_tp2_test ${inkling2_synth_args} --tp 2 --vision --vision-rank 1)
+add_test(NAME ninfer_inkling2_loading_vision_rank0_tp2_test
+  COMMAND ninfer_inkling2_loading_tp2_test ${inkling2_synth_args} --tp 2 --vision --vision-rank 0)
+add_test(NAME ninfer_inkling2_loading_vision_tp1_test
+  COMMAND ninfer_inkling2_loading_tp2_test ${inkling2_synth_args} --tp 1 --vision)
+set_tests_properties(ninfer_inkling2_loading_vision_plan_test PROPERTIES SKIP_RETURN_CODE 77)
 set_tests_properties(
   ninfer_inkling2_loading_tp2_test
   ninfer_inkling2_loading_tp1_test
   ninfer_inkling2_loading_tp2_real_test
   ninfer_inkling2_loading_embedding_host_tp2_test
   ninfer_inkling2_loading_embedding_host_tp1_test
+  ninfer_inkling2_loading_vision_tp2_test
+  ninfer_inkling2_loading_vision_rank0_tp2_test
+  ninfer_inkling2_loading_vision_tp1_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+# The vision tower's control tables (program/vision_control.h): RoPE positions and position-table
+# taps of every image grid in vision_control_fixture.json, byte for byte the reference's
+# (tools/ref_ink/vision_control_fixture.py), CPU only.
+ninfer_add_test(ninfer_inkling2_vision_control_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_control.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_runtime ninfer_vision_frontend ninfer::json)
 # Inkling 2 frontend against the Hugging Face reference ids (tokenizer_fixture.json, written by
 # tools/ref_ink/tokenizer_fixtures.py). Point NINFER_TEST_INKLING2_TOKENIZER_DIR at an Inkling 2 Mini
 # checkpoint directory (tokenizer.json, tokenizer_config.json, generation_config.json,
@@ -64,13 +87,19 @@ if(NINFER_TEST_INKLING2_TOKENIZER_DIR)
     ENVIRONMENT "NINFER_TEST_INKLING2_TOKENIZER_DIR=${NINFER_TEST_INKLING2_TOKENIZER_DIR}")
 endif()
 
+# The image processor through the common media preparation: patch payloads and grids against the
+# reference processor's (vision_fixture.json and .webp, written by tools/ref_ink/vision_fixture.py),
+# the item ceiling and video refused (CPU only).
+ninfer_add_test(ninfer_inkling2_vision_processor_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_processor.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_inkling2_frontend)
+
 # The Inkling 2 Frontend contract: preparation and prefix frontiers on the same fixture, real
-# greedy turns of the model (greedy_fixture.json, tools/ref_ink/frontend_greedy_fixture.py) and
-# recorded token sequences through output sessions. CancellationView comes from
-# public_types.cpp (ninfer_runtime_support in the Engine), compiled here to keep the test CPU only.
+# greedy turns of the model (greedy_fixture.json, tools/ref_ink/frontend_greedy_fixture.py),
+# recorded token sequences through output sessions, and prompts with images (vision_fixture.json).
 ninfer_add_test(ninfer_inkling2_frontend_contract_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend_contract.cpp"
-          "${PROJECT_SOURCE_DIR}/src/runtime/engine/public_types.cpp"
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_inkling2_frontend)
 set_tests_properties(ninfer_inkling2_frontend_contract_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -138,6 +167,61 @@ set_tests_properties(
   ninfer_inkling2_drafter_round_embedding_host_tp2_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
+# The vision tower below the Engine (inkling2_vision_driver.cpp): --mode dump writes the tower's
+# stages for images' patch rows, which the reference's are compared with off line. On the
+# synthetic artifact (its vision component): the Vision prefill through the Program's execution,
+# images cut by chunks and next to each other, against the same prompt in other chunks (tp 1) and
+# with the tower on the other rank (tp 2), bit for bit (--mode session); the image rows in the
+# forward's normed embeddings (--mode splice). Without the artifact they skip (77).
+ninfer_add_test(ninfer_inkling2_vision_driver
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/inkling2_vision_driver.cpp"
+  LIBRARIES ninfer_engine ninfer_model_runtime)
+set_tests_properties(ninfer_inkling2_vision_driver PROPERTIES DISABLED TRUE)
+add_test(NAME ninfer_inkling2_vision_session_test
+  COMMAND ninfer_inkling2_vision_driver ${inkling2_synth_args} --mode session --tp 2)
+add_test(NAME ninfer_inkling2_vision_session_tp1_test
+  COMMAND ninfer_inkling2_vision_driver ${inkling2_synth_args} --mode session --tp 1)
+add_test(NAME ninfer_inkling2_vision_splice_test
+  COMMAND ninfer_inkling2_vision_driver ${inkling2_synth_args} --mode splice --tp 2)
+add_test(NAME ninfer_inkling2_vision_splice_tp1_test
+  COMMAND ninfer_inkling2_vision_driver ${inkling2_synth_args} --mode splice --tp 1)
+set_tests_properties(
+  ninfer_inkling2_vision_session_test
+  ninfer_inkling2_vision_session_tp1_test
+  ninfer_inkling2_vision_splice_test
+  ninfer_inkling2_vision_splice_tp1_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# Images through the public Engine on the synthetic artifact (test_engine_vision.cpp): the prompt
+# ceiling against Inkling 2's item ceiling, determinism, four lanes with images submitted together
+# against each alone, and prefix reuse around images against the same prompts from the root; at
+# tp 2 with the tower on rank 1 and at tp 1. --part runs one of them. Without the artifact they
+# skip (77).
+ninfer_add_test(ninfer_inkling2_engine_vision_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_vision.cpp"
+  LIBRARIES ninfer_engine ninfer::json
+  ARGS ${inkling2_synth_args} --tp 2 --vision-device 1)
+add_test(NAME ninfer_inkling2_engine_vision_tp1_test
+  COMMAND ninfer_inkling2_engine_vision_test ${inkling2_synth_args} --tp 1)
+# The greedy cases of engine_greedy_fixture.json (tools/ref_ink/engine_greedy_fixture.py: a prompt
+# with an image and a text prompt of the native reference with its tower) on Inkling 2 Mini with
+# its tower (tools/capy_flash/add_vision.py) at tp 2, the tower on rank 1. Without the artifact it
+# skips (77).
+set(NINFER_TEST_INKLING2_VISION_ARTIFACT "" CACHE FILEPATH
+  "Inkling 2 Mini artifact with the vision component for ninfer_inkling2_engine_vision_tp2_real_test")
+set(inkling2_vision_real_args)
+if(NINFER_TEST_INKLING2_VISION_ARTIFACT)
+  set(inkling2_vision_real_args --artifact "${NINFER_TEST_INKLING2_VISION_ARTIFACT}")
+endif()
+add_test(NAME ninfer_inkling2_engine_vision_tp2_real_test
+  COMMAND ninfer_inkling2_engine_vision_test ${inkling2_vision_real_args} --tp 2 --vision-device 1
+  --cases "${CMAKE_CURRENT_LIST_DIR}/engine_greedy_fixture.json")
+set_tests_properties(
+  ninfer_inkling2_engine_vision_test
+  ninfer_inkling2_engine_vision_tp1_test
+  ninfer_inkling2_engine_vision_tp2_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
 # Prefix reuse through the public Engine on the real artifact at tp 2 (test_prefix_reuse.cpp):
 # endpoint and prompt-anchor resumes against the same requests from the root, and an eviction.
 # Without the artifact it skips (77).
@@ -203,7 +287,7 @@ add_executable(ninfer_inkling2_drafter_replay
   "${PROJECT_SOURCE_DIR}/src/models/inkling2/program/drafter_choice.cpp"
   "${PROJECT_SOURCE_DIR}/src/models/inkling2/program/drafter_costs.cpp")
 ninfer_test_includes(ninfer_inkling2_drafter_replay)
-target_link_libraries(ninfer_inkling2_drafter_replay PRIVATE ninfer_core ninfer::json)
+ninfer_link_engine(ninfer_inkling2_drafter_replay PRIVATE ninfer_core ninfer::json)
 
 # The decode step from the captured CUDA Graph against the same step run eagerly, through the
 # Program's execution (test_decode_graph.cpp): visit state and soft-capped logits byte for byte

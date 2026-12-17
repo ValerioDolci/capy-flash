@@ -78,6 +78,7 @@ std::string usage_text(const char* argv0) {
            "       [--raw-output] [--print-token-ids] [--no-thinking] [--thinking-budget N]\n"
            "       [--reasoning-effort none|minimal|low|medium|high|xhigh|max]\n"
            "       [--vision] [--vision-device N] [--max-vision-tokens N]\n"
+           "       [--max-prompt-vision-tokens N]\n"
            "       [--no-cuda-graph] [--no-tp-mailbox] [--embedding-host]\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n"
            "\n"
@@ -87,8 +88,11 @@ std::string usage_text(const char* argv0) {
            "--vision enables image/video input and loads the fixed Vision GPU allocations.\n"
            "--vision-device N places the Vision tower and its encoder on GPU N (default: rank 0);\n"
            "it must equal --device on one GPU and be one of --devices with --tp 2.\n"
-           "--max-vision-tokens N (64-16384, default 16384) caps one image or video item's Vision\n"
-           "tokens: larger media are resized and the encode workspace is planned for N.\n"
+           "--max-vision-tokens N (64-16384, default 16384, Inkling 2 4096) caps one image or\n"
+           "video item's Vision tokens: larger media are resized and the encode workspace is\n"
+           "planned for N.\n"
+           "--max-prompt-vision-tokens N (at least --max-vision-tokens, default 32768) caps the\n"
+           "Vision tokens of all media in the prompt.\n"
            "--tp 2 --devices A,B splits the dense model across two GPUs (rank 0 on A);\n"
            "tensor parallelism supports ordinary, --spec mtp and --spec dflash2 --lm-head-draft "
            "decoding, with or without --vision, with bf16, int8 or nvfp4 KV only.\n"
@@ -171,6 +175,8 @@ Options parse_options(int argc, char** argv) {
             options.vision_device = product::parse_device_id(value(arg));
         } else if (arg == "--max-vision-tokens") {
             options.max_vision_tokens = product::parse_max_vision_tokens(value(arg));
+        } else if (arg == "--max-prompt-vision-tokens") {
+            options.max_prompt_vision_tokens = product::parse_max_prompt_vision_tokens(value(arg));
         } else if (arg == "--no-cuda-graph") {
             options.use_cuda_graph = false;
         } else if (arg == "--no-tp-mailbox") {
@@ -226,7 +232,8 @@ Options parse_options(int argc, char** argv) {
     product::resolve_tensor_parallel_devices(options.tp, options.devices, options.device,
                                              device_explicit);
     product::validate_vision_options(options.enable_vision, options.vision_device,
-                                     options.max_vision_tokens, options.devices);
+                                     options.max_vision_tokens, options.max_prompt_vision_tokens,
+                                     options.devices);
 
     const bool has_prompt   = !options.prompt.empty();
     const bool has_messages = !options.messages_path.empty();

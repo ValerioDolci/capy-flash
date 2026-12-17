@@ -2,7 +2,7 @@ add_library(ninfer_linear_test_support STATIC
   "${CMAKE_CURRENT_LIST_DIR}/linear_test_common.cpp")
 ninfer_test_includes(ninfer_linear_test_support)
 ninfer_op_oracle_options(ninfer_linear_test_support)
-target_link_libraries(ninfer_linear_test_support PUBLIC ninfer_ops)
+ninfer_link_engine(ninfer_linear_test_support PUBLIC ninfer_ops)
 
 ninfer_add_op_test(ninfer_linear_q4_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q4_a16.cpp"
@@ -64,4 +64,9 @@ ninfer_add_op_test(ninfer_linear_bf16_a16_test
 
 ninfer_add_op_test(ninfer_linear_bf16_inkling2_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bf16_inkling2.cpp"
+  LIBRARIES ninfer_ops)
+
+# ops::linear with a bias operand (BF16 generic bias kernels) against an FP64 oracle.
+ninfer_add_op_test(ninfer_linear_bf16_bias_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bf16_bias.cpp"
   LIBRARIES ninfer_ops)

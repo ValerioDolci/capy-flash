@@ -30,10 +30,6 @@ union alignas(16) Q8Bf16x8Bits {
 
 static_assert(sizeof(Q8Bf16x8Bits) == 16);
 
-__device__ __forceinline__ int q8_g32_swz64(int row, int col) {
-    return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
-}
-
 template <class Schedule>
 struct Q8MmaIdentityRows {
     static constexpr int kOutputRowsPerCta = Schedule::kBlockRows;
@@ -126,7 +122,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
             const int k8 = item - nl * (BK / 8);
             const int kk = k0 + k8 * 8;
             const int nn = n0 + nl;
-            auto* dst    = &Bs[stage][nl * BK + q8_g32_swz64(nl, k8 * 8)];
+            auto* dst    = &Bs[stage][nl * BK + gemm_swz64(nl, k8 * 8)];
             if constexpr (Full) {
                 cp_async<16, Cfg::kActivationCache>(dst,
                                                     &x[static_cast<std::int64_t>(nn) * k + kk]);
@@ -193,7 +189,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
     auto dequant_w = [&](int kt) {
         constexpr int GROUPS            = BK / 32;
         constexpr int SCALE_CACHE_TILES = 8 / GROUPS;
-        // q8_g32_swz64 permutes whole eight-element runs, so eight codes are the widest chunk
+        // gemm_swz64 permutes whole eight-element runs, so eight codes are the widest chunk
         // contiguous in As for every row. BK % 32 keeps gg inside GROUPS and the row stride
         // aligned for the vector store; 8 % GROUPS keeps the scale cache a whole number of tiles.
         constexpr int kChunksPerRow = BK / 8;
@@ -221,7 +217,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
                 decoded.pair[pair] = __floats2bfloat162_rn(static_cast<float>(q0) * scale,
                                                            static_cast<float>(q1) * scale);
             }
-            store_vec(&As[row * BK + q8_g32_swz64(row, col)], decoded.raw);
+            store_vec(&As[row * BK + gemm_swz64(row, col)], decoded.raw);
         }
     };
 
@@ -259,7 +255,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
                 const int ar = wm * WM + mi * 16 + a_rowoff;
                 const int ac = ks * 16 + a_coloff;
                 ldmatrix_x4(af[slot][mi][0], af[slot][mi][1], af[slot][mi][2], af[slot][mi][3],
-                            smem_addr(&As[ar * BK + q8_g32_swz64(ar, ac)]));
+                            smem_addr(&As[ar * BK + gemm_swz64(ar, ac)]));
             }
 #pragma unroll
             for (int ni = 0; ni < NT; ++ni) {
@@ -267,7 +263,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
                 const int bc = ks * 16 + b_koff;
                 ldmatrix_x2(bf[slot][ni][0], bf[slot][ni][1],
                             smem_addr(&Bs[Cfg::kActivationStages == 1 ? 0 : stage]
-                                         [br * BK + q8_g32_swz64(br, bc)]));
+                                         [br * BK + gemm_swz64(br, bc)]));
             }
         };
 

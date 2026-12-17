@@ -20,6 +20,24 @@ struct CausalAttentionOperands {
     int query_heads;
 };
 
+// Calls invoke.template operator()<MultiBatch, Masked>() with MultiBatch for a batch of more than
+// one row and Masked when the cache bounds each row's valid columns.
+template <class Invoke>
+void dispatch_causal_batch_mask(const CausalAttentionOperands& p, const std::int32_t* valid_columns,
+                                const Invoke& invoke) {
+    if (p.batch == 1) {
+        if (valid_columns)
+            invoke.template operator()<false, true>();
+        else
+            invoke.template operator()<false, false>();
+    } else {
+        if (valid_columns)
+            invoke.template operator()<true, true>();
+        else
+            invoke.template operator()<true, false>();
+    }
+}
+
 struct CausalAppendInput {
     static constexpr bool writes_cache = true;
     const __nv_bfloat16* k;

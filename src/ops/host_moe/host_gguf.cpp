@@ -14,12 +14,8 @@
 #include "ops/host_moe/host_gguf_isa.h"
 #include "ops/host_moe/host_q8.h"
 
-#include <algorithm>
-#include <cstdlib>
-#include <new>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 namespace ninfer::ops::host::gguf {
 
@@ -58,32 +54,6 @@ const char* format_name(WeightFormat fmt) {
         return "Q2_0";
     }
     return "?";
-}
-
-bool parse_weight_format(std::string_view name, WeightFormat* out) {
-    static constexpr WeightFormat kAll[] = {WeightFormat::IQ2_S,  WeightFormat::IQ3_XXS,
-                                            WeightFormat::IQ3_S,  WeightFormat::IQ4_XS,
-                                            WeightFormat::IQ4_NL, WeightFormat::Q2_0};
-    for (WeightFormat f : kAll) {
-        if (name == format_name(f)) {
-            *out = f;
-            return true;
-        }
-    }
-    return false;
-}
-
-bool is_weight_format(int32_t id) {
-    switch (WeightFormat(id)) {
-    case WeightFormat::IQ2_S:
-    case WeightFormat::IQ3_XXS:
-    case WeightFormat::IQ3_S:
-    case WeightFormat::IQ4_XS:
-    case WeightFormat::IQ4_NL:
-    case WeightFormat::Q2_0:
-        return true;
-    }
-    return false;
 }
 
 void detail::check_k(WeightFormat fmt, int32_t k) {
@@ -267,72 +237,6 @@ void quantize_row_q8_0_bf16(const uint16_t* x, block_q8_0* y, int64_t k) {
 
 void quantize_row_q8_0_f32(const float* x, block_q8_0* y, int64_t k) {
     active().quantize_row_q8_0_f32(x, y, k);
-}
-
-// ------------------------------------------------------------------ cpu_dot (tests, probes)
-namespace {
-
-struct Scratch {
-    uint8_t* p      = nullptr;
-    std::size_t cap = 0;
-
-    ~Scratch() { std::free(p); }
-
-    uint8_t* get(std::size_t bytes) {
-        if (bytes > cap) {
-            std::free(p);
-            cap = (bytes + 4095) & ~std::size_t{4095};
-            p   = static_cast<uint8_t*>(std::aligned_alloc(64, cap));
-            if (!p) throw std::bad_alloc();
-        }
-        return p;
-    }
-};
-
-void dot_impl(WeightFormat fmt, const void* row, int nblk, int T,
-              const uint8_t* (*act_at)(const void*, std::size_t, int), const void* acts,
-              std::size_t stride, float* out) {
-    const HostGgufKernels& K = active();
-    const FormatInfo fi      = format_info(fmt);
-    const int32_t k          = nblk * fi.block_elems;
-    thread_local Scratch wbuf, abuf;
-    thread_local std::vector<const void*> ptrs;
-    const std::size_t pb = packed_act_bytes(fi.act, k);
-    uint8_t* ap          = abuf.get(pb * std::size_t(std::max(T, 1)));
-    ptrs.resize(std::size_t(std::max(T, 1)));
-    for (int t = 0; t < T; ++t) {
-        const uint8_t* src = act_at(acts, stride, t);
-        if (fi.act == ActFormat::Q8_K)
-            K.pack_act_q8_K(reinterpret_cast<const block_q8_K*>(src), k, ap + pb * t);
-        else
-            K.pack_act_q8_0(reinterpret_cast<const block_q8_0*>(src), k, ap + pb * t);
-        ptrs[std::size_t(t)] = ap + pb * t;
-    }
-    uint8_t* wp = wbuf.get(decoded_row_bytes(fmt, k));
-    K.decode_rows(fmt, row, weight_row_bytes(fmt, k), 1, k, wp);
-    K.gemm_decoded(fmt, wp, 1, k, ptrs.data(), T, out, std::size_t(T));
-}
-
-} // namespace
-
-void cpu_dot(WeightFormat fmt, const void* row, int nblk, const void* acts, int T,
-             std::size_t act_stride_bytes, float* out) {
-    dot_impl(
-        fmt, row, nblk, T,
-        [](const void* a, std::size_t s, int t) {
-            return static_cast<const uint8_t*>(a) + std::size_t(t) * s;
-        },
-        acts, act_stride_bytes, out);
-}
-
-void cpu_dot_ptr(WeightFormat fmt, const void* row, int nblk, const void* const* acts, int T,
-                 float* out) {
-    dot_impl(
-        fmt, row, nblk, T,
-        [](const void* a, std::size_t, int t) {
-            return static_cast<const uint8_t*>(static_cast<const void* const*>(a)[t]);
-        },
-        acts, 0, out);
 }
 
 } // namespace ninfer::ops::host::gguf

@@ -689,11 +689,12 @@ checkpoint catalog.
 | Scheduler | `src/runtime/engine/scheduler.h`, `admission_policy.*` |
 | Instance construction and lifetime | `src/runtime/engine/model_instance.*` |
 | ResourceManager and materialization planner | `src/runtime/engine/context_cache/` |
-| Request, execution, resource and timing contracts | `src/runtime/contract/` |
+| Request, execution, resource and timing contracts; the values, handles and prompt cache identity every model family's Program uses alike (`program_values.h`, `program_handles.h`, `prepared_context.h`) | `src/runtime/contract/` |
 | Model config, binding and read-only data | `src/models/qwen3_5/config.*`, `load/`, `model.*` |
 | Native parameters and fixed model calls | `src/models/qwen3_5/execution/` |
 | Program planning, storage and transactions | `src/models/qwen3_5/program/` |
 | Frontend and model state layout | `src/models/qwen3_5/frontend/`, `state/` |
+| Vision layer of the families with a tower: the media items of a prepared prompt, the prepared-media cache, the preparation of a prompt's media, the Engine's Vision options, the prefill plan of the items and the prefill session that encodes them | `src/models/vision/` |
 | Inkling 2 family (config, loading, forward, state, Program, frontend, Engine family) | `src/models/inkling2/` ([Inkling 2 model](inkling2-model.md#where-things-are)) |
 | device primitives, tensors/views, checked layouts, arenas, graph RAII, physical KV, raw transfers | `src/core/` |
 | generic `.ninfer` framing, descriptors, binding primitives, materialization | `src/artifact/` |

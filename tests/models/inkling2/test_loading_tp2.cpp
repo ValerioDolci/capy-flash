@@ -15,6 +15,9 @@
 // --embedding-host: text/token_embedding is the plan's one HostMapped parent, on no device; once
 // materialized every rank addresses the same page-locked host copy, byte-identical to the
 // artifact's parent.
+// --vision [--vision-rank R]: the plan binds exactly the artifact's vision/ parameters, each whole
+// on rank R (expected_placement.h), and reads the processor resource; once materialized rank R
+// alone has the tower's Parameters, query|key|value and their biases one operand each.
 
 #include "artifact/binder.h"
 #include "artifact/fixture.h"
@@ -202,12 +205,43 @@ int check_expert_banks(const ink::Model& model, const artifact::Reader& reader,
     return failures;
 }
 
+int check_vision_parameters(const ink::Model& model, const ink::execution::Parameters& parameters,
+                            int device) {
+    const auto& config = model.config().vision;
+    const bool holds   = config && device == model.options().vision_rank;
+    if (parameters.vision.has_value() != holds) {
+        std::cerr << "rank " << device << (holds ? " lacks" : " holds") << " the vision tower\n";
+        return 1;
+    }
+    if (!holds) { return 0; }
+    const auto& v   = *parameters.vision;
+    const auto h    = static_cast<std::int32_t>(config->hidden_size);
+    const auto with = [](const ops::SingleProjectionWeight& w, std::uint32_t n, std::uint32_t k) {
+        return w.weight.n == static_cast<std::int32_t>(n) &&
+               w.weight.k == static_cast<std::int32_t>(k);
+    };
+    bool ok = v.layers.size() == config->depth &&
+              with(v.patch_embedding, config->hidden_size, config->patch_features()) &&
+              v.position_embedding.ne[1] ==
+                  static_cast<std::int32_t>(config->position_grid * config->position_grid) &&
+              with(v.merger_fc1, config->projection_hidden, config->merged_features()) &&
+              with(v.merger_fc2, config->output_hidden, config->projection_hidden);
+    for (const auto& layer : v.layers) {
+        ok = ok && with(layer.qkv, 3 * config->hidden_size, config->hidden_size) &&
+             layer.qkv_bias.ne[0] == 3 * h &&
+             with(layer.fc1, config->intermediate_size, config->hidden_size) &&
+             with(layer.fc2, config->hidden_size, config->intermediate_size);
+    }
+    if (!ok) { std::cerr << "rank " << device << ": the tower's operands differ\n"; }
+    return ok ? 0 : 1;
+}
+
 int check_parameters(const ink::Model& model, int device, int tp) {
     const ink::execution::Parameters parameters(model, device);
     const auto& c      = model.config().text;
     const auto& t      = parameters.text;
     const auto experts = static_cast<std::int32_t>(c.num_experts);
-    int failures       = 0;
+    int failures       = check_vision_parameters(model, parameters, device);
     for (std::size_t layer = 0; layer < t.layers.size(); ++layer) {
         const auto& p     = t.layers[layer];
         const auto& banks = p.moe.banks;
@@ -246,7 +280,30 @@ int check_parameters(const ink::Model& model, int device, int tp) {
     return failures;
 }
 
-int run(const std::filesystem::path& path, int tp, bool plan_only, bool embedding_host) {
+// The tower's names: the plan binds the artifact's vision/ parameters, no more and no fewer.
+int check_vision_plan(const ink::LoadPlan& plan, const artifact::Reader& reader) {
+    std::set<std::string> stored, bound;
+    for (const auto& [name, binding] : reader.directory().bindings) {
+        if (name.starts_with("vision/")) { stored.insert(name); }
+    }
+    for (std::size_t index = 0; index < plan.parameter_count(); ++index) {
+        const auto& name = plan.parameter(ink::WeightId{index}).name;
+        if (name.starts_with("vision/")) { bound.insert(name); }
+    }
+    const auto& vision    = *plan.config().vision;
+    const auto& processor = plan.resources().image_processor;
+    std::printf("vision: %zu parameters bound of %zu stored, tower of %u layers\n", bound.size(),
+                stored.size(), vision.depth);
+    if (bound != stored || bound.size() != 6 + 18ULL * vision.depth + 2 || !processor ||
+        processor->tile != vision.tile() || processor->image_token.empty()) {
+        std::cerr << "the plan does not bind exactly the artifact's tower and processor\n";
+        return 1;
+    }
+    return 0;
+}
+
+int run(const std::filesystem::path& path, int tp, bool plan_only, bool embedding_host, bool vision,
+        int vision_rank) {
     artifact::Reader reader(path);
     try {
         (void)qwen3_5::plan_load(reader, {});
@@ -255,16 +312,20 @@ int run(const std::filesystem::path& path, int tp, bool plan_only, bool embeddin
     } catch (const artifact::ArtifactError& error) {
         std::printf("Qwen path rejects it: %s\n", error.what());
     }
-    auto plan = ink::plan_load(reader, LoadOptions{.tp = tp, .embedding_host = embedding_host});
+    auto plan          = ink::plan_load(reader, LoadOptions{.vision         = vision,
+                                                            .tp             = tp,
+                                                            .vision_rank    = vision_rank,
+                                                            .embedding_host = embedding_host});
     const auto& config = plan.config().text;
     const auto& mplan  = plan.materialization();
     require(mplan.device_count == tp, "the plan is not for tp devices");
+    require(plan.config().vision.has_value() == vision, "the plan's tower follows --vision");
 
     std::map<std::size_t, std::array<const artifact::DevicePlacement*, 2>> placed;
     for (const auto& item : mplan.device_objects) {
         placed[item.object.index][static_cast<std::size_t>(item.device)] = &item;
     }
-    int failures = 0;
+    int failures = vision ? check_vision_plan(plan, reader) : 0;
     std::map<std::string, std::array<std::uint64_t, 2>> by_kind;
     std::array<std::uint64_t, 2> total{};
     std::set<std::size_t> counted;
@@ -274,7 +335,7 @@ int run(const std::filesystem::path& path, int tp, bool plan_only, bool embeddin
     for (std::size_t index = 0; index < plan.parameter_count(); ++index) {
         const auto& reference = plan.parameter(ink::WeightId{index});
         const auto& name      = reference.name;
-        auto expect           = expected_placement(name, config.num_experts);
+        auto expect           = expected_placement(name, config.num_experts, vision_rank);
         if (reference.residency == artifact::Residency::HostFile) {
             if (expect.kind != "experts") {
                 std::cerr << name << ": only the routed experts are file-mapped\n";
@@ -498,8 +559,10 @@ int main(int argc, char** argv) {
     try {
         std::filesystem::path path;
         int tp              = 2;
+        int vision_rank     = 0;
         bool plan_only      = false;
         bool embedding_host = false;
+        bool vision         = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg(argv[i]);
             if (arg == "--artifact" && i + 1 < argc) {
@@ -510,8 +573,13 @@ int main(int argc, char** argv) {
                 plan_only = true;
             } else if (arg == "--embedding-host") {
                 embedding_host = true;
+            } else if (arg == "--vision") {
+                vision = true;
+            } else if (arg == "--vision-rank" && i + 1 < argc) {
+                vision_rank = std::stoi(argv[++i]);
             } else {
-                std::cerr << "usage: --artifact PATH [--tp 1|2] [--plan-only] [--embedding-host]\n";
+                std::cerr << "usage: --artifact PATH [--tp 1|2] [--plan-only] [--embedding-host] "
+                             "[--vision [--vision-rank R]]\n";
                 return 2;
             }
         }
@@ -519,7 +587,7 @@ int main(int argc, char** argv) {
             std::cout << "SKIP: supply --artifact (an Inkling 2 artifact)\n";
             return 77;
         }
-        const int failures = run(path, tp, plan_only, embedding_host);
+        const int failures = run(path, tp, plan_only, embedding_host, vision, vision_rank);
         if (failures == 77) { return 77; }
         std::cout << (failures ? "FAIL" : "OK") << " inkling2 loading tp " << tp << '\n';
         return failures ? 1 : 0;

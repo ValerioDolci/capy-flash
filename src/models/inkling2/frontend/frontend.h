@@ -4,6 +4,7 @@
 #include "ninfer/types.h"
 #include "runtime/contract/request.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -15,6 +16,9 @@
 
 namespace ninfer::models::inkling2 {
 
+// The merged-token ceiling of one image without --max-vision-tokens.
+inline constexpr std::uint32_t kDefaultMaxVisionTokens = 4'096;
+
 // The Text component's frontend files (Model::resources() of the artifact); the views must stay
 // valid during make_frontend only.
 struct FrontendResources {
@@ -22,12 +26,26 @@ struct FrontendResources {
     std::string_view tokenizer_config_json;
     std::string_view chat_template_jinja;
     std::string_view generation_config_json;
+    // The placeholder of an image in the rendered chat (the vision component's
+    // processor_config.json image_token); read with FrontendOptions::vision_enabled only.
+    std::string_view image_token;
 };
 
 struct FrontendOptions {
     // Replaces the artifact's chat template when set.
     std::filesystem::path chat_template_path;
     std::uint32_t max_context = 2'048;
+    // Images (frontend/processor.h); without Vision a prompt with media is refused.
+    bool vision_enabled                    = false;
+    std::size_t media_cache_bytes          = kDefaultMediaCacheBytes;
+    std::size_t media_live_bytes           = kDefaultMediaLiveBytes;
+    std::uint32_t media_preprocess_threads = 0;
+    // Merged-token ceiling of one image: a larger one is resized to fit, or refused when the client
+    // asks so (ImageResizePolicy::RejectOversized).
+    std::uint32_t max_item_vision_tokens = kDefaultMaxVisionTokens;
+    // Merged-token ceiling of all images of one prompt, capped at max_context. The prepared patches
+    // of one prompt at the ceiling must fit media_live_bytes.
+    std::uint32_t max_prompt_vision_tokens = kDefaultMaxPromptVisionTokens;
 };
 
 // Sampling of generation_config.json (do_sample, temperature, top_p, top_k), the same for the
@@ -61,8 +79,8 @@ private:
     friend class PreparedPromptAccess;
 };
 
-// Inkling 2 input and output semantics behind the Engine's frontend contract. Images, structured
-// output (grammars) and tool_choice selection are rejected with RequestError.
+// Inkling 2 input and output semantics behind the Engine's frontend contract. Structured output
+// (grammars) and tool_choice selection are rejected with RequestError.
 class Frontend {
 public:
     Frontend(const Frontend&);

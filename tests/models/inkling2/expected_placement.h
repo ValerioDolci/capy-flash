@@ -23,8 +23,11 @@ inline bool ends_with(const std::string& name, const std::string& suffix) {
            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-inline Expectation expected_placement(const std::string& name, std::uint32_t experts) {
+inline Expectation expected_placement(const std::string& name, std::uint32_t experts,
+                                      int vision_rank = 0) {
     using artifact::ShardAxis;
+    // The tower whole on the rank that encodes.
+    if (name.rfind("vision/", 0) == 0) { return {ShardAxis::SingleDevice, vision_rank, "vision"}; }
     // Every expert on both ranks at half the intermediate width: gate_up by rows (half the gate
     // rows and the matching up rows), down by columns.
     if (name.find("/moe/experts/") != std::string::npos) {

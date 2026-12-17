@@ -1,14 +1,13 @@
 #include "models/qwen3_5/frontend/processor.h"
 
 #include "media/decode/decode.h"
-#include "models/qwen3_5/frontend/digest.h"
-#include "models/qwen3_5/frontend/media_cache.h"
+#include "models/vision/image_resize.h"
+#include "models/vision/media_cache.h"
+#include "models/vision/media_preparation.h"
 #include "ninfer/types.h"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -16,7 +15,6 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
-#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -27,28 +25,17 @@
 namespace ninfer::models::qwen3_5::frontend {
 namespace {
 
-[[noreturn]] void throw_decode_error(const media::decode::Error& error) {
-    switch (error.kind()) {
-    case media::decode::ErrorKind::BudgetExceeded:
-        throw ProcessorError(ProcessorErrorKind::BudgetExceeded, error.what());
-    case media::decode::ErrorKind::InvalidInput:
-        throw ProcessorError(ProcessorErrorKind::InvalidMedia, error.what());
-    }
-    throw std::logic_error("unknown media decode error kind");
-}
-
 using Clock = std::chrono::steady_clock;
 
-constexpr int kPatch                              = 16;
-constexpr int kTemporal                           = 2;
-constexpr int kMerge                              = 2;
-constexpr int kFactor                             = kPatch * kMerge;
-constexpr int kPatchFeatures                      = 3 * kTemporal * kPatch * kPatch;
-constexpr std::uint64_t kMinimumRawPatchesPerItem = kMerge * kMerge;
-constexpr std::string_view kImagePad              = "<|image_pad|>";
-constexpr std::string_view kVideoPad              = "<|video_pad|>";
-constexpr std::string_view kVisionStart           = "<|vision_start|>";
-constexpr std::string_view kVisionEnd             = "<|vision_end|>";
+constexpr int kPatch                    = 16;
+constexpr int kTemporal                 = 2;
+constexpr int kMerge                    = 2;
+constexpr int kFactor                   = kPatch * kMerge;
+constexpr int kPatchFeatures            = 3 * kTemporal * kPatch * kPatch;
+constexpr std::string_view kImagePad    = "<|image_pad|>";
+constexpr std::string_view kVideoPad    = "<|video_pad|>";
+constexpr std::string_view kVisionStart = "<|vision_start|>";
+constexpr std::string_view kVisionEnd   = "<|vision_end|>";
 
 struct Size {
     int h = 0;
@@ -56,11 +43,13 @@ struct Size {
 };
 
 struct Prepared {
-    VisionItem item;
-    std::shared_ptr<qwen3_5::PreparedMediaPayload> payload;
+    vision::Item item;
+    std::shared_ptr<vision::Payload> payload;
 };
 
 static_assert(kPatchFeatures == static_cast<int>(kPreparedVisionPatchFeatures));
+static_assert(kMerge == static_cast<int>(kMediaGeometry.merge) &&
+              kPatchFeatures == static_cast<int>(kMediaGeometry.patch_features));
 
 std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b, std::string_view label) {
     if (a != 0 && b > std::numeric_limits<std::uint64_t>::max() / a) {
@@ -123,120 +112,11 @@ Size smart_resize_video(int frames, int height, int width, std::uint64_t min_pix
     return {h, w};
 }
 
-double cubic(double x) {
-    // Torchvision's antialiased bicubic path uses the Keys/Pillow coefficient.
-    constexpr double a = -0.5;
-    x                  = std::abs(x);
-    if (x < 1.0) { return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0; }
-    if (x < 2.0) { return (((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a); }
-    return 0.0;
-}
-
-struct Coefficients {
-    std::vector<int> starts;
-    std::vector<int> offsets;
-    std::vector<float> weights;
-};
-
-Coefficients coefficients(int input, int output) {
-    Coefficients out;
-    out.starts.resize(static_cast<std::size_t>(output));
-    out.offsets.resize(static_cast<std::size_t>(output + 1));
-    const double scale    = static_cast<double>(input) / output;
-    const double invscale = scale >= 1.0 ? 1.0 / scale : 1.0;
-    const double support  = 2.0 * (scale >= 1.0 ? scale : 1.0);
-    for (int dst = 0; dst < output; ++dst) {
-        const double center = scale * (dst + 0.5);
-        const int begin     = std::max(static_cast<int>(center - support + 0.5), 0);
-        const int size      = std::min(static_cast<int>(center + support + 0.5), input) - begin;
-        out.starts[static_cast<std::size_t>(dst)]  = begin;
-        out.offsets[static_cast<std::size_t>(dst)] = static_cast<int>(out.weights.size());
-        double sum                                 = 0.0;
-        for (int j = 0; j < size; ++j) {
-            const double weight = cubic((j + begin - center + 0.5) * invscale);
-            out.weights.push_back(static_cast<float>(weight));
-            sum += weight;
-        }
-        if (sum == 0.0) { throw std::runtime_error("bicubic resize produced zero weights"); }
-        const int first = out.offsets[static_cast<std::size_t>(dst)];
-        for (std::size_t i = static_cast<std::size_t>(first); i < out.weights.size(); ++i) {
-            out.weights[i] = static_cast<float>(out.weights[i] / sum);
-        }
-    }
-    out.offsets[static_cast<std::size_t>(output)] = static_cast<int>(out.weights.size());
-    return out;
-}
-
-void resize_bicubic(media::decode::Image& input, Size size, const PreparationControl& control) {
-    if (input.width == size.w && input.height == size.h) { return; }
-    const Coefficients horizontal = coefficients(input.width, size.w);
-    const Coefficients vertical   = coefficients(input.height, size.h);
-    std::vector<std::uint8_t> temp(static_cast<std::size_t>(input.height) * size.w * 3);
-    for (int y = 0; y < input.height; ++y) {
-        if (y % 16 == 0) { check_preparation_control(control); }
-        for (int x = 0; x < size.w; ++x) {
-            const int first        = horizontal.offsets[static_cast<std::size_t>(x)];
-            const int last         = horizontal.offsets[static_cast<std::size_t>(x + 1)];
-            const int source_begin = horizontal.starts[static_cast<std::size_t>(x)];
-            std::array<float, 3> value{};
-            const std::uint8_t* source =
-                input.rgb.data() + (static_cast<std::size_t>(y) * input.width + source_begin) * 3;
-            for (int i = first; i < last; ++i, source += 3) {
-                const float weight = horizontal.weights[static_cast<std::size_t>(i)];
-                value[0] += weight * source[0];
-                value[1] += weight * source[1];
-                value[2] += weight * source[2];
-            }
-            std::uint8_t* destination =
-                temp.data() + (static_cast<std::size_t>(y) * size.w + x) * 3;
-            for (int c = 0; c < 3; ++c) {
-                destination[c] =
-                    static_cast<std::uint8_t>(std::clamp(round_even(value[c]), 0, 255));
-            }
-        }
-    }
-
-    media::decode::Image out;
-    out.width  = size.w;
-    out.height = size.h;
-    out.rgb.resize(static_cast<std::size_t>(size.h) * size.w * 3);
-    for (int y = 0; y < size.h; ++y) {
-        if (y % 16 == 0) { check_preparation_control(control); }
-        const int first        = vertical.offsets[static_cast<std::size_t>(y)];
-        const int last         = vertical.offsets[static_cast<std::size_t>(y + 1)];
-        const int source_begin = vertical.starts[static_cast<std::size_t>(y)];
-        for (int x = 0; x < size.w; ++x) {
-            std::array<float, 3> value{};
-            const std::uint8_t* source =
-                temp.data() + (static_cast<std::size_t>(source_begin) * size.w + x) * 3;
-            for (int i = first; i < last; ++i, source += static_cast<std::size_t>(size.w) * 3) {
-                const float weight = vertical.weights[static_cast<std::size_t>(i)];
-                value[0] += weight * source[0];
-                value[1] += weight * source[1];
-                value[2] += weight * source[2];
-            }
-            std::uint8_t* destination =
-                out.rgb.data() + (static_cast<std::size_t>(y) * size.w + x) * 3;
-            for (int c = 0; c < 3; ++c) {
-                destination[c] =
-                    static_cast<std::uint8_t>(std::clamp(round_even(value[c]), 0, 255));
-            }
-        }
-    }
-    input = std::move(out);
-}
-
-std::uint16_t to_bf16(float value) noexcept {
-    std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
-    bits += 0x7fffU + ((bits >> 16U) & 1U);
-    return static_cast<std::uint16_t>(bits >> 16U);
-}
-
 const std::array<std::uint16_t, 256>& normalization_lut() {
     static const std::array<std::uint16_t, 256> values = [] {
         std::array<std::uint16_t, 256> out{};
         for (std::size_t value = 0; value < out.size(); ++value) {
-            out[value] = to_bf16(static_cast<float>(value) / 127.5f - 1.0f);
+            out[value] = vision::bf16_bits(static_cast<float>(value) / 127.5f - 1.0f);
         }
         return out;
     }();
@@ -270,52 +150,25 @@ void append_patch(const std::vector<const media::decode::Image*>& frames, int gr
     cursor += local;
 }
 
-void add_budget(PreprocessStats& stats, const VisionItem& item);
-void enforce_media_item_resource_limits(const PreprocessStats& stats,
-                                        const ProcessorOptions& options);
-void enforce_media_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options);
-
-// Miss builders run concurrently. Claim their aggregate extent before allocating the retained
-// patch payload so an invalid prompt cannot fill the live-byte account and leave another worker
-// waiting for memory that this same request will never release.
-class ConcurrentMediaBudget {
-public:
-    explicit ConcurrentMediaBudget(const ProcessorOptions& options) : options_(options) {}
-
-    void claim(const VisionItem& item) {
-        std::lock_guard lock(mutex_);
-        add_budget(stats_, item);
-        enforce_media_resource_limits(stats_, options_);
-    }
-
-private:
-    const ProcessorOptions& options_;
-    std::mutex mutex_;
-    PreprocessStats stats_;
-};
-
 Prepared prepare_image(std::span<const std::uint8_t> bytes, const ProcessorOptions& options,
-                       const media::decode::Policy& policy, MediaPreprocessCache& cache,
-                       ConcurrentMediaBudget& request_budget, const PreparationControl& control) {
-    media::decode::Image image = media::decode::decode_image(bytes, policy);
+                       vision::MediaPreparation& preparation) {
+    const PreparationControl& control = preparation.control();
+    media::decode::Image image        = media::decode::decode_image(bytes, preparation.policy());
     const Size size = smart_resize_image(image.height, image.width, options.image_min_pixels,
                                          options.image_max_pixels);
     const int gh    = size.h / kPatch;
     const int gw    = size.w / kPatch;
     Prepared out;
-    out.item.modality = Modality::Image;
+    out.item.modality = vision::Modality::Image;
     out.item.grid     = {1, gh, gw};
-    PreprocessStats item_stats;
-    add_budget(item_stats, out.item);
-    enforce_media_item_resource_limits(item_stats, options);
-    request_budget.claim(out.item);
+    preparation.claim(out.item);
     const std::size_t elements = static_cast<std::size_t>(gh) * gw * kPatchFeatures;
-    out.payload                = cache.allocate_payload(elements, control);
-    resize_bicubic(image, size, control);
+    out.payload                = preparation.allocate_payload(elements);
+    vision::resize_bicubic(image, size.h, size.w, control);
     std::size_t cursor = 0;
     const std::vector<const media::decode::Image*> frames{&image, &image};
     for (int block_y = 0; block_y < gh / kMerge; ++block_y) {
-        check_preparation_control(control);
+        vision::check_preparation_control(control);
         for (int block_x = 0; block_x < gw / kMerge; ++block_x) {
             for (int merge_y = 0; merge_y < kMerge; ++merge_y) {
                 for (int merge_x = 0; merge_x < kMerge; ++merge_x) {
@@ -346,10 +199,11 @@ std::vector<double> video_timestamps(std::span<const int> indices, int temporal_
 }
 
 Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptions& options,
-                       const media::decode::Policy& policy, MediaPreprocessCache& cache,
-                       ConcurrentMediaBudget& request_budget, const PreparationControl& control) {
-    media::decode::Video video = media::decode::decode_video(
-        bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames);
+                       vision::MediaPreparation& preparation) {
+    const PreparationControl& control = preparation.control();
+    media::decode::Video video =
+        media::decode::decode_video(bytes, preparation.policy(), options.video_fps,
+                                    options.video_min_frames, options.video_max_frames);
     const Size size =
         smart_resize_video(static_cast<int>(video.frames.size()), video.height, video.width,
                            options.video_min_pixels, options.video_max_pixels);
@@ -358,20 +212,19 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
     const int gh            = size.h / kPatch;
     const int gw            = size.w / kPatch;
     Prepared out;
-    out.item.modality = Modality::Video;
+    out.item.modality = vision::Modality::Video;
     out.item.grid     = {gt, gh, gw};
-    PreprocessStats item_stats;
-    add_budget(item_stats, out.item);
-    enforce_media_item_resource_limits(item_stats, options);
-    request_budget.claim(out.item);
+    preparation.claim(out.item);
     const std::size_t elements = static_cast<std::size_t>(gt) * gh * gw * kPatchFeatures;
-    out.payload                = cache.allocate_payload(elements, control);
-    for (media::decode::Image& frame : video.frames) { resize_bicubic(frame, size, control); }
+    out.payload                = preparation.allocate_payload(elements);
+    for (media::decode::Image& frame : video.frames) {
+        vision::resize_bicubic(frame, size.h, size.w, control);
+    }
     if (pad_temporal) { video.frames.push_back(video.frames.back()); }
     out.item.timestamps = video_timestamps(video.indices, gt, video.fps);
     std::size_t cursor  = 0;
     for (int t = 0; t < gt; ++t) {
-        check_preparation_control(control);
+        vision::check_preparation_control(control);
         const std::vector<const media::decode::Image*> frames{
             &video.frames[static_cast<std::size_t>(2 * t)],
             &video.frames[static_cast<std::size_t>(2 * t + 1)]};
@@ -411,63 +264,46 @@ std::vector<ChatPart*> media_parts(std::vector<ChatMessage>& messages) {
     return out;
 }
 
-std::size_t validate_media_inputs(std::span<ChatPart* const> parts,
-                                  const ProcessorOptions& options) {
-    const std::uint64_t maximum_items_from_extents =
-        std::min(options.max_raw_patches / kMinimumRawPatchesPerItem, options.max_vision_tokens);
-    if (std::cmp_greater(parts.size(), maximum_items_from_extents)) {
-        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
-                             "minimum Vision grids exceed processor extent budget");
-    }
-    std::size_t remaining = options.max_encoded_media_bytes;
-    for (const ChatPart* part : parts) {
-        if (part->media.bytes.size() > remaining) {
-            throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
-                                 "request media bytes exceed processor budget");
-        }
-        remaining -= part->media.bytes.size();
-    }
-    return options.max_encoded_media_bytes - remaining;
-}
-
-VisionItem inspect_image_item(std::span<const std::uint8_t> bytes, const ProcessorOptions& options,
-                              const media::decode::Policy& policy) {
+vision::Item inspect_image_item(std::span<const std::uint8_t> bytes,
+                                const ProcessorOptions& options,
+                                const media::decode::Policy& policy) {
     const media::decode::ImageInfo image = media::decode::inspect_image(bytes, policy);
     const Size size = smart_resize_image(image.height, image.width, options.image_min_pixels,
                                          options.image_max_pixels);
-    VisionItem item;
-    item.modality = Modality::Image;
+    vision::Item item;
+    item.modality = vision::Modality::Image;
     item.grid     = {1, size.h / kPatch, size.w / kPatch};
     return item;
 }
 
-void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& options,
+void enforce_image_resize_policy(const vision::MediaInput& input, const ProcessorOptions& options,
                                  const media::decode::Policy& policy) {
-    if (part.kind != ChatPartKind::Image ||
-        part.media.image_resize_policy != ImageResizePolicy::RejectOversized) {
+    if (input.modality != vision::Modality::Image ||
+        input.resize_policy != ImageResizePolicy::RejectOversized) {
         return;
     }
-    const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
+    const media::decode::ImageInfo image = media::decode::inspect_image(*input.bytes, policy);
     const int aligned_h = round_even(static_cast<double>(image.height) / kFactor) * kFactor;
     const int aligned_w = round_even(static_cast<double>(image.width) / kFactor) * kFactor;
     const std::uint64_t area =
         checked_mul(std::max(aligned_h, 0), std::max(aligned_w, 0), "image area");
     if (area > options.image_max_pixels) {
-        throw ProcessorError(ProcessorErrorKind::InvalidMedia,
-                             "image exceeds the native Vision geometry and oversized_image is "
-                             "set to 'error'");
+        throw vision::MediaError(vision::MediaErrorKind::InvalidMedia,
+                                 "image exceeds the native Vision geometry and oversized_image is "
+                                 "set to 'error'");
     }
 }
 
-VisionItem inspect_video_item(std::span<const std::uint8_t> bytes, const ProcessorOptions& options,
-                              const media::decode::Policy& policy) {
+vision::Item inspect_video_item(std::span<const std::uint8_t> bytes,
+                                const ProcessorOptions& options,
+                                const media::decode::Policy& policy) {
     const media::decode::VideoInfo video = media::decode::inspect_video(
         bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames);
     const Size size = smart_resize_video(video.sampled_frames, video.height, video.width,
                                          options.video_min_pixels, options.video_max_pixels);
     const int gt    = (video.sampled_frames + kTemporal - 1) / kTemporal;
-    VisionItem item;
-    item.modality   = Modality::Video;
+    vision::Item item;
+    item.modality   = vision::Modality::Video;
     item.grid       = {gt, size.h / kPatch, size.w / kPatch};
     item.timestamps = video_timestamps(video.indices, gt, video.fps);
     return item;
@@ -481,8 +317,8 @@ void append_repeated(std::string& out, std::string_view value, std::uint64_t cou
 }
 
 void append_media_token_run(std::string& out, std::string_view pad, std::uint64_t count,
-                            Modality modality, std::size_t item_index, std::size_t frame_index,
-                            std::vector<MediaTokenRunByteSpec>& runs) {
+                            vision::Modality modality, std::size_t item_index,
+                            std::size_t frame_index, std::vector<MediaTokenRunByteSpec>& runs) {
     const std::size_t begin = out.size();
     append_repeated(out, pad, count);
     runs.push_back(MediaTokenRunByteSpec{
@@ -493,15 +329,16 @@ void append_media_token_run(std::string& out, std::string_view pad, std::uint64_
     });
 }
 
-void append_placeholder(std::string& out, const VisionItem& item, std::size_t item_index,
+void append_placeholder(std::string& out, const vision::Item& item, std::size_t item_index,
                         std::vector<MediaTokenRunByteSpec>& runs) {
     const std::uint64_t frame_tokens =
-        static_cast<std::uint64_t>(item.grid.h / kMerge) * (item.grid.w / kMerge);
-    if (item.modality == Modality::Image) {
-        append_media_token_run(out, kImagePad, frame_tokens, Modality::Image, item_index, 0, runs);
+        static_cast<std::uint64_t>(item.grid.height / kMerge) * (item.grid.width / kMerge);
+    if (item.modality == vision::Modality::Image) {
+        append_media_token_run(out, kImagePad, frame_tokens, vision::Modality::Image, item_index, 0,
+                               runs);
         return;
     }
-    if (item.timestamps.size() != static_cast<std::size_t>(item.grid.t)) {
+    if (item.timestamps.size() != static_cast<std::size_t>(item.grid.temporal)) {
         throw std::logic_error("video timestamp count does not match grid");
     }
     for (std::size_t frame = 0; frame < item.timestamps.size(); ++frame) {
@@ -509,8 +346,8 @@ void append_placeholder(std::string& out, const VisionItem& item, std::size_t it
         time << '<' << std::fixed << std::setprecision(1) << item.timestamps[frame] << " seconds>";
         out += time.str();
         out += kVisionStart;
-        append_media_token_run(out, kVideoPad, frame_tokens, Modality::Video, item_index, frame,
-                               runs);
+        append_media_token_run(out, kVideoPad, frame_tokens, vision::Modality::Video, item_index,
+                               frame, runs);
         out += kVisionEnd;
     }
 }
@@ -540,7 +377,7 @@ std::size_t map_expanded_boundary(std::size_t boundary, std::size_t source_size,
     return completed.rendered_end + boundary - completed.source_end;
 }
 
-RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<VisionItem>& items) {
+RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<vision::Item>& items) {
     if (!rendered.media_token_runs.empty()) {
         throw std::logic_error("rendered chat media placeholders were already expanded");
     }
@@ -554,12 +391,13 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
     expansions.reserve(items.size());
     std::size_t source_cursor = 0;
     for (std::size_t index = 0; index < items.size(); ++index) {
-        const VisionItem& item                     = items[index];
+        const vision::Item& item                   = items[index];
         const MediaPlaceholderByteSpec placeholder = rendered.media_placeholders[index];
         if (placeholder.item_index != index || placeholder.modality != item.modality) {
             throw std::invalid_argument("chat media order does not match rendered placeholders");
         }
-        const std::string_view needle = item.modality == Modality::Image ? kImagePad : kVideoPad;
+        const std::string_view needle =
+            item.modality == vision::Modality::Image ? kImagePad : kVideoPad;
         if (placeholder.bytes.begin < source_cursor || placeholder.bytes.end > source.size() ||
             placeholder.bytes.end - placeholder.bytes.begin != needle.size() ||
             source.compare(placeholder.bytes.begin, needle.size(), needle) != 0) {
@@ -603,41 +441,6 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
     return rendered;
 }
 
-void add_budget(PreprocessStats& stats, const VisionItem& item) {
-    const std::uint64_t spatial =
-        checked_mul(static_cast<std::uint64_t>(item.grid.h), item.grid.w, "vision spatial grid");
-    const std::uint64_t patches =
-        checked_mul(static_cast<std::uint64_t>(item.grid.t), spatial, "vision raw patches");
-    stats.raw_patches += patches;
-    stats.vision_tokens += patches / (kMerge * kMerge);
-    stats.attention_pairs += checked_mul(static_cast<std::uint64_t>(item.grid.t),
-                                         checked_mul(spatial, spatial, "vision attention pairs"),
-                                         "vision attention pairs");
-}
-
-void enforce_media_item_resource_limits(const PreprocessStats& stats,
-                                        const ProcessorOptions& options) {
-    if (stats.raw_patches > options.max_item_vision_tokens * kRawPatchesPerVisionToken) {
-        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
-                             "single media item raw patches exceed Vision execution capacity");
-    }
-    if (stats.vision_tokens > options.max_item_vision_tokens) {
-        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
-                             "single media item tokens exceed Vision execution capacity");
-    }
-}
-
-void enforce_media_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options) {
-    if (stats.raw_patches > options.max_raw_patches) {
-        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
-                             "vision raw patches exceed processor budget");
-    }
-    if (stats.vision_tokens > options.max_vision_tokens) {
-        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
-                             "vision tokens exceed processor budget");
-    }
-}
-
 void assign_positions(ProcessedInput& output,
                       std::span<const EncodedChat::MediaTokenRun> media_runs) {
     const std::size_t length = output.input_ids.size();
@@ -668,18 +471,19 @@ void assign_positions(ProcessedInput& output,
         if (run.item_index >= output.vision_items.size()) {
             throw std::logic_error("encoded media token run references no Vision item");
         }
-        VisionItem& item = output.vision_items[run.item_index];
+        vision::Item& item = output.vision_items[run.item_index];
         if (item.modality != run.modality || run.frame_index != next_frame[run.item_index]) {
             throw std::logic_error("encoded media token run identity is inconsistent");
         }
-        const std::size_t expected_frames = item.modality == Modality::Image ? 1 : item.grid.t;
+        const std::size_t expected_frames =
+            item.modality == vision::Modality::Image ? 1 : item.grid.temporal;
         if (run.frame_index >= expected_frames) {
             throw std::logic_error("encoded media token run exceeds its temporal grid");
         }
         ++next_frame[run.item_index];
 
-        const int gh               = item.grid.h / kMerge;
-        const int gw               = item.grid.w / kMerge;
+        const int gh               = item.grid.height / kMerge;
+        const int gw               = item.grid.width / kMerge;
         const std::size_t expected = static_cast<std::size_t>(gh) * gw;
         if (run.tokens.count != expected) {
             throw std::invalid_argument("vision placeholder run does not match media grid");
@@ -704,8 +508,9 @@ void assign_positions(ProcessedInput& output,
     assign_text(cursor, length);
 
     for (std::size_t index = 0; index < output.vision_items.size(); ++index) {
-        const VisionItem& item     = output.vision_items[index];
-        const std::size_t expected = item.modality == Modality::Image ? 1 : item.grid.t;
+        const vision::Item& item = output.vision_items[index];
+        const std::size_t expected =
+            item.modality == vision::Modality::Image ? 1 : item.grid.temporal;
         if (next_frame[index] != expected || item.token_spans.size() != expected) {
             throw std::invalid_argument("media grid count does not match placeholder runs");
         }
@@ -720,6 +525,59 @@ int media_token_id(const Tokenizer& tokenizer, std::string_view text) {
                                     std::string(text));
     }
     return ids.front();
+}
+
+std::vector<vision::MediaInput> media_inputs(std::span<ChatPart* const> parts) {
+    std::vector<vision::MediaInput> out;
+    out.reserve(parts.size());
+    for (ChatPart* part : parts) {
+        out.push_back(vision::MediaInput{
+            .modality      = part->kind == ChatPartKind::Image ? vision::Modality::Image
+                                                               : vision::Modality::Video,
+            .bytes         = &part->media.bytes,
+            .resize_policy = part->media.image_resize_policy,
+        });
+    }
+    return out;
+}
+
+vision::MediaLimits media_limits(const ProcessorOptions& options) {
+    return vision::MediaLimits{
+        .decode =
+            media::decode::Policy{
+                .max_bytes                  = options.max_encoded_media_bytes,
+                .max_decoded_pixels         = options.max_decoded_pixels,
+                .max_decoded_video_pixels   = options.max_decoded_video_pixels,
+                .max_video_source_frames    = options.max_video_source_frames,
+                .max_video_duration_seconds = options.max_video_duration_seconds,
+                .checkpoint                 = {},
+            },
+        .item_tokens   = options.max_item_vision_tokens,
+        .prompt_tokens = options.max_vision_tokens,
+    };
+}
+
+// The Qwen processor's part of the common media preparation.
+vision::MediaFamily media_family(const ProcessorOptions& options) {
+    return vision::MediaFamily{
+        .admit =
+            [&options](const vision::MediaInput& input, const media::decode::Policy& policy) {
+                enforce_image_resize_policy(input, options, policy);
+            },
+        .inspect =
+            [&options](const vision::MediaInput& input, const media::decode::Policy& policy) {
+                return input.modality == vision::Modality::Image
+                           ? inspect_image_item(*input.bytes, options, policy)
+                           : inspect_video_item(*input.bytes, options, policy);
+            },
+        .prepare =
+            [&options](const vision::MediaInput& input, vision::MediaPreparation& preparation) {
+                Prepared built = input.modality == vision::Modality::Image
+                                     ? prepare_image(*input.bytes, options, preparation)
+                                     : prepare_video(*input.bytes, options, preparation);
+                return vision::PreparedMedia{std::move(built.item), std::move(built.payload)};
+            },
+    };
 }
 
 } // namespace
@@ -739,14 +597,6 @@ void limit_item_vision_tokens(ProcessorOptions& options, std::uint64_t tokens) {
     options.max_item_vision_tokens = tokens;
     options.image_max_pixels       = std::min(options.image_max_pixels, image_pixels);
     options.video_max_pixels       = std::min(options.video_max_pixels, video_pixels);
-}
-
-std::string PreprocessStats::summary() const {
-    std::ostringstream out;
-    out << "media=" << media_items << " media_bytes=" << media_bytes << " patches=" << raw_patches
-        << " vision_tokens=" << vision_tokens << " attention_pairs=" << attention_pairs
-        << " prompt_tokens=" << prompt_tokens << " patch_bytes=" << patch_bytes;
-    return out.str();
 }
 
 std::span<const std::int32_t> ProcessedInput::position_axis(int axis) const {
@@ -847,17 +697,17 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
         }
         const std::size_t token_begin = *begin.exact_frontier;
         const std::size_t token_end   = *end.exact_frontier;
-        const int expected_token =
-            media_token_id(tokenizer, run.modality == Modality::Image ? kImagePad : kVideoPad);
+        const int expected_token      = media_token_id(
+            tokenizer, run.modality == vision::Modality::Image ? kImagePad : kVideoPad);
         if (!std::all_of(encoded.input_ids.begin() + static_cast<std::ptrdiff_t>(token_begin),
                          encoded.input_ids.begin() + static_cast<std::ptrdiff_t>(token_end),
                          [expected_token](int token) { return token == expected_token; })) {
             throw std::logic_error("media token run contains a non-media token");
         }
         encoded.media_token_runs.push_back(EncodedChat::MediaTokenRun{
-            .tokens      = TokenSpan{.begin = token_begin, .count = token_end - token_begin},
-            .modality    = run.modality,
-            .item_index  = run.item_index,
+            .tokens     = vision::TokenSpan{.begin = token_begin, .count = token_end - token_begin},
+            .modality   = run.modality,
+            .item_index = run.item_index,
             .frame_index = run.frame_index,
         });
     }
@@ -868,15 +718,16 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
 }
 
 Processor::Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& chat_template,
-                     ProcessorOptions options, std::shared_ptr<MediaPreprocessCache> media_cache)
+                     ProcessorOptions options,
+                     std::shared_ptr<vision::MediaPreprocessCache> media_cache)
     : tokenizer_(tokenizer), chat_template_(chat_template), options_(std::move(options)),
       media_cache_(std::move(media_cache)) {
     if (options_.max_encoded_media_bytes == 0 || options_.max_decoded_pixels == 0 ||
-        options_.max_decoded_video_pixels == 0 || options_.max_raw_patches == 0 ||
-        options_.max_vision_tokens == 0 || options_.image_min_pixels == 0 ||
-        options_.image_max_pixels < options_.image_min_pixels || options_.video_min_pixels == 0 ||
-        options_.video_max_pixels < options_.video_min_pixels || !(options_.video_fps > 0.0) ||
-        options_.video_min_frames <= 0 || options_.video_max_frames < options_.video_min_frames ||
+        options_.max_decoded_video_pixels == 0 || options_.max_vision_tokens == 0 ||
+        options_.image_min_pixels == 0 || options_.image_max_pixels < options_.image_min_pixels ||
+        options_.video_min_pixels == 0 || options_.video_max_pixels < options_.video_min_pixels ||
+        !(options_.video_fps > 0.0) || options_.video_min_frames <= 0 ||
+        options_.video_max_frames < options_.video_min_frames ||
         options_.max_video_source_frames < options_.video_max_frames ||
         !(options_.max_video_duration_seconds > 0.0)) {
         throw std::invalid_argument("processor budgets must be positive");
@@ -889,40 +740,17 @@ Processor::Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& cha
 std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
                                     ChatRenderOptions render_options,
                                     const PreparationControl& control) const {
-    check_preparation_control(control);
-    const std::vector<ChatPart*> parts = media_parts(messages);
-    (void)validate_media_inputs(parts, options_);
+    vision::check_preparation_control(control);
+    const std::vector<ChatPart*> parts           = media_parts(messages);
+    const std::vector<vision::MediaInput> inputs = media_inputs(parts);
+    const vision::MediaLimits limits             = media_limits(options_);
+    vision::check_media_inputs(inputs, limits);
     RenderedChat rendered = chat_template_.render(messages, std::move(render_options), control);
-    MediaPreparationPermit request_permit = media_cache_->acquire_request(control);
-    const media::decode::Policy policy{
-        .max_bytes                  = options_.max_encoded_media_bytes,
-        .max_decoded_pixels         = options_.max_decoded_pixels,
-        .max_decoded_video_pixels   = options_.max_decoded_video_pixels,
-        .max_video_source_frames    = options_.max_video_source_frames,
-        .max_video_duration_seconds = options_.max_video_duration_seconds,
-        .checkpoint                 = [&control] { check_preparation_control(control); },
-    };
-    std::vector<VisionItem> items;
-    items.reserve(parts.size());
-    PreprocessStats stats;
-    try {
-        for (const ChatPart* part : parts) {
-            check_preparation_control(control);
-            enforce_image_resize_policy(*part, options_, policy);
-            VisionItem item = part->kind == ChatPartKind::Image
-                                  ? inspect_image_item(part->media.bytes, options_, policy)
-                                  : inspect_video_item(part->media.bytes, options_, policy);
-            PreprocessStats item_stats;
-            add_budget(item_stats, item);
-            enforce_media_item_resource_limits(item_stats, options_);
-            add_budget(stats, item);
-            enforce_media_resource_limits(stats, options_);
-            items.push_back(std::move(item));
-        }
-    } catch (const media::decode::Error& error) { throw_decode_error(error); }
+    const std::vector<vision::Item> items = vision::inspect_media(
+        inputs, kMediaGeometry, limits, media_family(options_), *media_cache_, control);
     rendered                = expand_placeholders(std::move(rendered), items);
     const std::size_t count = encode_rendered_chat(tokenizer_, rendered).input_ids.size();
-    check_preparation_control(control, "tokenization");
+    vision::check_preparation_control(control, "tokenization");
     return count;
 }
 
@@ -930,9 +758,11 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                                   ChatRenderOptions render_options,
                                   const PreparationControl& control,
                                   std::size_t maximum_prompt_tokens) const {
-    check_preparation_control(control);
-    const std::vector<ChatPart*> parts = media_parts(messages);
-    const std::size_t media_bytes      = validate_media_inputs(parts, options_);
+    vision::check_preparation_control(control);
+    const std::vector<ChatPart*> parts           = media_parts(messages);
+    const std::vector<vision::MediaInput> inputs = media_inputs(parts);
+    const vision::MediaLimits limits             = media_limits(options_);
+    vision::check_media_inputs(inputs, limits);
     RenderedChat rendered = chat_template_.render(messages, std::move(render_options), control);
     const std::size_t encode_limit =
         maximum_prompt_tokens == std::numeric_limits<std::size_t>::max()
@@ -949,7 +779,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                 .input_ids.size();
         preliminary_tokenize_seconds =
             std::chrono::duration<double>(Clock::now() - preliminary_started).count();
-        check_preparation_control(control, "tokenization");
+        vision::check_preparation_control(control, "tokenization");
         if (preliminary_tokens > maximum_prompt_tokens) {
             // Tokenization stopped past the limit: count on, up to four times it, for the message.
             const std::size_t bound = maximum_prompt_tokens * 4U;
@@ -959,142 +789,30 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                                             EncodeOptions{.max_tokens = bound + 1U},
                                             rendered.literal_spans, rendered.run_breaks)
                     .input_ids.size();
-            throw ProcessorError(
-                ProcessorErrorKind::ContextLengthExceeded,
+            throw vision::MediaError(
+                vision::MediaErrorKind::ContextLengthExceeded,
                 ninfer::context_length_message(counted, maximum_prompt_tokens, counted > bound));
         }
     }
-    MediaPreparationPermit request_permit = media_cache_->acquire_request(control);
-    std::atomic<bool> stop_preparation{false};
-    const PreparationControl worker_control{
-        .deadline     = control.deadline,
-        .cancellation = CancellationView(
-            [&stop_preparation] { return stop_preparation.load(std::memory_order_relaxed); }),
-    };
-    const media::decode::Policy policy{
-        .max_bytes                  = options_.max_encoded_media_bytes,
-        .max_decoded_pixels         = options_.max_decoded_pixels,
-        .max_decoded_video_pixels   = options_.max_decoded_video_pixels,
-        .max_video_source_frames    = options_.max_video_source_frames,
-        .max_video_duration_seconds = options_.max_video_duration_seconds,
-        .checkpoint = [&worker_control] { check_preparation_control(worker_control); },
-    };
-    try {
-        for (const ChatPart* part : parts) { enforce_image_resize_policy(*part, options_, policy); }
-    } catch (const media::decode::Error& error) { throw_decode_error(error); }
+    vision::PreparedMediaSet prepared = vision::prepare_media(
+        inputs, kMediaGeometry, limits, media_family(options_), *media_cache_, control);
     ProcessedInput output;
-    std::vector<VisionItem> items;
-    items.reserve(parts.size());
-    PreprocessStats stats;
-    stats.media_items      = parts.size();
-    stats.media_bytes      = media_bytes;
-    stats.tokenize_seconds = preliminary_tokenize_seconds;
+    output.tokenize_seconds = preliminary_tokenize_seconds;
 
-    std::vector<PendingMedia> pending_items;
-    pending_items.reserve(parts.size());
-    ConcurrentMediaBudget request_budget(options_);
-    std::exception_ptr preparation_error;
-    const auto media_phase_started = Clock::now();
-    for (ChatPart* part : parts) {
-        try {
-            check_preparation_control(control);
-            const auto digest =
-                sha256(part->media.bytes, [&control] { check_preparation_control(control); });
-            const ChatPartKind kind = part->kind;
-            const MediaCacheKey key{
-                .digest   = digest,
-                .modality = kind == ChatPartKind::Image ? Modality::Image : Modality::Video,
-            };
-            PendingMedia pending = media_cache_->begin_prepare(
-                key, worker_control,
-                [this, part, kind, digest, &policy, &request_budget, &worker_control]() {
-                    Prepared built =
-                        kind == ChatPartKind::Image
-                            ? prepare_image(part->media.bytes, options_, policy, *media_cache_,
-                                            request_budget, worker_control)
-                            : prepare_video(part->media.bytes, options_, policy, *media_cache_,
-                                            request_budget, worker_control);
-                    built.item.content_digest = digest;
-                    return PreparedMedia{std::move(built.item), std::move(built.payload)};
-                });
-            pending_items.push_back(std::move(pending));
-        } catch (...) {
-            preparation_error = std::current_exception();
-            stop_preparation.store(true, std::memory_order_relaxed);
-            break;
-        }
-    }
-    MediaCacheRequestStats cache_stats;
-    std::size_t patch_cursor = 0;
-    for (PendingMedia& pending : pending_items) {
-        PreparedMedia media;
-        try {
-            media = media_cache_->await(pending, preparation_error ? PreparationControl{} : control,
-                                        cache_stats);
-        } catch (...) {
-            if (!preparation_error) {
-                preparation_error = std::current_exception();
-                stop_preparation.store(true, std::memory_order_relaxed);
-            }
-            MediaCacheRequestStats discarded;
-            try {
-                (void)media_cache_->await(pending, {}, discarded);
-            } catch (...) {}
-            continue;
-        }
-        if (preparation_error) { continue; }
-        if (!media.payload || media.payload->patch_elements % kPatchFeatures != 0) {
-            preparation_error = std::make_exception_ptr(
-                std::logic_error("preprocessed patch buffer is not row aligned"));
-            stop_preparation.store(true, std::memory_order_relaxed);
-            continue;
-        }
-        VisionItem item  = media.item;
-        item.patch_begin = patch_cursor;
-        item.patch_count = media.payload->patch_elements / kPatchFeatures;
-        patch_cursor += item.patch_count;
-        try {
-            PreprocessStats item_stats;
-            add_budget(item_stats, item);
-            enforce_media_item_resource_limits(item_stats, options_);
-            add_budget(stats, item);
-            enforce_media_resource_limits(stats, options_);
-        } catch (...) {
-            preparation_error = std::current_exception();
-            stop_preparation.store(true, std::memory_order_relaxed);
-            continue;
-        }
-        stats.patch_bytes += media.payload->patch_elements * sizeof(std::uint16_t);
-        items.push_back(std::move(item));
-        output.media_payloads.push_back(std::move(media.payload));
-    }
-    for (ChatPart* part : parts) { std::vector<std::uint8_t>().swap(part->media.bytes); }
-    if (preparation_error) {
-        try {
-            std::rethrow_exception(preparation_error);
-        } catch (const media::decode::Error& error) { throw_decode_error(error); }
-    }
-    if (patch_cursor != stats.raw_patches || output.media_payloads.size() != items.size()) {
-        throw std::logic_error("preprocessed patch count does not match processor budget");
-    }
-    const double media_preprocess_seconds =
-        std::chrono::duration<double>(Clock::now() - media_phase_started).count();
-    request_permit.reset();
-
-    check_preparation_control(control);
-    rendered                    = expand_placeholders(std::move(rendered), items);
+    vision::check_preparation_control(control);
+    rendered                    = expand_placeholders(std::move(rendered), prepared.items);
     const auto tokenize_started = Clock::now();
     EncodedChat encoded         = encode_rendered_chat(tokenizer_, rendered, encode_limit);
-    stats.tokenize_seconds +=
+    output.tokenize_seconds +=
         std::chrono::duration<double>(Clock::now() - tokenize_started).count();
-    check_preparation_control(control, "tokenization");
+    vision::check_preparation_control(control, "tokenization");
     if (encoded.input_ids.size() > maximum_prompt_tokens) {
         // Tokenization stopped past the limit: count on, up to four times it, for the message.
         const std::size_t bound = maximum_prompt_tokens * 4U;
         const std::size_t counted =
             encode_rendered_chat(tokenizer_, rendered, bound + 1U).input_ids.size();
-        throw ProcessorError(
-            ProcessorErrorKind::ContextLengthExceeded,
+        throw vision::MediaError(
+            vision::MediaErrorKind::ContextLengthExceeded,
             ninfer::context_length_message(counted, maximum_prompt_tokens, counted > bound));
     }
     output.starts_in_reasoning         = rendered.starts_in_reasoning;
@@ -1103,20 +821,11 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     output.rewrite_execution_frontiers = std::move(encoded.rewrite_execution_frontiers);
     output.message_boundaries          = std::move(encoded.message_boundaries);
     output.cache_boundaries            = std::move(encoded.cache_boundaries);
-    stats.prompt_tokens                = output.input_ids.size();
-    enforce_media_resource_limits(stats, options_);
-
-    stats.media_cache_hits              = cache_stats.hits;
-    stats.media_cache_misses            = cache_stats.misses;
-    stats.media_singleflight_waits      = cache_stats.singleflight_waits;
-    stats.built_patch_bytes             = cache_stats.built_patch_bytes;
-    stats.reused_patch_bytes            = cache_stats.reused_patch_bytes;
-    stats.media_preprocess_seconds      = media_preprocess_seconds;
-    stats.media_preprocess_work_seconds = cache_stats.build_seconds;
-    output.vision_items                 = std::move(items);
+    output.stats                       = prepared.stats;
+    output.vision_items                = std::move(prepared.items);
+    output.media_payloads              = std::move(prepared.payloads);
     assign_positions(output, encoded.media_token_runs);
-    check_preparation_control(control);
-    output.stats = stats;
+    vision::check_preparation_control(control);
     return output;
 }
 

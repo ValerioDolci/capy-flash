@@ -26,6 +26,13 @@ struct FrontendOptions {
     std::uint32_t media_preprocess_threads = 0;
     // Merged-token ceiling of one image or video item (processor.h limit_item_vision_tokens).
     std::uint32_t max_item_vision_tokens = kMaximumMaxVisionTokens;
+    // Merged-token ceiling of all media of one prompt, capped at max_context. The prepared patches
+    // of one prompt at the ceiling must fit media_live_bytes.
+    std::uint32_t max_prompt_vision_tokens = kDefaultMaxPromptVisionTokens;
+    // The model's TextConfig::prefill_splits_at_rewrite_frontiers: where the prefill does not
+    // split there, no frontier makes a resumed request run the passes of its cold prefill, so a
+    // private anchor before a later message keeps its message boundary.
+    bool prefill_splits_at_rewrite_frontiers = true;
     // Structured output: byte budget of the compiled-grammar cache (frontend/output_constraint.h;
     // upstream 256 MiB, smaller here for the 64 GB Flash-Next profile whose RAM is mostly pinned).
     std::size_t grammar_cache_bytes = 64ULL * 1024 * 1024;

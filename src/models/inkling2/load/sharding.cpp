@@ -1,8 +1,5 @@
 #include "models/inkling2/load/sharding.h"
 
-#include "artifact/reader.h"
-
-#include <algorithm>
 #include <charconv>
 #include <stdexcept>
 #include <string>
@@ -10,41 +7,9 @@
 namespace ninfer::models::inkling2::loading {
 namespace {
 
+using artifact::LogicalShard;
 using artifact::ShardAxis;
-using artifact::SliceRange;
-
-[[noreturn]] void reject(std::string_view name, const std::string& reason) {
-    throw std::invalid_argument(std::string(name) + ": tensor parallelism " + reason);
-}
-
-LogicalShard whole(ShardAxis axis, int device = 0) { return {.axis = axis, .device = device}; }
-
-// Splits `total` into `tp` equal contiguous blocks aligned to `units` (heads or rows).
-LogicalShard even(std::string_view name, ShardAxis axis, std::uint64_t total, std::uint64_t units,
-                  int tp) {
-    const auto parts = static_cast<std::uint64_t>(tp);
-    if (!units || total % units || units % parts) {
-        reject(name, "requires " + std::to_string(units) + " units of " + std::to_string(total) +
-                         " to divide by " + std::to_string(tp));
-    }
-    LogicalShard out{.axis = axis};
-    const auto count = total / parts;
-    for (int device = 0; device < tp; ++device) {
-        out.ranges[static_cast<std::size_t>(device)].push_back(
-            {static_cast<std::uint64_t>(device) * count, count});
-    }
-    return out;
-}
-
-std::uint64_t leading(std::string_view name, const artifact::Shape& shape) {
-    if (shape.empty()) { reject(name, "requires a shaped parameter"); }
-    return shape.front();
-}
-
-std::uint64_t trailing(std::string_view name, const artifact::Shape& shape) {
-    if (shape.size() != 2) { reject(name, "splits the second axis of a matrix only"); }
-    return shape.back();
-}
+using namespace artifact::shard_rules;
 
 std::uint32_t number(std::string_view name, std::string_view digits) {
     std::uint32_t value     = 0;
@@ -223,6 +188,12 @@ LogicalShard shard_rule(std::string_view name, const artifact::Shape& shape, con
     if (tp == 1) { return {}; }
     if (name.starts_with("mtp/")) { return draft_shard(name, shape, draft, tp); }
     if (name.starts_with("dflash2/")) { return dflash2_shard(name, shape, dflash2, tp); }
+    if (name.starts_with("vision/")) {
+        if (options.vision_rank < 0 || options.vision_rank >= tp) {
+            reject(name, "places the vision tower on no rank (vision_rank)");
+        }
+        return whole(ShardAxis::SingleDevice, options.vision_rank);
+    }
     if (name == "text/token_embedding" || name == "text/embedding_norm" ||
         name == "text/final_queries" || name == "text/final_norm") {
         return whole(ShardAxis::Replicated);
@@ -249,65 +220,6 @@ void validate_tp(const LoadOptions& options) {
     }
 }
 
-std::uint64_t row_elements(const artifact::Shape& shape) {
-    return shape.size() > 1 ? weight_element_count(std::span(shape).subspan(1)) : 1;
-}
-
-// Sorts, rejects overlaps and joins adjacent ranges.
-void normalize(std::vector<SliceRange>& ranges, const std::string& id) {
-    std::sort(ranges.begin(), ranges.end(), [](const SliceRange& a, const SliceRange& b) {
-        return a.begin != b.begin ? a.begin < b.begin : a.count < b.count;
-    });
-    std::vector<SliceRange> out;
-    for (const auto& range : ranges) {
-        if (!out.empty() && out.back().begin + out.back().count > range.begin) {
-            throw std::invalid_argument(id + ": tensor-parallel ranges overlap");
-        }
-        if (!out.empty() && out.back().begin + out.back().count == range.begin) {
-            out.back().count += range.count;
-        } else {
-            out.push_back(range);
-        }
-    }
-    ranges = std::move(out);
-}
-
-// Every index of [0, extent) belongs to exactly one device.
-void require_partition(const artifact::ShardPlacement& placement, int tp, std::uint64_t extent,
-                       const std::string& id) {
-    std::vector<SliceRange> all;
-    for (int device = 0; device < tp; ++device) {
-        const auto& ranges = placement.device_ranges[static_cast<std::size_t>(device)];
-        if (ranges.empty()) {
-            throw std::invalid_argument(id + ": tensor-parallel placement leaves device " +
-                                        std::to_string(device) + " empty");
-        }
-        all.insert(all.end(), ranges.begin(), ranges.end());
-    }
-    normalize(all, id);
-    if (all.size() != 1 || all.front().begin != 0 || all.front().count != extent) {
-        throw std::invalid_argument(id + ": tensor-parallel ranges do not cover the parent");
-    }
-}
-
-struct ParentState {
-    std::optional<artifact::ShardPlacement> placement;
-    std::string first; // First logical parameter, for diagnostics.
-};
-
-void merge_axis(ParentState& state, const LogicalShard& shard, const std::string& name,
-                const std::string& id) {
-    if (!state.placement) {
-        state.placement = artifact::ShardPlacement{.axis = shard.axis, .device = shard.device};
-        state.first     = name;
-        return;
-    }
-    if (state.placement->axis != shard.axis || state.placement->device != shard.device) {
-        throw std::invalid_argument(id + ": " + state.first + " and " + name +
-                                    " share a parent with different tensor-parallel placements");
-    }
-}
-
 } // namespace
 
 LogicalShard logical_shard(std::string_view name, const artifact::Shape& shape,
@@ -319,111 +231,32 @@ LogicalShard logical_shard(std::string_view name, const artifact::Shape& shape,
 
 std::vector<std::optional<artifact::ShardPlacement>>
 parent_placements(std::span<const PendingWeight> weights, std::size_t object_count,
-                  const GeometryLookup& geometry, const TextConfig& config,
+                  const artifact::GeometryLookup& geometry, const TextConfig& config,
                   const LoadOptions& options, const draft::DraftConfig* draft,
                   const draft::DFlash2Config* dflash2) {
     validate_tp(options);
-    std::vector<ParentState> states(object_count);
-    std::vector<std::string> ids(object_count);
+    artifact::ParentPlacements placements(object_count, geometry);
     for (const auto& weight : weights) {
         const auto& reference = weight.reference;
         // The routed experts are mapped from the file and cut by the model (expert_banks.h).
         if (reference.residency == artifact::Residency::HostFile) { continue; }
-        const auto& name      = reference.name;
-        const auto shard      = shard_rule(name, reference.shape, config, options, draft, dflash2);
-        const auto row        = row_elements(reference.shape);
-        std::uint64_t logical = 0; // Logical element offset of the current part.
-        for (std::size_t i = 0; i < reference.binding.parts.size(); ++i) {
-            const auto& part   = reference.binding.parts[i];
-            const auto& parent = geometry(part.object);
-            auto& state        = states.at(part.object.index);
-            auto& id           = ids[part.object.index];
-            if (id.empty()) {
-                id = i < weight.source_objects.size() ? weight.source_objects[i] : name;
-            }
-            merge_axis(state, shard, name, id);
-            if (shard.axis == ShardAxis::Rows) {
-                // Logical row ranges intersect this part's element range as whole parent rows.
-                const auto parent_row = row_elements(parent.shape);
-                const auto length     = part.end - part.begin;
-                for (std::size_t device = 0; device < shard.ranges.size(); ++device) {
-                    for (const auto& range : shard.ranges[device]) {
-                        const auto first = std::max(range.begin * row, logical);
-                        const auto last =
-                            std::min((range.begin + range.count) * row, logical + length);
-                        if (first >= last) { continue; }
-                        const auto begin = part.begin + (first - logical);
-                        const auto end   = part.begin + (last - logical);
-                        if (begin % parent_row || end % parent_row) {
-                            throw std::invalid_argument(
-                                name + ": a row split does not fall on rows of parent " + id);
-                        }
-                        state.placement->device_ranges[device].push_back(
-                            {begin / parent_row, (end - begin) / parent_row});
-                    }
-                }
-            } else if (shard.axis == ShardAxis::Columns) {
-                // A column split narrows every parent row: the parent must have the logical row
-                // width and this parameter must bind whole parent rows.
-                const auto columns = reference.shape.back();
-                if (parent.shape.size() != 2 || parent.shape[1] != columns ||
-                    part.begin % columns || part.end % columns) {
-                    throw std::invalid_argument(name + ": a column split requires whole rows of " +
-                                                id);
-                }
-                auto& ranges = state.placement->device_ranges;
-                if (std::all_of(ranges.begin(), ranges.end(),
-                                [](const auto& list) { return list.empty(); })) {
-                    ranges = shard.ranges;
-                } else if (ranges != shard.ranges) {
-                    throw std::invalid_argument(id + ": " + state.first + " and " + name +
-                                                " split the columns of one parent differently");
-                }
-            }
-            logical += part.end - part.begin;
-        }
+        placements.add(
+            reference, weight.source_objects,
+            shard_rule(reference.name, reference.shape, config, options, draft, dflash2));
     }
-    std::vector<std::optional<artifact::ShardPlacement>> out(object_count);
-    for (std::size_t object = 0; object < object_count; ++object) {
-        auto& placement = states[object].placement;
-        if (!placement) { continue; }
-        if (artifact::is_sharded(placement->axis)) {
-            const auto& parent = geometry(artifact::ObjectHandle{object});
-            for (auto& ranges : placement->device_ranges) { normalize(ranges, ids[object]); }
-            const auto extent = placement->axis == ShardAxis::Rows
-                                    ? parent.elements / row_elements(parent.shape)
-                                    : parent.shape.at(1);
-            require_partition(*placement, options.tp, extent, ids[object]);
-        }
-        out[object] = std::move(placement);
-    }
-    return out;
+    return placements.finish(options.tp);
 }
 
 void install_shard_resolver(artifact::Binder& binder, std::span<const PendingWeight> weights,
                             const TextConfig& config, const LoadOptions& options,
                             const draft::DraftConfig* draft, const draft::DFlash2Config* dflash2) {
     if (options.tp == 1 && !options.embedding_host) { return; }
-    if (binder.device_count() != options.tp) {
-        throw std::logic_error("Binder device count differs from tensor parallelism");
-    }
-    const auto& reader = binder.reader();
-    auto placements    = parent_placements(
-        weights, reader.directory().objects.size(),
-        [&](artifact::ObjectHandle object) -> const WeightGeometry& {
-            return reader.geometry(object);
-        },
-        config, options, draft, dflash2);
-    binder.set_shard_resolver([placements = std::move(placements),
-                               &reader](artifact::ObjectHandle object, const WeightGeometry&) {
-        const auto& placement = placements.at(object.index);
-        if (!placement) {
-            throw artifact::ArtifactError(
-                artifact::object_id(reader.directory().object(object)) +
-                ": device parent has no logical tensor-parallel placement");
-        }
-        return *placement;
-    });
+    artifact::install_shard_resolver(
+        binder, options.tp,
+        [&](std::size_t object_count, const artifact::GeometryLookup& geometry) {
+            return parent_placements(weights, object_count, geometry, config, options, draft,
+                                     dflash2);
+        });
 }
 
 } // namespace ninfer::models::inkling2::loading

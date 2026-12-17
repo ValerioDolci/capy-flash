@@ -83,6 +83,22 @@ namespace ninfer::models::inkling2 {
 //     predecessor_codebook, successor_codebook [V,r]
 //
 // Per layer query|key|value and gate|up are stacked parents.
+//
+// The vision tower (component vision, VisionConfig; <i> its layer, Hv its width, Fv its MLP width,
+// P = 3 * patch^2, G the position grid, M = Hv * merge^2, W the merger's width, H the Text hidden
+// size), every parameter BF16 as the checkpoint stores it. Under vision/:
+//
+//   patch_embedding [Hv,P] @ patch_input: a patch row's (row, column, channel) pixels
+//   position_embedding [G*G,Hv]: row y*G + x; class_embedding, cls_position_embedding [Hv]
+//   pre_norm_weight, pre_norm_bias [Hv]
+//   layers/<i>/norm1_weight, norm1_bias, norm2_weight, norm2_bias [Hv]
+//   layers/<i>/attention/query, key, value [Hv,Hv] @ layers/<i>/attention_input and their
+//     query_bias, key_bias, value_bias [Hv]: query|key|value one parent, their biases another
+//   layers/<i>/attention/output [Hv,Hv] @ layers/<i>/attention_output; output_bias [Hv]
+//   layers/<i>/layer_scale1, layer_scale2 [Hv]: the attention and MLP branches' scales
+//   layers/<i>/mlp/fc1 [Fv,Hv] @ layers/<i>/mlp_input, fc1_bias [Fv]; mlp/fc2 [Hv,Fv] @
+//     layers/<i>/mlp_activation, fc2_bias [Hv]
+//   merger/fc1 [W,M] @ merger/input; merger/fc2 [H,W] @ merger/activation (no biases)
 
 struct WeightId {
     std::size_t index                          = std::numeric_limits<std::size_t>::max();
@@ -192,10 +208,25 @@ struct DFlash2Weights {
     WeightId hidden_projection, predecessor_codebook, successor_codebook;
 };
 
+struct VisionLayerWeights {
+    WeightId norm1_weight, norm1_bias, norm2_weight, norm2_bias;
+    WeightId query, key, value, query_bias, key_bias, value_bias;
+    WeightId output, output_bias, layer_scale1, layer_scale2;
+    WeightId fc1, fc1_bias, fc2, fc2_bias;
+};
+
+struct VisionWeights {
+    WeightId patch_embedding, position_embedding, class_embedding, cls_position_embedding;
+    WeightId pre_norm_weight, pre_norm_bias;
+    std::vector<VisionLayerWeights> layers;
+    WeightId merger_fc1, merger_fc2;
+};
+
 struct ModelWeights {
     TextWeights text;
     std::optional<DraftWeights> draft;     // with the speculative backend
     std::optional<DFlash2Weights> dflash2; // with its backend
+    std::optional<VisionWeights> vision;   // with options.vision
 };
 
 } // namespace ninfer::models::inkling2

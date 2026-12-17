@@ -5,11 +5,20 @@ function(ninfer_test_includes target)
   target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR}/tests)
 endfunction()
 
+# LIBRARIES are linked with ninfer_link_engine (cmake/NinferTargets.cmake). WRAP names symbols the
+# test replaces with its __wrap_<symbol> at link time; the wrappers reach only code linked into the
+# executable, so such a test links its libraries statically.
 function(ninfer_add_test name)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "NEEDS_SOURCE_DIR" "" "SOURCES;LIBRARIES;ARGS")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "NEEDS_SOURCE_DIR" "" "SOURCES;LIBRARIES;ARGS;WRAP")
   add_executable(${name} ${arg_SOURCES})
   ninfer_test_includes(${name})
-  target_link_libraries(${name} PRIVATE ${arg_LIBRARIES})
+  if(arg_WRAP)
+    target_link_libraries(${name} PRIVATE ${arg_LIBRARIES})
+    list(TRANSFORM arg_WRAP PREPEND "LINKER:--wrap=")
+    target_link_options(${name} PRIVATE ${arg_WRAP})
+  else()
+    ninfer_link_engine(${name} PRIVATE ${arg_LIBRARIES})
+  endif()
   if(arg_NEEDS_SOURCE_DIR)
     target_compile_definitions(${name} PRIVATE
       NINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}"

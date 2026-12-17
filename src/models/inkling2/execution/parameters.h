@@ -100,6 +100,24 @@ struct TextParameters {
     LinearParameters output_head; // [Vu_r, H]: this rank's vocabulary rows
 };
 
+struct VisionLayerParameters {
+    Tensor norm1_weight, norm1_bias, norm2_weight, norm2_bias; // BF16 [Hv]
+    LinearParameters qkv; // query|key|value [3Hv, Hv]: one parent, one Linear
+    Tensor qkv_bias;      // BF16 [3Hv]
+    LinearParameters output, fc1, fc2;
+    Tensor output_bias, fc1_bias, fc2_bias;
+    Tensor layer_scale1, layer_scale2; // BF16 [Hv]
+};
+
+// The vision tower (weights.h, vision/), on the rank that holds it.
+struct VisionParameters {
+    LinearParameters patch_embedding; // [Hv, 3 patch^2]
+    Tensor position_embedding;        // BF16 [G*G, Hv]
+    Tensor class_embedding, cls_position_embedding, pre_norm_weight, pre_norm_bias; // BF16 [Hv]
+    std::vector<VisionLayerParameters> layers;
+    LinearParameters merger_fc1, merger_fc2;
+};
+
 // Cold native preparation of one rank; every address borrows the source Model.
 class Parameters {
 public:
@@ -114,6 +132,7 @@ public:
     const Model& model;
     const int device;
     TextParameters text;
+    std::optional<VisionParameters> vision; // the tower, on its rank (LoadOptions::vision_rank)
 };
 
 } // namespace ninfer::models::inkling2::execution

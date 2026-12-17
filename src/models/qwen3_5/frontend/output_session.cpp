@@ -5,6 +5,7 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "text/grammar.h"
 #include "text/unicode.h"
+#include "text/utf8_stream.h"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -15,9 +16,8 @@
 
 namespace ninfer::models::qwen3_5 {
 namespace {
-namespace fi                                = frontend;
-constexpr std::string_view kThinkClose      = "</think>";
-constexpr std::string_view kUtf8Replacement = "\xef\xbf\xbd";
+namespace fi                           = frontend;
+constexpr std::string_view kThinkClose = "</think>";
 
 std::size_t channel_index(OutputChannel channel) noexcept {
     return channel == OutputChannel::Reasoning ? 0 : 1;
@@ -30,67 +30,6 @@ void append_delta(PublishedOutput& output, OutputChannel channel, std::string te
     } else {
         output.push_back(OutputDelta{.channel = channel, .text = std::move(text)});
     }
-}
-
-std::string consume_generated_utf8(std::string& pending) {
-    std::string decoded;
-    decoded.reserve(pending.size());
-    std::size_t offset = 0;
-    while (offset < pending.size()) {
-        const auto lead    = static_cast<unsigned char>(pending[offset]);
-        std::size_t length = 0;
-        if (lead <= 0x7fU) {
-            decoded.push_back(pending[offset]);
-            ++offset;
-            continue;
-        } else if (lead >= 0xc2U && lead <= 0xdfU) {
-            length = 2;
-        } else if (lead >= 0xe0U && lead <= 0xefU) {
-            length = 3;
-        } else if (lead >= 0xf0U && lead <= 0xf4U) {
-            length = 4;
-        } else {
-            decoded.append(kUtf8Replacement);
-            ++offset;
-            continue;
-        }
-
-        bool malformed = false;
-        for (std::size_t index = 1; index < length; ++index) {
-            if (offset + index >= pending.size()) {
-                pending.erase(0, offset);
-                return decoded;
-            }
-            const auto byte      = static_cast<unsigned char>(pending[offset + index]);
-            unsigned int minimum = 0x80U;
-            unsigned int maximum = 0xbfU;
-            if (index == 1) {
-                if (lead == 0xe0U) {
-                    minimum = 0xa0U;
-                } else if (lead == 0xedU) {
-                    maximum = 0x9fU;
-                } else if (lead == 0xf0U) {
-                    minimum = 0x90U;
-                } else if (lead == 0xf4U) {
-                    maximum = 0x8fU;
-                }
-            }
-            if (byte < minimum || byte > maximum) {
-                // Replace one maximal subpart. The first byte that cannot continue this sequence
-                // is deliberately left for the next iteration, so valid following text is kept.
-                decoded.append(kUtf8Replacement);
-                offset += index;
-                malformed = true;
-                break;
-            }
-        }
-        if (malformed) { continue; }
-
-        decoded.append(pending, offset, length);
-        offset += length;
-    }
-    pending.clear();
-    return decoded;
 }
 
 std::size_t longest_suffix_prefix(std::string_view text, std::string_view marker,
@@ -170,7 +109,7 @@ struct PrefixExecutionTracker {
 };
 
 struct DecoderState {
-    std::string utf8_pending;
+    text::Utf8Stream utf8;
     std::string think_marker_pending;
     std::array<std::string, 2> stop_pending;
     bool in_reasoning          = false;
@@ -351,19 +290,17 @@ void feed_decoded_text(DecoderState& state, std::string_view text, const StopPol
 void feed_token_bytes(DecoderState& state, std::string_view bytes, const StopPolicy& policy,
                       PublishedOutput& emitted, std::uint32_t committed_tokens,
                       StopMatch* best_match) {
-    state.utf8_pending.append(bytes);
-    const std::string text = consume_generated_utf8(state.utf8_pending);
+    const std::string text = state.utf8.push(bytes);
     feed_decoded_text(state, text, policy, emitted, committed_tokens, best_match);
 }
 
 void terminalize(DecoderState& state, const StopPolicy& policy, PublishedOutput& emitted,
                  std::uint32_t committed_tokens) {
-    if (!state.utf8_pending.empty()) {
+    if (state.utf8.pending()) {
         // A token budget can end between byte-level tokens of one code point.
         // Publish the standard replacement character rather than an invalid
         // UTF-8 suffix; the logical token prefix remains exact.
-        state.utf8_pending.clear();
-        feed_decoded_text(state, kUtf8Replacement, policy, emitted, committed_tokens, nullptr);
+        feed_decoded_text(state, state.utf8.finish(), policy, emitted, committed_tokens, nullptr);
     }
     if (state.in_reasoning) {
         feed_channel(state, OutputChannel::Reasoning, state.think_marker_pending, policy, emitted,
@@ -378,7 +315,7 @@ void terminalize(DecoderState& state, const StopPolicy& policy, PublishedOutput&
 }
 
 DecoderState terminal_state(DecoderState state) {
-    state.utf8_pending.clear();
+    state.utf8.clear();
     state.think_marker_pending.clear();
     state.stop_pending = {};
     state.terminal     = true;

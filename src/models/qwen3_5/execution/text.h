@@ -22,6 +22,11 @@
 #include <span>
 #include <vector>
 
+namespace ninfer::models::vision {
+class PrefillSession;
+struct Chunk;
+} // namespace ninfer::models::vision
+
 namespace ninfer::models::qwen3_5::execution {
 
 enum class GdnStateAction : std::uint8_t {
@@ -61,8 +66,6 @@ struct DFlashFeatureSink {
     void consume_prefill_chunk(std::int32_t tokens, bool rewrite_checkpoint);
 };
 
-class VisionPrefillSession;
-struct VisionChunk;
 struct ForwardRuntime;
 struct PendingPleRows;
 struct ForwardColumns;
@@ -131,8 +134,8 @@ public:
                   bool finalize_at_end, DFlashFeatureSink* sink = nullptr);
     [[nodiscard]] PrefillChunkResult
     prefill_chunk(const qwen3_5::PreparedPromptData& input, std::uint32_t begin,
-                  std::uint32_t nominal_length, VisionPrefillSession& vision, bool finalize_at_end,
-                  DFlashFeatureSink* sink = nullptr);
+                  std::uint32_t nominal_length, vision::PrefillSession& session,
+                  bool finalize_at_end, DFlashFeatureSink* sink = nullptr);
     void ordinary_decode_batch(const Tensor& ids, const Tensor& cache_positions,
                                const Tensor& rope_positions, const Tensor& kv_table_rows,
                                const Tensor& linear_state_source_slots,
@@ -193,7 +196,7 @@ private:
                           int len, int total, int base_i, bool is_last, const Tensor& xf,
                           const Tensor& positions, const Tensor& rope_positions,
                           ops::CausalAttentionExecutionEnvelope chunk_envelope, bool multimodal,
-                          const VisionChunk& vision_chunk);
+                          const vision::Chunk& vision_chunk);
 
     // The MTP head the Text forward drives: the Qwen4 layer (qwen4_mtp_, hyper-connections) or,
     // for a dense Qwen3.5 model, the Qwen3.5 head (mtp_) through the Qwen3.5 MTP entry points.
@@ -202,9 +205,9 @@ private:
     struct MultimodalPrefill {
         std::span<const int> token_ids;
         std::span<const std::int32_t> positions;
-        VisionPrefillSession* vision = nullptr;
-        std::uint32_t begin          = 0;
-        std::int32_t rope_delta      = 0;
+        vision::PrefillSession* vision = nullptr;
+        std::uint32_t begin            = 0;
+        std::int32_t rope_delta        = 0;
     };
 
     struct TextPrefill {
@@ -326,7 +329,7 @@ private:
                                                       std::span<const std::int32_t> rope_rows,
                                                       std::span<const std::int32_t> visual_columns,
                                                       std::int32_t merged_begin,
-                                                      const VisionChunk& vision_chunk,
+                                                      const vision::Chunk& vision_chunk,
                                                       std::uint32_t ple_width,
                                                       PendingPleRows* pending_ple = nullptr);
     void upload_chunk_ple(Qwen4ChunkInputs& in, int rank, int len, std::uint32_t ple_width,
@@ -336,7 +339,8 @@ private:
     void qwen4_retain_chunk(const RankTensors& xf, int len, bool rewrite, DFlashFeatureSink* sink);
     void qwen4_mtp_prompt_chunk(std::span<const int> prompt, std::uint32_t base, int len,
                                 bool is_last, const RankTensors& xf, const RankTensors& positions,
-                                const RankTensors& rope_positions, const VisionChunk& vision_chunk);
+                                const RankTensors& rope_positions,
+                                const vision::Chunk& vision_chunk);
     void qwen4_mtp_columns(const std::array<const Qwen4MtpParameters*, 2>& mtp,
                            const RankTensors& ids, const RankTensors& hidden, RankTensors& out,
                            const RankTensors& positions, const RankTensors& rope_positions,

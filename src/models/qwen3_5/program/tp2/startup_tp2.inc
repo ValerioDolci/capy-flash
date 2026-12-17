@@ -356,7 +356,7 @@ WorkspacePlan build_qwen3_5_head_workspace_plan_tp2(const SequencePlanImpl& plan
         out.vision = execution::VisionContext::plan_workspace(
             *parameters.model.config().vision, *plan.inputs.vision_parameters->vision,
             vision_item_tokens(plan), out.general_capacity);
-        out.vision_receiver   = execution::VisionContext::plan_receiver(*out.vision);
+        out.vision_receiver   = vision::plan_receiver_workspace(*out.vision);
         out.capacity          = std::max(out.capacity, out.vision->capacity_bytes);
         out.receiver_capacity = std::max(out.general_capacity, out.vision_receiver->capacity_bytes);
     }

@@ -31,10 +31,6 @@ struct Q8SlicedKIdentityRows {
     }
 };
 
-__device__ __forceinline__ int q8_sliced_k_swizzle_64(int row, int col) {
-    return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
-}
-
 union Q8Bf16PairBits {
     __nv_bfloat162 pair;
     unsigned bits;
@@ -121,7 +117,7 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
         for (int item = lane; item < items_per_split; item += 32) {
             const int col = item / (kTileK / 8);
             const int k8  = item - col * (kTileK / 8);
-            auto* dst     = &b_shared[warp][col * kTileK + q8_sliced_k_swizzle_64(col, k8 * 8)];
+            auto* dst     = &b_shared[warp][col * kTileK + gemm_swz64(col, k8 * 8)];
             const int kk  = group_k0 + warp * kTileK + k8 * 8;
             if constexpr (FullWeights) {
                 if constexpr (!Schedule::kExactTokens && !kRuntimeActive) {
@@ -293,8 +289,8 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
                     const int br = ni * 8 + b_rin;
                     ldmatrix_x2(
                         bf0, bf1,
-                        smem_addr(&b_shared[k_split][br * kTileK + q8_sliced_k_swizzle_64(
-                                                                       br, ks * 16 + b_koff)]));
+                        smem_addr(
+                            &b_shared[k_split][br * kTileK + gemm_swz64(br, ks * 16 + b_koff)]));
                     mma_bf16(group_acc[ni][0], group_acc[ni][1], group_acc[ni][2], group_acc[ni][3],
                              af0, af1, af2, af3, bf0, bf1);
                 }

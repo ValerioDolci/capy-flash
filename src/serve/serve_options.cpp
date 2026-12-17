@@ -436,7 +436,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--rope-yarn-factor F] [--rope-original-max-position N] "
            "[--default-max-tokens N] [--default-thinking-budget N] "
            "[--answer-reserve N|--no-answer-reserve] [--default-reasoning-effort E] "
-           "[--vision|--no-vision] [--vision-device N] [--max-vision-tokens N] [--no-cuda-graph] "
+           "[--vision|--no-vision] [--vision-device N] [--max-vision-tokens N] "
+           "[--max-prompt-vision-tokens N] [--no-cuda-graph] "
            "[--no-tp-mailbox] [--embedding-host] [--host-pinned-max-gib G] [--no-prefix-reuse] "
            "[--q8-a8 32|128] [--attn-pv-f16acc] [--tp-ar-payload fp16|int8] "
            "[--reasoning-close-retry|--no-reasoning-close-retry] "
@@ -604,9 +605,11 @@ std::string serve_usage_text(const char* argv0) {
            "    default: max(max-concurrency, 4)\n"
            "  --max-long-anchors-per-continuation <N>\n"
            "    Long anchors per continuation.\n"
-           "  --turn-anchors <N>\n"
-           "    Anchors per turn.\n"
            "    default: 2\n"
+           "  --turn-anchors <N>\n"
+           "    Private long anchors at the last N message boundaries before the final message, "
+           "where a request that edits or replaces the final message resumes.\n"
+           "    default: 0 at tp 2, on the Qwen4 models and on Inkling 2, 1 otherwise\n"
            "  --no-endpoint-reuse\n"
            "    Never resume from the end of the previous reply (a decode state): resume from the "
            "last prefill checkpoint and prefill the reply again, so a follow-up turn gives the "
@@ -881,7 +884,13 @@ std::string serve_usage_text(const char* argv0) {
            "  --max-vision-tokens <N>\n"
            "    Cap the merged Vision tokens of one image or video item; larger media are "
            "resized and the encode workspace is planned for N.\n"
-           "    min: 64, max: 16384, default: 16384\n"
+           "    min: 64, max: 16384, default: 16384 (Inkling 2: 4096)\n"
+           "  --max-prompt-vision-tokens <N>\n"
+           "    Cap the merged Vision tokens of all images and videos in one prompt; a prompt over "
+           "it gets HTTP 400 media_budget_exceeded. Its prepared patches (12 KiB per token, "
+           "Inkling 2 9600 bytes) stay in host memory until encoded, so one prompt at N needs "
+           "N times that of --media-live-mib, checked at startup.\n"
+           "    min: --max-vision-tokens, default: 32768\n"
            "\n"
            "Disk cache:\n"
            "  --disk-cache-dir <DIR>\n"
@@ -1469,15 +1478,19 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             }
         } else if (arg == "--vision") {
             options.enable_vision = true;
-        } else if (arg == "--no-vision") { // also drops a profile's Vision device and token cap
+        } else if (arg == "--no-vision") { // also drops a profile's Vision device and token caps
             options.enable_vision = false;
             options.vision_device.reset();
             options.max_vision_tokens.reset();
+            options.max_prompt_vision_tokens.reset();
         } else if (arg == "--vision-device") {
             options.vision_device = product::parse_device_id(require_value("--vision-device"));
         } else if (arg == "--max-vision-tokens") {
             options.max_vision_tokens =
                 product::parse_max_vision_tokens(require_value("--max-vision-tokens"));
+        } else if (arg == "--max-prompt-vision-tokens") {
+            options.max_prompt_vision_tokens = product::parse_max_prompt_vision_tokens(
+                require_value("--max-prompt-vision-tokens"));
         } else if (arg == "--no-cuda-graph") {
             options.use_cuda_graph = false;
         } else if (arg == "--no-tp-mailbox") {
@@ -1598,7 +1611,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     product::resolve_tensor_parallel_devices(options.tp, options.devices, options.device,
                                              device_explicit);
     product::validate_vision_options(options.enable_vision, options.vision_device,
-                                     options.max_vision_tokens, options.devices);
+                                     options.max_vision_tokens, options.max_prompt_vision_tokens,
+                                     options.devices);
     if (options.tp == 2) {
         // The Host tier holds both ranks' halves of a checkpoint (one pinned record per page and
         // per StateImage), so --host-kv-mib and --host-state-slots work as at tp 1. Unset, they

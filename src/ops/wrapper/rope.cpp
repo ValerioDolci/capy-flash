@@ -1,5 +1,6 @@
 #include "ninfer/ops/rope.h"
 
+#include "ops/common/validate.h"
 #include "ops/launcher/rope.h"
 
 #include <cmath>
@@ -138,6 +139,42 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x, cudaS
     require_positions_storage(positions);
     if (x.data == nullptr) { throw std::invalid_argument("rope: tensor data must be non-null"); }
     detail::rope_single_launch(positions, rotary_dim, theta, x, stream);
+}
+
+void rope_axial_2d(const Tensor& positions, float theta, Tensor& q, Tensor& k,
+                   cudaStream_t stream) {
+    constexpr std::int32_t kHeadDim = 64;
+    constexpr std::int32_t kHeads   = 16;
+    if (!(theta > 0.0F) || !std::isfinite(theta)) {
+        throw std::invalid_argument("rope_axial_2d: theta must be positive and finite");
+    }
+    const std::int32_t tokens = q.ne[2];
+    if (positions.dtype != DType::I32 || positions.ne[0] != tokens || positions.ne[1] != 2 ||
+        positions.ne[2] != 1 || positions.ne[3] != 1 || tokens <= 0) {
+        throw std::invalid_argument("rope_axial_2d: positions must be I32 [T,2] with T >= 1");
+    }
+    require_positions_storage(positions);
+    for (const Tensor* tensor : {&q, &k}) {
+        if (tensor->dtype != DType::BF16 || tensor->ne[0] != kHeadDim || tensor->ne[1] != kHeads ||
+            tensor->ne[2] != tokens || tensor->ne[3] != 1) {
+            throw std::invalid_argument("rope_axial_2d: q/k must be BF16 [64,16,T]");
+        }
+        if (tensor->nb[0] != 2 || tensor->nb[1] != 2 * kHeadDim ||
+            tensor->nb[2] < 2 * kHeadDim * kHeads || tensor->nb[2] % 4 != 0) {
+            throw std::invalid_argument("rope_axial_2d: invalid q/k strides");
+        }
+        if (tensor->data == nullptr || reinterpret_cast<std::uintptr_t>(tensor->data) % 4 != 0) {
+            throw std::invalid_argument("rope_axial_2d: q/k data must be non-null and 4-byte "
+                                        "aligned");
+        }
+        // The bytes from the first token's row to the end of the last one's.
+        const std::size_t span = static_cast<std::size_t>(tokens - 1) * tensor->nb[2] +
+                                 std::size_t{2} * kHeadDim * kHeads;
+        if (detail::overlaps(positions.data, positions.bytes(), tensor->data, span)) {
+            throw std::invalid_argument("rope_axial_2d: positions must not overlap q or k");
+        }
+    }
+    detail::rope_axial_2d_launch(positions, theta, q, k, stream);
 }
 
 } // namespace ninfer::ops

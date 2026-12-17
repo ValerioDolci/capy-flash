@@ -991,18 +991,6 @@ int run_gating_fused_identity(const ExecutionContext& ec, std::uint32_t seed) {
 // ================================================================================================
 
 template <class Body>
-int expect_invalid(const std::string& what, Body&& body) {
-    try {
-        body();
-    } catch (const std::invalid_argument&) { return 0; } catch (const std::exception& error) {
-        std::cerr << what << ": wrong exception: " << error.what() << '\n';
-        return 1;
-    }
-    std::cerr << what << ": accepted\n";
-    return 1;
-}
-
-template <class Body>
 int expect_accepted(const std::string& what, Body&& body) {
     try {
         body();
@@ -1066,23 +1054,23 @@ int verify_registry() {
         });
     }
     const auto a16 = ops::LinearPolicy::A16Only;
-    failures += expect_invalid("gdn_input parent profile", [&] {
+    failures += expect_invalid_argument("gdn_input parent profile", [&] {
         (void)ops::gdn_input_proj_column_parallel_workspace_capacity_bytes(kFp8, kParentRows,
                                                                            kHidden, a16, 1, 1);
     });
-    failures += expect_invalid("gdn_input BF16 shard", [&] {
+    failures += expect_invalid_argument("gdn_input BF16 shard", [&] {
         (void)ops::gdn_input_proj_column_parallel_workspace_capacity_bytes(QType::BF16, kShardRows,
                                                                            kHidden, a16, 1, 1);
     });
-    failures += expect_invalid("gdn_input inverted interval", [&] {
+    failures += expect_invalid_argument("gdn_input inverted interval", [&] {
         (void)ops::gdn_input_proj_column_parallel_workspace_capacity_bytes(kFp8, kShardRows,
                                                                            kHidden, a16, 4, 1);
     });
-    failures += expect_invalid("gdn snapshot B=2 W=17", [&] {
+    failures += expect_invalid_argument("gdn snapshot B=2 W=17", [&] {
         (void)ops::gdn_input_proj_conv_snapshot_column_parallel_workspace_capacity_bytes(
             kFp8, kShardRows, kHidden, a16, 2, 1, 17);
     });
-    failures += expect_invalid("gdn record W=1", [&] {
+    failures += expect_invalid_argument("gdn record W=1", [&] {
         (void)ops::gdn_input_proj_conv_record_column_parallel_workspace_capacity_bytes(
             kFp8, kShardRows, kHidden, a16, 1, 1, 4);
     });
@@ -1092,10 +1080,10 @@ int verify_registry() {
                 kShardHeads, kHidden, tokens, tokens);
         });
     }
-    failures += expect_invalid("gdn_gating parent profile", [&] {
+    failures += expect_invalid_argument("gdn_gating parent profile", [&] {
         (void)ops::gdn_gating_proj_column_parallel_workspace_capacity_bytes(kHeads, kHidden, 1, 1);
     });
-    failures += expect_invalid("gdn_gating inverted interval", [&] {
+    failures += expect_invalid_argument("gdn_gating inverted interval", [&] {
         (void)ops::gdn_gating_proj_column_parallel_workspace_capacity_bytes(kShardHeads, kHidden, 4,
                                                                             1);
     });
@@ -1123,28 +1111,28 @@ int verify_split_rejections(const ExecutionContext& ec, const InputWeights& weig
     const auto qkv = tensors(2, 2, qkv_buffer.data(), kShardChannels);
     const auto z   = tensors(2, 2, z_buffer.data(), kShardValueRows);
 
-    failures += expect_invalid("token count", [&] {
+    failures += expect_invalid_argument("token count", [&] {
         ops::gdn_input_proj_column_parallel(tensors(2, 1, x_buffer.data(), kHidden),
                                             weights.prepared,
                                             tensors(2, 1, qkv_buffer.data(), kShardChannels),
                                             tensors(2, 1, z_buffer.data(), kShardValueRows), ec);
     });
-    failures += expect_invalid("single-device context", [&] {
+    failures += expect_invalid_argument("single-device context", [&] {
         const ExecutionContext single({0});
         ops::gdn_input_proj_column_parallel(x, weights.prepared, qkv, z, single);
     });
-    failures += expect_invalid("parent-sized weight", [&] {
+    failures += expect_invalid_argument("parent-sized weight", [&] {
         ops::gdn_input_proj_column_parallel(x, {weights.parent.weight, weights.parent.weight}, qkv,
                                             z, ec);
     });
-    failures += expect_invalid("A8 without workspace", [&] {
+    failures += expect_invalid_argument("A8 without workspace", [&] {
         const auto x17   = tensors(17, 17, x_buffer.data(), kHidden);
         const auto qkv17 = tensors(17, 17, qkv_buffer.data(), kShardChannels);
         const auto z17   = tensors(17, 17, z_buffer.data(), kShardValueRows);
         ops::gdn_input_proj_column_parallel(x17, weights.prepared, qkv17, z17,
                                             ops::LinearPolicy::AllowA8, {nullptr, nullptr}, ec);
     });
-    failures += expect_invalid("FP8 payload labelled NVFP4", [&] {
+    failures += expect_invalid_argument("FP8 payload labelled NVFP4", [&] {
         Weight nvfp4 = weights.prepared[0];
         nvfp4.qtype  = QType::NVFP4;
         ops::gdn_input_proj_column_parallel(x, {nvfp4, nvfp4}, qkv, z, ec);

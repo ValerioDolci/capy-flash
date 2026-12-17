@@ -9,6 +9,7 @@ include(cmake/ProductTests.cmake)
 include(cmake/BenchSupportTests.cmake)
 include(models/qwen3_5/tests.cmake)
 include(models/inkling2/tests.cmake)
+include(models/vision/tests.cmake)
 include(ops/tests.cmake)
 include(cmake/TestLabels.cmake)
 
@@ -46,7 +47,11 @@ set_tests_properties(
   ninfer_qwen3_5_engine_vision_tp2_mtp_real_test
   ninfer_qwen3_5_engine_vision_tp2_dflash2_real_test
   ninfer_qwen3_5_text_context_tp2_test
-  ninfer_softmax_attention_test
+  ninfer_softmax_attention_bf16_test
+  ninfer_softmax_attention_int8_test
+  ninfer_softmax_attention_fp8_test
+  ninfer_softmax_attention_nvfp4_test
+  ninfer_softmax_attention_k8v4_test
   ninfer_gdn_replay_fold_test
   ninfer_output_head_split_test
   ninfer_linear_q8_a16_test
@@ -58,3 +63,5 @@ set_tests_properties(
   ninfer_embedding_test
   ninfer_linear_nvfp4_a16_test
   PROPERTIES RESOURCE_LOCK ninfer_gpu_memory)
+
+ninfer_check_engine_links()

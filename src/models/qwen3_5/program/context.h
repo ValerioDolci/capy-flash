@@ -27,7 +27,6 @@ namespace ninfer::models::qwen3_5::execution {
 
 using qwen3_5::PreparedPromptData;
 using detail::DFlashPersistentState;
-using qwen3_5::PromptModality;
 
 struct ExecutionCore {
     DeviceContext& device;
@@ -161,6 +160,10 @@ struct TargetVerifyFrameView {
 void configure_text_card(TextContext& card, const ExecutionCore& execution,
                          const ops::SamplingConfig* sampling, std::int32_t state_source_slot,
                          std::int32_t state_destination_slot, std::uint32_t mtp_proposal_extent);
+// After the verify forward: the drafts the target accepts and, per lane, the hidden of its last
+// accepted column into the continuation store (both device counts).
+void accept_verified_drafts(ExecutionCore& execution, Tensor& continuation_hidden_store,
+                            TargetVerifyFrameView& frame);
 void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
                           TextContext& card, TargetVerifyFrameView frame,
                           ops::CausalAttentionExecutionEnvelope envelope);
@@ -191,7 +194,7 @@ void tp_rank_probe_check(std::uint32_t frontier, std::int32_t row, std::int32_t 
 
 [[nodiscard]] PrefillChunkResult
 prefill_multimodal_chunk(PrefillContext& state, const PreparedPromptData& prompt,
-                         VisionPrefillSession& vision, std::uint32_t nominal_length,
+                         vision::PrefillSession& session, std::uint32_t nominal_length,
                          std::optional<std::uint32_t> split_frontier, bool finalize_at_end);
 
 struct MtpBridgeInput {
@@ -220,7 +223,7 @@ void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
                             std::int32_t position, std::span<const std::int32_t> rope_position,
                             bool build_proposal, const Tensor* next_embedding = nullptr);
 void mtp_bridge_multimodal(PrefillContext& state, const PreparedPromptData& prompt,
-                           VisionPrefillSession& vision, const MtpBridgeInput& bridge);
+                           vision::PrefillSession& session, const MtpBridgeInput& bridge);
 
 // Executes one exact-B ordinary decode traversal. All request rows enter through the stable
 // ordinary ingress, share one model schedule, publish continuation hidden by selector, and leave

@@ -150,6 +150,15 @@ struct TextConfig {
         return qwen4() && std::holds_alternative<MoeConfig>(ffn);
     }
 
+    // Whether a prefill splits at every rewrite execution frontier (one per assistant turn), so
+    // that a request resumed at one runs the passes of its cold prefill. Routed experts cost each
+    // prefill call an expert pass (streamed over PCIe, or the CPU path below 2 048 columns):
+    // splitting at every frontier makes a multi-turn prompt over twice as slow, so a routed-expert
+    // model splits at capture frontiers only.
+    [[nodiscard]] bool prefill_splits_at_rewrite_frontiers() const noexcept {
+        return !qwen4_routed_experts();
+    }
+
     // Width of the residual carried between blocks and handed to MTP.
     [[nodiscard]] std::uint64_t residual_width() const noexcept {
         return hyper_connection ? std::uint64_t(hyper_connection->hc_count) * hidden_size

@@ -1,0 +1,208 @@
+{
+ "source": {
+  "transformers": "5.26.0.dev0",
+  "processor": "Inkling2Processor"
+ },
+ "images": [
+  {
+   "name": "rgb_40x40",
+   "pattern": {
+    "width": 40,
+    "height": 40,
+    "kind": "rgb"
+   },
+   "grid": [
+    1,
+    1,
+    1
+   ],
+   "payload_sha256": "99f0a46ef7c59f466cabfaa7e7ca5e1107b214c52156eef67036211acf7c037f"
+  },
+  {
+   "name": "rgba_41x97",
+   "pattern": {
+    "width": 41,
+    "height": 97,
+    "kind": "rgba"
+   },
+   "grid": [
+    1,
+    3,
+    2
+   ],
+   "payload_sha256": "ea4bd0bf410339725cbd9e43bc503c844151d7e53fa3f05f07fd0d8f8c2d7a19"
+  },
+  {
+   "name": "gray_83x61",
+   "pattern": {
+    "width": 83,
+    "height": 61,
+    "kind": "gray"
+   },
+   "grid": [
+    1,
+    2,
+    3
+   ],
+   "payload_sha256": "b09de5427c1e5651a89a6bd2b9a3e030fb26741be7e3e7bf05b9b33c13454bbc"
+  },
+  {
+   "name": "webp_57x45",
+   "file": "vision_fixture.webp",
+   "grid": [
+    1,
+    2,
+    2
+   ],
+   "payload_sha256": "8558b91f385441fdce7c182e59ba094d02dfad73bdb325cad9c020d122928b3c"
+  }
+ ],
+ "conversations": [
+  {
+   "name": "one_image",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image",
+       "name": "rgb_40x40"
+      },
+      {
+       "type": "text",
+       "text": "What is this?"
+      }
+     ]
+    }
+   ],
+   "ids": [
+    200002,
+    200004,
+    34182,
+    279,
+    154554,
+    150628,
+    25,
+    220,
+    15,
+    13,
+    24,
+    200010,
+    200000,
+    200005,
+    200054,
+    200010,
+    200000,
+    200004,
+    1775,
+    149884,
+    149928,
+    30,
+    200010
+   ]
+  },
+  {
+   "name": "images_and_turns",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Compare"
+      },
+      {
+       "type": "image",
+       "name": "rgba_41x97"
+      },
+      {
+       "type": "text",
+       "text": "with"
+      },
+      {
+       "type": "image",
+       "name": "gray_83x61"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "They differ."
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image",
+       "name": "webp_57x45"
+      }
+     ]
+    }
+   ],
+   "ids": [
+    200002,
+    200004,
+    1618,
+    156834,
+    13,
+    200010,
+    200002,
+    200004,
+    34182,
+    279,
+    154554,
+    150628,
+    25,
+    220,
+    15,
+    13,
+    24,
+    200010,
+    200000,
+    200004,
+    107450,
+    200010,
+    200000,
+    200005,
+    200054,
+    200054,
+    200054,
+    200054,
+    200054,
+    200054,
+    200010,
+    200000,
+    200004,
+    378,
+    200010,
+    200000,
+    200005,
+    200054,
+    200054,
+    200054,
+    200054,
+    200054,
+    200054,
+    200010,
+    200001,
+    200004,
+    2487,
+    155393,
+    13,
+    200010,
+    200006,
+    200000,
+    200005,
+    200054,
+    200054,
+    200054,
+    200054,
+    200010
+   ]
+  }
+ ]
+}

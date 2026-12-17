@@ -122,4 +122,11 @@ __device__ __forceinline__ void mma_nvfp4_e4m3(float& c0, float& c1, float& c2, 
                    "h"(kScaleThreadId));
 }
 
+// The column of element `col` of row `row` in a [rows][64] BF16 shared-memory tile whose eight
+// 16-byte column groups are permuted by the low row bits, so that ldmatrix reads do not keep
+// hitting the same bank group.
+__device__ __forceinline__ int gemm_swz64(int row, int col) {
+    return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
+}
+
 } // namespace ninfer::ops

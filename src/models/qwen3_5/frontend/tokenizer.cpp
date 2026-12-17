@@ -1,5 +1,7 @@
 #include "models/qwen3_5/frontend/tokenizer.h"
 
+#include "text/bpe_merges.h"
+#include "text/tokenizer_json.h"
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
@@ -9,8 +11,6 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
-#include <queue>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -24,8 +24,12 @@ namespace {
 
 using Json    = nlohmann::json;
 namespace uni = ninfer::text::unicode_internal;
-
-constexpr std::int64_t kMaxTokenId = 1'000'000;
+using text::parse_added_token_decoder_id;
+using text::parse_token_id;
+using text::require_array_field;
+using text::require_bool_field;
+using text::require_object_field;
+using text::require_string_field;
 
 constexpr std::string_view kQwenSplitPattern =
     R"qwen((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)qwen";
@@ -74,118 +78,6 @@ void validate_pipeline(const Json& root, const Json& model) {
     }
     require(!model.contains("ignore_merges") || model["ignore_merges"].is_boolean(),
             "model.ignore_merges");
-}
-
-struct VocabMetadata {
-    std::vector<std::string> id_to_token;
-    std::unordered_map<std::string, int> token_to_id;
-    std::unordered_set<int> occupied_ids;
-};
-
-Json read_json_asset(std::string_view contents, std::string_view label) {
-    try {
-        return Json::parse(contents);
-    } catch (const nlohmann::json::exception& ex) {
-        throw std::invalid_argument("malformed " + std::string(label) + ": " + ex.what());
-    }
-}
-
-const Json& require_object_field(const Json& object, const char* field, std::string_view label) {
-    if (!object.is_object() || !object.contains(field)) {
-        throw std::invalid_argument("missing field " + std::string(field) + " in " +
-                                    std::string(label));
-    }
-    const Json& value = object.at(field);
-    if (!value.is_object()) {
-        throw std::invalid_argument("field " + std::string(field) + " must be object in " +
-                                    std::string(label));
-    }
-    return value;
-}
-
-const Json& require_array_field(const Json& object, const char* field, std::string_view label) {
-    if (!object.is_object() || !object.contains(field)) {
-        throw std::invalid_argument("missing field " + std::string(field) + " in " +
-                                    std::string(label));
-    }
-    const Json& value = object.at(field);
-    if (!value.is_array()) {
-        throw std::invalid_argument("field " + std::string(field) + " must be array in " +
-                                    std::string(label));
-    }
-    return value;
-}
-
-int parse_token_id(const Json& value, const char* field, std::string_view label) {
-    if (!value.is_number_integer()) {
-        throw std::invalid_argument("field " + std::string(field) + " must be integer in " +
-                                    std::string(label));
-    }
-    if (value.is_number_unsigned()) {
-        const std::uint64_t id = value.get<std::uint64_t>();
-        if (id > static_cast<std::uint64_t>(kMaxTokenId)) {
-            throw std::invalid_argument("field " + std::string(field) + " id is out of range in " +
-                                        std::string(label));
-        }
-        return static_cast<int>(id);
-    }
-
-    const std::int64_t id = value.get<std::int64_t>();
-    if (id < 0) {
-        throw std::invalid_argument("field " + std::string(field) + " has negative id in " +
-                                    std::string(label));
-    }
-    if (id > kMaxTokenId) {
-        throw std::invalid_argument("field " + std::string(field) + " id is out of range in " +
-                                    std::string(label));
-    }
-    return static_cast<int>(id);
-}
-
-std::string require_string_field(const Json& object, const char* field, std::string_view label) {
-    if (!object.is_object() || !object.contains(field) || !object.at(field).is_string()) {
-        throw std::invalid_argument("field " + std::string(field) + " must be string in " +
-                                    std::string(label));
-    }
-    return object.at(field).get<std::string>();
-}
-
-bool require_bool_field(const Json& object, const char* field, std::string_view label) {
-    if (!object.is_object() || !object.contains(field) || !object.at(field).is_boolean()) {
-        throw std::invalid_argument("field " + std::string(field) + " must be boolean in " +
-                                    std::string(label));
-    }
-    return object.at(field).get<bool>();
-}
-
-VocabMetadata load_vocab(const Json& model, std::string_view label) {
-    if (!model.contains("type") || !model.at("type").is_string() ||
-        model.at("type").get<std::string>() != "BPE") {
-        throw std::invalid_argument("field model.type must be BPE in " + std::string(label));
-    }
-    const Json& vocab = require_object_field(model, "vocab", label);
-    if (vocab.empty()) {
-        throw std::invalid_argument("field model.vocab must not be empty in " + std::string(label));
-    }
-
-    int max_id = -1;
-    VocabMetadata metadata;
-    for (const auto& item : vocab.items()) {
-        const int id = parse_token_id(item.value(), "model.vocab", label);
-        if (!metadata.occupied_ids.insert(id).second) {
-            throw std::invalid_argument("field model.vocab has duplicate id in " +
-                                        std::string(label));
-        }
-        max_id = std::max(max_id, id);
-    }
-
-    metadata.id_to_token.resize(static_cast<std::size_t>(max_id + 1));
-    for (const auto& item : vocab.items()) {
-        const int id = parse_token_id(item.value(), "model.vocab", label);
-        metadata.id_to_token.at(static_cast<std::size_t>(id)) = item.key();
-        metadata.token_to_id.emplace(item.key(), id);
-    }
-    return metadata;
 }
 
 AddedToken parse_added_token(const Json& item, std::string_view label) {
@@ -239,17 +131,6 @@ bool same_added_token(const AddedToken& lhs, const AddedToken& rhs) noexcept {
     return lhs.id == rhs.id && lhs.content == rhs.content && lhs.single_word == rhs.single_word &&
            lhs.lstrip == rhs.lstrip && lhs.rstrip == rhs.rstrip &&
            lhs.normalized == rhs.normalized && lhs.special == rhs.special;
-}
-
-int parse_added_token_decoder_id(std::string_view key, std::string_view label) {
-    std::int64_t parsed     = -1;
-    const auto [end, error] = std::from_chars(key.data(), key.data() + key.size(), parsed);
-    if (error != std::errc{} || end != key.data() + key.size() || parsed < 0 ||
-        parsed > kMaxTokenId || std::to_string(parsed) != key) {
-        throw std::invalid_argument("added_tokens_decoder key must be a nonnegative token id in " +
-                                    std::string(label));
-    }
-    return static_cast<int>(parsed);
 }
 
 std::vector<AddedToken>
@@ -341,122 +222,6 @@ void merge_added_tokens_decoder(const Json& root, std::string_view label,
     }
     std::sort(tokens.begin(), tokens.end(),
               [](const AddedToken& lhs, const AddedToken& rhs) { return lhs.id < rhs.id; });
-}
-
-std::vector<int> load_default_stop_token_ids(std::string_view contents) {
-    constexpr std::string_view label = "generation_config.json";
-    const Json root                  = read_json_asset(contents, label);
-    if (!root.is_object() || !root.contains("eos_token_id")) {
-        throw std::invalid_argument("missing field eos_token_id in generation_config.json");
-    }
-
-    const Json& eos = root.at("eos_token_id");
-    if (eos.is_number_integer()) { return {parse_token_id(eos, "eos_token_id", label)}; }
-    if (eos.is_array()) {
-        if (eos.empty()) {
-            throw std::invalid_argument(
-                "field eos_token_id must not be empty in generation_config.json");
-        }
-        std::vector<int> ids;
-        ids.reserve(eos.size());
-        for (const Json& item : eos) { ids.push_back(parse_token_id(item, "eos_token_id", label)); }
-        return ids;
-    }
-    throw std::invalid_argument(
-        "field eos_token_id must be integer or array in generation_config.json");
-}
-
-std::uint64_t merge_pair_key(int left, int right) noexcept {
-    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(left)) << 32U) |
-           static_cast<std::uint32_t>(right);
-}
-
-BpeMergeTable load_bpe_merge_rules(const Json& model, std::string_view label,
-                                   const std::unordered_map<std::string, int>& token_to_id) {
-    const Json& merges = require_array_field(model, "merges", label);
-    BpeMergeTable rules;
-    rules.reset(merges.size());
-    // Rank order matters here and is not incidental: linear probing lets the first claimant keep
-    // a slot, and a low rank is a merge the encoder performs often, so walking model.merges in
-    // order hands the frequent rules their home slot. Filling the table out of an unordered
-    // container instead is measurably slower.
-    int rank = 0;
-    for (const Json& item : merges) {
-        std::string left;
-        std::string right;
-        if (item.is_array() && item.size() == 2 && item[0].is_string() && item[1].is_string()) {
-            left  = item[0].get<std::string>();
-            right = item[1].get<std::string>();
-        } else if (item.is_string()) {
-            const std::string pair  = item.get<std::string>();
-            const std::size_t space = pair.find(' ');
-            if (space == std::string::npos || space == 0 || space + 1 >= pair.size() ||
-                pair.find(' ', space + 1) != std::string::npos) {
-                throw std::invalid_argument("malformed model.merges entry in " +
-                                            std::string(label));
-            }
-            left  = pair.substr(0, space);
-            right = pair.substr(space + 1);
-        } else {
-            throw std::invalid_argument("field model.merges must contain symbol pairs in " +
-                                        std::string(label));
-        }
-        const auto left_id   = token_to_id.find(left);
-        const auto right_id  = token_to_id.find(right);
-        const auto result_id = token_to_id.find(left + right);
-        if (left_id == token_to_id.end() || right_id == token_to_id.end() ||
-            result_id == token_to_id.end()) {
-            throw std::invalid_argument("model.merges references a symbol outside model.vocab in " +
-                                        std::string(label));
-        }
-        const bool inserted =
-            rules.insert(merge_pair_key(left_id->second, right_id->second),
-                         BpeMergeRule{.rank = rank++, .result = result_id->second});
-        if (!inserted) { throw std::invalid_argument("duplicate merge pair in model.merges"); }
-    }
-    return rules;
-}
-
-std::unordered_map<std::uint32_t, char> build_byte_level_decoder() {
-    std::unordered_map<std::uint32_t, char> decoder;
-    std::uint32_t next = 256;
-    for (int byte = 0; byte <= std::numeric_limits<unsigned char>::max(); ++byte) {
-        const bool visible = (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) ||
-                             (byte >= 174 && byte <= 255);
-        const std::uint32_t codepoint = visible ? static_cast<std::uint32_t>(byte) : next++;
-        decoder.emplace(codepoint, static_cast<char>(static_cast<unsigned char>(byte)));
-    }
-    return decoder;
-}
-
-std::string decode_byte_level_token(std::string_view token, int id) {
-    static const std::unordered_map<std::uint32_t, char> byte_decoder = build_byte_level_decoder();
-    std::string bytes;
-    const std::vector<uni::CodepointSpan> codepoints =
-        uni::utf8_codepoints(token, "Tokenizer::decode token id " + std::to_string(id));
-    bytes.reserve(codepoints.size());
-    for (const uni::CodepointSpan& codepoint : codepoints) {
-        const auto byte = byte_decoder.find(static_cast<std::uint32_t>(codepoint.value));
-        if (byte == byte_decoder.end()) {
-            throw std::invalid_argument("Tokenizer::decode token id " + std::to_string(id) +
-                                        " contains a character outside the byte-level alphabet");
-        }
-        bytes.push_back(byte->second);
-    }
-    return bytes;
-}
-
-std::array<std::string, 256> build_byte_level_encoder() {
-    std::array<std::string, 256> encoder;
-    std::uint32_t next = 256;
-    for (int byte = 0; byte <= std::numeric_limits<unsigned char>::max(); ++byte) {
-        const bool visible = (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) ||
-                             (byte >= 174 && byte <= 255);
-        const std::uint32_t codepoint = visible ? static_cast<std::uint32_t>(byte) : next++;
-        encoder[static_cast<unsigned char>(byte)] =
-            uni::codepoint_to_utf8(static_cast<std::int32_t>(codepoint));
-    }
-    return encoder;
 }
 
 bool is_newline(std::int32_t codepoint) noexcept { return codepoint == '\r' || codepoint == '\n'; }
@@ -556,31 +321,13 @@ bool is_stop_token_id(std::span<const int> stop_token_ids, int id) {
     return std::find(stop_token_ids.begin(), stop_token_ids.end(), id) != stop_token_ids.end();
 }
 
-struct BpeNode {
-    int symbol               = -1;
-    int previous             = -1;
-    int next                 = -1;
-    std::size_t end          = 0;
-    std::uint32_t generation = 0;
-    bool live                = true;
-};
-
-struct BpeCandidate {
-    int rank                       = 0;
-    int left                       = -1;
-    int right                      = -1;
-    int result                     = -1;
-    std::uint32_t left_generation  = 0;
-    std::uint32_t right_generation = 0;
-};
-
 struct BpeWordEnd {
     std::size_t normalized_offset = 0;
     std::size_t token_frontier    = 0;
 };
 
 struct BpeEncoderTables {
-    const BpeMergeTable& merge_rules;
+    const text::BpeMergeTable& merge_rules;
     const std::array<int, 256>& byte_token_ids;
     // Vocabulary entries by their bytes when model.ignore_merges is set, else null.
     const std::unordered_map<std::string, int>* whole_words = nullptr;
@@ -592,33 +339,13 @@ std::string normalize(std::string_view text, bool nfc) {
     return nfc ? uni::normalize_nfc(text) : std::string(text);
 }
 
-struct LaterBpeCandidate {
-    bool operator()(const BpeCandidate& lhs, const BpeCandidate& rhs) const noexcept {
-        if (lhs.rank != rhs.rank) { return lhs.rank > rhs.rank; }
-        return lhs.left > rhs.left;
-    }
-};
-
-std::array<int, 256> load_byte_token_ids(const std::unordered_map<std::string, int>& token_to_id) {
-    static const std::array<std::string, 256> byte_encoder = build_byte_level_encoder();
-    std::array<int, 256> ids;
-    ids.fill(-1);
-    for (std::size_t byte = 0; byte < ids.size(); ++byte) {
-        const auto token = token_to_id.find(byte_encoder[byte]);
-        if (token != token_to_id.end()) { ids[byte] = token->second; }
-    }
-    return ids;
-}
-
 bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalized,
                                const BpeEncoderTables& tables, std::size_t max_tokens,
                                std::vector<std::size_t>* token_ends = nullptr,
                                std::vector<BpeWordEnd>* word_ends   = nullptr) {
     if (normalized.empty()) { return true; }
     if (ids.size() == max_tokens) { return false; }
-    const BpeMergeTable& merge_rules           = tables.merge_rules;
-    const std::array<int, 256>& byte_token_ids = tables.byte_token_ids;
-
+    std::vector<text::BpeToken> word_tokens;
     for (std::size_t begin = 0; begin < normalized.size();) {
         const std::size_t end = qwen_word_end(normalized, begin);
         const std::string_view word(normalized.data() + begin, end - begin);
@@ -637,70 +364,11 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
                 continue;
             }
         }
-        std::vector<BpeNode> nodes(word.size());
-        for (std::size_t index = 0; index < word.size(); ++index) {
-            const unsigned char byte = static_cast<unsigned char>(word[index]);
-            const int symbol         = byte_token_ids[byte];
-            if (symbol < 0) {
-                throw std::invalid_argument(
-                    "Tokenizer::encode produced byte symbol outside vocabulary");
-            }
-            nodes[index] =
-                BpeNode{.symbol   = symbol,
-                        .previous = index == 0 ? -1 : static_cast<int>(index - 1),
-                        .next     = index + 1 == word.size() ? -1 : static_cast<int>(index + 1),
-                        .end      = index + 1};
-        }
-
-        std::priority_queue<BpeCandidate, std::vector<BpeCandidate>, LaterBpeCandidate> queue;
-        const auto push_candidate = [&](int left) {
-            if (left < 0 || !nodes[static_cast<std::size_t>(left)].live) { return; }
-            const int right = nodes[static_cast<std::size_t>(left)].next;
-            if (right < 0) { return; }
-            const BpeMergeEntry* rule =
-                merge_rules.find(merge_pair_key(nodes[static_cast<std::size_t>(left)].symbol,
-                                                nodes[static_cast<std::size_t>(right)].symbol));
-            if (rule == nullptr) { return; }
-            queue.push(BpeCandidate{
-                .rank             = rule->rank,
-                .left             = left,
-                .right            = right,
-                .result           = rule->result,
-                .left_generation  = nodes[static_cast<std::size_t>(left)].generation,
-                .right_generation = nodes[static_cast<std::size_t>(right)].generation,
-            });
-        };
-        for (std::size_t index = 0; index + 1 < nodes.size(); ++index) {
-            push_candidate(static_cast<int>(index));
-        }
-        while (!queue.empty()) {
-            const BpeCandidate candidate = queue.top();
-            queue.pop();
-            BpeNode& left  = nodes[static_cast<std::size_t>(candidate.left)];
-            BpeNode& right = nodes[static_cast<std::size_t>(candidate.right)];
-            if (!left.live || !right.live || left.next != candidate.right ||
-                left.generation != candidate.left_generation ||
-                right.generation != candidate.right_generation) {
-                continue;
-            }
-            left.symbol = candidate.result;
-            left.end    = right.end;
-            ++left.generation;
-            left.next  = right.next;
-            right.live = false;
-            ++right.generation;
-            if (left.next >= 0) {
-                nodes[static_cast<std::size_t>(left.next)].previous = candidate.left;
-            }
-            push_candidate(left.previous);
-            push_candidate(candidate.left);
-        }
-        for (int node = nodes.empty() ? -1 : 0; node >= 0;
-             node     = nodes[static_cast<std::size_t>(node)].next) {
-            ids.push_back(nodes[static_cast<std::size_t>(node)].symbol);
-            if (token_ends != nullptr) {
-                token_ends->push_back(begin + nodes[static_cast<std::size_t>(node)].end);
-            }
+        word_tokens.clear();
+        text::append_bpe_word(word_tokens, word, tables.merge_rules, tables.byte_token_ids);
+        for (const text::BpeToken& token : word_tokens) {
+            ids.push_back(token.id);
+            if (token_ends != nullptr) { token_ends->push_back(begin + token.end); }
             if (ids.size() == max_tokens) { return false; }
         }
         if (word_ends != nullptr) {
@@ -821,15 +489,15 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     }
     constexpr std::string_view tokenizer_label        = "tokenizer.json";
     constexpr std::string_view tokenizer_config_label = "tokenizer_config.json";
-    const Json root = read_json_asset(resources.tokenizer_json, tokenizer_label);
+    const Json root = text::read_tokenizer_json(resources.tokenizer_json, tokenizer_label);
     const Json tokenizer_config =
-        read_json_asset(resources.tokenizer_config_json, tokenizer_config_label);
+        text::read_tokenizer_json(resources.tokenizer_config_json, tokenizer_config_label);
     const Json& model = require_object_field(root, "model", tokenizer_label);
     validate_pipeline(root, model);
 
-    VocabMetadata vocab_metadata = load_vocab(model, tokenizer_label);
-    decoded_token_bytes_         = std::move(vocab_metadata.id_to_token);
-    vocab_token_to_id_           = std::move(vocab_metadata.token_to_id);
+    text::BpeVocabulary vocab_metadata = text::load_bpe_vocabulary(model, tokenizer_label);
+    decoded_token_bytes_               = std::move(vocab_metadata.id_to_token);
+    vocab_token_to_id_                 = std::move(vocab_metadata.token_to_id);
     valid_token_ids_.resize(decoded_token_bytes_.size());
     for (const int id : vocab_metadata.occupied_ids) {
         valid_token_ids_.at(static_cast<std::size_t>(id)) = true;
@@ -857,8 +525,8 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     }
     for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
         if (valid_token_ids_[index] && !added_token_ids[index]) {
-            decoded_token_bytes_[index] =
-                decode_byte_level_token(decoded_token_bytes_[index], static_cast<int>(index));
+            decoded_token_bytes_[index] = text::decode_byte_level_token(
+                decoded_token_bytes_[index], "Tokenizer::decode token id " + std::to_string(index));
         }
     }
     ignore_merges_ = model.value("ignore_merges", false);
@@ -873,9 +541,10 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
             }
         }
     }
-    bpe_merge_rules_        = load_bpe_merge_rules(model, tokenizer_label, vocab_token_to_id_);
-    byte_token_ids_         = load_byte_token_ids(vocab_token_to_id_);
-    default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
+    bpe_merge_rules_ = text::load_bpe_merges(require_array_field(model, "merges", tokenizer_label),
+                                             tokenizer_label, vocab_token_to_id_);
+    byte_token_ids_  = text::byte_level_token_ids(vocab_token_to_id_);
+    default_stop_token_ids_ = text::load_eos_token_ids(resources.generation_config_json);
 }
 
 std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options) const {

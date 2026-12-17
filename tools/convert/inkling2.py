@@ -33,11 +33,17 @@ dynamic convolutions and a candidate selector over the output head's top candida
 DSpark drafter's four target states, the Text component's embedding, embedding norm and output
 head. Its tensors keep their words under ``dflash2/`` names; each layer's key and value rows also
 project the drafter's context (the uses ``attention/input`` and ``dflash2/context``).
+
+The optional ``vision`` component is the image tower ``model.visual.*`` (its config is the
+checkpoint's ``vision_config`` verbatim, its resource the checkpoint's ``processor_config.json``).
+Every tensor keeps its BF16 words under the ``vision/`` names of ``_tower``; the recipe stacks each
+layer's query, key and value rows, and their biases, into one parent.
 """
 
 from __future__ import annotations
 
 from functools import cache
+import json
 from pathlib import Path
 import struct
 from typing import Mapping
@@ -59,6 +65,23 @@ MTP_MODEL_TYPE = "inkling2_dspark"
 MTP_FILE = "mtp.safetensors"
 DFLASH2_ARCHITECTURE = "DFlash2DraftModel"
 DFLASH2_MODEL_TYPE = "inkling2_dflash2"
+VISION_MODEL_TYPE = "inkling2_vision"
+VISION_PREFIX = "model.visual."
+PROCESSOR_CONFIG = "processor_config.json"
+_VISION_MEMBERS = {
+    "model_type",
+    "hidden_size",
+    "num_hidden_layers",
+    "num_attention_heads",
+    "mlp_ratio",
+    "layer_norm_eps",
+    "native_patch_size",
+    "adapter_merge_size",
+    "posemb_grid_size",
+    "temporal_patch_size",
+    "projection_hidden_dim",
+    "text_hidden_size",
+}
 # The reference derives the layer schedule from the index alone: every sixth layer is global.
 GLOBAL_LAYER_PERIOD = 6
 MESSAGE_ROLES = ("query", "key", "value", "ffn")
@@ -128,6 +151,131 @@ def dflash2_config(raw: dict, g: dict) -> dict:
     config["rope_theta"] = rope.get("rope_theta", raw.get("rope_theta"))
     config["dflash_config"] = dict(raw.get("dflash_config") or {})
     return config
+
+
+def vision_config(source: dict, text_hidden_size: int) -> dict:
+    """The checkpoint's vision_config verbatim; the engine checks every member."""
+    raw = source.get("vision_config")
+    if not isinstance(raw, dict):
+        raise ValueError("vision: the checkpoint has no vision_config")
+    missing = _VISION_MEMBERS - raw.keys()
+    unknown = raw.keys() - _VISION_MEMBERS - {"projector_bias", "rope_parameters"}
+    if missing or unknown:
+        raise ValueError(f"vision_config: missing members {sorted(missing)}, unknown members {sorted(unknown)}")
+    if raw["model_type"] != VISION_MODEL_TYPE:
+        raise ValueError(f"vision.model_type: expected {VISION_MODEL_TYPE!r}")
+    if raw["text_hidden_size"] != text_hidden_size:
+        raise ValueError("vision.text_hidden_size: expected the Text component's hidden size")
+    if raw.get("projector_bias", False) is not False:
+        raise ValueError("vision.projector_bias: only the merger without biases is supported")
+    _vision_geometry(raw)
+    return dict(raw)
+
+
+def _vision_geometry(config: dict) -> dict[str, int]:
+    out = {}
+    for key in (
+        "hidden_size",
+        "num_hidden_layers",
+        "mlp_ratio",
+        "native_patch_size",
+        "adapter_merge_size",
+        "posemb_grid_size",
+        "projection_hidden_dim",
+        "text_hidden_size",
+    ):
+        value = config[key]
+        if type(value) not in (int, float) or not value > 0 or value != int(value):
+            raise ValueError(f"vision.{key}: expected a positive integer")
+        out[key] = int(value)
+    return out
+
+
+def _tower(config: dict) -> list[tuple[str, str, tuple[int, ...], tuple[str, ...]]]:
+    """(logical name, checkpoint tensor, shape, linear Uses) of every parameter of the tower."""
+    g = _vision_geometry(config)
+    h, patch, merge, width = (
+        g["hidden_size"],
+        g["native_patch_size"],
+        g["adapter_merge_size"],
+        g["projection_hidden_dim"],
+    )
+    f = h * g["mlp_ratio"]
+    e = VISION_PREFIX + "backbone."
+    out = [
+        (
+            "vision/patch_embedding",
+            e + "embeddings.patch_embedding.weight",
+            (h, 3 * patch * patch),
+            ("vision/patch_input",),
+        ),
+        ("vision/position_embedding", e + "embeddings.position_embedding", (g["posemb_grid_size"] ** 2, h), ()),
+        ("vision/class_embedding", e + "embeddings.class_embedding", (h,), ()),
+        ("vision/cls_position_embedding", e + "embeddings.cls_position_embedding", (h,), ()),
+        ("vision/pre_norm_weight", e + "ln_pre.weight", (h,), ()),
+        ("vision/pre_norm_bias", e + "ln_pre.bias", (h,), ()),
+    ]
+    for layer in range(g["num_hidden_layers"]):
+        p, s = f"vision/layers/{layer}/", f"{e}layers.{layer}."
+        for role, field in (("norm1", "ln_1"), ("norm2", "ln_2")):
+            out += [
+                (p + role + "_weight", s + field + ".weight", (h,), ()),
+                (p + role + "_bias", s + field + ".bias", (h,), ()),
+            ]
+        for role, field, use in (
+            ("query", "q_proj", "attention_input"),
+            ("key", "k_proj", "attention_input"),
+            ("value", "v_proj", "attention_input"),
+            ("output", "out_proj", "attention_output"),
+        ):
+            out.append((p + "attention/" + role, s + f"self_attn.{field}.weight", (h, h), (p + use,)))
+            out.append((p + "attention/" + role + "_bias", s + f"self_attn.{field}.bias", (h,), ()))
+        out += [(p + "layer_scale1", s + "ls_1.gamma", (h,), ()), (p + "layer_scale2", s + "ls_2.gamma", (h,), ())]
+        out += [
+            (p + "mlp/fc1", s + "mlp.c_fc.weight", (f, h), (p + "mlp_input",)),
+            (p + "mlp/fc1_bias", s + "mlp.c_fc.bias", (f,), ()),
+            (p + "mlp/fc2", s + "mlp.c_proj.weight", (h, f), (p + "mlp_activation",)),
+            (p + "mlp/fc2_bias", s + "mlp.c_proj.bias", (h,), ()),
+        ]
+    out.append(
+        ("vision/merger/fc1", VISION_PREFIX + "proj_in.weight", (width, merge * merge * h), ("vision/merger/input",))
+    )
+    out.append(
+        (
+            "vision/merger/fc2",
+            VISION_PREFIX + "proj_out.weight",
+            (g["text_hidden_size"], width),
+            ("vision/merger/activation",),
+        )
+    )
+    return out
+
+
+def vision_tensors(config: dict) -> dict[str, tuple[int, ...]]:
+    """The checkpoint's tower tensors (``model.visual.*``, all BF16) and their shapes."""
+    return {source: shape for _, source, shape, _ in _tower(config)}
+
+
+def add_vision(model: Model, store, config: dict, processor: bytes) -> None:
+    """Adds the ``vision`` component: ``config`` (vision_config), the processor config's bytes and the
+    tower read from ``store``, a checkpoint or any source with SafetensorsSource's interface whose
+    ``model.visual.*`` tensors are exactly the tower's."""
+    tower = _tower(config)
+    stored = {name for name in store.weight_map if name.startswith(VISION_PREFIX)}
+    expected = {source for _, source, _, _ in tower}
+    if stored != expected:
+        raise ValueError(
+            f"vision: tower tensors missing {sorted(expected - stored)[:4]}, unexpected {sorted(stored - expected)[:4]}"
+        )
+    processor_config = json.loads(processor)
+    if not isinstance(processor_config, dict) or not isinstance(processor_config.get("image_processor"), dict):
+        raise ValueError(f"vision: {PROCESSOR_CONFIG} requires an image_processor object")
+    resource = "resource/vision/" + PROCESSOR_CONFIG
+    model.components["vision"] = {"config": config, "target": "text", "resources": {PROCESSOR_CONFIG: resource}}
+    model.resources[resource] = processor
+    for name, source, shape, inputs in tower:
+        _signature(store, source, shape, "BF16")
+        model.add(Parameter(name, shape, tensor_source(store, source, shape), None, inputs, "bf16", "vision"))
 
 
 def global_layer(layer: int) -> bool:
@@ -519,8 +667,8 @@ def build_model(
     resource_overrides: Mapping[str, str | Path] | None = None,
 ) -> Model:
     companions = dict(companions or {})
-    if components[:1] != ("text",) or not set(components[1:]) <= {"mtp", "dflash2"}:
-        raise ValueError("Inkling 2 converts the text component and optionally mtp and dflash2")
+    if components[:1] != ("text",) or not set(components[1:]) <= {"mtp", "dflash2", "vision"}:
+        raise ValueError("Inkling 2 converts the text component and optionally mtp, dflash2 and vision")
     if ("dflash2" in components) != ("dflash2" in companions):
         raise ValueError("Inkling 2 dflash2 requires its source (--source dflash2=PATH)")
     config = text_config(base.config)
@@ -551,4 +699,6 @@ def build_model(
         _Builder(model, SafetensorsSource(base.root / MTP_FILE)).mtp(records["mtp"]["config"], g, head)
     if "dflash2" in components:
         _Builder(model, companions["dflash2"]).dflash2(records["dflash2"]["config"], g)
+    if "vision" in components:
+        add_vision(model, base, vision_config(base.config, h), (base.root / PROCESSOR_CONFIG).read_bytes())
     return model

@@ -14,7 +14,9 @@ constexpr std::array kShapes{
     ShapeEntry{14336, 5120, select_bf16_n14336_k5120},
     ShapeEntry{5120, 6144, select_bf16_n5120_k6144},
     ShapeEntry{256, 5120, select_bf16_n256_k5120},
-    ShapeEntry{7168, 5120, select_bf16_n7168_k5120},
+    // The tp 2 output-row half of [14336,5120] reuses its selection (the instances depend only on
+    // K; every row tile divides 7168), not re-measured at this shape.
+    ShapeEntry{7168, 5120, select_bf16_n14336_k5120},
     ShapeEntry{5120, 3072, select_bf16_n5120_k3072},
     // Qwen3.8-Flash-Next (FP4-Local keeps these BF16): hyper-connection Down(+inject) and Up,
     // then the MTP dense layer (tp 1 and the tp 2 shards) and the PLE key|value parent.

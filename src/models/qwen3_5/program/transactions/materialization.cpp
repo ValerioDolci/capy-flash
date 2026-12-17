@@ -280,11 +280,11 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
         }
         if (request_plan.vision) {
             std::vector<bool> used(prompt.media_payloads.size(), false);
-            for (const VisionUseSpan& use : request_plan.vision->uses) {
-                if (use.prepared_item_index >= used.size()) {
+            for (const vision::UseSpan& use : request_plan.vision->uses) {
+                if (use.item >= used.size()) {
                     throw std::logic_error("Vision plan references a missing media payload");
                 }
-                used[use.prepared_item_index] = true;
+                used[use.item] = true;
             }
             for (std::size_t index = 0; index < used.size(); ++index) {
                 if (!used[index]) {
@@ -292,24 +292,23 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
                     continue;
                 }
             }
-            VisionPrefillPlan& vision      = *request_plan.vision;
-            const std::uint32_t first_item = vision.uses.front().prepared_item_index;
-            if (!vision.control_plan) {
+            VisionPrefillPlan& suffix      = *request_plan.vision;
+            const std::uint32_t first_item = suffix.uses.front().item;
+            if (!suffix.control_plan) {
                 throw std::logic_error("Vision suffix plan has no prepared metadata");
             }
             auto control = std::make_shared<qwen3_5::VisionControl>(
-                qwen3_5::build_vision_control(prompt, *vision.control_plan, first_item));
-            for (VisionUseSpan& use : vision.uses) {
-                if (use.prepared_item_index < first_item) {
+                qwen3_5::build_vision_control(prompt, *suffix.control_plan, first_item));
+            for (const vision::UseSpan& use : suffix.uses) {
+                if (use.item < first_item) {
                     throw std::logic_error("Vision suffix item order changed during admission");
                 }
-                use.control_index = use.prepared_item_index - first_item;
-                if (use.control_index >= control->items.size()) {
+                if (use.item - first_item >= control->items.size()) {
                     throw std::logic_error("Vision suffix control does not cover a planned item");
                 }
             }
-            vision.control = std::move(control);
-            vision.control_plan.reset();
+            suffix.control = std::move(control);
+            suffix.control_plan.reset();
         }
         if (prompt.has_media() && !request_plan.vision) { prompt.release_all_media_payloads(); }
 
@@ -344,24 +343,23 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
             if (!workspace_plan.vision) {
                 throw std::logic_error("Vision prefill has no startup workspace plan");
             }
+            const DeviceSpan workspace{workspace_storage.base(), workspace_storage.capacity()};
             if (tensor_parallel()) {
                 // The tower's rank encodes each item; the other rank receives the embeddings.
-                const execution::VisionRank rank0{
-                    &device, &parameters,
-                    DeviceSpan{workspace_storage.base(), workspace_storage.capacity()},
-                    workspace_plan.rank_vision(0, vision_rank)};
-                const execution::VisionRank rank1{
-                    &peer->device, peer_parameters,
-                    DeviceSpan{peer->workspace_storage.base(), peer->workspace_storage.capacity()},
-                    workspace_plan.rank_vision(1, vision_rank)};
-                request.prefill->vision = std::make_unique<execution::VisionPrefillSession>(
-                    rank0, rank1, vision_rank, request.prefill->prompt,
+                const std::array<vision::Rank, 2> ranks{
+                    vision::Rank{&device, workspace, workspace_plan.rank_vision(0, vision_rank)},
+                    vision::Rank{&peer->device,
+                                 DeviceSpan{peer->workspace_storage.base(),
+                                            peer->workspace_storage.capacity()},
+                                 workspace_plan.rank_vision(1, vision_rank)}};
+                request.prefill->vision = execution::start_vision_prefill(
+                    ranks, vision_rank, &vision_parameters(), request.prefill->prompt,
                     *request.prefill->vision_plan, vision_handoff_peak_bytes);
             } else {
-                request.prefill->vision = std::make_unique<execution::VisionPrefillSession>(
-                    device, parameters,
-                    DeviceSpan{workspace_storage.base(), workspace_storage.capacity()},
-                    *workspace_plan.vision, request.prefill->prompt, *request.prefill->vision_plan,
+                const std::array<vision::Rank, 1> ranks{
+                    vision::Rank{&device, workspace, &*workspace_plan.vision}};
+                request.prefill->vision = execution::start_vision_prefill(
+                    ranks, 0, &parameters, request.prefill->prompt, *request.prefill->vision_plan,
                     vision_handoff_peak_bytes);
             }
         }

@@ -461,7 +461,7 @@ struct RequestControl {
     struct Prefill {
         PreparedPromptData prompt;
         std::optional<VisionPrefillPlan> vision_plan;
-        std::unique_ptr<execution::VisionPrefillSession> vision;
+        std::unique_ptr<vision::PrefillSession> vision;
         std::vector<CaptureGroup> capture_groups;
         std::size_t next_capture            = 0;
         std::uint64_t pending_capture_offer = 0;
@@ -481,6 +481,10 @@ struct RequestControl {
 
     std::optional<Prefill> prefill;
 };
+
+// One rank's elastic arena over the elastic bytes of `layout`; null without elastic KV.
+[[nodiscard]] std::unique_ptr<ElasticArena>
+make_elastic_arena(const SequencePlanImpl& plan, const PersistentLayout& layout, int device);
 
 class ProgramImpl {
 public:
@@ -693,6 +697,8 @@ public:
     const execution::Parameters& parameters;
     DeviceContext& device;
     const std::uint32_t capacity;
+    // Merged-token ceiling of all media of one prompt, capped at `capacity`.
+    const std::uint32_t prompt_vision_tokens;
     const std::uint32_t kv_capacity;
     const std::uint32_t max_concurrency;
     const ContextCacheOptions context_cache;
@@ -1169,7 +1175,7 @@ private:
     CudaCompletionEvent context_source_ready_;
     CudaCompletionEvent context_completion_;
     // Context transfers complete on rank 0's transfer stream and, at tp 2, on rank 1's: these
-    // record, poll and await both (tp2/program_impl_tp2.inc).
+    // record, poll and await both (tp2/program_impl_tp2.cpp).
     void record_context_completion();
     [[nodiscard]] bool context_completion_ready() const;
     void synchronize_context_completion() const;

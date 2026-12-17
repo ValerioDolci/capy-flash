@@ -12,7 +12,7 @@ only hooks** (an include, a registration line, one call).
 | Path | What |
 |---|---|
 | `src/models/qwen3_5/execution/tp.{h,cpp}`, `execution/tp2/` | `TpExecution`, TextContext's tp 2 bindings and split MTP head (`text_tp2.inc`), the split attention/GDN/FFN/MTP forms (`*_split.{h,cpp}`), split projection helpers and workspace recipes; `split.h` includes them all |
-| `src/models/qwen3_5/program/tp2/` | ProgramImpl's rank 1 runtime, mirrors, mailbox probe and step-down (`program_impl_tp2.inc`), the tp2 workspace plan and option checks (`startup_tp2.inc`), MTP bridge, split verification and split prefill head |
+| `src/models/qwen3_5/program/tp2/` | ProgramImpl's rank 1 runtime, mirrors, mailbox probe and step-down (`program_impl_tp2.cpp`), the tp2 workspace plan and option checks (`startup_tp2.inc`), MTP bridge, split verification and split prefill head |
 | `src/models/qwen3_5/load/sharding.{h,cpp}` | the placement rules (`shard_rule`) |
 | `include/ninfer/ops/tp2/` | declarations of the column/row-parallel Op forms, defined after each Op's single-device form (`src/ops/wrapper/*.cpp`, `src/ops/linear/linear.cpp`) |
 | `src/ops/{attn_input_proj,gdn_input_proj,linear_swiglu,context_kv_materialize}/tp2/` | shard and half problems built from the parent Ops' own launcher sources (§2.4), including the DFlash2 drafter's Q8 QKV shard and its four-KV-head context materialization |
@@ -20,8 +20,8 @@ only hooks** (an include, a registration line, one call).
 | `src/ops/linear/*/shapes/n*` (half shapes) | the half problems' registrations |
 | `src/ops/common/{allreduce,peer_mailbox}.cu`, `src/ops/kernel/peer_exchange.cuh`, `src/ops/launcher/{argmax_split,concat_rows}.*`, `include/ninfer/ops/{allreduce,peer_mailbox}.h` | transport and gathers |
 | `src/core/tp2/device_tuning.h` | the per-GPU table (§5) |
-| `src/core/tp2/` | dual-device CUDA Graph capture (`decode_graph_peer.h`, `decode_graph_tp2.inc`), KV mirrors (`paged_kv_cache_tp2.inc`) |
-| `src/runtime/engine/tp2/` | tp 2 Engine option checks |
+| `src/core/tp2/` | dual-device CUDA Graph capture (`decode_graph_peer.h`, `decode_graph_tp2.inc`), KV mirrors (`paged_kv_cache_tp2.cpp`) |
+| `validate_tensor_parallel_options` in `src/runtime/engine/model_instance.cpp` | tp 2 Engine option checks |
 | `tools/tp2/` | `gate.sh` (§4), `mailbox_probe.cu` |
 | `tests/ops/test_*_split.cpp`, `test_allreduce.cpp`, `test_attention_headlocal.cpp`, `tests/models/qwen3_5/test_*tp2*.cpp` | two-device tests |
 
@@ -186,7 +186,7 @@ What is generic and what a new model family implements:
 | sharded materialization (`artifact::Binder` shard resolver, `tensor_slice`, `materialize` on an `ExecutionContext`) | the config split: `shard_text_config` in [`execution/tp.cpp`](../../src/models/qwen3_5/execution/tp.cpp) (which heads, channels and widths halve) |
 | transport: `allreduce_sum`, `PeerEvents`, `PeerMailbox`, `concat_rows`, split argmax | the split schedule: `execution/tp2/` (the `*_split` forms the Text forward and the MTP head use: which projection is column- or row-parallel, where the two all-reduces of a layer sit) |
 | split Op forms (`include/ninfer/ops/tp2/`): column/row-parallel `linear`, `linear_add`, `linear_swiglu`, `attn_input_proj`, `gdn_input_proj`, `gdn_gating_proj` | the shard shapes of the new model's dimensions: registered in each Op like any problem (`linear` shapes files; the `tp2/*_shard_*` sets of the fused Ops, one more set per new shard shape) |
-| dual-device CUDA Graph capture (`core/tp2`), KV and StateImage mirrors | the Program integration: rank 1's runtime and mirrors (`program/tp2/program_impl_tp2.inc`), the rounds' peer ingress, `TpExecution` |
+| dual-device CUDA Graph capture (`core/tp2`), KV and StateImage mirrors | the Program integration: rank 1's runtime and mirrors (`program/tp2/program_impl_tp2.cpp`), the rounds' peer ingress, `TpExecution` |
 | `tp2::DeviceTuning`, `tools/tp2/gate.sh` | per-rank persistent layouts and the tp2 workspace plan (`program/tp2/startup_tp2.inc`), the tp2 checks of the planner and the Engine |
 
 The order that worked for Qwen3.5: shard rules and config split with a shard-map test; the split

@@ -327,14 +327,17 @@ Vision is not split. `vision/*` is placed whole on `LoadOptions::vision_rank` (t
 `EngineOptions::vision_device` in `devices`, rank 0 by default), so only that rank's Parameters
 hold `vision`. The encoding rank's workspace follows the single-device Vision plan (general
 prefix, encode region, item-output handoff); the other rank's (`WorkspacePlan::vision_receiver`,
-`VisionContext::plan_receiver`) is its general prefix followed by a handoff of the same extent,
+`vision::plan_receiver_workspace`) is its general prefix followed by a handoff of the same extent,
 with no encode region. The per-rank reservation carries the encoding rank's workspace, and the KV
 resolution credits the other rank with the difference
-(`SequencePlanner::unallocated_reservation_bytes`). `VisionPrefillSession` encodes an item once,
-on the encoding rank's stream; the other rank's stream waits on an event for the encode, copies
-the `[H,V]` merged embeddings into its own handoff (`cudaMemcpyAsync`, staged through host memory
-without peer access), and records a second event the encoding rank's stream waits on before it may
-overwrite its handoff. The `VisionChunk` names both copies. The split multimodal prefill scatters each rank's copy
+(`SequencePlanner::unallocated_reservation_bytes`). The Vision prefill session of the layer shared
+by the families (`vision::PrefillSession`,
+[`prefill_session.h`](../../src/models/vision/prefill_session.h)) encodes an item once, with this
+family's tower, on the encoding rank's stream; the other rank's stream waits on an event for the
+encode, copies the `[H,V]` merged embeddings into its own handoff (`cudaMemcpyAsync`, staged through
+host memory without peer access), and records a second event the encoding rank's stream waits on
+before it may overwrite its handoff. The chunk (`vision::Chunk`) names both copies and the prompt
+positions of the item's rows. The split multimodal prefill scatters each rank's copy
 into its own residual at the chunk's visual columns (the hidden axis is replicated, so both ranks
 hold the same embeddings) and uploads the three-axis M-RoPE positions to both ranks. Under MTP the
 shifted visual overlap is scattered into rank 0's composed input embedding, the only embedding the
@@ -408,6 +411,12 @@ Frontend admission uses aggregate media bytes, pixels, patch/token budgets and E
 capacity. The aggregate limit is 131,072 raw patches / 32,768 merged tokens; a single tower item
 uses at most 16,384 merged tokens, additionally bounded by context. Program executes items
 sequentially and reuses their output handoff after scattering the previous item.
+
+The admission, the prepared-media cache (keyed by the SHA-256 of the encoded bytes, one
+preparation per item in flight, misses decoded in parallel) and the budgets of one item and of the
+prompt belong to the Vision layer shared by the families
+([`media_preparation.h`](../../src/models/vision/media_preparation.h)); this processor supplies the
+resize, the patch rows, the video sampling and the placeholders.
 
 The prepared prompt stores axis-major `[3,T]` positions in temporal, height, width order:
 

@@ -767,7 +767,7 @@ void TextContext::mtp_prompt_chunk(std::span<const int> alignment_ids,
                                    bool is_last, const Tensor& xf, const Tensor& positions,
                                    const Tensor& rope_positions,
                                    ops::CausalAttentionExecutionEnvelope chunk_envelope,
-                                   bool multimodal, const VisionChunk& vision_chunk) {
+                                   bool multimodal, const vision::Chunk& vision_chunk) {
     cudaStream_t s                               = ctx_.stream;
     const int T                                  = total;
     const std::uint32_t alignment_tokens         = static_cast<std::uint32_t>(alignment_ids.size());
@@ -790,9 +790,9 @@ void TextContext::mtp_prompt_chunk(std::span<const int> alignment_ids,
     if (multimodal) {
         mtp_input_embeddings = work_.alloc(DType::BF16, {dimension(config_.hidden_size), len});
         ops::embedding(mtp_ids, *embed_, mtp_input_embeddings, s);
-        if (vision_chunk.control != nullptr) {
+        if (vision_chunk.item) {
             const qwen3_5::MtpVisualOverlap overlap = qwen3_5::shifted_visual_overlap(
-                vision_chunk.control->scatter_indices, alignment_tokens, mtp_window);
+                vision_chunk.token_positions, alignment_tokens, mtp_window);
             if (!overlap.empty()) {
                 Tensor shifted_indices = workspace::visual_scatter_indices(
                     work_, static_cast<std::int32_t>(overlap.size()));
@@ -842,14 +842,14 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
 
 PrefillChunkResult TextContext::prefill_chunk(const qwen3_5::PreparedPromptData& input,
                                               std::uint32_t begin, std::uint32_t nominal_length,
-                                              VisionPrefillSession& vision, bool finalize_at_end,
+                                              vision::PrefillSession& session, bool finalize_at_end,
                                               DFlashFeatureSink* sink) {
     if (begin >= input.token_ids.size() || nominal_length == 0 ||
         nominal_length > input.token_ids.size() - begin) {
         throw std::invalid_argument("multimodal prefill chunk is outside the prompt");
     }
     const std::span<const int> tokens(input.token_ids);
-    const MultimodalPrefill multimodal{tokens, input.positions, &vision, begin, input.rope_delta};
+    const MultimodalPrefill multimodal{tokens, input.positions, &session, begin, input.rope_delta};
     return forward_prefill(tokens.subspan(begin, nominal_length), nullptr, &multimodal,
                            finalize_at_end, sink);
 }

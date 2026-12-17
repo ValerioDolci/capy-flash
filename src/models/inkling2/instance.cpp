@@ -5,12 +5,14 @@
 #include "core/startup.h"
 #include "models/inkling2/load.h"
 #include "models/inkling2/program/program.h"
+#include "models/vision/engine_options.h"
 
 #include <algorithm>
 #include <chrono>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -19,8 +21,9 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// What this Program implements: up to kMaximumEngineConcurrency requests at a time, text only,
-// speculative decoding with the artifact's drafters, a device-only context cache at one request.
+// What this Program implements: up to kMaximumEngineConcurrency requests at a time, images with
+// --vision (the artifact's vision component), speculative decoding with the artifact's drafters, a
+// device-only context cache at one request.
 void validate_options(const EngineOptions& options, const ExecutionContext& execution) {
     if (options.tp != 1 && options.tp != 2) {
         throw std::invalid_argument("Inkling 2 runs on one or two GPUs: pass --tp 1 or --tp 2");
@@ -60,9 +63,7 @@ void validate_options(const EngineOptions& options, const ExecutionContext& exec
             "Inkling 2 speculative decoding is --spec mtp|dflash2 --draft-tokens 1..7 (the "
             "artifact's drafter), without --lm-head-draft");
     }
-    if (options.enable_vision) {
-        throw std::invalid_argument("Inkling 2 is text only: start without --vision");
-    }
+    vision::validate_engine_options(options, kDefaultMaxVisionTokens);
     if (options.kv_cache != KvCacheStorage::BFloat16) {
         throw std::invalid_argument("Inkling 2 keeps its KV cache in BF16: pass --kv-dtype bf16");
     }
@@ -130,8 +131,19 @@ ModelInstance::ModelInstance(std::unique_ptr<Model> source, const EngineOptions&
           {.tokenizer_json         = model->resources().tokenizer_json,
            .tokenizer_config_json  = model->resources().tokenizer_config_json,
            .chat_template_jinja    = model->resources().chat_template_jinja,
-           .generation_config_json = model->resources().generation_config_json},
-          {.chat_template_path = options.chat_template_path, .max_context = options.max_context})),
+           .generation_config_json = model->resources().generation_config_json,
+           .image_token            = model->resources().image_processor
+                                         ? model->resources().image_processor->image_token
+                                         : std::string_view()},
+          {.chat_template_path       = options.chat_template_path,
+           .max_context              = options.max_context,
+           .vision_enabled           = options.enable_vision,
+           .media_cache_bytes        = options.media_cache_bytes,
+           .media_live_bytes         = options.media_live_bytes,
+           .media_preprocess_threads = options.media_preprocess_threads,
+           .max_item_vision_tokens   = options.max_vision_tokens.value_or(kDefaultMaxVisionTokens),
+           .max_prompt_vision_tokens =
+               options.max_prompt_vision_tokens.value_or(kDefaultMaxPromptVisionTokens)})),
       capacity(options.max_context) {}
 
 ModelInstance::~ModelInstance() = default;

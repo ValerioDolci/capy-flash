@@ -1184,5 +1184,3 @@ Tensor KVExecutionTablePool::row(KVExecutionRowHandle handle) const {
 }
 
 } // namespace ninfer
-
-#include "core/tp2/paged_kv_cache_tp2.inc"

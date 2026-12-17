@@ -23,6 +23,9 @@ The DFlash2 drafter (component ``dflash2``) stores its projections Q8 (``q8_g32_
 as the official Qwen recipes store theirs, except the convolution kernel projections and the
 selector's hidden projection (BF16). Per layer the query, key and value rows form one parent (the
 key and value rows also project the context) and the MLP gate and up rows another.
+
+The vision tower (component ``vision``) keeps its BF16 words; per layer the query, key and value rows
+form one parent (one Linear reads the layer's attention input) and their biases another.
 """
 
 from __future__ import annotations
@@ -69,3 +72,8 @@ def inkling2_mini(model, recipe, sources):
     for prefix in sorted({name.rsplit("/attention/", 1)[0] for name in dflash2 if "/attention/" in name}):
         recipe.group([prefix + "/attention/" + role for role in ("query", "key", "value")])
         recipe.group([prefix + "/mlp/gate", prefix + "/mlp/up"])
+    vision = [name for name in model.parameters if name.startswith("vision/layers/") and "/attention/" in name]
+    for prefix in sorted({name.rsplit("/attention/", 1)[0] for name in vision}):
+        a = prefix + "/attention/"
+        recipe.group([a + role for role in ("query", "key", "value")])
+        recipe.group([a + role + "_bias" for role in ("query", "key", "value")])

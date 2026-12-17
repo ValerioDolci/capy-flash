@@ -478,54 +478,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
         __syncthreads();
     }
 
-    if (warp < RowTiles && lid == 0) {
-        const int row0 = warp * 16 + gid;
-        const int row1 = row0 + 8;
-        if (row0 < tile_tokens * Geometry::GroupSize) {
-            int q_head = 0;
-            int token  = 0;
-            causal_row_to_qt<Geometry>(row0, kv_head, q_head, token);
-            partial_m[causal_stat_index<Geometry>(q_head, partial_begin + token, split,
-                                                  partial_width)] = m0;
-            partial_l[causal_stat_index<Geometry>(q_head, partial_begin + token, split,
-                                                  partial_width)] = l0;
-        }
-        if (row1 < tile_tokens * Geometry::GroupSize) {
-            int q_head = 0;
-            int token  = 0;
-            causal_row_to_qt<Geometry>(row1, kv_head, q_head, token);
-            partial_m[causal_stat_index<Geometry>(q_head, partial_begin + token, split,
-                                                  partial_width)] = m1;
-            partial_l[causal_stat_index<Geometry>(q_head, partial_begin + token, split,
-                                                  partial_width)] = l1;
-        }
-    }
-
-#pragma unroll
-    for (int n = 0; n < PVNtPerWarp; ++n) {
-        const int consumer_tile     = warp % RowTiles;
-        const int consumer_slice    = warp / RowTiles;
-        const int consumer_row_base = consumer_tile * 16;
-        const int d0                = (consumer_slice * PVNtPerWarp + n) * 8 + 2 * lid;
-        const int row0              = consumer_row_base + gid;
-        const int row1              = row0 + 8;
-        if (row0 < tile_tokens * Geometry::GroupSize) {
-            int q_head = 0;
-            int token  = 0;
-            causal_row_to_qt<Geometry>(row0, kv_head, q_head, token);
-            const std::int64_t dst = causal_partial_index<Geometry>(
-                q_head, d0, partial_begin + token, split, partial_width);
-            causal_store_partial_pair(&partial_acc[dst], acc[n][0], acc[n][1]);
-        }
-        if (row1 < tile_tokens * Geometry::GroupSize) {
-            int q_head = 0;
-            int token  = 0;
-            causal_row_to_qt<Geometry>(row1, kv_head, q_head, token);
-            const std::int64_t dst = causal_partial_index<Geometry>(
-                q_head, d0, partial_begin + token, split, partial_width);
-            causal_store_partial_pair(&partial_acc[dst], acc[n][2], acc[n][3]);
-        }
-    }
+    causal_grouped_store_partials<Geometry, RowTiles, PVNtPerWarp>(
+        acc, m0, l0, m1, l1, warp, lid, gid, tile_tokens, kv_head, partial_begin, split,
+        partial_width, partial_acc, partial_m, partial_l);
 }
 
 } // namespace ninfer::ops::detail

@@ -208,7 +208,8 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--lm-head-draft` | optimized proposal head | off |
 | `--vision` | enable image/video input and load Vision GPU allocations | off |
 | `--vision-device N` | CUDA device that holds the Vision tower and encodes; equal to `--device` on one GPU, one of `--devices` at `--tp 2` | `--device` |
-| `--max-vision-tokens N` | merged Vision tokens of one image or video item (`64..16384`); larger media are resized | `16384` |
+| `--max-vision-tokens N` | merged Vision tokens of one image or video item (`64..16384`); larger media are resized | `16384`; Inkling 2 `4096` |
+| `--max-prompt-vision-tokens N` | merged Vision tokens of all media in the prompt, at least `--max-vision-tokens` | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-tp-mailbox` | keep the captured `--tp 2` all-reduces on cross-device copies; see [Two GPUs](#two-gpus). Without it the mailbox is probed once at startup and dropped by itself when the probe times out or exceeds 50 ms (`NINFER_TP_MAILBOX_PROBE=off` skips the probe, `=fail` forces the fallback); an exchange that hangs in a decode graph's first launch moves the MTP draft phase, then everything, to the copies (`NINFER_TP_MAILBOX_FAULT=draft\|any` simulates the hang); with `--spec mtp --lm-head-draft` the optimized proposal head is split by vocabulary across the two GPUs | mailbox on without P2P, probed at startup |
 | `--embedding-host` | keep the token embedding table in one copy in pinned host memory that every GPU reads in place over PCIe, instead of one copy per GPU; frees its VRAM (1.18 GiB per GPU for Qwen3.8-27B), identical results ([serving guide](serving/options.md#two-gpus)) | off |
@@ -280,8 +281,8 @@ workspace contains a general execution prefix and a fixed item-output handoff re
 may reuse the full backing before producing the output; Text/MTP/decode work remains inside the
 general prefix while the handoff is live. The capacity is therefore the maximum legal simultaneous
 extent, not the sum of Text, Vision scratch, and Vision output allocations. Text prefill uses
-`min(--prefill-chunk,--max-context)`; Vision keeps the existing 32,768-token aggregate prompt budget
-but plans Device execution for the registered 16,384-token maximum single item, or for
+`min(--prefill-chunk,--max-context)`; Vision caps all media of the prompt at
+`--max-prompt-vision-tokens` (default 32,768) but plans Device execution for the registered 16,384-token maximum single item, or for
 `--max-vision-tokens N`: images and videos larger than `N` tokens are then resized to at most `N`
 (one token per 32x32 pixels of an image or of two video frames), a video too long for `N` tokens is
 rejected, and the encode workspace shrinks with `N`. Requests perform no

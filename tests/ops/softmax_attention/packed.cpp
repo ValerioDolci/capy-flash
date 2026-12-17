@@ -10,6 +10,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -17,10 +18,16 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr int kDim     = 72;
-constexpr int kHeads   = 16;
-constexpr float kScale = 0.11785113019775792073F;
-constexpr ops::AttentionHeadGeometry kGeometry{kDim, kHeads, kHeads};
+constexpr int kHeads = 16;
+
+// The registered head dimensions and scales.
+struct Profile {
+    int dim;
+    float scale;
+};
+
+constexpr Profile kD72{72, 0.11785113019775792073F};
+constexpr Profile kD64{64, 0.125F};
 
 constexpr ReductionCriterion kPackedAttentionBf16Criterion{
     .relative_l2                     = 2.5e-3,
@@ -28,8 +35,8 @@ constexpr ReductionCriterion kPackedAttentionBf16Criterion{
     .gross_relative_to_max_reference = 2.8e-3,
 };
 
-std::size_t index_of(int token, int head, int d) {
-    return (static_cast<std::size_t>(token) * kHeads + static_cast<std::size_t>(head)) * kDim +
+std::size_t index_of(int dim, int token, int head, int d) {
+    return (static_cast<std::size_t>(token) * kHeads + static_cast<std::size_t>(head)) * dim +
            static_cast<std::size_t>(d);
 }
 
@@ -39,31 +46,40 @@ std::vector<std::uint16_t> bf16_bits(const std::vector<float>& values) {
     return bits;
 }
 
-void packed_attention_oracle(const std::vector<float>& q, const std::vector<float>& k,
-                             const std::vector<float>& v, const std::vector<int>& cu_seqlens,
-                             std::vector<double>& out) {
-    constexpr double scale = 1.0 / std::sqrt(72.0);
-    out.assign(q.size(), 0.0);
-
+// Rows of `rows` (all rows when empty), every head and feature, in that order.
+std::vector<double> packed_attention_oracle(int dim, const std::vector<float>& q,
+                                            const std::vector<float>& k,
+                                            const std::vector<float>& v,
+                                            const std::vector<int>& cu_seqlens,
+                                            const std::vector<int>& rows) {
+    const ops::AttentionHeadGeometry geometry{dim, kHeads, kHeads};
+    const double scale = 1.0 / std::sqrt(static_cast<double>(dim));
+    std::vector<double> out;
     for (std::size_t segment = 0; segment + 1 < cu_seqlens.size(); ++segment) {
         const int begin = cu_seqlens[segment];
         const int end   = cu_seqlens[segment + 1];
-        naive_dense_softmax_attention(
-            kGeometry, end - begin, end - begin, scale,
-            [&](int d, int head, int token) {
-                return static_cast<double>(q[index_of(begin + token, head, d)]);
-            },
-            [&](int d, int head, int token) {
-                return static_cast<double>(k[index_of(begin + token, head, d)]);
-            },
-            [&](int d, int head, int token) {
-                return static_cast<double>(v[index_of(begin + token, head, d)]);
-            },
-            [](int, int) { return true; },
-            [&](int d, int head, int token, double value) {
-                out[index_of(begin + token, head, d)] = value;
-            });
+        for (int row = begin; row < end; ++row) {
+            if (!rows.empty() && std::find(rows.begin(), rows.end(), row) == rows.end()) continue;
+            const std::size_t first = out.size();
+            out.resize(first + static_cast<std::size_t>(kHeads) * dim);
+            naive_dense_softmax_attention(
+                geometry, 1, end - begin, scale,
+                [&](int d, int head, int) {
+                    return static_cast<double>(q[index_of(dim, row, head, d)]);
+                },
+                [&](int d, int head, int token) {
+                    return static_cast<double>(k[index_of(dim, begin + token, head, d)]);
+                },
+                [&](int d, int head, int token) {
+                    return static_cast<double>(v[index_of(dim, begin + token, head, d)]);
+                },
+                [](int, int) { return true; },
+                [&](int d, int head, int, double value) {
+                    out[first + static_cast<std::size_t>(head) * dim + d] = value;
+                });
+        }
     }
+    return out;
 }
 
 enum class StorageProfile {
@@ -80,10 +96,13 @@ const char* storage_name(StorageProfile profile) {
     return profile == StorageProfile::Contiguous ? "contiguous" : "interleaved-qkv";
 }
 
-int run_case(const std::vector<int>& cu_seqlens, std::uint32_t seed, StorageProfile storage_profile,
-             InputProfile input_profile = InputProfile::Random) {
+// `rows` (sorted) samples the compared query rows of long segments; empty compares every row.
+int run_case(const Profile& profile, const std::vector<int>& cu_seqlens, std::uint32_t seed,
+             StorageProfile storage_profile, InputProfile input_profile = InputProfile::Random,
+             const std::vector<int>& rows = {}) {
+    const int dim                 = profile.dim;
     const int tokens              = cu_seqlens.back();
-    const std::size_t token_plane = static_cast<std::size_t>(kHeads) * kDim;
+    const std::size_t token_plane = static_cast<std::size_t>(kHeads) * dim;
     const std::size_t value_count = static_cast<std::size_t>(tokens) * token_plane;
     std::vector<float> q(value_count);
     std::vector<float> k(value_count);
@@ -106,8 +125,7 @@ int run_case(const std::vector<int>& cu_seqlens, std::uint32_t seed, StorageProf
     round_to_bf16(k);
     round_to_bf16(v);
 
-    std::vector<double> reference;
-    packed_attention_oracle(q, k, v, cu_seqlens, reference);
+    const std::vector<double> reference = packed_attention_oracle(dim, q, k, v, cu_seqlens, rows);
 
     const auto q_expected = bf16_bits(q);
     const auto k_expected = bf16_bits(k);
@@ -126,9 +144,9 @@ int run_case(const std::vector<int>& cu_seqlens, std::uint32_t seed, StorageProf
         q_storage = to_device(q_expected);
         k_storage = to_device(k_expected);
         v_storage = to_device(v_expected);
-        q_tensor  = Tensor(q_storage.p, DType::BF16, {kDim, kHeads, tokens});
-        k_tensor  = Tensor(k_storage.p, DType::BF16, {kDim, kHeads, tokens});
-        v_tensor  = Tensor(v_storage.p, DType::BF16, {kDim, kHeads, tokens});
+        q_tensor  = Tensor(q_storage.p, DType::BF16, {dim, kHeads, tokens});
+        k_tensor  = Tensor(k_storage.p, DType::BF16, {dim, kHeads, tokens});
+        v_tensor  = Tensor(v_storage.p, DType::BF16, {dim, kHeads, tokens});
     } else {
         interleaved_expected.resize(value_count * 3);
         for (int token = 0; token < tokens; ++token) {
@@ -142,7 +160,7 @@ int run_case(const std::vector<int>& cu_seqlens, std::uint32_t seed, StorageProf
                         interleaved_expected.data() + target + token_plane * 2);
         }
         interleaved_storage = to_device(interleaved_expected);
-        q_tensor            = Tensor(interleaved_storage.p, DType::BF16, {kDim, kHeads, tokens});
+        q_tensor            = Tensor(interleaved_storage.p, DType::BF16, {dim, kHeads, tokens});
         q_tensor.nb[2]      = static_cast<std::int64_t>(token_plane * 3 * sizeof(std::uint16_t));
         k_tensor            = q_tensor;
         v_tensor            = q_tensor;
@@ -154,7 +172,7 @@ int run_case(const std::vector<int>& cu_seqlens, std::uint32_t seed, StorageProf
 
     GuardedDeviceBuffer d_out(value_count * sizeof(std::uint16_t));
     d_out.fill(0x7f);
-    Tensor out_tensor(d_out.data(), DType::BF16, {kDim, kHeads, tokens});
+    Tensor out_tensor(d_out.data(), DType::BF16, {dim, kHeads, tokens});
 
     const int segment_length = cu_seqlens[1] - cu_seqlens[0];
     for (std::size_t segment = 1; segment + 1 < cu_seqlens.size(); ++segment) {
@@ -162,18 +180,26 @@ int run_case(const std::vector<int>& cu_seqlens, std::uint32_t seed, StorageProf
             throw std::logic_error("case requires equal segments");
         }
     }
-    ops::packed_softmax_attention(q_tensor, k_tensor, v_tensor, kGeometry, kScale, segment_length,
-                                  out_tensor, nullptr);
+    ops::packed_softmax_attention(q_tensor, k_tensor, v_tensor, {dim, kHeads, kHeads},
+                                  profile.scale, segment_length, out_tensor, nullptr);
     cuda_synchronize();
 
-    const std::string label = "packed_softmax_attention T=" + std::to_string(tokens) +
-                              " S=" + std::to_string(cu_seqlens.size() - 1) + " " +
-                              storage_name(storage_profile);
+    std::vector<double> got = from_device_bf16(d_out.data(), value_count);
+    if (!rows.empty()) {
+        std::vector<double> sampled;
+        for (const int row : rows) {
+            const auto first = got.begin() + static_cast<std::ptrdiff_t>(row * token_plane);
+            sampled.insert(sampled.end(), first, first + static_cast<std::ptrdiff_t>(token_plane));
+        }
+        got = std::move(sampled);
+    }
+    const std::string label =
+        "packed_softmax_attention D=" + std::to_string(dim) + " T=" + std::to_string(tokens) +
+        " S=" + std::to_string(cu_seqlens.size() - 1) + " " + storage_name(storage_profile);
     const std::string qualified_label =
         input_profile == InputProfile::SegmentIsolation ? label + " segment-isolation" : label;
     int failures =
-        verify_reduction(qualified_label.c_str(), from_device_bf16(d_out.data(), value_count),
-                         reference, kPackedAttentionBf16Criterion);
+        verify_reduction(qualified_label.c_str(), got, reference, kPackedAttentionBf16Criterion);
     failures += d_out.verify_guards((qualified_label + " output guards").c_str());
     if (storage_profile == StorageProfile::Contiguous) {
         failures += verify_exact((qualified_label + " q unchanged").c_str(),
@@ -200,12 +226,28 @@ int run_softmax_attention_packed_tests() {
     }
 
     int failures = 0;
-    failures += run_case({0, 4}, 11u, StorageProfile::Contiguous);
+    failures += run_case(kD72, {0, 4}, 11u, StorageProfile::Contiguous);
+    failures += run_case(kD72, {0, 5, 10}, 7u, StorageProfile::InterleavedQkv,
+                         InputProfile::SegmentIsolation);
+    failures += run_case(kD72, {0, 65, 130, 195}, 31u, StorageProfile::InterleavedQkv);
+    failures += run_case(kD72, {0, 68, 136}, 101u, StorageProfile::InterleavedQkv);
+    failures += run_case(kD72, {0, 256}, 2026u, StorageProfile::InterleavedQkv);
+
+    // D=64 at the Vision segment lengths 1 + 4*tiles: several segments per launch for the short
+    // ones, sampled query rows (tile edges, ends and a stride) for the long ones.
+    failures += run_case(kD64, {0, 5, 10, 15, 20}, 41u, StorageProfile::InterleavedQkv);
     failures +=
-        run_case({0, 5, 10}, 7u, StorageProfile::InterleavedQkv, InputProfile::SegmentIsolation);
-    failures += run_case({0, 65, 130, 195}, 31u, StorageProfile::InterleavedQkv);
-    failures += run_case({0, 68, 136}, 101u, StorageProfile::InterleavedQkv);
-    failures += run_case({0, 256}, 2026u, StorageProfile::InterleavedQkv);
+        run_case(kD64, {0, 5, 10}, 43u, StorageProfile::Contiguous, InputProfile::SegmentIsolation);
+    failures += run_case(kD64, {0, 145, 290, 435}, 47u, StorageProfile::InterleavedQkv);
+    for (const int length : {2593, 16385}) {
+        std::vector<int> rows{0,  1,  15,          16,          31,         32,        63,
+                              64, 65, length - 65, length - 64, length - 2, length - 1};
+        for (int row = 97; row < length; row += length / 24) rows.push_back(row);
+        std::sort(rows.begin(), rows.end());
+        rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+        failures += run_case(kD64, {0, length}, 53u + static_cast<std::uint32_t>(length),
+                             StorageProfile::InterleavedQkv, InputProfile::Random, rows);
+    }
 
     if (failures != 0) {
         std::cerr << "packed_softmax_attention failures=" << failures << '\n';

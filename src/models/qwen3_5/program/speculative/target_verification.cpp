@@ -7,10 +7,7 @@
 #include <cuda_runtime.h>
 
 namespace ninfer::models::qwen3_5::execution {
-namespace {
 
-// After the verify forward: the drafts the target accepts and, per lane, the hidden of its last
-// accepted column into the continuation store (both device counts).
 void accept_verified_drafts(ExecutionCore& execution, Tensor& continuation_hidden_store,
                             TargetVerifyFrameView& frame) {
     if (frame.forced_targets.data != nullptr) {
@@ -40,8 +37,6 @@ void accept_verified_drafts(ExecutionCore& execution, Tensor& continuation_hidde
                  execution.device.stream);
 }
 
-} // namespace
-
 void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
                           TextContext& card, TargetVerifyFrameView frame,
                           ops::CausalAttentionExecutionEnvelope envelope) {
@@ -57,5 +52,3 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
 }
 
 } // namespace ninfer::models::qwen3_5::execution
-
-#include "models/qwen3_5/program/tp2/target_verification_tp2.inc"

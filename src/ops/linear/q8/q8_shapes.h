@@ -30,21 +30,23 @@ using Q8N124160K5120 = Q8LinearGeometry<124160, 5120>;
 [[nodiscard]] Q8Launch select_q8_n1024_k5120(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n4608_k4608(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n5120_k4608(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n5120_k6144(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n5120_k10240(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n5120_k17408(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n5120_k25600(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n6144_k5120(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n14336_k5120(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n34816_k5120(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n248320_k5120(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n5120_k2048(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n5120_k3072(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n5120_k5120(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n5120_k8704(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n7168_k5120(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n17408_k5120(std::int32_t tokens);
-[[nodiscard]] Q8Launch select_q8_n124160_k5120(std::int32_t tokens);
+
+// Selections shared by a family of shapes (q8_shape_families.cuh); each shape file instantiates
+// its family at its own geometry.
+template <class Geometry>
+[[nodiscard]] Q8Launch select_q8_attn_out(std::int32_t tokens);
+template <class Geometry>
+[[nodiscard]] Q8Launch select_q8_down(std::int32_t tokens);
+template <class Geometry>
+[[nodiscard]] Q8Launch select_q8_fc(std::int32_t tokens);
+template <class Geometry>
+[[nodiscard]] Q8Launch select_q8_attn_qkgv(std::int32_t tokens);
+template <class Geometry>
+[[nodiscard]] Q8Launch select_q8_gate_up(std::int32_t tokens);
+template <class Geometry>
+[[nodiscard]] Q8Launch select_q8_vocab_head(std::int32_t tokens);
 
 // Generic routes of the untemplated problems (shapes/generic.cpp): any rows, and few rows over a
 // wide K.

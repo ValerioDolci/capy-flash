@@ -3,6 +3,7 @@
 // size must differ, a text-only prompt must keep its token stream (the blocks and files of every
 // conversation saved before media support), and a frontier inside a Vision item must be refused.
 #include "models/qwen3_5/program/storage/disk_identity.h"
+#include "models/vision/prefill_plan.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -14,9 +15,10 @@
 
 namespace {
 
-namespace q = ninfer::models::qwen3_5;
+namespace q      = ninfer::models::qwen3_5;
+namespace vision = ninfer::models::vision;
 using q::detail::disk_identity;
-using q::detail::splits_vision;
+using vision::splits_item;
 using ninfer::TokenId;
 
 int failures = 0;
@@ -31,9 +33,9 @@ constexpr TokenId kImagePad = 151655;
 constexpr TokenId kVideoPad = 151656;
 
 // A 2x4 merged grid: 8 placeholder tokens, the way the processor lays out one image.
-q::VisionItem image(std::size_t begin, std::uint8_t content) {
-    q::VisionItem item;
-    item.modality    = q::PromptModality::Image;
+vision::Item image(std::size_t begin, std::uint8_t content) {
+    vision::Item item;
+    item.modality    = vision::Modality::Image;
     item.grid        = {.temporal = 1, .height = 4, .width = 8};
     item.patch_begin = 0;
     item.patch_count = 32;
@@ -45,7 +47,7 @@ q::VisionItem image(std::size_t begin, std::uint8_t content) {
 struct Prompt {
     std::vector<TokenId> tokens;
     std::vector<std::uint8_t> types;
-    std::vector<q::VisionItem> items;
+    std::vector<vision::Item> items;
 };
 
 void text(Prompt& prompt, std::size_t count) {
@@ -56,10 +58,10 @@ void text(Prompt& prompt, std::size_t count) {
 }
 
 void picture(Prompt& prompt, std::uint8_t content) {
-    q::VisionItem item = image(prompt.tokens.size(), content);
+    vision::Item item = image(prompt.tokens.size(), content);
     for (std::size_t k = 0; k < item.token_spans.front().count; ++k) {
         prompt.tokens.push_back(kImagePad);
-        prompt.types.push_back(static_cast<std::uint8_t>(q::PromptModality::Image));
+        prompt.types.push_back(static_cast<std::uint8_t>(vision::Modality::Image));
     }
     prompt.items.push_back(std::move(item));
 }
@@ -132,10 +134,10 @@ void test_item_fields_bind_the_identity() {
     patches.items[0].patch_begin = 32;
     differs(patches, "another patch range gives the same identity");
     Prompt video            = base;
-    video.items[0].modality = q::PromptModality::Video;
+    video.items[0].modality = vision::Modality::Video;
     for (std::size_t k = 10; k < 18; ++k) {
         video.tokens[k] = kVideoPad;
-        video.types[k]  = static_cast<std::uint8_t>(q::PromptModality::Video);
+        video.types[k]  = static_cast<std::uint8_t>(vision::Modality::Video);
     }
     video.items[0].timestamps = {0.0, 0.5};
     std::vector<TokenId> video_out;
@@ -182,24 +184,24 @@ void test_frontier_inside_a_picture_is_refused() {
     for (const std::size_t frontier : {std::size_t{11}, std::size_t{14}, std::size_t{17}}) {
         std::vector<TokenId> out;
         expect(!identity(prompt, out, frontier), "an identity cut inside a picture accepted");
-        expect(splits_vision(prompt.items, frontier), "a frontier inside a picture not reported");
+        expect(splits_item(prompt.items, frontier), "a frontier inside a picture not reported");
     }
     for (const std::size_t frontier :
          {std::size_t{0}, std::size_t{1}, std::size_t{10}, std::size_t{18}, std::size_t{30}}) {
-        expect(!splits_vision(prompt.items, frontier),
+        expect(!splits_item(prompt.items, frontier),
                "a frontier at or outside a picture's edges reported as inside");
     }
-    expect(!splits_vision({}, 5), "a text-only prompt reported as split");
+    expect(!splits_item({}, 5), "a text-only prompt reported as split");
 
     // A video item with two spans: a frontier between them is still inside the item.
-    q::VisionItem video;
-    video.modality    = q::PromptModality::Video;
+    vision::Item video;
+    video.modality    = vision::Modality::Video;
     video.token_spans = {{.begin = 10, .count = 4}, {.begin = 20, .count = 4}};
-    expect(splits_vision({video}, 17), "a frontier between the spans of one item not reported");
-    expect(!splits_vision({video}, 24), "the end of a two-span item reported as inside");
+    expect(splits_item({video}, 17), "a frontier between the spans of one item not reported");
+    expect(!splits_item({video}, 24), "the end of a two-span item reported as inside");
 
-    q::VisionItem spanless;
-    expect(splits_vision({spanless}, 0), "an item without spans is not refused");
+    vision::Item spanless;
+    expect(splits_item({spanless}, 0), "an item without spans is not refused");
 }
 
 void test_types_and_items_must_agree() {
@@ -215,7 +217,7 @@ void test_types_and_items_must_agree() {
     expect(!identity(text_typed, out), "an item over a text-typed token accepted");
 
     Prompt stray   = good;
-    stray.types[3] = static_cast<std::uint8_t>(q::PromptModality::Image);
+    stray.types[3] = static_cast<std::uint8_t>(vision::Modality::Image);
     expect(!identity(stray, out), "a placeholder type outside every item accepted");
 
     Prompt overlap = good;

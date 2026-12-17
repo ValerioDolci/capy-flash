@@ -1012,7 +1012,7 @@ void finish_qwen4_workspace_plan(const SequencePlanImpl& plan, WorkspacePlan& ou
             vision_item_tokens(plan), out.general_capacity);
         out.capacity = std::max(out.capacity, out.vision->capacity_bytes);
         if (plan.inputs.tp == execution::kTensorParallelWidth) {
-            out.vision_receiver = execution::VisionContext::plan_receiver(*out.vision);
+            out.vision_receiver = vision::plan_receiver_workspace(*out.vision);
             out.receiver_capacity =
                 std::max(out.general_capacity, out.vision_receiver->capacity_bytes);
         }
@@ -1770,6 +1770,8 @@ make_sequence_planner_impl(const execution::Parameters& parameters,
         .vision_parameters      = models::vision_rank(options) == 1 ? peer_parameters : &parameters,
         .peer_parameters        = peer_parameters,
         .max_vision_item_tokens = options.max_vision_tokens.value_or(kMaximumMaxVisionTokens),
+        .max_prompt_vision_tokens =
+            options.max_prompt_vision_tokens.value_or(kDefaultMaxPromptVisionTokens),
         .capacity               = options.max_context,
         .max_concurrency        = options.max_concurrency,
         .prefill_chunk          = std::min(options.prefill_chunk, options.max_context),

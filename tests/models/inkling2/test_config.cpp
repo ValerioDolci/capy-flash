@@ -10,6 +10,9 @@
 // 4. The loop contrast (with_loop_contrast): a zero strength is the model's own schedule, Hidden
 //    keeps it, Logits appends the reference coda on six slots after the others; options outside
 //    the domain are refused.
+// 5. The vision component (parse_vision_config) of both checkpoints, the geometry and members it
+//    refuses, --vision without the component; the released processor_config.json and the
+//    processors it refuses.
 
 #include "artifact/fixture.h"
 #include "models/inkling2/config.h"
@@ -22,6 +25,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -31,10 +35,14 @@ using artifact::Json;
 using ninfer::test::artifact_fixture::rejects;
 using ninfer::test::artifact_fixture::require;
 
-Json component(const char* file) {
+Json checkpoint_config(const char* file) {
     std::ifstream stream(std::string(NINFER_SOURCE_DIR "/tests/models/inkling2/") + file);
     if (!stream) { throw std::runtime_error(std::string("cannot read ") + file); }
-    auto text             = Json::parse(stream).at("text_config");
+    return Json::parse(stream);
+}
+
+Json component(const char* file) {
+    auto text             = checkpoint_config(file).at("text_config");
     text["architectures"] = Json::array({"Inkling2LoopForCausalLM"});
     return text;
 }
@@ -155,7 +163,6 @@ void rejections() {
     directory.components["text"].config = base;
     require(inkling2::is_inkling2(directory), "the Inkling component is recognized");
     require(inkling2::parse_config(directory, {}).text.visits.size() == 48, "Text backbone");
-    rejects([&] { (void)inkling2::parse_config(directory, {.vision = true}); }, "Vision accepted");
     require(!inkling2::parse_config(directory, {.speculative = SpeculativeBackend::Mtp}).draft,
             "MTP without the mtp component: no drafter");
     require(
@@ -261,6 +268,101 @@ void loop_contrast() {
             "adaptive Hidden accepted");
 }
 
+// The released checkpoint's processor_config.json.
+constexpr std::string_view kProcessor = R"({
+  "image_processor": {
+    "do_convert_rgb": true, "do_normalize": true, "do_rescale": true,
+    "image_mean": [0.5, 0.5, 0.5], "image_processor_type": "Inkling2ImageProcessor",
+    "image_std": [0.5, 0.5, 0.5], "rescale_factor": 0.00392156862745098,
+    "size": {"height": 40, "width": 40}
+  },
+  "image_token": "<|unused_200054|>",
+  "processor_class": "Inkling2Processor"
+})";
+
+void vision() {
+    const auto text  = inkling2::parse_text_config(component("config_real.json"));
+    const auto value = checkpoint_config("config_real.json").at("vision_config");
+    const auto v     = inkling2::parse_vision_config(value, text);
+    require(v.depth == 23 && v.hidden_size == 1024 && v.num_heads == 16 && v.head_dim() == 64 &&
+                v.intermediate_size == 4096,
+            "released tower");
+    require(v.patch_size == 20 && v.merge_size == 2 && v.temporal_patch_size == 2 &&
+                v.position_grid == 32 && v.projection_hidden == 4096 && v.output_hidden == 2304,
+            "released geometry");
+    require(v.patch_features() == 1200 && v.tile() == 40 && v.merged_features() == 4096,
+            "derived widths");
+    require(v.layer_norm_eps == 1e-5F && v.rope_theta == 10000.0F, "norm epsilon and RoPE base");
+    auto rope               = value;
+    rope["rope_parameters"] = {{"rope_type", "axial"}, {"rope_theta", 5000.0}};
+    require(inkling2::parse_vision_config(rope, text).rope_theta == 5000.0F, "rope_theta");
+    const auto synthetic = inkling2::parse_vision_config(
+        checkpoint_config("config_synthetic.json").at("vision_config"),
+        inkling2::parse_text_config(component("config_synthetic.json")));
+    require(synthetic.depth == 2 && synthetic.output_hidden == 512, "synthetic tower");
+
+    const auto broken = [&](auto edit, const char* message) {
+        auto edited = value;
+        edit(edited);
+        rejects([&] { (void)inkling2::parse_vision_config(edited, text); }, message);
+    };
+    broken([](Json& v) { v["patch_size"] = 20; }, "unknown member accepted");
+    broken([](Json& v) { v.erase("layer_norm_eps"); }, "missing member accepted");
+    broken([](Json& v) { v["model_type"] = "siglip_vision_model"; }, "foreign model_type");
+    broken([](Json& v) { v["num_attention_heads"] = 8; }, "heads of 128 accepted");
+    broken([](Json& v) { v["hidden_size"] = 768; }, "another width accepted");
+    broken([](Json& v) { v["mlp_ratio"] = 4.5; }, "fractional mlp_ratio accepted");
+    broken([](Json& v) { v["mlp_ratio"] = 2; }, "another mlp_ratio accepted");
+    broken([](Json& v) { v["native_patch_size"] = 14; }, "another patch accepted");
+    broken([](Json& v) { v["adapter_merge_size"] = 3; }, "another merge accepted");
+    broken([](Json& v) { v["temporal_patch_size"] = 1; }, "another temporal patch accepted");
+    broken([](Json& v) { v["posemb_grid_size"] = 16; }, "another position grid accepted");
+    broken([](Json& v) { v["projection_hidden_dim"] = 2048; }, "another merger width accepted");
+    broken([](Json& v) { v["text_hidden_size"] = 4608; }, "another text width accepted");
+    broken([](Json& v) { v["projector_bias"] = true; }, "merger biases accepted");
+    broken([](Json& v) { v["rope_parameters"] = {{"rope_type", "default"}}; }, "non-axial RoPE");
+    broken([](Json& v) { v["layer_norm_eps"] = 0.0; }, "zero epsilon accepted");
+
+    artifact::Directory directory;
+    directory.components["text"].config = component("config_real.json");
+    try {
+        (void)inkling2::parse_config(directory, {.vision = true});
+        throw std::runtime_error("--vision accepted without the vision component");
+    } catch (const artifact::ArtifactError& error) {
+        require(std::string(error.what()).find("vision component") != std::string::npos,
+                "--vision without the component does not name it");
+    }
+    directory.components["vision"].config = value;
+    require(inkling2::parse_config(directory, {.vision = true}).vision->depth == 23,
+            "--vision reads the vision component");
+    require(!inkling2::parse_config(directory, {}).vision, "the tower without --vision");
+
+    const auto processor = inkling2::parse_processor_config(kProcessor, v);
+    require(processor.tile == 40 && processor.image_token == "<|unused_200054|>",
+            "released processor");
+    const auto refuse = [&](auto edit, const char* message) {
+        auto edited = Json::parse(kProcessor);
+        edit(edited);
+        rejects([&] { (void)inkling2::parse_processor_config(edited.dump(), v); }, message);
+    };
+    refuse([](Json& p) { p["image_processor"]["size"]["height"] = 32; }, "another tile accepted");
+    refuse([](Json& p) { p["image_processor"]["image_mean"] = {0.48, 0.46, 0.41}; },
+           "another mean accepted");
+    refuse([](Json& p) { p["image_processor"]["image_std"] = {0.5, 0.5}; }, "two stds accepted");
+    refuse([](Json& p) { p["image_processor"]["rescale_factor"] = 1.0 / 256; },
+           "another rescale accepted");
+    refuse([](Json& p) { p["image_processor"]["do_normalize"] = false; },
+           "no normalization accepted");
+    refuse([](Json& p) { p["image_processor"]["do_convert_rgb"] = false; },
+           "no RGB conversion accepted");
+    refuse([](Json& p) { p["image_processor"]["image_processor_type"] = "SiglipImageProcessor"; },
+           "foreign processor accepted");
+    refuse([](Json& p) { p["image_processor"]["do_resize"] = true; }, "unknown member accepted");
+    refuse([](Json& p) { p.erase("image_token"); }, "no image token accepted");
+    refuse([](Json& p) { p["image_token"] = ""; }, "empty image token accepted");
+    rejects([&] { (void)inkling2::parse_processor_config("{", v); }, "malformed JSON accepted");
+}
+
 } // namespace
 
 int main() {
@@ -269,6 +371,7 @@ int main() {
         synthetic();
         rejections();
         loop_contrast();
+        vision();
         std::cout << "OK inkling2 config\n";
         return 0;
     } catch (const std::exception& error) {

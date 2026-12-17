@@ -151,14 +151,6 @@ int run_case(int tokens, int axes, int first_position, std::uint32_t seed) {
     return failures;
 }
 
-int expect_invalid(const std::string& what, const auto& body) {
-    try {
-        body();
-    } catch (const std::invalid_argument&) { return 0; }
-    std::cerr << what << ": accepted\n";
-    return 1;
-}
-
 } // namespace
 
 int main() {
@@ -179,15 +171,15 @@ int main() {
     const Tensor weight(w.p, DType::BF16, {256});
     Tensor q(a.p, DType::BF16, {256, 12, 4}), k(b.p, DType::BF16, {256, 2, 4});
     Tensor qo(c.p, DType::BF16, {256, 12, 4}), ko(d.p, DType::BF16, {256, 2, 4});
-    failures += expect_invalid("rotary 128", [&] {
+    failures += expect_invalid_argument("rotary 128", [&] {
         ops::rmsnorm_rope_text_shard(positions, 128, kTheta, weight, weight, kEps, q, k, qo, ko,
                                      nullptr);
     });
-    failures += expect_invalid("in place", [&] {
+    failures += expect_invalid_argument("in place", [&] {
         ops::rmsnorm_rope_text_shard(positions, 64, kTheta, weight, weight, kEps, q, k, q, ko,
                                      nullptr);
     });
-    failures += expect_invalid("24 query heads", [&] {
+    failures += expect_invalid_argument("24 query heads", [&] {
         Tensor wide(c.p, DType::BF16, {256, 24, 2});
         Tensor wide_in(a.p, DType::BF16, {256, 24, 2});
         ops::rmsnorm_rope_text_shard(positions.slice(0, 0, 2), 64, kTheta, weight, weight, kEps,

@@ -27,7 +27,7 @@ void require(bool condition, const std::string& message) {
 }
 
 // The logical shape one rank binds: the split axis narrowed to that rank's ranges.
-artifact::Shape rank_shape(artifact::Shape shape, const loading::LogicalShard& shard,
+artifact::Shape rank_shape(artifact::Shape shape, const artifact::LogicalShard& shard,
                            std::size_t device) {
     std::uint64_t held = 0;
     for (const auto& range : shard.ranges[device]) { held += range.count; }
@@ -36,7 +36,7 @@ artifact::Shape rank_shape(artifact::Shape shape, const loading::LogicalShard& s
     return shape;
 }
 
-bool holds(const loading::LogicalShard& shard, int device) {
+bool holds(const artifact::LogicalShard& shard, int device) {
     switch (shard.axis) {
     case ShardAxis::PrimaryOnly:
         return device == 0;
@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
         // Expected per-rank shapes, recorded before the plan is consumed.
         const auto config = plan.config();
         std::vector<std::pair<std::string, std::array<artifact::Shape, 2>>> expected;
-        std::vector<loading::LogicalShard> shards;
+        std::vector<artifact::LogicalShard> shards;
         for (std::size_t i = 0; i < plan.parameter_count(); ++i) {
             const auto& reference = plan.parameter(qwen::WeightId{i});
             shards.push_back(

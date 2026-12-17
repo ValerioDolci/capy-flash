@@ -69,19 +69,11 @@ void require_bf16(const Weight& w) {
     }
 }
 
-bool aligned_to(const void* pointer, std::uintptr_t alignment) {
-    return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
-}
+using detail::aligned_to;
 
 void validate_policy(LinearPolicy policy) {
-    switch (policy) {
-    case LinearPolicy::A16Only:
-    case LinearPolicy::AllowA8:
-    case LinearPolicy::AllowA4:
-    case LinearPolicy::AllowA4Decode:
-        return;
-    }
-    throw std::invalid_argument("linear_add: invalid compute policy");
+    if (!valid_linear_policy(policy))
+        throw std::invalid_argument("linear_add: invalid compute policy");
 }
 
 // The registered NVFP4 residual problems. [5120,3072] and [5120,8704] are the two-device

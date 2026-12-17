@@ -8,6 +8,8 @@
 //    that does not halve into 64-column parts.
 // 3. With embedding_host, text/token_embedding alone among the text parameters is HostMapped, at
 //    tp 1 and tp 2, and so are the DFlash2 selector's two codebooks.
+// 4. Every parameter of the vision tower whole on LoadOptions::vision_rank at tp 2 (rank 0 or 1),
+//    on device 0 at tp 1; a rank outside tensor parallelism is refused.
 
 #include "artifact/fixture.h"
 #include "models/inkling2/config.h"
@@ -195,6 +197,50 @@ void released() {
         "an expert width without 64-column halves");
 }
 
+// The vision tower's logical parameters (tools/convert/inkling2.py), written from the config.
+std::vector<std::string> vision_names(std::uint32_t depth) {
+    std::vector<std::string> out{"vision/patch_embedding", "vision/position_embedding",
+                                 "vision/class_embedding", "vision/cls_position_embedding",
+                                 "vision/pre_norm_weight", "vision/pre_norm_bias",
+                                 "vision/merger/fc1",      "vision/merger/fc2"};
+    for (std::uint32_t layer = 0; layer < depth; ++layer) {
+        for (const auto* leaf :
+             {"norm1_weight", "norm1_bias", "norm2_weight", "norm2_bias", "attention/query",
+              "attention/key", "attention/value", "attention/query_bias", "attention/key_bias",
+              "attention/value_bias", "attention/output", "attention/output_bias", "layer_scale1",
+              "layer_scale2", "mlp/fc1", "mlp/fc1_bias", "mlp/fc2", "mlp/fc2_bias"}) {
+            out.push_back("vision/layers/" + std::to_string(layer) + "/" + leaf);
+        }
+    }
+    return out;
+}
+
+void vision() {
+    const auto c     = config("config_real.json");
+    const auto names = vision_names(23);
+    require(names.size() == 422, "the tower's 422 parameters");
+    for (const int rank : {0, 1}) {
+        const LoadOptions tp2{.vision = true, .tp = 2, .vision_rank = rank};
+        for (const auto& name : names) {
+            const auto shard = loading::logical_shard(name, {1024, 1024}, c, tp2);
+            if (shard.axis != ShardAxis::SingleDevice || shard.device != rank ||
+                !shard.ranges[0].empty() || !shard.ranges[1].empty()) {
+                throw std::runtime_error(name + ": not whole on the vision rank");
+            }
+        }
+    }
+    const auto whole =
+        loading::logical_shard("vision/merger/fc2", {2304, 4096}, c, {.vision = true});
+    require(whole.axis == ShardAxis::Replicated && whole.ranges[0].empty(), "tp 1 is whole");
+    rejects<std::invalid_argument>(
+        [&] {
+            (void)loading::logical_shard("vision/patch_embedding", {1024, 1200}, c,
+                                         {.vision = true, .tp = 2, .vision_rank = 2});
+        },
+        "a vision rank outside tensor parallelism");
+    std::printf("vision: %zu parameters whole on the vision rank at tp 2\n", names.size());
+}
+
 void synthetic() {
     const auto c = config("config_synthetic.json");
     std::printf("synthetic geometry, tp 2:\n");
@@ -210,6 +256,7 @@ int main() {
     try {
         released();
         synthetic();
+        vision();
         std::cout << "OK inkling2 shard map\n";
         return 0;
     } catch (const std::exception& error) {

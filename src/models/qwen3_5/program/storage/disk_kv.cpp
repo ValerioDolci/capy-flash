@@ -12,6 +12,7 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/storage/disk_identity.h"
+#include "models/vision/prefill_plan.h"
 #include "core/device.h"
 #include "core/device_scope.h"
 
@@ -184,11 +185,11 @@ std::uint32_t disk_checkpoints(const Program& program, const SequenceState& sequ
                                std::vector<DiskCheckpointPlan>& out) {
     out.clear();
     if (!sequence.kv) { return 0; }
-    const std::vector<VisionItem>& items = sequence.prefix_identity.vision_items();
-    const bool mtp                       = program.speculative_backend == SpeculativeBackend::Mtp;
+    const std::vector<vision::Item>& items = sequence.prefix_identity.vision_items();
+    const bool mtp                         = program.speculative_backend == SpeculativeBackend::Mtp;
     const auto add = [&](std::uint32_t frontier, std::uint32_t kind, StateImageHandle state) {
         if (frontier == 0 || frontier > sequence.text_kv_valid ||
-            frontier > sequence.ledger.size() || splits_vision(items, frontier)) {
+            frontier > sequence.ledger.size() || vision::splits_item(items, frontier)) {
             return;
         }
         if (mtp && (!sequence.kv->backend || frontier - 1U > sequence.mtp_kv_valid)) { return; }
@@ -644,7 +645,7 @@ std::uint32_t ProgramImpl::disk_resume_tokens(const PreparedPromptData& prompt) 
     }
     const std::uint32_t frontier =
         disk_kv->longest_indexed_frontier(identity, static_cast<std::uint32_t>(tokens) - 1U);
-    return splits_vision(prompt.vision_items, frontier) ? 0 : frontier;
+    return vision::splits_item(prompt.vision_items, frontier) ? 0 : frontier;
 }
 
 std::uint32_t ProgramImpl::disk_cache_resume(SequenceState& sequence, RequestControl& request) {
@@ -669,7 +670,7 @@ std::uint32_t ProgramImpl::disk_cache_resume(SequenceState& sequence, RequestCon
     const std::span<const TokenId> prompt(identity);
     std::optional<DiskKVCache::Match> match = disk_kv->find(prompt, staged.prompt_tokens - 1U);
     if (!match) { return 0; }
-    if (splits_vision(staged.prompt.vision_items, match->checkpoint.frontier)) {
+    if (vision::splits_item(staged.prompt.vision_items, match->checkpoint.frontier)) {
         std::fprintf(stderr, "[disk-kv] checkpoint %u splits a Vision item; prefilling\n",
                      match->checkpoint.frontier);
         return 0;

@@ -78,7 +78,7 @@ __global__ __launch_bounds__(
         for (int item = lane; item < local_cols * (kTileK / 8); item += 32) {
             const int col = item / (kTileK / 8);
             const int k8  = item - col * (kTileK / 8);
-            auto* dst     = &b_shared[warp][col * kTileK + q8_sliced_k_swizzle_64(col, k8 * 8)];
+            auto* dst     = &b_shared[warp][col * kTileK + gemm_swz64(col, k8 * 8)];
             if (FullWeights || k0 + k8 * 8 < Hidden)
                 cp_async<16, Schedule::kActivationCache>(
                     dst, &x[static_cast<std::int64_t>(token_begin + column_offset + n_base + col) *
@@ -187,8 +187,7 @@ __global__ __launch_bounds__(
                     const int br = ni * 8 + b_rin;
                     ldmatrix_x2(
                         bf0, bf1,
-                        smem_addr(&b_shared[warp][br * kTileK +
-                                                  q8_sliced_k_swizzle_64(br, ks * 16 + b_koff)]));
+                        smem_addr(&b_shared[warp][br * kTileK + gemm_swz64(br, ks * 16 + b_koff)]));
                     mma_bf16(group_acc[ni][0], group_acc[ni][1], group_acc[ni][2], group_acc[ni][3],
                              af0, af1, af2, af3, bf0, bf1);
                 }

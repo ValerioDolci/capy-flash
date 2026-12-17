@@ -20,9 +20,11 @@ extern "C" {
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -168,6 +170,50 @@ std::int64_t seek_packet(void* opaque, std::int64_t offset, int whence) {
     return static_cast<std::int64_t>(cursor.offset);
 }
 
+// Turns the `width` x `height` pixels of `channels` bytes each into their display in the EXIF
+// `orientation` (1 to 8), swapping `width` and `height` for the transposing ones.
+void apply_orientation(std::vector<std::uint8_t>& pixels, int& width, int& height, int channels,
+                       int orientation) {
+    if (orientation == 1) { return; }
+    const bool swap         = orientation >= 5;
+    const int rotated_width = swap ? height : width;
+    const std::size_t pixel = static_cast<std::size_t>(channels);
+    std::vector<std::uint8_t> rotated(pixels.size());
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            int rx = 0;
+            int ry = 0;
+            if (orientation == 2) {
+                rx = width - 1 - x;
+                ry = y;
+            } else if (orientation == 3) {
+                rx = width - 1 - x;
+                ry = height - 1 - y;
+            } else if (orientation == 4) {
+                rx = x;
+                ry = height - 1 - y;
+            } else if (orientation == 5) {
+                rx = y;
+                ry = x;
+            } else if (orientation == 6) {
+                rx = height - 1 - y;
+                ry = x;
+            } else if (orientation == 7) {
+                rx = height - 1 - y;
+                ry = width - 1 - x;
+            } else { // orientation 8
+                rx = y;
+                ry = width - 1 - x;
+            }
+            const std::size_t src = (static_cast<std::size_t>(y) * width + x) * pixel;
+            const std::size_t dst = (static_cast<std::size_t>(ry) * rotated_width + rx) * pixel;
+            std::copy_n(pixels.data() + src, pixel, rotated.data() + dst);
+        }
+    }
+    pixels = std::move(rotated);
+    if (swap) { std::swap(width, height); }
+}
+
 class Decoder {
 public:
     Decoder(std::span<const std::uint8_t> input, std::uint64_t max_decoded_pixels)
@@ -275,98 +321,77 @@ public:
         (void)receive();
     }
 
+    // A video frame with composite_alpha is composited onto white.
     Image rgb(const AVFrame* frame, int orientation, bool composite_alpha = false) {
-        const int width  = frame->width;
-        const int height = frame->height;
-        if (width <= 0 || height <= 0) {
-            throw_invalid_media("decoded media dimensions are invalid");
-        }
-        if (static_cast<std::uint64_t>(width) * height > max_decoded_pixels_) {
-            throw Error(ErrorKind::BudgetExceeded, "decoded media pixels exceed processor limit");
-        }
-        Image out;
-        out.width  = width;
-        out.height = height;
+        const std::size_t pixels = checked_pixels(frame);
         const AVPixFmtDescriptor* descriptor =
             av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
         const bool alpha = composite_alpha && descriptor != nullptr &&
                            (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
-        const AVPixelFormat destination_format = alpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
-        AvImageBuffer converted(width, height, destination_format);
+        Image out{.width = frame->width, .height = frame->height, .rgb = {}};
+        out.rgb.resize(pixels * 3);
+        const std::size_t row_bytes = static_cast<std::size_t>(out.width) * 3;
+        convert(frame, alpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24,
+                [&](int y, const std::uint8_t* source) {
+                    std::uint8_t* destination =
+                        out.rgb.data() + static_cast<std::size_t>(y) * row_bytes;
+                    if (!alpha) {
+                        std::memcpy(destination, source, row_bytes);
+                        return;
+                    }
+                    for (int x = 0; x < out.width; ++x) {
+                        const int a = source[4 * x + 3];
+                        for (int c = 0; c < 3; ++c) {
+                            destination[3 * x + c] = static_cast<std::uint8_t>(
+                                ((255 - a) * 255 + a * source[4 * x + c] + 127) / 255);
+                        }
+                    }
+                });
+        apply_orientation(out.rgb, out.width, out.height, 3, orientation);
+        return out;
+    }
+
+    RgbaImage rgba(const AVFrame* frame, int orientation) {
+        const std::size_t pixels = checked_pixels(frame);
+        RgbaImage out{.width = frame->width, .height = frame->height, .rgba = {}};
+        out.rgba.resize(pixels * 4);
+        const std::size_t row_bytes = static_cast<std::size_t>(out.width) * 4;
+        convert(frame, AV_PIX_FMT_RGBA, [&](int y, const std::uint8_t* source) {
+            std::memcpy(out.rgba.data() + static_cast<std::size_t>(y) * row_bytes, source,
+                        row_bytes);
+        });
+        apply_orientation(out.rgba, out.width, out.height, 4, orientation);
+        return out;
+    }
+
+private:
+    std::size_t checked_pixels(const AVFrame* frame) const {
+        if (frame->width <= 0 || frame->height <= 0) {
+            throw_invalid_media("decoded media dimensions are invalid");
+        }
+        if (static_cast<std::uint64_t>(frame->width) * frame->height > max_decoded_pixels_) {
+            throw Error(ErrorKind::BudgetExceeded, "decoded media pixels exceed processor limit");
+        }
+        return static_cast<std::size_t>(frame->width) * frame->height;
+    }
+
+    // Converts `frame` to the packed `format` and passes each converted row to `row(y, pixels)`.
+    template <typename Row>
+    void convert(const AVFrame* frame, AVPixelFormat format, Row&& row) {
+        const int width  = frame->width;
+        const int height = frame->height;
+        AvImageBuffer converted(width, height, format);
         sws_ = sws_getCachedContext(sws_, width, height, static_cast<AVPixelFormat>(frame->format),
-                                    width, height, destination_format, SWS_POINT, nullptr, nullptr,
-                                    nullptr);
+                                    width, height, format, SWS_POINT, nullptr, nullptr, nullptr);
         if (sws_ == nullptr) { throw std::runtime_error("failed to create media color converter"); }
         const int rows = sws_scale(sws_, frame->data, frame->linesize, 0, height, converted.data(),
                                    converted.linesize());
         if (rows != height) { throw std::runtime_error("failed to convert media frame to RGB"); }
-        const std::size_t pixels = static_cast<std::size_t>(width) * height;
-        out.rgb.resize(pixels * 3);
-        if (!alpha) {
-            const std::size_t row_bytes = static_cast<std::size_t>(width) * 3;
-            for (int y = 0; y < height; ++y) {
-                std::memcpy(out.rgb.data() + static_cast<std::size_t>(y) * row_bytes,
-                            converted.data()[0] +
-                                static_cast<std::size_t>(y) * converted.linesize()[0],
-                            row_bytes);
-            }
-        } else {
-            for (int y = 0; y < height; ++y) {
-                const std::uint8_t* source =
-                    converted.data()[0] + static_cast<std::size_t>(y) * converted.linesize()[0];
-                std::uint8_t* destination =
-                    out.rgb.data() + static_cast<std::size_t>(y) * width * 3;
-                for (int x = 0; x < width; ++x) {
-                    const int a = source[4 * x + 3];
-                    for (int c = 0; c < 3; ++c) {
-                        destination[3 * x + c] = static_cast<std::uint8_t>(
-                            ((255 - a) * 255 + a * source[4 * x + c] + 127) / 255);
-                    }
-                }
-            }
-        }
-        if (orientation == 1) { return out; }
-        Image rotated;
-        const bool swap = orientation >= 5;
-        rotated.width   = swap ? height : width;
-        rotated.height  = swap ? width : height;
-        rotated.rgb.resize(out.rgb.size());
         for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                int rx = 0;
-                int ry = 0;
-                if (orientation == 2) {
-                    rx = width - 1 - x;
-                    ry = y;
-                } else if (orientation == 3) {
-                    rx = width - 1 - x;
-                    ry = height - 1 - y;
-                } else if (orientation == 4) {
-                    rx = x;
-                    ry = height - 1 - y;
-                } else if (orientation == 5) {
-                    rx = y;
-                    ry = x;
-                } else if (orientation == 6) {
-                    rx = height - 1 - y;
-                    ry = x;
-                } else if (orientation == 7) {
-                    rx = height - 1 - y;
-                    ry = width - 1 - x;
-                } else { // orientation 8
-                    rx = y;
-                    ry = width - 1 - x;
-                }
-                const std::size_t src = (static_cast<std::size_t>(y) * width + x) * 3;
-                const std::size_t dst_index =
-                    (static_cast<std::size_t>(ry) * rotated.width + rx) * 3;
-                std::copy_n(out.rgb.data() + src, 3, rotated.rgb.data() + dst_index);
-            }
+            row(y, converted.data()[0] + static_cast<std::size_t>(y) * converted.linesize()[0]);
         }
-        return rotated;
     }
 
-private:
     void cleanup() noexcept {
         sws_freeContext(sws_);
         sws_ = nullptr;
@@ -557,9 +582,9 @@ VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy,
     return scan;
 }
 
-} // namespace
-
-ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
+// The first displayed frame of an image, as `convert(decoder, frame, orientation)` returns it.
+template <typename Convert>
+auto first_frame(std::span<const std::uint8_t> bytes, const Policy& policy, Convert&& convert) {
     validate_input(bytes, policy);
     if (policy.checkpoint) { policy.checkpoint(); }
     Decoder decoder(bytes, policy.max_decoded_pixels);
@@ -567,19 +592,25 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
     if (orientation == 1) {
         orientation = orientation_from_rotation(rotation_of(decoder.stream()));
     }
-    ImageInfo result;
+    std::optional<std::invoke_result_t<Convert&, Decoder&, const AVFrame*, int>> result;
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
         if (index == 0) {
-            result = frame_info(frame, orientation, policy.max_decoded_pixels);
+            result = convert(decoder, frame, orientation);
             return false;
         }
         return true;
     });
-    if (result.width == 0 || result.height == 0) {
-        throw_invalid_media("image contains no decoded frame");
-    }
-    return result;
+    if (!result) { throw_invalid_media("image contains no decoded frame"); }
+    return std::move(*result);
+}
+
+} // namespace
+
+ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
+    return first_frame(bytes, policy, [&policy](Decoder&, const AVFrame* frame, int orientation) {
+        return frame_info(frame, orientation, policy.max_decoded_pixels);
+    });
 }
 
 VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
@@ -601,24 +632,15 @@ VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& polic
 }
 
 Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
-    validate_input(bytes, policy);
-    if (policy.checkpoint) { policy.checkpoint(); }
-    Decoder decoder(bytes, policy.max_decoded_pixels);
-    int orientation = exif_orientation(bytes);
-    if (orientation == 1) {
-        orientation = orientation_from_rotation(rotation_of(decoder.stream()));
-    }
-    Image result;
-    decoder.frames([&](int index, const AVFrame* frame) {
-        if (policy.checkpoint) { policy.checkpoint(); }
-        if (index == 0) {
-            result = decoder.rgb(frame, orientation);
-            return false;
-        }
-        return true;
+    return first_frame(bytes, policy, [](Decoder& decoder, const AVFrame* frame, int orientation) {
+        return decoder.rgb(frame, orientation);
     });
-    if (result.rgb.empty()) { throw_invalid_media("image contains no decoded frame"); }
-    return result;
+}
+
+RgbaImage decode_image_rgba(std::span<const std::uint8_t> bytes, const Policy& policy) {
+    return first_frame(bytes, policy, [](Decoder& decoder, const AVFrame* frame, int orientation) {
+        return decoder.rgba(frame, orientation);
+    });
 }
 
 Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,

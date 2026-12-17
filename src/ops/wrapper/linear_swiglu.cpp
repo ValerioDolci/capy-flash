@@ -14,6 +14,7 @@
 #include "ops/linear_swiglu/tp2/linear_swiglu_half.h"
 #include "ninfer/ops/tp2/linear_swiglu.h"
 #include "ops/common/split_launch.h"
+#include "ops/common/validate.h"
 
 #include <algorithm>
 #include <array>
@@ -24,19 +25,11 @@
 namespace ninfer::ops {
 namespace {
 
-bool aligned_to(const void* pointer, std::uintptr_t alignment) {
-    return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
-}
+using detail::aligned_to;
 
 void validate_policy(LinearPolicy policy) {
-    switch (policy) {
-    case LinearPolicy::A16Only:
-    case LinearPolicy::AllowA8:
-    case LinearPolicy::AllowA4:
-    case LinearPolicy::AllowA4Decode:
-        return;
-    }
-    throw std::invalid_argument("linear_swiglu: invalid compute policy");
+    if (!valid_linear_policy(policy))
+        throw std::invalid_argument("linear_swiglu: invalid compute policy");
 }
 
 // The gate|up problems, all with K = 5120: the single-device [34816,5120] and its two-device

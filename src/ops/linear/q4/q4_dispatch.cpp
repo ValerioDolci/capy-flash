@@ -22,7 +22,9 @@ constexpr std::array kShapes{
     // launchers), untuned on the RTX 5070 Ti.
     ShapeEntry{248320, 5120, select_q4_n131072_k5120},
     ShapeEntry{124160, 5120, select_q4_n131072_k5120}, // its tp 2 vocabulary half
-    ShapeEntry{65536, 5120, select_q4_n65536_k5120},
+    // The tp 2 output-row half of the [131072,5120] proposal head (--lm-head-draft with MTP): every
+    // launcher computes each output row alone, so a half row equals the parent's row bit for bit.
+    ShapeEntry{65536, 5120, select_q4_n131072_k5120},
     ShapeEntry{3456, 1152, select_q4_n3456_k1152},
     ShapeEntry{4304, 1152, select_q4_n4304_k1152},
 };

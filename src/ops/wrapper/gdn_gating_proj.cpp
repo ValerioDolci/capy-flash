@@ -5,6 +5,7 @@
 #include "ninfer/ops/tp2/gdn_gating_proj.h"
 #include "ops/common/split_launch.h"
 #include "ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_kernels.h"
+#include "ops/common/validate.h"
 
 #include <array>
 #include <cmath>
@@ -16,9 +17,7 @@
 namespace ninfer::ops {
 namespace {
 
-bool aligned_to(const void* pointer, std::uintptr_t alignment) {
-    return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
-}
+using detail::aligned_to;
 
 void require_bf16_weight(const Weight& w, std::int32_t rows, std::int32_t input_rows,
                          const char* name) {

@@ -10,21 +10,11 @@ constexpr std::uint64_t kSeedV = 0x7669736e6f6eU;
 
 } // namespace
 
-bool splits_vision(const std::vector<VisionItem>& items, std::size_t frontier) {
-    for (const VisionItem& item : items) {
-        if (item.token_spans.empty()) { return true; }
-        const std::size_t begin = item.token_spans.front().begin;
-        const std::size_t end   = item.token_spans.back().begin + item.token_spans.back().count;
-        if (begin < frontier && frontier < end) { return true; }
-    }
-    return false;
-}
-
 bool disk_identity(std::span<const TokenId> tokens, std::span<const std::uint8_t> types,
-                   const std::vector<VisionItem>& items, std::vector<TokenId>& out) {
+                   const std::vector<vision::Item>& items, std::vector<TokenId>& out) {
     out.assign(tokens.begin(), tokens.end());
     std::vector<std::uint8_t> covered(tokens.size(), 0);
-    for (const VisionItem& item : items) {
+    for (const vision::Item& item : items) {
         if (item.token_spans.empty()) { return false; }
         if (item.token_spans.front().begin >= tokens.size()) { continue; }
         Xxh64Stream base(kSeedV);
@@ -43,7 +33,7 @@ bool disk_identity(std::span<const TokenId> tokens, std::span<const std::uint8_t
         }
         const std::uint64_t item_digest = base.digest();
         std::uint64_t offset            = 0;
-        for (const TokenSpan& span : item.token_spans) {
+        for (const vision::TokenSpan& span : item.token_spans) {
             if (span.begin > tokens.size() || span.count > tokens.size() - span.begin) {
                 return false;
             }

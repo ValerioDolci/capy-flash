@@ -2,6 +2,7 @@
 #include "models/qwen3_5/program/graph_execution.h"
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/program/context.h"
+#include "models/qwen3_5/program/tp2/mtp_bridge_tp2.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/execution/qwen4_tfdump.h"
 #include "core/nvtx.h"
@@ -155,12 +156,6 @@ void prepare_next_round(const MtpRoundView& view, std::int32_t max_context, std:
                                 next_extents, ar_positions, ar_rope_positions, ar_valid_columns,
                                 max_context, drafts, stream);
 }
-
-// The bridge over both ranks (program/tp2/mtp_bridge_tp2.inc).
-void mtp_bridge_and_propose_tp2(PrefillContext& state, const Tensor& next_token,
-                                const Tensor& previous_hidden, const Tensor& peer_previous_hidden,
-                                std::int32_t position, std::span<const std::int32_t> rope_position,
-                                bool build_proposal, const Tensor* next_embedding);
 
 } // namespace
 
@@ -481,5 +476,3 @@ void mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint
 }
 
 } // namespace ninfer::models::qwen3_5::execution
-
-#include "models/qwen3_5/program/tp2/mtp_bridge_tp2.inc"

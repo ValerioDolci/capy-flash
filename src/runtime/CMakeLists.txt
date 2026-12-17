@@ -23,6 +23,7 @@ target_link_libraries(ninfer_engine PRIVATE
   ninfer_runtime_support
   ninfer_ops
   ninfer_text
-  ninfer_media_decode)
+  ninfer_media_decode
+  ninfer_vision_frontend)
 add_library(ninfer::engine ALIAS ninfer_engine)
 include(${PROJECT_SOURCE_DIR}/src/models/inkling2/engine_sources.cmake)

@@ -93,9 +93,17 @@ struct FeatureSink {
 
 class PrefetchLane; // prefetch_lane.h
 
+// The image rows of a prompt call: columns [column, column + rows.ne[1]) take the image's merged
+// embeddings `rows` (BF16 [H, n], the rank's copy) instead of their normed token embeddings.
+struct ForwardImage {
+    std::int32_t column = 0;
+    Tensor rows;
+};
+
 // One rank's operands. `config` is the rank's geometry (shard_text_config at tp 2, the logical
-// config at one device); `device` is the CUDA device (read at tp 2); `state`, `positions` and
-// `features` are read only when executing. With `record` (a speculative verification call) every
+// config at one device); `device` is the CUDA device (read at tp 2); `state`, `positions`,
+// `features` and `image` are read only when executing; a call of one sequence (rows 1) may take
+// an `image` on every rank. With `record` (a speculative verification call) every
 // short convolution writes its input history into the record and leaves its tail as it was; the
 // caller folds the tails after the committed tokens (ConvRecord::fold). With `prefetch`, calls of
 // up to kPrefetchMaxTokens columns preload their dense projection weights into L2 on that lane
@@ -112,6 +120,7 @@ struct ForwardRank {
     const ConvRecord* record     = nullptr;
     const FeatureSink* features  = nullptr;
     const PrefetchLane* prefetch = nullptr;
+    const ForwardImage* image    = nullptr;
 };
 
 // The two-device transport of an executing tp 2 forward.

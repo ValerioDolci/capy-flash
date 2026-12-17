@@ -12,24 +12,13 @@ namespace {
 template <class G, int Tokens, class Input, bool Writable>
 void grouped(const CausalAttentionOperands& p, K8V4KvCacheView<Writable> cache, Input input,
              CausalKvPartition partition, CausalPartialView partial, cudaStream_t stream) {
-    using Instance    = K8V4KvGroupedInstance<G, Tokens>;
-    const auto invoke = [&]<bool MultiBatch, bool Masked>() {
+    using Instance = K8V4KvGroupedInstance<G, Tokens>;
+    dispatch_causal_batch_mask(p, cache.valid_columns, [&]<bool MultiBatch, bool Masked>() {
         launch_k8v4_kv_grouped_mma<G, typename Instance::Schedule, MultiBatch, Masked>(
             p, cache, input, partition, partial, stream);
         launch_causal_natural_merge<G, typename Instance::Merge, MultiBatch, Masked, true>(
             p, cache.valid_columns, partition, partial, stream);
-    };
-    if (p.batch == 1) {
-        if (cache.valid_columns)
-            invoke.template operator()<false, true>();
-        else
-            invoke.template operator()<false, false>();
-    } else {
-        if (cache.valid_columns)
-            invoke.template operator()<true, true>();
-        else
-            invoke.template operator()<true, false>();
-    }
+    });
 }
 
 template <class G, class Input, bool Writable>
@@ -73,25 +62,14 @@ void execute_grouped(const Tensor& q, const Tensor& positions, float scale,
 template <class G, int Tokens>
 void parallel_grouped(const CausalAttentionOperands& p, K8V4KvReadView cache,
                       CausalKvPartition partition, CausalPartialView partial, cudaStream_t stream) {
-    using Instance    = K8V4KvGroupedInstance<G, Tokens>;
-    const auto invoke = [&]<bool MultiBatch, bool Masked>() {
+    using Instance = K8V4KvGroupedInstance<G, Tokens>;
+    dispatch_causal_batch_mask(p, cache.valid_columns, [&]<bool MultiBatch, bool Masked>() {
         launch_k8v4_kv_grouped_mma<G, typename Instance::Schedule, MultiBatch, Masked, false,
                                    CausalCachedInput, true>(p, cache, {}, partition, partial,
                                                             stream);
         launch_causal_natural_merge<G, typename Instance::Merge, MultiBatch, Masked, true>(
             p, cache.valid_columns, partition, partial, stream);
-    };
-    if (p.batch == 1) {
-        if (cache.valid_columns)
-            invoke.template operator()<false, true>();
-        else
-            invoke.template operator()<false, false>();
-    } else {
-        if (cache.valid_columns)
-            invoke.template operator()<true, true>();
-        else
-            invoke.template operator()<true, false>();
-    }
+    });
 }
 
 void execute_parallel(const CausalAttentionOperands& p, K8V4KvReadView cache,

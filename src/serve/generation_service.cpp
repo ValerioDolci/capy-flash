@@ -439,6 +439,7 @@ ninfer::EngineOptions to_engine_options(const ServeOptions& options) {
     out.enable_vision              = options.enable_vision;
     out.vision_device              = options.vision_device;
     out.max_vision_tokens          = options.max_vision_tokens;
+    out.max_prompt_vision_tokens   = options.max_prompt_vision_tokens;
     out.use_cuda_graph             = options.use_cuda_graph;
     out.tp_mailbox                 = options.tp_mailbox;
     out.embedding_host             = options.embedding_host;

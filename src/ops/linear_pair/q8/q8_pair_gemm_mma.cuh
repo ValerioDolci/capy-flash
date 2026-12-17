@@ -75,7 +75,7 @@ __launch_bounds__((TileCols / 16) * 32, kQ8PairMmaMinBlocks<TileCols>) void q8_p
             const int k8 = item - nl * (BK / 8);
             const int kk = k0 + k8 * 8;
             const int nn = n0 + nl;
-            auto* dst    = &Bs[stage][nl * BK + q8_g32_swz64(nl, k8 * 8)];
+            auto* dst    = &Bs[stage][nl * BK + gemm_swz64(nl, k8 * 8)];
             if constexpr (Full) {
                 cp_async<16, Cache::cg>(dst, &x[static_cast<std::int64_t>(nn) * k + kk]);
             } else {
@@ -154,7 +154,7 @@ __launch_bounds__((TileCols / 16) * 32, kQ8PairMmaMinBlocks<TileCols>) void q8_p
                 const int q1 = static_cast<int>(static_cast<std::int8_t>(packed >> 8));
                 const __nv_bfloat162 values = __floats2bfloat162_rn(static_cast<float>(q0) * scale,
                                                                     static_cast<float>(q1) * scale);
-                store_vec(&As[row * BK + q8_g32_swz64(row, col)], values);
+                store_vec(&As[row * BK + gemm_swz64(row, col)], values);
             }
         }
     };
@@ -168,14 +168,14 @@ __launch_bounds__((TileCols / 16) * 32, kQ8PairMmaMinBlocks<TileCols>) void q8_p
                 const int ar = mi * 16 + a_rowoff;
                 const int ac = ks * 16 + a_coloff;
                 ldmatrix_x4(af[slot][mi][0], af[slot][mi][1], af[slot][mi][2], af[slot][mi][3],
-                            smem_addr(&As[ar * BK + q8_g32_swz64(ar, ac)]));
+                            smem_addr(&As[ar * BK + gemm_swz64(ar, ac)]));
             }
 #pragma unroll
             for (int ni = 0; ni < NT; ++ni) {
                 const int br = wn * WN + ni * 8 + b_rin;
                 const int bc = ks * 16 + b_koff;
                 ldmatrix_x2(bf[slot][ni][0], bf[slot][ni][1],
-                            smem_addr(&Bs[stage][br * BK + q8_g32_swz64(br, bc)]));
+                            smem_addr(&Bs[stage][br * BK + gemm_swz64(br, bc)]));
             }
         };
         load_fragments(0, 0);

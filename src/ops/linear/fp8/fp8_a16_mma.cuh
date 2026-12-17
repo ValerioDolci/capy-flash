@@ -77,7 +77,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             const int token       = token_begin + local_token;
             const int kk          = k8 * 8;
             auto* destination     = &activation_shared[stage * BN * BK + local_token * BK +
-                                                   fp8_a16_shared_col_64(local_token, kk)];
+                                                   gemm_swz64(local_token, kk)];
             if constexpr (FullTokens) {
                 cp_async<16, Schedule::kActivationCache>(
                     destination, x + static_cast<std::int64_t>(token) * K + k_begin + kk);
@@ -116,7 +116,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                 const unsigned packed = static_cast<unsigned>(
                     *reinterpret_cast<const std::uint16_t*>(&code_shared[row * BK + col]));
                 const unsigned widened = fp8_e4m3x2_to_bf16x2_bits(packed);
-                store_vec(&weight_shared[row * BK + fp8_a16_shared_col_64(row, col)], widened);
+                store_vec(&weight_shared[row * BK + gemm_swz64(row, col)], widened);
             }
         }
     };
@@ -153,15 +153,16 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                 const int col = k_step * 16 + a_col_offset;
                 ldmatrix_x4(a_fragments[slot][mma_row][0], a_fragments[slot][mma_row][1],
                             a_fragments[slot][mma_row][2], a_fragments[slot][mma_row][3],
-                            smem_addr(&weight_shared[row * BK + fp8_a16_shared_col_64(row, col)]));
+                            smem_addr(&weight_shared[row * BK + gemm_swz64(row, col)]));
             }
 #pragma unroll
             for (int mma_token = 0; mma_token < NT; ++mma_token) {
                 const int row = wn * WN + mma_token * 8 + b_inner_row;
                 const int col = k_step * 16 + b_col_offset;
-                ldmatrix_x2(b_fragments[slot][mma_token][0], b_fragments[slot][mma_token][1],
-                            smem_addr(&activation_shared[stage * BN * BK + row * BK +
-                                                         fp8_a16_shared_col_64(row, col)]));
+                ldmatrix_x2(
+                    b_fragments[slot][mma_token][0], b_fragments[slot][mma_token][1],
+                    smem_addr(
+                        &activation_shared[stage * BN * BK + row * BK + gemm_swz64(row, col)]));
             }
         };
 

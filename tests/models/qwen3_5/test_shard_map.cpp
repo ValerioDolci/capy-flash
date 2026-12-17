@@ -292,7 +292,7 @@ void combined_placements_27b() {
             first += rows;
         }
     }
-    const loading::GeometryLookup lookup =
+    const artifact::GeometryLookup lookup =
         [&](artifact::ObjectHandle object) -> const WeightGeometry& {
         return geometry.at(object.index);
     };

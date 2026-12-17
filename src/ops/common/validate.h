@@ -18,4 +18,9 @@ inline bool overlaps(const Tensor& a, const Tensor& b) {
     return overlaps(a.data, a.bytes(), b.data, b.bytes());
 }
 
+// True when pointer is not null and a multiple of alignment, a power of two.
+inline bool aligned_to(const void* pointer, std::uintptr_t alignment) {
+    return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
+}
+
 } // namespace ninfer::ops::detail
