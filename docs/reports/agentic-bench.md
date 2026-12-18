@@ -184,6 +184,39 @@ experts; OpenUncensored also the shared expert's), checked object by object.
   for the release in nine runs on the same server) and takes more, shorter steps: 81 % of its runs reach the 80-step
   limit (Heretic 67 %, release 56 %).
 
+## NemoChonk Nano (December 2026)
+
+NemoChonk Nano, the Mistral 5 Nano preview (95B parameters, 6.7B active), on capy-flash v0.18.0 with the release
+artifact (Mistral's MXFP4 routed experts as released, BF16 activations), 2x RTX 5070 Ti, OpenCode, 18 December. The
+server ran the release launcher (MTP with one draft token over the draft shortlist, reasoning effort high, Mistral's
+recommended sampling) with a 1M-token context per request and the KV cache in host RAM, three runs at a time and a
+2-hour limit per run. Minutes per task are the total time of the session divided by the 27 runs. On the public
+[basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) reference (Mistral's own vLLM serving,
+491k tokens) the same weights and kernels give a mean KLD of 0.0025 and 98.4 % top-1 agreement.
+
+| Model | Agent | Score [95 %] | Runs without a patch | Patches that do not compile | Mean score of the patches written | Tokens per task | Minutes per task |
+|---|---|---|---|---|---|---|---|
+| NemoChonk Nano | OpenCode | 0.56 [0.38-0.73] | 1 of 27 | 3 of 26 | 0.58 | 39k | 5 |
+
+- **Against the other models, paired on the same tasks**: +0.06 against Flash-Next NVFP4 on OpenCode ([−0.11; +0.24],
+  P(>0) 0.72), +0.02 against Flash-Next NVFP4 on pi ([−0.19; +0.25]), −0.03 against Sonnet 5.5 ([−0.28; +0.25]), +0.08
+  against Haiku 5.5 (P 0.85), −0.19 against Opus 5.5 ([−0.36; −0.02]), +0.24 against Qwen4-35B-A3B on OpenCode
+  ([+0.09; +0.40]). The highest score of a local model on this bench so far, but within noise of Flash-Next NVFP4;
+  one session.
+- **How it works, against Flash-Next NVFP4** (OpenCode and pi). It calls 2.4 tools per step (Flash-Next 1.0-1.1),
+  reads about three times as much per step (13.5k characters of tool output against 5.0k and 4.2k) and reasons less
+  per step (median 58 tokens against 148 and 133). It edits early: first edit at step 16.5, median (Flash-Next 38 and
+  47.5), and reaches the 80-step limit in 6 of 27 runs (Flash-Next 11 and 20).
+- **Where that helps and where it costs.** On c3 and c5 it scores 0.67 against 0.25-0.33 and 0.08-0.33; c5 is the same
+  right patch in 3 of 3 runs. On c3 every Flash-Next run finds the cause and then changes CUDA stream priorities, which
+  do not touch the copies; NemoChonk fixes the release path in 2 of 3. Deciding early costs on d3 (the same wrong fix in
+  3 of 3 runs, 0.42 against 0.58-0.75), on e3 and e4, and on c6, where its three patches (230-680 lines) do not compile.
+- **Context.** With a 131k context OpenCode compacted the conversation about every 7 steps (4 times per run, against
+  0.4-0.7 for the other models at 262k) and the model kept reading the same files again, often without editing; those
+  runs were discarded and the session was run at 1M, where no run compacted (longest 358k tokens).
+- At the 80-step limit OpenCode's closing request ends with an assistant message, which the server refuses for
+  Mistral 5 (6 runs): the patch is kept and the score does not change, but the final summary is missing.
+
 ## Per task
 
 Judge score, mean of 3 runs (9 for Qwen4-35B-A3B on OpenCode, 6 on Temple Agent). With 3 runs the possible values are
@@ -193,6 +226,7 @@ multiples of 1/12.
 |---|---|---|---|---|---|---|---|---|---|---|
 | Opus 5.5 | 0.83 | 0.75 | 0.58 | 0.75 | 0.75 | 0.67 | 1.00 | 0.50 | 0.83 | 0.74 |
 | Sonnet 5.5 | 0.50 | 0.50 | 0.50 | 0.58 | 0.67 | 0.92 | 0.33 | 0.50 | 0.75 | 0.58 |
+| NemoChonk Nano, OpenCode | 0.83 | 0.67 | 0.67 | 0.25 | 0.42 | 0.50 | 1.00 | 0.33 | 0.33 | 0.56 |
 | Flash-Next NVFP4, pi | 1.00 | 0.25 | 0.08 | 0.00 | 0.75 | 0.67 | 1.00 | 0.50 | 0.58 | 0.54 |
 | Flash-Next NVFP4, OpenCode | 0.75 | 0.25 | 0.33 | 0.00 | 0.58 | 0.50 | 1.00 | 0.50 | 0.58 | 0.50 |
 | Flash-Next 64 GB edition, OpenCode | 1.00 | 0.25 | 0.25 | 0.00 | 0.58 | 0.50 | 0.75 | 0.50 | 0.50 | 0.48 |
@@ -215,7 +249,7 @@ multiples of 1/12.
 | Haiku 4.5 | 0.08 | 0.08 | 0.00 | 0.08 | 0.00 | 0.50 | 0.08 | 0.17 | 0.17 | 0.13 |
 | Gemma 4 26B, thinking on | 0.25 | 0.00 | 0.00 | 0.00 | 0.08 | 0.33 | 0.00 | 0.00 | 0.00 | 0.07 |
 
-c6 scores above 0.17 only with Opus 5.5, Sonnet 5.5 and Qwen4-35B-A3B on Omega. c5 is the noisiest task (spread between runs 0.43 on the
+c6 scores above 0.17 only with Opus 5.5, Sonnet 5.5, Qwen4-35B-A3B on Omega and NemoChonk Nano (whose three c6 patches do not compile). c5 is the noisiest task (spread between runs 0.43 on the
 October automatic score).
 
 ## Limits
@@ -226,6 +260,7 @@ October automatic score).
 - The judge is a Claude model. The automatic score is there to check it (r = 0.77), but it is still a limit.
 - No builds or tests in the sandbox: this measures diagnosis and patching from reading code, not the full
   edit-build-test loop. Patches are compiled afterwards, only to apply the 0.25 cap.
-- The runs span engine builds from October (v0.7) to v0.17.8 (December); the bench measures the model and its
-  settings, not the engine's speed. The Omega and uncensored rows ran six at a time, the others one at a time.
-- The Omega and uncensored rows are one session each; a single session can move by 0.16.
+- The runs span engine builds from October (v0.7) to v0.18.0 (December); the bench measures the model and its
+  settings, not the engine's speed. The Omega and uncensored rows ran six at a time, NemoChonk Nano three at a time
+  with a 1M context, the others one at a time.
+- The Omega, uncensored and NemoChonk Nano rows are one session each; a single session can move by 0.16.
