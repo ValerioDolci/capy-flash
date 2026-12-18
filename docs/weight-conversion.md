@@ -163,6 +163,43 @@ python3 -B tools/ref_ink/check_conversion.py --checkpoint /path/to/Inkling-2-Min
   --artifact models/capy-flash-inkling2-mini-nvfp4.ninfer --report check.json
 ```
 
+NemoChonk Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, Mistral 5 Nano) converts with `mistral5_nano`; the
+converter recognizes the checkpoint by its `params.json`. Nothing is requantized against the release
+([Mistral 5 model](maintainer/mistral5-model.md)): the routed experts keep the checkpoint's MXFP4 words (E2M1 codes
+and one UE8M0 scale per 32 elements, format `mxfp4_e2m1_g32_ue8m0`); the BF16 weights stored with a `qscale_weight`
+(attention, indexer query, shared expert, dense FFN, MTP input projection) are written as the MXFP8 words the
+reference implementation computes from them when it loads the model, bit for bit; every other weight (Gated
+DeltaProduct, router, latent projections, indexer keys and head weights, embedding, output head, norms) keeps its
+BF16 or FP32 words. `--components text,mtp` adds the MTP layer that `--spec mtp` uses; the vision tower is not
+converted (the family serves text). On a Ryzen 9 9900X the conversion takes about three minutes and writes 58.6 GB
+in two files; the checkpoint takes 59 GB:
+
+```bash
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir /path/to/NemoChonk-Nano
+python3 -m tools.convert \
+  --model /path/to/NemoChonk-Nano/consolidated.safetensors.index.json \
+  --recipe mistral5_nano \
+  --components text,mtp \
+  --device cpu \
+  --name nemochonk-nano \
+  --out models/nemochonk-nano.ninfer
+```
+
+`tools/ref_m5/check_conversion.py` decodes every parameter of the artifact and compares it with the checkpoint
+tensors it comes from (BF16 and FP32 words, the MXFP4 code bytes and scales, and the MXFP8 words against the
+reference's load-time quantization, from the reference's `model.py` with `--fork`, otherwise from the same formula
+written in the script); it exits non-zero on any mismatch:
+
+```bash
+python3 -I tools/ref_m5/check_conversion.py --checkpoint /path/to/NemoChonk-Nano \
+  --artifact models/nemochonk-nano.ninfer
+```
+
+The MTP layer proposes over a draft token shortlist when `<stem>.draft_shortlist.txt` sits beside the artifact
+(`tools/m5_draft_shortlist.py`: the control tokens and the token-ID prefix, which tekken orders by BPE rank, plus the
+most frequent other tokens of measured corpora); every draft is still verified over the whole vocabulary, so the
+list changes which tokens can be drafted, not which are accepted.
+
 These names select conversion choices. Runtime execution is selected from the architecture,
 configuration and actual bindings stored in the artifact. `--name` sets the public model name;
 it does not select kernels.

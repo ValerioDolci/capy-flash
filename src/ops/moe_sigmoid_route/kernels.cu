@@ -6,6 +6,7 @@
 // the experts outnumber the threads) and the weights. A logit's reduction order
 // depends only on H, so every device of one architecture gives the same bits for the same column.
 #include "ops/moe_sigmoid_route/launch.h"
+#include "ops/moe_sigmoid_route/wide.h"
 
 #include "core/device.h"
 #include "ops/common/pdl_launch.cuh" // CUDA_CHECK
@@ -25,7 +26,9 @@ namespace cg = cooperative_groups;
 // Columns of a narrow call get a cluster of 8 blocks of 16 warps each (the decode route below
 // where one warp per expert covers the experts); from kClusterMaxColumns
 // columns on, one block of 8 warps per column, and from kTileMinColumns on a block per
-// kTileColumns columns (moe_sigmoid_route_tile_kernel) where the tile fits (same bits everywhere).
+// kTileColumns columns (moe_sigmoid_route_tile_kernel) where the tile fits, elsewhere the wide
+// route of wide.cu from kMoeSigmoidRouteWideMinColumns where it admits the operands (same bits
+// everywhere).
 constexpr int kClusterMaxColumns = 64;
 
 // (key, id) order of the selection: larger key first, lower id on an exact tie. id < 0 = empty.
@@ -486,6 +489,10 @@ void moe_sigmoid_route_launch(const Tensor& x, const Tensor& router, const Tenso
             static_cast<const float*>(bias.data), hidden, experts, top_k, route_scale,
             static_cast<std::int32_t*>(ids.data), static_cast<float*>(weights.data), valid,
             lane_width, columns, static_cast<std::uint32_t>(tile_input_bytes(hidden)));
+    } else if (columns >= kMoeSigmoidRouteWideMinColumns &&
+               moe_sigmoid_route_wide_admits(x, router, top_k)) {
+        moe_sigmoid_route_wide_launch(x, router, bias, top_k, route_scale, ids, weights, valid,
+                                      lane_width, stream);
     } else {
         launch(moe_sigmoid_route_kernel<1, 8>, 1, 8);
     }

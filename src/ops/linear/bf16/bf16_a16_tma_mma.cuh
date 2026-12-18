@@ -119,7 +119,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void bf16_a16_t
         cta_mbarrier_wait(full + stage, (kt / S) & 1U);
         bf16_mma_compute_stage<Schedule>(a + stage * BR * BK, b + stage * BT * BK, accum, warp,
                                          lane);
-        // Every lane must finish its shared reads before the elected lane releases this stage.
+        // Every lane's shared reads of this stage, ordered before the TMA load that refills it,
+        // before the elected lane releases the stage.
+        fence_proxy_async_shared_cta();
         __syncwarp();
         if (lane == 0) cta_mbarrier_arrive(empty + stage);
     }

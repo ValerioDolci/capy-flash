@@ -151,6 +151,32 @@ MODELS: List[Dict[str, Any]] = [
         "flags_2gpu": [],
         "optional": True,
     },
+    {
+        # NemoChonk Nano (Mistral 5 Nano), preview: text only, one request at a time on two 16 GB GPUs, MTP with one
+        # draft over the draft token shortlist shipped next to the artifact. The MXFP4 routed experts stay in RAM
+        # (page-locked, about 48 GiB) with a VRAM cache of the hot ones; the CPU computes the others, so the expert
+        # CPU threads are this model's setting to tune. Its launcher ships only in the releases that serve it.
+        "key": "nemochonk-nano",
+        "family": "mistral5",
+        "title": "NemoChonk Nano",
+        "edition": "MXFP4 preview",
+        "hf_repo": "Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash",
+        "artifact": "nemochonk_nano_95b_a7b_mxfp4_a16.ninfer",
+        "launcher": "serve-nemochonk-nano.sh",
+        "model_id": "nemochonk-nano",
+        "experts": "mxfp4",
+        "need_gpus": 2,
+        "gpus": [2],
+        "need_ram_gib": 60,
+        "need_disk_gb": 62,
+        "need_simd": True,
+        "size_gb": 58.7,
+        "context": 131072,
+        "vision": False,
+        "flags": [],
+        "flags_2gpu": [],
+        "optional": True,
+    },
 ]
 
 # "Pick a model" in the README, as an order of preference for each number of usable GPUs.
@@ -188,8 +214,8 @@ LOSSY_ENV = tuple(s["env"] for s in LOSSY_SWITCHES)
 # and a profile (tuning.json) may hold,
 # in the order they are tried. key: the profile's field; flag: the engine's (None: the GPU count, which goes into
 # NINFER_DEVICES); range or choices: the values a profile may hold (choices None: the model's GPU counts); tries:
-# what the tuner measures (None: worked out from the machine); family, experts: the models it applies to (None:
-# any); metric: the number it is judged on; runs: the most engine starts its step takes.
+# what the tuner measures (None: worked out from the machine); family (one or a tuple), experts: the models it
+# applies to (None: any); metric: the number it is judged on; runs: the most engine starts its step takes.
 LOSSLESS_SETTINGS = [
     {
         "id": "threads",
@@ -197,7 +223,7 @@ LOSSLESS_SETTINGS = [
         "flag": "--expert-cpu-threads",
         "range": (1, 64),
         "tries": None,
-        "family": "flash-next",
+        "family": ("flash-next", "mistral5"),
         "experts": None,
         "metric": "decode_tps",
         "runs": 3,
@@ -251,7 +277,9 @@ LOSSLESS_SETTINGS = [
 
 
 def applies(setting: Dict[str, Any], model: Dict[str, Any]) -> bool:
-    return setting["family"] in (None, model["family"]) and setting["experts"] in (None, model["experts"])
+    family = setting["family"]
+    families = family if isinstance(family, tuple) else (family,)
+    return (family is None or model["family"] in families) and setting["experts"] in (None, model["experts"])
 
 
 def model(key: str) -> Optional[Dict[str, Any]]:

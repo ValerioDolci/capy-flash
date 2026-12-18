@@ -66,6 +66,11 @@ ninfer_add_op_test(ninfer_linear_bf16_inkling2_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bf16_inkling2.cpp"
   LIBRARIES ninfer_ops)
 
+# Mistral 5 Nano BF16 shapes: FP64 oracle and the generic route's bits (shapes/mistral5.cu).
+ninfer_add_op_test(ninfer_linear_bf16_mistral5_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bf16_mistral5.cpp"
+  LIBRARIES ninfer_ops)
+
 # ops::linear with a bias operand (BF16 generic bias kernels) against an FP64 oracle.
 ninfer_add_op_test(ninfer_linear_bf16_bias_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bf16_bias.cpp"

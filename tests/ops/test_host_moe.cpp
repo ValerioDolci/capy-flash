@@ -542,6 +542,11 @@ void test_auto_threads() {
     expect(auto_expert_cpu_threads(topo(16, 16, 16), false) == 15, "7F52 taskset 0-15 NVFP4: 15");
     expect(auto_expert_cpu_threads(topo(16, 16, 16), true) == 15, "7F52 taskset 0-15 GGUF: 15");
     expect(auto_expert_cpu_threads(topo(1, 1, 1), true) == 1, "one CPU: 1");
+    using ninfer::ops::host::auto_relu2_expert_cpu_threads;
+    expect(auto_relu2_expert_cpu_threads(topo(24, 12, 2)) == 12, "9900X MXFP4: 12");
+    expect(auto_relu2_expert_cpu_threads(topo(12, 12, 2)) == 11, "9900X SMT off MXFP4: 11");
+    expect(auto_relu2_expert_cpu_threads(topo(32, 16, 16)) == 16, "7F52 MXFP4: 16");
+    expect(auto_relu2_expert_cpu_threads(topo(1, 1, 1)) == 1, "one CPU MXFP4: 1");
     std::string why;
     (void)auto_expert_cpu_threads(topo(16, 16, 16), true, &why);
     expect(why.find("one core left to the main thread") != std::string::npos, "reason names it");

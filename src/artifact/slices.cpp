@@ -222,6 +222,16 @@ TensorSlice tensor_column_slice(const WeightGeometry& parent, std::span<const Sl
         push(out.copies, parent.scale_offset, shard.scale_offset, parent.scale_bytes);
         break;
     case QuantLayout::BlockScaleK32:
+        if (parent.format == QType::MXFP4_E2M1_G32_UE8M0) {
+            // Two codes per byte: whole 32-column groups are whole bytes, half the column range.
+            copy_columns(out.copies, {0, 0, parent.code_bytes_per_row, shard.code_bytes_per_row},
+                         rows, column.begin / 2, column.count / 2);
+            copy_columns(out.copies,
+                         {parent.scale_offset, shard.scale_offset, parent.scale_bytes_per_row,
+                          shard.scale_bytes_per_row},
+                         rows, column.begin / kMxfp8Columns, column.count / kMxfp8Columns);
+            break;
+        }
         // Whole 32-column groups: the same column range of the codes and K/32 of the scales.
         copy_columns(out.copies, {0, 0, parent.code_bytes_per_row, shard.code_bytes_per_row}, rows,
                      column.begin, column.count);

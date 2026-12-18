@@ -52,6 +52,14 @@ class Mxfp8Format:
 
 
 @dataclass(frozen=True, slots=True)
+class Mxfp4Format:
+    """E2M1 weights, two per byte, with one UE8M0 power-of-two scale word per K-axis group (OCP MX)."""
+
+    name: str
+    group_size: int
+
+
+@dataclass(frozen=True, slots=True)
 class Nvfp4RowFormat:
     """E2M1 weights with one E4M3FN scale word per row group of 16 elements.
 
@@ -79,7 +87,7 @@ class GgufFormat:
 
 
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | Mxfp8Format | Nvfp4RowFormat | GgufFormat
+    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | Mxfp8Format | Mxfp4Format | Nvfp4RowFormat | GgufFormat
 )
 
 
@@ -97,6 +105,7 @@ Q8_G32_FP16 = QuantFormat("q8_g32_fp16", 8, 32, -127, 127)
 NVFP4 = Nvfp4Format("nvfp4", 16)
 FP8_E4M3FN_ROW_BF16 = Fp8RowFormat("fp8_e4m3fn_row_bf16")
 MXFP8_E4M3FN_G32_UE8M0 = Mxfp8Format("mxfp8_e4m3fn_g32_ue8m0", 32)
+MXFP4_E2M1_G32_UE8M0 = Mxfp4Format("mxfp4_e2m1_g32_ue8m0", 32)
 NVFP4_ROW_E4M3_G16 = Nvfp4RowFormat("nvfp4_row_e4m3_g16", 16)
 
 # ggml block types of the GSQ-RCO routed-expert banks (ggml-common.h), kept byte for byte.
@@ -114,6 +123,7 @@ QUANT_FORMATS = MappingProxyType({item.name: item for item in (Q3_G128_FP16, Q4_
 NVFP4_FORMATS = MappingProxyType({NVFP4.name: NVFP4})
 FP8_ROW_FORMATS = MappingProxyType({FP8_E4M3FN_ROW_BF16.name: FP8_E4M3FN_ROW_BF16})
 MXFP8_FORMATS = MappingProxyType({MXFP8_E4M3FN_G32_UE8M0.name: MXFP8_E4M3FN_G32_UE8M0})
+MXFP4_FORMATS = MappingProxyType({MXFP4_E2M1_G32_UE8M0.name: MXFP4_E2M1_G32_UE8M0})
 NVFP4_ROW_FORMATS = MappingProxyType({NVFP4_ROW_E4M3_G16.name: NVFP4_ROW_E4M3_G16})
 GGUF_FORMATS = MappingProxyType(
     {
@@ -129,6 +139,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **NVFP4_FORMATS,
         **FP8_ROW_FORMATS,
         **MXFP8_FORMATS,
+        **MXFP4_FORMATS,
         **NVFP4_ROW_FORMATS,
         **GGUF_FORMATS,
     }

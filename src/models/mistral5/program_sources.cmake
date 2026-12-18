@@ -1,0 +1,38 @@
+# Mistral 5 Program (lanes, admission, transactions, context cache, decode graphs, MTP) and its
+# StateImage and Text entry points (ninfer_model_runtime).
+target_sources(ninfer_model_runtime PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/measurement.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/state/state_image.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/text_context.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/draft_shortlist.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/planning/pressure_planner.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/planning/startup.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/planning/graph_profiles.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/planning/pressure.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/planning/checkpoint_recovery.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/planning/request_plan.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/program.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/m5_routed_expert_runtime.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/prompt_types.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/program_impl.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/context_work.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/round_buffers.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/prefix_identity.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/grammar_masks.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/validation_hooks.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/graphs.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/decode.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/prefill.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/transactions/materialization.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/transactions/commit.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/transactions/capture.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/storage/context.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/storage/disk_kv.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/speculative/mtp.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/speculative/target_verification.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/tp2/program_impl_tp2.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/tp2/mtp_bridge_tp2.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/tp2/target_verification_tp2.cpp"
+)
+# The Program consumes the family frontend's prepared prompts and builds the frontend of an instance.
+target_link_libraries(ninfer_model_runtime PUBLIC ninfer_mistral5_frontend)

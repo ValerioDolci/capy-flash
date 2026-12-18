@@ -60,6 +60,16 @@ set(ninfer_op_tests
   moe_sigmoid_route
   moe_bank
   moe_route
+  wide_residual
+  gdp_conv_silu
+  gdp_output_gate_norm
+  gated_delta_product
+  gated_delta_product_chunked
+  gdp_replay_fold
+  linear_relu2
+  m5_linear_shapes
+  m5_route_wide
+  gdp_decode_layer
   l2_preload)
 foreach(op IN LISTS ninfer_op_tests)
   ninfer_add_op_test(ninfer_${op}_test
@@ -86,6 +96,21 @@ ninfer_add_op_test(ninfer_q8_a8_test
 # moe_bank_capped_swiglu bit for bit against its reference execution (kept in the test).
 ninfer_add_op_test(ninfer_moe_bank_routes_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_bank_routes.cu"
+  LIBRARIES ninfer_ops)
+
+# moe_bank_relu2, moe_slots_relu2, moe_grouped_relu2 and the GPU mxfp4 decode against FP64.
+ninfer_add_op_test(ninfer_moe_relu2_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_relu2.cu"
+  LIBRARIES ninfer_ops)
+
+# moe_relu2_stream_plan and moe_relu2_stream_copy against a host reference of their contracts.
+ninfer_add_op_test(ninfer_moe_relu2_stream_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_relu2_stream.cu"
+  LIBRARIES ninfer_ops)
+
+# HostRelu2Executor against the same FP64 oracle, every ISA, pools of 1, 6 and 12 (CPU only).
+ninfer_add_op_test(ninfer_host_relu2_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_host_relu2.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_linear_topk_test
@@ -146,6 +171,14 @@ ninfer_add_op_test(ninfer_flash_next_gdn_test
 
 ninfer_add_op_test(ninfer_sparse_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_attention.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_dsa_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dsa.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_dsa_staging_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dsa_staging.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_qsa_topk_split_test

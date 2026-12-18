@@ -12,6 +12,7 @@
 2 src/core/expert_cache.cu
 1 src/core/paged_kv_cache.cpp
 1 src/core/tp2/decode_graph_tp2.inc
+8 src/models/mistral5/program/storage/disk_kv.cpp
 19 src/models/qwen3_5/execution/qwen4_experts.cpp
 1 src/models/qwen3_5/execution/text_forward_context.cpp
 1 src/models/qwen3_5/execution/qwen4_tfdump.cpp

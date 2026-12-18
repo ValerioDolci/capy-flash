@@ -19,6 +19,7 @@ from .formats import (
     Fp8RowFormat,
     GgufFormat,
     GGUF_FORMATS,
+    Mxfp4Format,
     Mxfp8Format,
     Nvfp4Format,
     Nvfp4RowFormat,
@@ -139,7 +140,7 @@ ROW_SCALE_V1 = Layout(
 BLOCK_SCALE_K32_V1 = Layout(
     "block_scale_k32_v1",
     256,
-    frozenset(("mxfp8_e4m3fn_g32_ue8m0",)),
+    frozenset(("mxfp8_e4m3fn_g32_ue8m0", "mxfp4_e2m1_g32_ue8m0")),
 )
 ROW_INTERLEAVED_V1 = Layout(
     "row_interleaved_v1",
@@ -309,8 +310,30 @@ def row_scale_geometry(format: str | Fp8RowFormat, shape: Sequence[int]) -> RowS
     )
 
 
+def _mxfp4_block_scale_k32_geometry(spec: Mxfp4Format, shape: Sequence[int]) -> BlockScaleK32Geometry:
+    # Row-major N x K/2 bytes of E2M1 codes (element 2j in the low nibble of byte j), then the
+    # scale plane of MXFP8 unchanged: 256-aligned, row-major N x K/32 UE8M0 words.
+    n, k = _shape(shape, rank=2)
+    if k % spec.group_size:
+        raise ValueError(f"block_scale_k32_v1 requires K divisible by {spec.group_size}")
+    code_plane_bytes = n * k // 2
+    scale_plane_offset = align_up(code_plane_bytes, PLANE_ALIGNMENT)
+    scale_plane_bytes = n * (k // spec.group_size)
+    return BlockScaleK32Geometry(
+        n=n,
+        k=k,
+        groups_per_row=k // spec.group_size,
+        code_plane_bytes=code_plane_bytes,
+        scale_plane_offset=scale_plane_offset,
+        scale_plane_bytes=scale_plane_bytes,
+        payload_bytes=scale_plane_offset + scale_plane_bytes,
+    )
+
+
 def block_scale_k32_geometry(format: str | Mxfp8Format, shape: Sequence[int]) -> BlockScaleK32Geometry:
     spec = _format(format)
+    if isinstance(spec, Mxfp4Format):
+        return _mxfp4_block_scale_k32_geometry(spec, shape)
     if not isinstance(spec, Mxfp8Format):
         raise ValueError("block_scale_k32_v1 requires MXFP8")
     n, k = _shape(shape, rank=2)

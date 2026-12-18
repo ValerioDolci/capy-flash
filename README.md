@@ -4,9 +4,9 @@
   <img alt="capy-flash" src="docs/logo/capy-flash-lockup.svg" width="560">
 </picture></h1>
 
-**Qwen3.8-Flash-Next (125B MoE), Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini on one or two 16 GB RTX 50-series GPUs, built for agents.**
+**Qwen3.8-Flash-Next (125B MoE), Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini and NemoChonk Nano (Mistral 5 Nano) on one or two 16 GB RTX 50-series GPUs, built for agents.**
 
-capy-flash is an inference server. It runs four models on consumer GPUs with 16 GB of VRAM and exposes an OpenAI- and
+capy-flash is an inference server. It runs five models on consumer GPUs with 16 GB of VRAM and exposes an OpenAI- and
 Anthropic-compatible HTTP API, so agent tools such as Claude Code, Codex CLI and OpenCode can use it like a hosted model.
 
 - **Qwen3.8-Flash-Next** is a mixture-of-experts model too large for the GPUs. capy-flash keeps the experts that do
@@ -22,6 +22,11 @@ Anthropic-compatible HTTP API, so agent tools such as Claude Code, Codex CLI and
   decoding (a fine-tuned DSpark drafter and Inco's DFlash2; its launcher's `--spec auto` picks one, or none, at every
   step). Images once its tower is added to the artifact, up to sixteen requests decoded together
   ([what it does and does not do](#inkling-2-mini)).
+- **NemoChonk Nano** (Mistral 5 Nano, preview) is a 95B mixture-of-experts model whose MXFP4 experts do not fit the
+  GPUs: they stay in host RAM with a VRAM cache of the hot ones and the CPU computes the others, while the rest runs
+  split over two 16 GB cards. The weights are the release's own, nothing is requantized; MTP
+  speculative decoding, and up to 1,048,576 tokens of context with the KV cache in RAM. Text only
+  ([what it does and does not do](#nemochonk-nano)).
 - For agents: a prefix cache across turns, idle conversations moved to RAM (and optionally to disk) instead of being
   recomputed, and the expert cache follows the conversation. For long contexts Flash-Next can also keep the KV cache
   of the conversations being generated in RAM (`--kv-ram-active`), with one request or several at once.
@@ -29,14 +34,14 @@ Anthropic-compatible HTTP API, so agent tools such as Claude Code, Codex CLI and
 capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism to
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
-that do not fit in VRAM kept in host RAM and computed on the CPU) and Inkling 2 Mini as a model family of its own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.17.9**.
+that do not fit in VRAM kept in host RAM and computed on the CPU), and Inkling 2 Mini and Mistral 5 as model families of their own.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.18.0**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
-NVIDIA or Thinking Machines.
+NVIDIA, Thinking Machines or Mistral.
 
 ## Pick a model
 
-**16 GB of VRAM per GPU is the minimum.** RAM matters for Flash-Next only.
+**16 GB of VRAM per GPU is the minimum.** RAM matters for Flash-Next and NemoChonk Nano only.
 
 | what you want to run | GPUs (RTX 50 series, sm_120) | RAM | decode, one request | download / free disk | `install.sh` |
 |---|---|---|---|---|---|
@@ -46,11 +51,14 @@ NVIDIA or Thinking Machines.
 | Flash-Next, NVIDIA NVFP4 (default) | two with 16 GB | a **96 GB** machine (~75 GiB free) | 158.8 tok/s | 126.6 GB / 135 GB | (default) |
 | Qwen4-35B-A3B, NVFP4 experts | **two** with 16 GB | ~10 GB free; the artifact on an SSD | 447 tok/s (below) | 42.8 GB / 47 GB | `--model qwen4-35b` |
 | Inkling 2 Mini, NVFP4 + MXFP8 (the checkpoint's own) | **two** with 16 GB | nothing special | 255.1 tok/s (205.0 with the DSpark drafter alone) | 20.3 GB / 23 GB | `--model inkling2-mini` |
+| NemoChonk Nano, MXFP4 experts (the release's own) | **two** with 16 GB | a **96 GB** machine (~60 GiB free) | 144.2 tok/s | 58.7 GB / 62 GB | `--model nemochonk-nano` |
 
 Decode on RTX 5070 Ti cards, as many as the GPUs column says, measured on v0.16.6 with the launchers' defaults
 (Inkling 2 Mini with `--spec auto`, its launcher's default since v0.16.7): 8 prose prompts, 256-token answers,
 temperature 0 ([benchmarks](#benchmarks)). Qwen4-35B-A3B, measured on v0.17.0 with its launcher's profile in another
 way: the 60 short prompts of our greedy gate, 128-token answers, temperature 0 ([its section](#qwen4-35b-a3b)).
+NemoChonk Nano, measured on v0.18.0 with its launcher's flags at 65,536 tokens of context, as the first rows
+([its section](#nemochonk-nano)).
 
 - **One GPU, little RAM:** the 3-bit 27B. It costs quality: GSM8K on par with the NVFP4 27B, MMLU-Pro about 0.72
   against 0.78 ([benchmarks](#benchmarks)).
@@ -72,6 +80,8 @@ way: the 60 short prompts of our greedy gate, 128-token answers, temperature 0 (
 - An NVIDIA driver with CUDA 13.1 support (R580 or newer). The release needs no CUDA toolkit; building does (CUDA 13.1).
 - `sm_120` GPUs with 16 GB: RTX 5060 Ti 16 GB, 5070 Ti, 5080 and 5090 are reported to work; a mixed pair runs at the
   pace of the slower card. Peer-to-peer is not needed.
+- **NemoChonk Nano:** a CPU with AVX-512 (F/BW/VL, BF16) or AVX2 + FMA, and about 60 GiB of free RAM: its MXFP4
+  routed experts are one page-locked host allocation of 46 GiB.
 - **Flash-Next only:** a CPU with AVX-512 (F/BW/VL, VNNI) or AVX2 + FMA + F16C (Zen 2/3, Intel client cores), and the
   free RAM of the table: the routed experts are one page-locked host allocation (64.6 GiB for NVFP4, 48 GiB for the
   64 GB edition), and `--profile flash-next` also keeps the token embedding and up to 4 GiB of idle conversations in
@@ -454,6 +464,99 @@ its projections stored in 8 bits). `--spec auto`, the launcher's default, choose
 
 How the engine implements it: [Inkling 2 model reference](docs/maintainer/inkling2-model.md).
 
+## NemoChonk Nano
+
+NemoChonk Nano is Mistral 5 Nano, released as a preview
+([`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)): a
+mixture-of-experts model of 95.2B parameters with 6.7B active per token, as Mistral reports, and 1,048,576 tokens of
+context. Its 40 blocks mix Gated DeltaProduct layers (a recurrent state updated by three Householder steps per token)
+with eight layers of sparse attention, where an indexer picks the 2,048 earlier tokens each token attends to; the
+MoE layers route a latent projection of the residual to 10 of 512 experts, and one MTP layer proposes up to three
+tokens. capy-flash runs it as a model family of its own, `src/models/mistral5/`
+([model reference](docs/maintainer/mistral5-model.md)), on two 16 GB GPUs with the release's weights: the MXFP4
+experts as released, the weights Mistral stores in BF16 with an FP8 scale written as the MXFP8 words Mistral's own
+implementation computes from them when it loads the model, everything else in BF16. Activations stay 16-bit: the
+experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to MXFP8.
+
+- **What you need:** two `sm_120` GPUs with 16 GB, a CPU with AVX-512 (F/BW/VL, BF16) or AVX2 + FMA, and about 60 GiB
+  of free RAM (a 96 GB machine): the 46 GiB of MXFP4 routed experts stay page-locked in host RAM, each GPU keeps a
+  cache of the hot experts of its half, and the CPU computes the others.
+- **Weights:** `install.sh --model nemochonk-nano` downloads the release and the artifact
+  [`Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash`](https://huggingface.co/Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash)
+  (58.7 GB: the artifact in two files, its converter report and the MTP draft shortlist). Converting the checkpoint
+  yourself takes about three minutes on the CPU and gives the same artifact
+  ([weight conversion](docs/weight-conversion.md#start-with-an-official-recipe)):
+  ```bash
+  hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir /path/to/NemoChonk-Nano
+  python3 -m tools.convert --model /path/to/NemoChonk-Nano/consolidated.safetensors.index.json \
+    --recipe mistral5_nano --components text,mtp --device cpu --name nemochonk_nano_95b_a7b_mxfp4_a16 \
+    --out models/nemochonk_nano_95b_a7b_mxfp4_a16.ninfer
+  ```
+- **Launch:**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/install.sh | bash -s -- --model nemochonk-nano
+  ~/capy-flash/current/serve-nemochonk-nano.sh ~/capy-flash/models/nemochonk-nano/nemochonk_nano_95b_a7b_mxfp4_a16.ninfer
+  curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+    -d '{"model":"nemochonk-nano","messages":[{"role":"user","content":"What is 17*23?"}],"max_tokens":1024}'
+  ```
+  The launcher runs `--tp 2 --devices 0,1 --max-context 131072 --max-concurrency 1 --spec mtp --draft-tokens 1
+  --host-kv-mib 4096 --host-state-slots 8 --embedding-host` (`NINFER_MAX_CONTEXT`, `NINFER_MAX_CONCURRENCY`,
+  `NINFER_DEVICES`, `NINFER_PORT`, `NINFER_MODEL_ID` change them; extra flags after the artifact win). MTP proposes over
+  the draft shortlist beside the artifact (`nemochonk_nano_95b_a7b_mxfp4_a16.draft_shortlist.txt`, 81,920 of the
+  262,144 tokens); every draft is verified over the whole vocabulary, so the list changes which tokens can be drafted,
+  not which are accepted (greedy texts with and without it parted only at near-ties, within 0.13 in logit). The CPU
+  threads for the experts default to one per physical core; `--expert-cpu-threads N` sets them, and the app's Tuning
+  measures them.
+- **Several requests:** `NINFER_MAX_CONCURRENCY=3` with `--spec off` after the artifact decodes three requests
+  together (up to 8); they share the K/V pool of `--kv-capacity` tokens (default the context).
+- **Long context:** `--kv-ram-active` keeps the K/V of the attention layers in RAM, one copy that both GPUs read, and
+  frees the VRAM for experts; the indexer keys stay on the GPUs. The whole 1,048,576 tokens:
+  ```bash
+  NINFER_MAX_CONTEXT=1048576 ~/capy-flash/current/serve-nemochonk-nano.sh \
+    ~/capy-flash/models/nemochonk-nano/nemochonk_nano_95b_a7b_mxfp4_a16.ninfer --kv-capacity 1048576 --kv-ram-active
+  ```
+- **Reasoning:** `reasoning_effort` takes `low`, `high` (the default) and `max`; the server maps `none`, `minimal` and
+  `off` to `low`, `medium` to `high` and `xhigh` to `max`. Requests that set no sampling get Mistral's recommended
+  temperature 1.0, top_p 1.0 and min_p 0.005. Tool calls follow Mistral's format (`[TOOL_CALLS]name[ARGS]{json}`).
+- **Measured** on our machine (Ryzen 9 9900X, 2x RTX 5070 Ti 16 GB without P2P), v0.18.0:
+  - decode, one request, 8 prose prompts with 256-token answers at temperature 0, the launcher's flags at 65,536
+    tokens of context: 144.2 tok/s (MTP, one draft, shortlist; 55 % of the drafts accepted), 122.1 tok/s without
+    drafts (`--spec off`);
+  - three requests sent together (three of those prompts), `--spec off`, 131,072 tokens of context shared: 254 tok/s
+    in all;
+  - prefill through the Engine, the second and third run after loading, no cached prefix: 5,900 tok/s on an
+    8,192-token prompt, 5,920 on a 65,525-token one;
+  - with the K/V in RAM (`--kv-ram-active`): a 63,996-token prompt prefilled in 11.4 s and decoded at 144.1 tok/s
+    (MTP, one draft), the three passkeys hidden in it found. On the development branch of this release: a
+    1,039,962-token prompt prefilled in 651 s and decoded at 106 tok/s, the three passkeys at 10, 50 and 90 % of it
+    found; at 131,072 tokens of context per request, three requests at once decoded 182 tok/s in all against 92 with
+    the K/V in VRAM, as the freed VRAM holds more experts; with one request, decode 3-4 % slower than with the K/V in
+    VRAM without drafts and the same with MTP at 65,536 tokens.
+- **Checks:** the artifact matches the checkpoint bit for bit (`tools/ref_m5/check_conversion.py`). Against a
+  reference implementation written from Mistral's code and run on the CPU, teacher-forced on 512 tokens of natural
+  text (the model's own README, no chat template; development branch of v0.18.0): mean KL divergence from the
+  reference with FP32 activations 0.0039 at one GPU and 0.0041 at two (95 % interval 0.0029-0.0058), where the same
+  reference emulating Mistral's serving precision (dense weights and experts at 8 bits, FP8 KV) is at 0.0069;
+  perplexity 4.116 and 4.110 against 4.124 for the FP32 reference and 4.081 for the emulated serving, no difference
+  detectable on 511 tokens. Greedy answers part from the reference only where it rates the two tokens within 0.3 of
+  each other or, at the engine's precision, picks the engine's token itself (one exception, a step of a tool call on
+  one GPU). Through the server the tool call comes back well formed.
+- **Accuracy** (development branch of this release with the BF16 Linear race fixed, two GPUs, `--spec off`, three
+  requests at once, temperature 0, effort `high`, 5-shot chat with lm-eval, up to 32,768 tokens per answer): GSM8K,
+  the first 330 questions, 97.6 % (95 % interval 95.3-98.8); MMLU-Pro, the first 18 questions of each of its 14
+  subjects (252), 82.5 % (77.4-86.7). Mistral's model card reports neither benchmark.
+- **Limits:** text only (the release's vision tower is not served); two GPUs; the MTP layer decodes fastest with one
+  draft per round; at temperature 0 the text with MTP can part from the text without drafts where two tokens are
+  near a tie; no structured output, `tool_choice` automatic only; a preview; accuracy measured on the parts of GSM8K
+  and MMLU-Pro above only, no agent benchmark. With a single instruction at the start of a prompt longer than about
+  350,000 tokens the model follows it less and less often (at about 524,000 tokens, in 3 tries out of 3, it copied or
+  closed the text instead of answering): repeat the question at the end of the prompt, where it answers at 512k and
+  1M tokens. Output is not bit-reproducible run to run: which experts sit in VRAM depends on timing.
+- **License:** the weights are under the
+  [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md)
+  (a modified MIT license: companies that offer the model as a service or earn more than 1 billion US dollars a year
+  need a commercial license from Mistral); the artifact repository carries it with Mistral's attribution notice.
+
 ## The capy-flash app (alpha)
 
 [`app/`](app) is a local window for the engine, **in alpha**: it can change from one release to the next and has been
@@ -663,6 +766,11 @@ Claude Opus 5): [agentic coding bench](docs/reports/agentic-bench.md).
   accepted; `--spec auto`, the launcher's default, stays a few per cent below the better of the two drafters on
   answers about long documents (at worst 11 %); with LoopCD both drafters fit 229,376 tokens of context, not 253,952;
   the full list is in [its section](#inkling-2-mini).
+- NemoChonk Nano: text only (the release's vision tower is not served), two 16 GB GPUs and about 60 GiB of free RAM,
+  no structured output, accuracy measured on the first 330 GSM8K and 252 MMLU-Pro questions only; at temperature 0 the
+  text with MTP can part from the text without drafts at near-ties; past about 350,000 tokens a single instruction at
+  the start of the prompt is followed less and less often (repeat it at the end); the full list is in
+  [its section](#nemochonk-nano).
 - Qwen4-35B-A3B: two 16 GB GPUs only, one request at a time in its profile; its experts and projections are
   quantized from the BF16 release (KL divergence 0.095); the routed experts cannot run on the CPU, so it does not
   start on one 16 GB card.
@@ -673,13 +781,32 @@ Claude Opus 5): [agentic coding bench](docs/reports/agentic-bench.md).
 `tools/capy_flash/make_test_artifact.sh <checkpoint dir> <out dir>`, CPU only) and `NINFER_TEST_ARTIFACT` (a
 Qwen3.8-27B artifact, for the tests inherited from ninfer-tp2); Inkling 2 Mini's tests take the CMake cache paths
 `NINFER_TEST_INKLING2_SYNTH_ARTIFACT` (a small synthetic checkpoint from `tools/ref_ink/synthetic.py`, converted) and
-`NINFER_TEST_INKLING2_ARTIFACT` ([validating a change](docs/maintainer/inkling2-model.md#validating-a-change)). `ctest -j4` is supported; tests that need a model too
+`NINFER_TEST_INKLING2_ARTIFACT` ([validating a change](docs/maintainer/inkling2-model.md#validating-a-change)). Mistral 5's
+GPU tests take the CMake cache paths `NINFER_TEST_MISTRAL5_ARTIFACT` and `NINFER_TEST_M5_ARTIFACT` (an artifact with the
+`mtp` component; we run them on a synthetic checkpoint with the real layer widths, whose generator is not in this
+repository), `NINFER_TEST_MISTRAL5_IDS` and `NINFER_TEST_M5_SYNTH_{CHECKPOINT,OPS}`, and the tokenizer test a folder with
+the release's `tekken.json` (`NINFER_TEST_MISTRAL5_TOKENIZER_DIR`); without them they skip
+([validating a change](docs/maintainer/mistral5-model.md#validating-a-change)). `ctest -j4` is supported; tests that need a model too
 large for one 16 GB board skip with the sizes. For the 27B, `tools/tp2/gate.sh` is the reference run: it sets the
 artifacts, runs the integration tests (`GATE_CTEST_EXCLUDE` excludes more), then checks golden ids, perplexity and
 greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/README.md)).
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.18.0** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.18.0)): NemoChonk Nano (Mistral 5
+Nano)
+- A new model family, `src/models/mistral5/`: NemoChonk Nano, Mistral 5 Nano (preview, 95.2B parameters, 6.7B active), on
+  two 16 GB GPUs from the release's own weights, nothing requantized: `install.sh --model nemochonk-nano`, launcher
+  `serve-nemochonk-nano.sh` ([its section](#nemochonk-nano)). The MXFP4 routed experts stay page-locked in RAM with a VRAM
+  cache of the hot ones, and the CPU computes the others; MTP with one draft token over a draft shortlist.
+- Decode 144.2 tok/s with its launcher's flags (one request, 8 prose prompts, 256-token answers), 254 tok/s in all
+  with three requests at once (`--spec off`); prefill 5,900 tok/s on an 8,192-token prompt. GSM8K (first 330
+  questions) 97.6 %, MMLU-Pro (first 252) 82.5 %.
+- `--kv-ram-active` keeps its K/V in RAM, one copy for both GPUs, up to the model's 1,048,576 tokens.
+- New artifact format `mxfp4_e2m1_g32_ue8m0` (the release's MXFP4 words), and the converter recipe `mistral5_nano`.
+- A race in the BF16 and FP8 Linear on the TMA route (a stage released before its shared reads were ordered before
+  the TMA refill) is fixed; it showed when other work ran beside the Linear on a second stream.
 
 **v0.17.9** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.17.9)): images on Inkling 2 Mini,
 a smaller engine

@@ -7,6 +7,7 @@ set(NINFER_CPU_TESTS
   ninfer_admission_policy_test
   ninfer_anthropic_schema_test
   ninfer_artifact_host_residency_test
+  ninfer_artifact_mxfp4_slices_test
   ninfer_artifact_reader_test
   ninfer_artifact_slices_test
   ninfer_bench_support_test
@@ -34,6 +35,7 @@ set(NINFER_CPU_TESTS
   ninfer_host_moe_gguf_test
   ninfer_host_moe_test
   ninfer_host_nvfp4_isa_test
+  ninfer_host_relu2_test
   ninfer_host_timing_test
   ninfer_http_error_handler_test
   ninfer_http_transport_test
@@ -44,6 +46,10 @@ set(NINFER_CPU_TESTS
   ninfer_inkling2_loading_vision_plan_test
   ninfer_inkling2_vision_control_test
   ninfer_inkling2_vision_processor_test
+  ninfer_mistral5_config_test
+  ninfer_mistral5_shard_map_test
+  ninfer_mistral5_decoder_state_test
+  ninfer_mistral5_frontend_test
   ninfer_jinja_test
   ninfer_json_schema_oracle_test
   ninfer_json_schema_test

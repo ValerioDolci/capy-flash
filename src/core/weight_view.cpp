@@ -167,6 +167,15 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.scale_bytes_per_row = k / 16;
         out.code_bytes          = out.elements / 2;
         out.scale_offset        = aligned(out.code_bytes, 256);
+    } else if (layout == QuantLayout::BlockScaleK32 && format == QType::MXFP4_E2M1_G32_UE8M0) {
+        // MXFP4: row-major N x K/2 bytes of E2M1 codes (element 2j in the low nibble of byte j),
+        // then the scale plane of MXFP8: (256-aligned) row-major N x K/32 UE8M0 exponents.
+        if (k % 32) { throw std::invalid_argument("MXFP4 BlockScaleK32 requires K%32=0"); }
+        out.group_size          = 32;
+        out.code_bytes_per_row  = k / 2;
+        out.scale_bytes_per_row = k / 32;
+        out.code_bytes          = out.elements / 2;
+        out.scale_offset        = aligned(out.code_bytes, 256);
     } else if (layout == QuantLayout::BlockScaleK32) {
         // MXFP8: row-major N x K E4M3FN codes, then (256-aligned) row-major N x K/32 UE8M0 scales.
         if (format != QType::MXFP8_E4M3FN_G32_UE8M0 || k % 32) {

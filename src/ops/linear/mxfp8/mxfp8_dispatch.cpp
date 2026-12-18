@@ -18,12 +18,21 @@ struct Mxfp8Problem {
 // tp 1: QSA q|k|gate|v, QSA indexer q|k, attention/GDN output, GDN q|k|v|z, GDN a|b, shared
 // expert gate|up and down. One rank's shard at tp 2: q|k|gate|v, q|k|v|z, a|b and the
 // row-parallel outputs (the indexer and the shared expert stay whole on one rank).
+// clang-format off
 constexpr std::array kProblems{
     Mxfp8Problem{13312, 2560}, Mxfp8Problem{640, 2560},  Mxfp8Problem{2560, 6144},
     Mxfp8Problem{16384, 2560}, Mxfp8Problem{96, 2560},   Mxfp8Problem{1280, 2560},
     Mxfp8Problem{2560, 640},   Mxfp8Problem{6656, 2560}, Mxfp8Problem{8192, 2560},
     Mxfp8Problem{48, 2560},    Mxfp8Problem{2560, 3072},
+    // Mistral 5 Nano, one rank at TP1 | TP2: attention q|k|v, attention and shared-expert down,
+    // indexer q, dense FFN down and mtp/stem, and the shared-expert and dense FFN up of
+    // linear_relu2.
+    Mxfp8Problem{4608, 3072},  Mxfp8Problem{3072, 4096},  Mxfp8Problem{3072, 2048},
+    Mxfp8Problem{512, 3072},   Mxfp8Problem{3072, 12288}, Mxfp8Problem{3072, 6144},
+    Mxfp8Problem{4096, 3072},  Mxfp8Problem{2048, 3072},  Mxfp8Problem{12288, 3072},
+    Mxfp8Problem{6144, 3072},
 };
+// clang-format on
 
 void require_problem(std::int32_t n, std::int32_t k, LinearPolicy policy) {
     if (!valid_linear_policy(policy))

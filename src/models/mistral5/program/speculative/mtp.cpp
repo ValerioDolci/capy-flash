@@ -1,0 +1,439 @@
+#include "ninfer/ops/speculative_round.h"
+#include "models/mistral5/program/graph_execution.h"
+#include "models/mistral5/program/internal.h"
+#include "models/mistral5/program/context.h"
+#include "models/mistral5/program/tp2/mtp_bridge_tp2.h"
+#include "models/mistral5/program/program_impl.h"
+#include "core/nvtx.h"
+#include "ninfer/ops/mtp_round.h"
+#include "ninfer/ops/scatter.h"
+#include "ninfer/ops/scalar.h"
+#include "ninfer/ops/target_logprobs.h"
+#include <cuda_runtime.h>
+#include <array>
+#include <cstdlib>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+
+namespace ninfer::models::mistral5::execution {
+namespace {
+
+// One rank's exact-B window into its own MtpDecodeState. Both ranks are sliced by the same
+// function, so a shape mistake cannot apply to one device only.
+struct MtpRoundView {
+    Tensor anchors;
+    Tensor frontiers;
+    Tensor budgets;
+    Tensor current_extents;
+    Tensor target_valid;
+    Tensor current_drafts;
+    Tensor text_rows;
+    Tensor mtp_rows;
+    Tensor state_sources;
+    Tensor state_destinations;
+    Tensor verify_ids;
+    Tensor target_positions;
+    Tensor target_tokens;
+    Tensor target_logits;
+    Tensor target_hidden;
+    Tensor selected_hidden;
+    Tensor licensed_tokens;
+    Tensor licensed_counts;
+    Tensor accepted;
+    Tensor next_extents;
+    Tensor alignment_ids;
+    Tensor alignment_hidden;
+    Tensor ar_hidden;
+    Tensor next_hidden;
+    Tensor ar_positions;
+    Tensor ar_valid_columns;
+    Tensor next_drafts;
+    Tensor next_draft_logprobs;
+    Tensor proposal_logits;
+    Tensor forced_targets;
+    const ops::SamplingConfig* sampling = nullptr;
+};
+
+// A dense view of `shape` over the leading elements of `full`. The frame's verified-window tensors
+// are laid out for the widest window; a round of `width` columns uses their first width x B
+// columns as one dense [.., width, B] tensor. Nothing in them outlives the round, so any width
+// may follow any other. With the widest window this is the exact-B prefix itself.
+Tensor dense_prefix(const Tensor& full, std::initializer_list<std::int32_t> shape) {
+    Tensor out(full.data, full.dtype, shape);
+    if (out.bytes() > full.bytes()) {
+        throw std::logic_error("MTP round view exceeds its frame tensor");
+    }
+    return out;
+}
+
+// One rank's window into its MtpDecodeState for `batch_size` rows that verify `width` columns and
+// then draft `drafts` (an MTP round: width == drafts + 1; a prompt-lookup round: wider).
+MtpRoundView slice_mtp_frame(mistral5::MtpDecodeState& frame, std::int32_t batch_size,
+                             std::int32_t width, std::int32_t drafts) {
+    const std::int32_t b      = batch_size;
+    const std::int32_t hidden = frame.target_hidden.ne[0];
+    const std::int32_t rows   = frame.target_logits.ne[0];
+    const std::int32_t steps  = std::max(drafts - 1, 1);
+    MtpRoundView out;
+    out.anchors             = frame.anchors.slice(0, 0, b);
+    out.frontiers           = frame.base_frontiers.slice(0, 0, b);
+    out.budgets             = frame.remaining_budgets.slice(0, 0, b);
+    out.current_extents     = frame.current_extents.slice(0, 0, b);
+    out.target_valid        = frame.target_valid_columns.slice(0, 0, b);
+    out.current_drafts      = dense_prefix(frame.current_drafts, {width - 1, b});
+    out.text_rows           = frame.text_kv_table_rows.slice(0, 0, b);
+    out.mtp_rows            = frame.mtp_kv_table_rows.slice(0, 0, b);
+    out.state_sources       = frame.state_source_slots.slice(0, 0, b);
+    out.state_destinations  = frame.state_destination_slots.slice(0, 0, b);
+    out.verify_ids          = dense_prefix(frame.verify_ids, {width, b});
+    out.target_positions    = dense_prefix(frame.target_positions, {width, b});
+    out.target_tokens       = dense_prefix(frame.target_argmax, {width, b});
+    out.target_logits       = dense_prefix(frame.target_logits, {rows, width, b});
+    out.target_hidden       = dense_prefix(frame.target_hidden, {hidden, width, b});
+    out.selected_hidden     = frame.target_continuation_hidden.slice(1, 0, b);
+    out.licensed_tokens     = dense_prefix(frame.licensed_tokens, {width, b});
+    out.licensed_counts     = frame.licensed_counts.slice(0, 0, b);
+    out.accepted            = frame.accepted_drafts.slice(0, 0, b);
+    out.next_extents        = frame.next_extents.slice(0, 0, b);
+    out.alignment_ids       = dense_prefix(frame.alignment_ids, {width, b});
+    out.alignment_hidden    = dense_prefix(frame.alignment_hidden, {hidden, width, b});
+    out.ar_hidden           = frame.ar_hidden.slice(1, 0, b);
+    out.next_hidden         = frame.next_hidden.slice(1, 0, b);
+    out.ar_positions        = frame.ar_positions.slice(0, 0, b).slice(1, 0, steps);
+    out.ar_valid_columns    = frame.ar_valid_columns.slice(0, 0, b).slice(1, 0, steps);
+    out.next_drafts         = frame.next_drafts.slice(0, 0, b);
+    out.next_draft_logprobs = frame.next_draft_logprobs.slice(0, 0, b);
+    out.proposal_logits     = frame.proposal_logits.slice(1, 0, b);
+    out.sampling            = frame.sampling;
+    return out;
+}
+
+TargetVerifyFrameView verify_view(const MtpRoundView& view, const GdnReplayRecords* records) {
+    return TargetVerifyFrameView{
+        .ids                     = view.verify_ids,
+        .cache_positions         = view.target_positions,
+        .valid_columns           = view.target_valid,
+        .kv_table_rows           = view.text_rows,
+        .state_source_slots      = view.state_sources,
+        .state_destination_slots = view.state_destinations,
+        .target_hidden           = view.target_hidden,
+        .target_logits           = view.target_logits,
+        .target_tokens           = view.target_tokens,
+        .drafts                  = view.current_drafts,
+        .current_extents         = view.current_extents,
+        .frontiers               = view.frontiers,
+        .anchors                 = view.anchors,
+        .licensed_tokens         = view.licensed_tokens,
+        .licensed_counts         = view.licensed_counts,
+        .accepted_drafts         = view.accepted,
+        .selected_hidden         = view.selected_hidden,
+        .forced_targets          = view.forced_targets,
+        .replay_records          = records,
+        .sampling                = view.sampling,
+    };
+}
+
+// The next round's alignment ids, extents and proposal positions. The Op also writes positions
+// offset by per-row deltas, which a model without RoPE does not read: zero deltas and a scratch
+// output from `work`.
+void prepare_next_round(const MtpRoundView& view, WorkspaceArena& work, std::int32_t max_context,
+                        std::int32_t drafts, cudaStream_t stream) {
+    Tensor alignment_ids    = view.alignment_ids;
+    Tensor next_extents     = view.next_extents;
+    Tensor ar_positions     = view.ar_positions;
+    Tensor ar_valid_columns = view.ar_valid_columns;
+    auto scope              = work.scope();
+    const Tensor deltas     = work.alloc(DType::I32, {view.anchors.ne[0]});
+    // The Op's rope output (no rope here) with the step stride of the frame's AR outputs.
+    const auto pitch = static_cast<std::int32_t>(ar_positions.nb[1] / sizeof(std::int32_t));
+    Tensor unused_positions =
+        work.alloc(DType::I32, {pitch, ar_positions.ne[1]}).slice(0, 0, ar_positions.ne[0]);
+    CUDA_CHECK(cudaMemsetAsync(deltas.data, 0, deltas.bytes(), stream));
+    ops::mtp_prepare_next_round(view.verify_ids, view.anchors, view.accepted, view.frontiers,
+                                view.budgets, view.licensed_counts, deltas, alignment_ids,
+                                next_extents, ar_positions, unused_positions, ar_valid_columns,
+                                max_context, drafts, stream);
+}
+
+} // namespace
+
+void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
+                            const Tensor& previous_hidden, const Tensor* peer_previous_hidden,
+                            std::int32_t position, bool build_proposal) {
+    if (!state.mtp_kv.valid() || !state.execution.io.mtp) {
+        throw std::logic_error("MTP bridge requires MTP storage");
+    }
+    if ((state.execution.tp != nullptr) != (peer_previous_hidden != nullptr)) {
+        throw std::logic_error("MTP bridge needs rank 1's retained hidden exactly at tp 2");
+    }
+    if (state.execution.tp != nullptr) {
+        mtp_bridge_and_propose_tp2(state, next_token, previous_hidden, *peer_previous_hidden,
+                                   position, build_proposal);
+        return;
+    }
+    state.execution.work.reset();
+    TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
+                     state.text_kv, state.execution.linear_attention, state.execution.io,
+                     state.execution.prefill_hidden, state.execution.prefill_chunk,
+                     state.text_kv_base, state.mtp_kv, state.execution.decoder);
+    card.set_routed(state.execution.routed);
+    card.set_experts(state.execution.experts);
+    configure_text_card(card, state.execution, state.sampling, state.state_source_slot,
+                        state.state_destination_slot, state.mtp_proposal_extent);
+
+    Tensor position_view = state.execution.io.mtp->target_positions.slice(0, 0, 1);
+    ops::set_i32_scalar(position_view, position, state.execution.device.stream);
+    Tensor mtp_hidden         = state.execution.io.mtp->ar_hidden;
+    Tensor logits             = state.execution.io.logits.slice(1, 0, 1);
+    Tensor draft0             = state.execution.io.mtp->draft_tokens.slice(0, 0, 1);
+    const auto bridge_visible = static_cast<std::uint32_t>(position + 1);
+    const ops::CausalAttentionExecutionEnvelope bridge_envelope{bridge_visible, bridge_visible};
+    card.mtp_forward_batch(next_token, previous_hidden, position_view, bridge_envelope, mtp_hidden,
+                           build_proposal ? 0 : -1, build_proposal ? &logits : nullptr,
+                           build_proposal ? &draft0 : nullptr);
+    if (!build_proposal) { return; }
+
+    if (state.mtp_proposal_extent == 0 ||
+        state.mtp_proposal_extent >
+            static_cast<std::uint32_t>(state.execution.io.mtp->draft_tokens.ne[0])) {
+        throw std::logic_error("MTP bridge proposal extent is outside the configured window");
+    }
+
+    Tensor ar_position = state.execution.io.mtp->position.slice(0, 0, 1);
+    ops::set_i32_scalar(ar_position, position + 1, state.execution.device.stream);
+    for (int i = 1; i < static_cast<int>(state.mtp_proposal_extent); ++i) {
+        Tensor previous_token = state.execution.io.mtp->draft_tokens.slice(0, i - 1, 1);
+        Tensor next_draft     = state.execution.io.mtp->draft_tokens.slice(0, i, 1);
+        Tensor next_hidden    = state.execution.prefill_hidden.slice(1, i, 1);
+        const auto visible    = static_cast<std::uint32_t>(position + i + 1);
+        const ops::CausalAttentionExecutionEnvelope envelope{visible, visible};
+        card.mtp_forward_ar_step(previous_token, state.execution.io.mtp->ar_hidden, ar_position,
+                                 envelope, next_hidden, logits, next_draft);
+        CUDA_CHECK(::ninfer::memcpy_device_async(
+            state.execution.io.mtp->ar_hidden.data, next_hidden.data,
+            state.execution.io.mtp->ar_hidden.bytes(), state.execution.device.stream));
+        ops::increment_i32_scalar(ar_position, state.execution.device.stream);
+    }
+}
+
+// A round that verifies `columns` columns (the anchor and its drafts) and then drafts `k`: an MTP
+// round verifies its own k drafts (columns == k + 1), a prompt-lookup round a wider window, an
+// adaptive-window round as many of them as the draft policy chose (columns may be below k + 1).
+auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t columns,
+                           std::uint32_t k, MtpCausalAttentionEnvelopes envelopes) {
+    return [&state, batch_size, columns, k, envelopes] {
+        if (batch_size <= 0 || batch_size > static_cast<std::int32_t>(kMaximumConcurrency) ||
+            k == 0 || k > kMtpDecodeMaximumDrafts || columns < 2U ||
+            columns > kMtpDecodeMaximumWidth) {
+            throw std::logic_error("MTP decode batch state is incomplete");
+        }
+
+        mistral5::MtpDecodeState& frame = state.frame;
+        const std::int32_t width        = static_cast<std::int32_t>(columns);
+        const auto drafts               = static_cast<std::int32_t>(k);
+        // Rows of the carried hidden (x_final).
+        const std::int32_t hidden_size = frame.ar_hidden.ne[0];
+        const auto max_context         = static_cast<std::int32_t>(state.text_cache.max_context());
+        cudaStream_t stream            = state.execution.device.stream;
+        CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, &state.host_ingress,
+                                   sizeof(mistral5::MtpDecodeIngress), cudaMemcpyHostToDevice,
+                                   stream));
+        // Tensor-parallel width 2: rank 1 runs the round from its own upload of the same ingress
+        // record. Everything else it needs is derived from that record by the same Ops on rank 1,
+        // except the acceptance results, which only rank 0 computes and which are copied to rank
+        // 1 (accepted counts in target_verify_accept; anchors, frontiers and licensed counts
+        // below). Rank 1 never samples or accepts, so the record's sampling configs are never
+        // read there.
+        const TpExecution* tp      = state.execution.tp;
+        const DeviceContext* rank1 = tp != nullptr ? &*tp->execution->dev[1] : nullptr;
+        std::optional<MtpRoundView> peer;
+        if (tp != nullptr) {
+            if (state.peer_frame == nullptr || state.peer_continuation_hidden_store == nullptr) {
+                throw std::logic_error("tensor-parallel MTP decode requires rank 1's frame");
+            }
+            const ScopedCurrentDevice scope(rank1->device);
+            CUDA_CHECK(cudaMemcpyAsync(state.peer_frame->ingress.data, &state.host_ingress,
+                                       sizeof(mistral5::MtpDecodeIngress), cudaMemcpyHostToDevice,
+                                       rank1->stream));
+            peer.emplace(slice_mtp_frame(*state.peer_frame, batch_size, width, drafts));
+        }
+
+        TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
+                         {}, state.execution.linear_attention, state.execution.io,
+                         state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
+                         state.execution.decoder, tp);
+        card.set_routed(state.execution.routed);
+        card.set_experts(state.execution.experts);
+        const MtpRoundView round = slice_mtp_frame(frame, batch_size, width, drafts);
+        {
+            Tensor verify_ids       = round.verify_ids;
+            Tensor target_positions = round.target_positions;
+            ops::speculative_prepare_verify_inputs(round.anchors, round.current_drafts,
+                                                   round.frontiers, round.current_extents,
+                                                   verify_ids, target_positions, stream);
+        }
+        if (peer) {
+            const ScopedCurrentDevice scope(rank1->device);
+            Tensor verify_ids       = peer->verify_ids;
+            Tensor target_positions = peer->target_positions;
+            ops::speculative_prepare_verify_inputs(peer->anchors, peer->current_drafts,
+                                                   peer->frontiers, peer->current_extents,
+                                                   verify_ids, target_positions, rank1->stream);
+        }
+        {
+            nvtx::ScopedRange target_range(nvtx::Name::DecodeMtpTarget, nvtx::Category::Mtp,
+                                           static_cast<std::uint64_t>(width) * batch_size);
+            if (peer) {
+                target_verify_accept(state.execution, state.continuation_hidden_store, card,
+                                     verify_view(round, state.execution.replay_records),
+                                     verify_view(*peer, tp->replay_records),
+                                     *state.peer_continuation_hidden_store,
+                                     envelopes.target_verify);
+            } else {
+                target_verify_accept(state.execution, state.continuation_hidden_store, card,
+                                     verify_view(round, state.execution.replay_records),
+                                     envelopes.target_verify);
+            }
+        }
+
+        {
+            nvtx::ScopedRange draft_range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Mtp,
+                                          static_cast<std::uint64_t>(k) * batch_size);
+            // From here on the round interleaves cross-device copies (acceptance to rank 1,
+            // proposal logits to rank 0) with the MTP head's all-reduces.
+            std::optional<ops::PeerEvents::StagedScope> staged_draft;
+            if (peer && tp->staged_draft_collectives) { staged_draft.emplace(*tp->events); }
+            prepare_next_round(round, state.execution.work, max_context, drafts, stream);
+            if (peer) {
+                // Rank 0's acceptance updated anchors, frontiers and licensed counts in place;
+                // rank 1 pulls them and prepares its copy of the next round from the same inputs.
+                const ops::PeerEvents& events = *tp->events;
+                CUDA_CHECK(cudaEventRecord(events.inputs_ready(0), stream));
+                const ScopedCurrentDevice scope(rank1->device);
+                CUDA_CHECK(cudaStreamWaitEvent(rank1->stream, events.inputs_ready(0), 0));
+                for (const auto& [destination, source] :
+                     {std::pair{peer->anchors, round.anchors},
+                      std::pair{peer->frontiers, round.frontiers},
+                      std::pair{peer->licensed_counts, round.licensed_counts}}) {
+                    CUDA_CHECK(::ninfer::memcpy_device_async(destination.data, source.data,
+                                                             source.bytes(), rank1->stream));
+                }
+                prepare_next_round(*peer, *tp->work, max_context, drafts, rank1->stream);
+            }
+
+            Tensor draft0 = round.next_drafts.slice(1, 0, 1).view({batch_size});
+            // Each proposal step's softmax log-probability of its argmax over the full head's
+            // vocabulary (rank 0 holding the gathered logits at tp 2), written by the proposal.
+            std::array<Tensor, kMtpDecodeMaximumDrafts> logprob_views;
+            const auto draft_logprob = [&](std::int32_t step) -> Tensor* {
+                if (!state.draft_logprobs) { return nullptr; }
+                logprob_views[static_cast<std::size_t>(step)] =
+                    round.next_draft_logprobs.slice(1, step, 1).view({batch_size});
+                return &logprob_views[static_cast<std::size_t>(step)];
+            };
+            if (peer) {
+                // Each rank runs the MTP layer on its own copy of the target hidden (the stem is
+                // replicated; the ids are copied to rank 1).
+                const TextContext::RankTensors target_hidden{round.target_hidden,
+                                                             peer->target_hidden};
+                const TextContext::RankTensors target_positions{round.target_positions,
+                                                                peer->target_positions};
+                const TextContext::RankTensors licensed_counts{round.licensed_counts,
+                                                               peer->licensed_counts};
+                const TextContext::RankTensors mtp_rows{round.mtp_rows, peer->mtp_rows};
+                const TextContext::RankTensors alignment_hidden{round.alignment_hidden,
+                                                                peer->alignment_hidden};
+                card.mtp_forward_decode_batch(round.alignment_ids, target_hidden, target_positions,
+                                              licensed_counts, mtp_rows, envelopes.batch,
+                                              alignment_hidden);
+            } else {
+                Tensor alignment_hidden = round.alignment_hidden;
+                card.mtp_forward_decode_batch(round.alignment_ids, round.target_hidden,
+                                              round.target_positions, round.licensed_counts,
+                                              round.mtp_rows, envelopes.batch, alignment_hidden);
+            }
+            {
+                Tensor ar_hidden = round.ar_hidden;
+                ops::speculative_select_accepted_hidden(round.alignment_hidden, round.accepted,
+                                                        ar_hidden, stream);
+            }
+            if (peer) {
+                const ScopedCurrentDevice scope(rank1->device);
+                Tensor ar_hidden = peer->ar_hidden;
+                ops::speculative_select_accepted_hidden(peer->alignment_hidden, peer->accepted,
+                                                        ar_hidden, rank1->stream);
+            }
+
+            if (peer) {
+                const TextContext::RankTensors ar_hidden{round.ar_hidden, peer->ar_hidden};
+                Tensor proposal_logits = round.proposal_logits;
+                card.mtp_propose_batch(ar_hidden, proposal_logits, draft0, draft_logprob(0));
+            } else {
+                Tensor proposal_logits = round.proposal_logits;
+                card.mtp_propose_batch(round.ar_hidden, proposal_logits, draft0, draft_logprob(0));
+            }
+            for (std::uint32_t step = 0; step + 1 < k; ++step) {
+                const auto s             = static_cast<std::int32_t>(step);
+                Tensor previous          = round.next_drafts.slice(1, s, 1).view({1, batch_size});
+                Tensor next              = round.next_drafts.slice(1, s + 1, 1).view({batch_size});
+                Tensor position          = round.ar_positions.slice(1, s, 1).view({1, batch_size});
+                Tensor valid             = round.ar_valid_columns.slice(1, s, 1).view({batch_size});
+                Tensor hidden_batch      = round.ar_hidden.view({hidden_size, 1, batch_size});
+                Tensor next_hidden_batch = round.next_hidden.view({hidden_size, 1, batch_size});
+                if (peer) {
+                    const TextContext::RankTensors hidden{
+                        hidden_batch, peer->ar_hidden.view({hidden_size, 1, batch_size})};
+                    const TextContext::RankTensors positions{
+                        position, peer->ar_positions.slice(1, s, 1).view({1, batch_size})};
+                    const TextContext::RankTensors valids{
+                        valid, peer->ar_valid_columns.slice(1, s, 1).view({batch_size})};
+                    const TextContext::RankTensors mtp_rows{round.mtp_rows, peer->mtp_rows};
+                    const TextContext::RankTensors next_hidden{
+                        next_hidden_batch, peer->next_hidden.view({hidden_size, 1, batch_size})};
+                    card.mtp_forward_decode_batch(previous, hidden, positions, valids, mtp_rows,
+                                                  envelopes.ar[step], next_hidden);
+                    const TextContext::RankTensors proposal_hidden{round.next_hidden,
+                                                                   peer->next_hidden};
+                    Tensor proposal_logits = round.proposal_logits;
+                    card.mtp_propose_batch(proposal_hidden, proposal_logits, next,
+                                           draft_logprob(s + 1));
+                    const ScopedCurrentDevice scope(rank1->device);
+                    CUDA_CHECK(
+                        ::ninfer::memcpy_device_async(peer->ar_hidden.data, peer->next_hidden.data,
+                                                      peer->ar_hidden.bytes(), rank1->stream));
+                } else {
+                    card.mtp_forward_decode_batch(previous, hidden_batch, position, valid,
+                                                  round.mtp_rows, envelopes.ar[step],
+                                                  next_hidden_batch);
+                    Tensor proposal_logits = round.proposal_logits;
+                    card.mtp_propose_batch(round.next_hidden, proposal_logits, next,
+                                           draft_logprob(s + 1));
+                }
+                CUDA_CHECK(::ninfer::memcpy_device_async(
+                    round.ar_hidden.data, round.next_hidden.data, round.ar_hidden.bytes(), stream));
+            }
+        }
+
+        CUDA_CHECK(cudaMemcpyAsync(&state.host_egress, frame.egress.data,
+                                   sizeof(mistral5::MtpDecodeEgress), cudaMemcpyDeviceToHost,
+                                   stream));
+    };
+}
+
+void capture_mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size,
+                              std::uint32_t columns, std::uint32_t k,
+                              MtpCausalAttentionEnvelopes envelopes,
+                              DecodeGraphDefinition& definition) {
+    auto body = mtp_decode_batch_body(state, batch_size, columns, k, envelopes);
+    capture_graph(state, definition, body);
+}
+
+void mtp_decode_batch(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t columns,
+                      std::uint32_t k, MtpCausalAttentionEnvelopes envelopes,
+                      DecodeGraphExecutable* executable) {
+    auto body = mtp_decode_batch_body(state, batch_size, columns, k, envelopes);
+    run_prepared(state, executable, body);
+}
+
+} // namespace ninfer::models::mistral5::execution

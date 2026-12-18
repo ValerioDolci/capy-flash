@@ -1,10 +1,12 @@
 # capy-flash serving
 
-capy-flash serves four models with the same `ninfer-serve` binary: **Qwen3.8-Flash-Next** (MoE; the routed
+capy-flash serves five models with the same `ninfer-serve` binary: **Qwen3.8-Flash-Next** (MoE; the routed
 experts that do not fit in VRAM stay in host RAM and run on the CPU), the dense **Qwen3.8-27B**, on one or
 two 16 GB `sm_120` boards, **Qwen4-35B-A3B** (MoE, every routed expert resident on two 16 GB boards, Vision with `--vision`:
-[Qwen4-35B-A3B](../../README.md#qwen4-35b-a3b)) and **Inkling 2 Mini** (MoE, entirely on two 16 GB boards; the published artifact is text only, images with its tower added:
-[On Inkling 2 Mini](#on-inkling-2-mini), [Vision](#vision)). The rest of this page is NInfer's general server reference; this section is what is
+[Qwen4-35B-A3B](../../README.md#qwen4-35b-a3b)), **Inkling 2 Mini** (MoE, entirely on two 16 GB boards; the published artifact is text only, images with its tower added:
+[On Inkling 2 Mini](#on-inkling-2-mini), [Vision](#vision)) and **NemoChonk Nano** (Mistral 5 Nano, MoE; its MXFP4
+routed experts stay in host RAM with a VRAM cache of the hot ones on two 16 GB boards, the CPU computes the others; text
+only: [On NemoChonk Nano](#on-nemochonk-nano)). The rest of this page is NInfer's general server reference; this section is what is
 specific to capy-flash: launchers, profiles, RAM, chat template, CPU threads and client setup.
 
 ## Launchers and profiles
@@ -21,15 +23,16 @@ the profile:
 | `27b` | `Feyd89/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer` | `serve-tp2.sh` | `27b` | 2 |
 | `27b-16gb` | `Feyd89/Qwen3.8-27B-GSQ-3bit-capy-flash` | `serve-27b-16gb.sh` | `27b-16gb` | 1 |
 | `qwen4-35b` | `Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash` | `serve-qwen4-35b.sh` (the artifact's chat template; `NINFER_CHAT_TEMPLATE` names another file) | `35b-a3b` | 2 |
+| `nemochonk-nano` | `Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash` | `serve-nemochonk-nano.sh` (one request at a time, 131,072-token context, MTP with one draft token over the draft shortlist beside the artifact; [KV in RAM up to 1,048,576 tokens](#on-nemochonk-nano)) | none (flags in the launcher) | 2 |
 | `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` | `capy-serve-inkling2-mini.sh` (one request at a time; [images](#vision) need an artifact with its tower and `--vision --vision-device 1`, with which the launcher reserves a smaller context; both drafters (`--spec auto`), `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none; `NINFER_LOOPCD=1` turns LoopCD on; `NINFER_DEVICES=0` = one 32 GB GPU, not verified) | none (flags in the launcher) | 2 |
 
 RAM, disk and download size of each model: [Pick a model](../../README.md#pick-a-model).
 
 Launcher environment (defaults in brackets): `NINFER_HOST` (`127.0.0.1`), `NINFER_PORT` (`8080`),
-`NINFER_MAX_CONTEXT` (the profile's; `253952` for Inkling, `229376` there with `NINFER_LOOPCD=1` and both drafters, with `NINFER_PREFILL_CHUNK` `4096`), `NINFER_MODEL_ID` (`capy-flash` for Flash-Next, `qwen3.8-27b`
-for the 27B, `qwen4-35b-a3b` for Qwen4-35B-A3B, `inkling-2-mini` for Inkling),
+`NINFER_MAX_CONTEXT` (the profile's; `131072` for NemoChonk Nano, `253952` for Inkling, `229376` there with `NINFER_LOOPCD=1` and both drafters, with `NINFER_PREFILL_CHUNK` `4096`), `NINFER_MODEL_ID` (`capy-flash` for Flash-Next, `qwen3.8-27b`
+for the 27B, `qwen4-35b-a3b` for Qwen4-35B-A3B, `inkling-2-mini` for Inkling, `nemochonk-nano` for NemoChonk Nano),
 `NINFER_DEVICES` (`0,1`; `serve-flash-next.sh` switches to `flash-next-1gpu` when it holds one id),
-`NINFER_DEVICE` (`0`, `serve-27b-16gb.sh`), `NINFER_VISION=0` (the two 27B launchers: `--no-vision`) and
+`NINFER_MAX_CONCURRENCY` (`1`, `serve-nemochonk-nano.sh`), `NINFER_DEVICE` (`0`, `serve-27b-16gb.sh`), `NINFER_VISION=0` (the two 27B launchers: `--no-vision`) and
 `NINFER_DRAFTER` (`capy-serve-inkling2-mini.sh`: `auto` or unset `--spec auto --draft-tokens 3`, `1` or `mtp` `--spec mtp
 --draft-tokens 3`, `dflash2` `--spec dflash2 --draft-tokens 3`, `0` no drafter), `NINFER_LOOPCD=1` (the same
 launcher: `--loopcd adaptive`) with `NINFER_LOOPCD_OMEGA` (its `--loopcd-omega`).
@@ -134,6 +137,9 @@ at 1024). `--prefill-chunk N` after the profile fixes the chunk.
   already there, so a start with the artifact on disk costs about what reading the banks directly did. About 10 GB once it runs. The n-gram table (20.8 GB) is never
   loaded: it stays in the artifact file, mapped read-only, and its rows are read in place (keep the artifact on an
   SSD; the page cache keeps the rows in use).
+- **NemoChonk Nano experts.** The MXFP4 routed experts (46 GiB) are page-locked in host RAM, each GPU keeping a
+  VRAM cache of the experts of its ID parity; with the launcher's Host tiers the server needs about 60 GiB free at
+  startup (`install.sh` checks for 60 GiB).
 - **CMA memory (Ubuntu 26.04, Linux 7.0).** The kernel may hold part of the RAM as CMA (`CmaTotal` / `CmaFree` in
   `/proc/meminfo`; the kexec-handover scratch takes about 9 GiB on a 64 GiB machine). Free CMA counts in MemAvailable
   but cannot be page-locked, and pinning more than the RAM outside it stalls the load in reclaim until systemd-oomd
@@ -146,7 +152,7 @@ at 1024). `--prefill-chunk N` after the profile fixes the chunk.
   StateImages and 8 GiB of pinned Host KV. At `--tp 2` an unset `--host-kv-mib` or `--host-state-slots` becomes 0.
   The profiles set them: `flash-next` 4096 MiB + 8 states, `flash-next-1gpu` 1024 MiB + 8, `27b` 8192 MiB + 8,
   `27b-16gb` 4096 MiB + 8, `35b-a3b` 4096 MiB + 8. The server refuses to start when these pinned tiers would leave less than max(4 GiB, 5 %
-  of RAM) available (`NINFER_HOST_TIER_RAM_GUARD=0` skips that check).
+  of RAM) available (`NINFER_HOST_TIER_RAM_GUARD=0` skips that check on the Qwen models).
 - **Page-locked limit (Windows WDDM / WSL2).** When the system grants less pinned memory than the experts need, the
   banks of the least used layers stay in pageable RAM: the CPU reads them in place and the GPUs copy them through a
   pinned staging ring (no prefill streaming for those layers). Slower where pageable, and on prompts long enough to
@@ -180,13 +186,15 @@ never modified).
 
 ## CPU expert threads
 
-Flash-Next computes the routed experts that miss the VRAM cache on the CPU. `--expert-cpu-threads N` (1..64) sets
+Flash-Next and NemoChonk Nano compute the routed experts that miss the VRAM cache on the CPU. `--expert-cpu-threads N` (1..64) sets
 the number of CPU threads that do it; unset, it is chosen at load from the CPUs the process may run on (its
 affinity mask, so `taskset` and cgroup cpusets count; SMT siblings count once):
 
 - GGUF/ggml block expert banks (the 64 GB GSQ-RCO edition): one thread per allowed physical core;
 - NVFP4 expert banks: max(6, cores / 2, 2 per L3 domain);
-- both capped at the core count and at 64;
+- MXFP4 relu² expert banks (NemoChonk Nano), which the CPU decodes to BF16 before its products: one thread per allowed
+  physical core;
+- all capped at the core count and at 64;
 - v0.7.3: when the allowed CPUs have no free SMT sibling (allowed logical CPUs ≤ allowed physical cores, e.g.
   `taskset -c 0-15` on a 16-core / 32-thread CPU, or SMT off) and the count would take every core, one core is
   left to the main thread, which spin-waits on the GPU by default (`NINFER_CUDA_SYNC=spin`) and is not pinned.
@@ -377,5 +385,53 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   [README](../../README.md#inkling-2-mini)). Thinking budgets work. The reasoning EOS
   guard is off for this model (the server prints why at startup).
 - Architecture, validation and limits: [Inkling 2 model reference](../maintainer/inkling2-model.md).
+
+### On NemoChonk Nano
+
+- NemoChonk Nano is Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`), served from its released weights:
+  MXFP4 routed experts as released, the other weights BF16 or the MXFP8 words Mistral's own implementation computes
+  from them ([weight conversion](../weight-conversion.md)). Text only: the checkpoint's vision tower is not converted
+  and `--vision` stops the start.
+- Two GPUs (`--tp 2`): each holds half of the Gated DeltaProduct and attention
+  heads, half of the shared expert and dense FFN, its own copy of the attention K/V and indexer keys, and a VRAM
+  cache of the routed experts of its ID parity. The routed experts stay page-locked in host RAM; an expert that
+  misses the cache is computed by the CPU (AVX-512 BF16, or AVX2 without it) with `--expert-cpu-threads`
+  ([CPU expert threads](#cpu-expert-threads)), never skipped. Long prompts copy only the experts their tokens select.
+- Speculative decoding: `--spec mtp --draft-tokens K` with the checkpoint's MTP layer (one module applied up to three
+  times, so K is 1 to 3; the launcher passes 1, which decoded fastest). With
+  `<stem>.draft_shortlist.txt` beside the artifact (the published repository ships it) the MTP layer proposes only
+  tokens of that list; every draft is still verified over the whole vocabulary, so the list changes which tokens can
+  be drafted, not which are accepted (greedy texts with and without it part only at near-ties). A greedy text with
+  MTP can part from the one without drafts where two tokens are near a tie: the verification computes several
+  positions at once and rounds differently.
+  `--spec off` (or no `--spec`) decodes without drafts.
+- Several requests: `--max-concurrency` up to 8 (`NINFER_MAX_CONCURRENCY` in the launcher) decodes them together; the
+  requests share a K/V pool of `--kv-capacity` tokens (default `--max-context`). With several requests `--spec off`
+  serves more than MTP, which verifies more columns per round.
+- K/V in RAM: `--kv-ram-active` keeps the K/V of the attention and MTP layers in one page-locked host buffer both GPUs
+  read, growing with the conversation, and stages the blocks each step selects into a per-layer region on the GPU;
+  the indexer keys stay in VRAM. The model's whole context fits:
+
+  ```bash
+  NINFER_MAX_CONTEXT=1048576 ./serve-nemochonk-nano.sh /path/to/nemochonk_nano_95b_a7b_mxfp4_a16.ninfer \
+    --kv-capacity 1048576 --kv-ram-active
+  ```
+
+  Where the run is repeatable, the tokens are the same as with the K/V in VRAM. The VRAM it frees goes to the
+  expert cache, which matters most with several long requests.
+- The context cache keeps finished conversations in VRAM and in the Host tiers the launcher sets
+  (`--host-kv-mib 4096 --host-state-slots 8`); at `--tp 2` a parked K/V page is kept once in RAM, since both GPUs
+  hold the same K/V. With `--disk-cache-dir` the conversations of more than 4,096 tokens also go to disk, after
+  `--disk-cache-idle-ms` of inactivity and at a clean shutdown, and a later server resumes them from there.
+- Stops the start: `--vision`, `--lm-head-draft`, `--spec` other than `mtp` or `off`, `--draft-tokens` above 3,
+  `--max-concurrency` above 8, `--spec mtp` on an artifact without its `mtp` component, a `--max-context` above the
+  model's 1,048,576 positions. Refused per request: structured output and grammars, `tool_choice` other than
+  automatic.
+- Chat format: Mistral's template v15 (`[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]`, `[THINK]`,
+  `[TOOL_CALLS]name[ARGS]{json}`), built into the server with the model's tekken tokenizer. `reasoning_effort` takes
+  `low`, `high` (the default) and `max`; the server maps `none`, `minimal` and `off` to `low`, `medium` to `high` and
+  `xhigh` to `max`, and `enable_thinking=false` selects `low`. Requests that set no sampling get Mistral's
+  recommended temperature 1.0, top_p 1.0 and min_p 0.005. The reasoning EOS guard is off for this model.
+- Architecture, validation and limits: [Mistral 5 model reference](../maintainer/mistral5-model.md).
 
 Environment variables (production settings, A/B switches, dumps): [docs/capy-flash/diagnostics.md](../capy-flash/diagnostics.md).

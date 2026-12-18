@@ -7,8 +7,9 @@
 #   --dir DIR          where the release and the model go (default ~/capy-flash)
 #   --model NAME       flash-next (default, Qwen3.8-Flash-Next, 126.6 GB), flash-next-64gb (64 GB of RAM,
 #                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
-#                      qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images)
-#                      or inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
+#                      qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images),
+#                      inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
+#                      or nemochonk-nano (Mistral 5 Nano, two GPUs and 60 GiB of RAM, 58.7 GB, text only)
 #   --version vX.Y.Z   release tag (default: the latest release)
 #   --check            only check the machine, download nothing
 #   --no-model         download the release only
@@ -17,12 +18,13 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-usage: install.sh [--dir DIR] [--model flash-next|flash-next-64gb|27b|27b-16gb|qwen4-35b|inkling2-mini] [--version vX.Y.Z] [--check] [--no-model] [--verify-model]
+usage: install.sh [--dir DIR] [--model flash-next|flash-next-64gb|27b|27b-16gb|qwen4-35b|inkling2-mini|nemochonk-nano] [--version vX.Y.Z] [--check] [--no-model] [--verify-model]
   --dir DIR          where the release and the model go (default ~/capy-flash)
   --model NAME       flash-next (default, Qwen3.8-Flash-Next, 126.6 GB), flash-next-64gb (64 GB of RAM,
                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
-                     qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images)
-                     or inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
+                     qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images),
+                     inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
+                     or nemochonk-nano (Mistral 5 Nano, two GPUs and 60 GiB of RAM, 58.7 GB, text only)
   --version vX.Y.Z   release tag (default: the latest release)
   --check            only check the machine, download nothing
   --no-model         download the release only
@@ -95,7 +97,15 @@ case $model in
     launcher=capy-serve-inkling2-mini.sh
     model_id=inkling-2-mini
     need_ram_gib=8 need_disk_gb=23 need_simd=0 need_gpus=2 ;;
-  *) echo "install.sh: --model must be flash-next, flash-next-64gb, 27b, 27b-16gb, qwen4-35b or inkling2-mini" >&2; exit 2 ;;
+  nemochonk-nano)
+    # Mistral 5 Nano, text only: the release's MXFP4 routed experts stay page-locked in RAM (46 GiB) with a VRAM cache
+    # of the hot ones, and the CPU computes the others (AVX-512 BF16 or AVX2 + FMA).
+    hf_repo=Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash
+    artifact=nemochonk_nano_95b_a7b_mxfp4_a16.ninfer
+    launcher=serve-nemochonk-nano.sh
+    model_id=nemochonk-nano
+    need_ram_gib=60 need_disk_gb=62 need_simd=2 need_gpus=2 ;;
+  *) echo "install.sh: --model must be flash-next, flash-next-64gb, 27b, 27b-16gb, qwen4-35b, inkling2-mini or nemochonk-nano" >&2; exit 2 ;;
 esac
 convert_model=0
 if [ -z "$hf_repo" ] && [ "$fetch_model" = 1 ]; then fetch_model=0; convert_model=1; fi
@@ -135,6 +145,15 @@ if [ "$need_simd" = 1 ]; then
   if [ -z "$missing512" ]; then ok "CPU has AVX-512 F/BW/VL/VNNI"
   elif [ -z "$missing2" ]; then ok "CPU has AVX2/FMA/F16C (no AVX-512 VNNI: the AVX2 expert kernels run)"
   else fail "the CPU lacks$missing2: Flash-Next computes the experts outside VRAM with AVX2 or AVX-512"; fi
+elif [ "$need_simd" = 2 ]; then
+  # NemoChonk Nano's experts outside VRAM run on the CPU: AVX-512 BF16 kernels, or AVX2 + FMA ones.
+  flags=$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null || true)
+  lacks() { for f in "$@"; do case " $flags " in *" $f "*) ;; *) printf ' %s' "$f" ;; esac; done; }
+  missing512=$(lacks avx512f avx512bw avx512vl avx512_bf16 avx2 fma)
+  missing2=$(lacks avx2 fma)
+  if [ -z "$missing512" ]; then ok "CPU has AVX-512 F/BW/VL/BF16"
+  elif [ -z "$missing2" ]; then ok "CPU has AVX2/FMA (no AVX-512 BF16: the AVX2 expert kernels run)"
+  else fail "the CPU lacks$missing2: NemoChonk Nano computes the experts outside VRAM with AVX2 or AVX-512"; fi
 fi
 
 total_gib=$(awk '/^MemTotal:/ {printf "%d", $2 / 1048576}' /proc/meminfo)
@@ -239,7 +258,10 @@ $( case "$model" in 27b|27b-16gb) echo "
 (both drafters are on, same text; the DSpark drafter alone: NINFER_DRAFTER=1 $dir/current/$launcher $dir/models/$model/$artifact)
 (no drafter: NINFER_DRAFTER=0 $dir/current/$launcher $dir/models/$model/$artifact)
 (LoopCD, opt-in for agentic coding, 229,376 tokens of context: NINFER_LOOPCD=1 $dir/current/$launcher $dir/models/$model/$artifact)
-(one 32 GB GPU, not verified: NINFER_DEVICES=0 $dir/current/$launcher $dir/models/$model/$artifact)" ;; esac )
+(one 32 GB GPU, not verified: NINFER_DEVICES=0 $dir/current/$launcher $dir/models/$model/$artifact)" ;;
+  nemochonk-nano) echo "
+(three requests at once: NINFER_MAX_CONCURRENCY=3 $dir/current/$launcher $dir/models/$model/$artifact --spec off)
+(up to 1,048,576 tokens with the KV cache in RAM: NINFER_MAX_CONTEXT=1048576 $dir/current/$launcher $dir/models/$model/$artifact --kv-capacity 1048576 --kv-ram-active)" ;; esac )
 
 then, from another shell (the first start takes a minute or two):
 

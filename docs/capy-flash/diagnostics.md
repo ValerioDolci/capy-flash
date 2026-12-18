@@ -55,6 +55,10 @@ order differs between the two.
 |---|---|---|---|---|
 | `NINFER_QWEN4_VALIDATION` | `1` / unset | Must be set for the token-changing knobs `NINFER_QWEN4_FORCE_TOKENS`, `NINFER_QWEN4_TFDUMP_FORCE`, `NINFER_QWEN4_EXPERT_FREEZE` and `NINFER_QWEN4_REPLAY`. Without it the Program throws and names the knob, so these cannot reach a server by accident. | validation | none by itself |
 
+Mistral 5 (NemoChonk Nano) reads none of these variables: its validation knobs are
+`EngineOptions::validation` ([Mistral 5 model](../maintainer/mistral5-model.md#validating-a-change)), and the
+`NINFER_TP_*` and `NINFER_HOST_TIER_RAM_GUARD` switches below apply to the Qwen models.
+
 ## 3. Performance switches (adopted defaults; unset = production behaviour)
 
 Expert cache and prompt streaming:

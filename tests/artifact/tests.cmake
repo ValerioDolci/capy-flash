@@ -10,6 +10,10 @@ ninfer_add_test(ninfer_artifact_slices_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_slices.cpp"
   LIBRARIES ninfer_artifact)
 
+ninfer_add_test(ninfer_artifact_mxfp4_slices_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp4_slices.cpp"
+  LIBRARIES ninfer_artifact)
+
 ninfer_add_test(ninfer_artifact_sharded_materialization_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sharded_materialization.cpp"
   LIBRARIES ninfer_artifact)

@@ -44,4 +44,12 @@ __device__ __forceinline__ void cta_mbarrier_fence_init() {
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
 }
 
+// Orders this thread's earlier generic-proxy accesses to shared memory (ld.shared, ldmatrix)
+// before later async-proxy accesses (TMA). A consumer runs it before it releases a stage that the
+// next TMA load overwrites: the release alone does not order the two proxies, and the compiler
+// issues the release while the stage's last ldmatrix reads are still in flight.
+__device__ __forceinline__ void fence_proxy_async_shared_cta() {
+    asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
+}
+
 } // namespace ninfer::ops

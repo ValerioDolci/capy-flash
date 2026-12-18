@@ -1,0 +1,61 @@
+#pragma once
+
+#include "models/mistral5/model.h"
+
+#include <filesystem>
+#include <memory>
+#include <span>
+
+namespace ninfer::artifact {
+class Reader;
+struct ParameterReference;
+} // namespace ninfer::artifact
+
+namespace ninfer::models::mistral5 {
+
+// Cold load plan; borrows its Reader until materialization. No device allocation in plan_load.
+class LoadPlan {
+public:
+    ~LoadPlan();
+    LoadPlan(LoadPlan&&) noexcept;
+    LoadPlan& operator=(LoadPlan&&) noexcept;
+    LoadPlan(const LoadPlan&)            = delete;
+    LoadPlan& operator=(const LoadPlan&) = delete;
+
+    [[nodiscard]] const Config& config() const;
+    [[nodiscard]] const ModelWeights& weights() const;
+    [[nodiscard]] const FrontendResources& resources() const;
+    [[nodiscard]] const artifact::MaterializationPlan& materialization() const;
+    // Page-locked bytes the Engine allocates after the weights within the same page-locked limit.
+    void reserve_host_pinned_bytes(std::uint64_t bytes);
+    // Unload and load: the host-mapped bytes an earlier Engine of this process kept.
+    void retain_host_weights(std::shared_ptr<artifact::RetainedHostWeights> retained);
+    [[nodiscard]] std::size_t parameter_count() const;
+    [[nodiscard]] const artifact::ParameterReference& parameter(WeightId id) const;
+    [[nodiscard]] std::span<const WeightUse> uses(WeightId id) const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    explicit LoadPlan(std::unique_ptr<Impl> impl);
+    friend LoadPlan plan_load(const artifact::Reader&, LoadOptions);
+    friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
+                                                    const StartupObserver*);
+    friend std::unique_ptr<Model> materialize_model(LoadPlan&&, ExecutionContext&,
+                                                    const StartupObserver*);
+};
+
+// options.tp == 2 plans one backing per device from the placement in load/sharding.h. The routed
+// expert banks are always one mapped page-locked host copy (ShardAxis::HostMapped).
+[[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options = {});
+// Requires a plan for one device.
+[[nodiscard]] std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
+                                                       const StartupObserver* observer = nullptr);
+// Requires execution.tp == options.tp. Device i of the Model is execution.dev[i].
+[[nodiscard]] std::unique_ptr<Model> materialize_model(LoadPlan&& plan, ExecutionContext& execution,
+                                                       const StartupObserver* observer = nullptr);
+[[nodiscard]] std::unique_ptr<Model> load_model(const std::filesystem::path& path,
+                                                LoadOptions options, DeviceContext& device,
+                                                const StartupObserver* observer = nullptr);
+
+} // namespace ninfer::models::mistral5

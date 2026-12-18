@@ -28,6 +28,9 @@ enum class QType : std::uint16_t {
     GGUF_IQ4_XS  = 15,
     GGUF_Q2_0    = 16,
     Q3_G128_FP16 = 17, // 27b-16gb: 3-bit GSQ body, 48 code bytes per 128 (artifacts store the name)
+    // Mistral 5 routed experts (layout BlockScaleK32): E2M1 codes two per byte, element 2j in the
+    // low nibble of byte j, and one UE8M0 exponent per 32 columns.
+    MXFP4_E2M1_G32_UE8M0 = 18,
 };
 
 enum class QuantLayout : std::uint16_t {

@@ -25,7 +25,7 @@ using MediaAcquirer = std::function<ninfer::OwnedMedia(const ContentPart&)>;
 // - Inkling2: its template maps every name itself (minimal 0.1, low 0.2, medium 0.7, high 0.9,
 //   xhigh and max 0.99) and takes a number in [0, 0.99]; both pass through unchanged.
 // off is none for every family.
-enum class ReasoningEffortFamily : std::uint8_t { Qwen, Qwen4, Inkling2 };
+enum class ReasoningEffortFamily : std::uint8_t { Qwen, Qwen4, Inkling2, Mistral5 };
 
 // The family of a loaded model, from LoadSummary::chat_format.
 [[nodiscard]] ReasoningEffortFamily reasoning_effort_family(ninfer::ChatFormat format) noexcept;

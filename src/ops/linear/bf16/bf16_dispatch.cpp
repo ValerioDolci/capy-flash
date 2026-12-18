@@ -38,6 +38,14 @@ constexpr std::array kShapes{
     ShapeEntry{528, 2304, select_bf16_inkling2<528, 2304>},
     ShapeEntry{512, 2304, select_bf16_inkling2<512, 2304>},
     ShapeEntry{2304, 1536, select_bf16_inkling2<2304, 1536>},
+    // Mistral 5 Nano: the GDP input parent at tp 1 and tp 2, the GDP output at tp 1 and tp 2 (the
+    // latter also the latent MoE up), the latent MoE down and the indexer key|weights.
+    ShapeEntry{18528, 3072, select_bf16_mistral5<18528, 3072>},
+    ShapeEntry{9264, 3072, select_bf16_mistral5<9264, 3072>},
+    ShapeEntry{3072, 1536, select_bf16_mistral5<3072, 1536>},
+    ShapeEntry{3072, 768, select_bf16_mistral5<3072, 768>},
+    ShapeEntry{768, 3072, select_bf16_mistral5<768, 3072>},
+    ShapeEntry{132, 3072, select_bf16_mistral5<132, 3072>},
 };
 } // namespace
 

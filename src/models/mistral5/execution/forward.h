@@ -1,0 +1,329 @@
+#pragma once
+
+// The Text forward of Mistral 5 at one device or at tensor-parallel width 2
+// (docs/maintainer/mistral5-model.md). 40 blocks over a 3-stream wide residual S (FP32 [H,3,T]); a
+// block is a mixer (Gated DeltaProduct or DSA attention) and at most one FFN (dense relu² or latent
+// MoE). Every residual write is fused with the reads that follow it (ops::wide_residual_step): the
+// pending write of the previous sublayer, then this block's attention and shortcut reads.
+//
+// Two streams per rank: M (the rank's stream) runs the residual, the mixer, the shared expert and
+// the dense FFN; R (ForwardRank::routed) runs the router, the latent down projection and the routed
+// experts on the shortcut read, which is ready before the mixer. One event M -> R (shortcut_ready)
+// and one R -> M (routed_ready) per MoE block; each stream has its own workspace arena. The routed
+// partial P (FP32 [L,T]) is joined on M, which at tp 2 sums it across ranks (allreduce_sum_f32,
+// X1), normalizes it and projects it up: the collectives run on the ExecutionContext's streams, so
+// X1 sits on M after the join (step R3 keeps its R name but runs on M). The two-stream form issues
+// the same Ops on the same operands as the serial order M1, R1, R2, M2, M3, M4, R3:
+// ForwardRank::routed = null runs that serial order on M.
+//
+// One template serves execution (Arena = WorkspaceArena) and startup sizing (Arena =
+// WorkspaceLayoutBuilder: the same allocations in the same scopes, each Op replaced by its declared
+// scratch), as the Qwen forward does.
+//
+// Tensor parallelism (load/sharding.h): each rank holds the whole residual and computes the
+// replicated work (connections, router, latent projections, K/V and indexer) on its own copy; the
+// exchanges are X0 (mixer output, BF16 all-reduce), X1 (routed partial, FP32 all-reduce) and X2
+// (shared expert or dense FFN output, BF16 all-reduce). The routed experts run through the expert
+// backend of execution/m5_experts.h; a state without one (the driver's tests) has rank r compute
+// the expert ids [r E/2, (r+1) E/2) of the whole layer banks (ops::moe_bank_relu2,
+// RoutedBankParameters).
+
+#include "core/device.h"
+#include "core/device_scope.h"
+#include "core/gdn_replay_records.h"
+#include "core/layout.h"
+#include "core/linear_attention_state.h"
+#include "core/tensor.h"
+#include "models/mistral5/config.h"
+#include "models/mistral5/execution/kv_staging.h"
+#include "models/mistral5/execution/m5_experts.h"
+#include "models/mistral5/execution/parameters.h"
+#include "models/mistral5/state/decoder_state.h"
+#include "ninfer/ops/allreduce.h"
+#include "ninfer/ops/dsa.h"
+#include "ninfer/ops/wide_residual.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <span>
+#include <cstdint>
+#include <optional>
+#include <type_traits>
+
+namespace ninfer::models::mistral5::execution {
+
+// The columns one forward processes: W columns of B lanes (prefill: W = T, B = 1).
+struct ForwardColumns {
+    std::int32_t width              = 0;
+    std::int32_t batch              = 0;
+    const Tensor* cache_positions   = nullptr; // I32 [W,B]
+    const Tensor* valid_columns     = nullptr; // null or I32 [B]
+    const Tensor* table_rows        = nullptr; // I32 [B]: the lanes' KV execution-table rows
+    std::uint32_t max_visible       = 0;       // envelope: largest visible key count of any column
+    bool prefill                    = true;    // prefill: chunked GDP from scalar slots
+    std::int32_t source_slot        = 0;       // prefill GDP state slots
+    std::int32_t destination_slot   = 0;
+    const Tensor* source_slots      = nullptr; // I32 [B]: GDP state and convolution selectors
+    const Tensor* destination_slots = nullptr; // I32 [B]
+    std::int32_t first_position     = 0;       // absolute position of column 0 (taps)
+    // Speculative verification (W columns per lane): GDP writes its records instead of its
+    // state; the commit folds the accepted prefix (GdpReplayFoldPlan).
+    const GdnReplayRecords* replay_records = nullptr;
+};
+
+// Teacher-forcing and diagnostic taps (execution/m5_tfdump.h): called with the rank-0 tensors
+// after a block (S FP32 [H,3,T]), on the routing (ids I32 [k,T], weights FP32 [k,T]), on the
+// indexer selection (selected I32 [top_k,W,B], counts I32 [W,B]) and on the head's input
+// (x BF16 [H,T]). Execution only; `stream` is rank 0's M stream.
+class ForwardTaps {
+public:
+    virtual ~ForwardTaps()                                               = default;
+    [[nodiscard]] virtual bool wants(std::int32_t block) const           = 0;
+    virtual void hidden(std::int32_t block, const Tensor& streams, std::int32_t first_position,
+                        cudaStream_t stream)                             = 0;
+    virtual void route(std::int32_t block, const Tensor& ids, const Tensor& weights,
+                       std::int32_t first_position, cudaStream_t stream) = 0;
+    virtual void topk(std::int32_t block, const Tensor& selected, const Tensor& counts,
+                      std::int32_t first_position, cudaStream_t stream)  = 0;
+    virtual void final_hidden(const Tensor& x, std::int32_t first_position,
+                              cudaStream_t stream)                       = 0;
+
+    // Intermediates of a block (precision diagnostics): rank `rank`'s tensor `name` of `columns`
+    // columns (BF16 or FP32, [rows, columns] with rows = numel / columns), on that rank's M stream
+    // with its device current. None by default.
+    [[nodiscard]] virtual bool wants_intermediates(std::int32_t /*block*/) const { return false; }
+
+    virtual void intermediate(std::int32_t /*block*/, const char* /*name*/, int /*rank*/,
+                              const Tensor& /*tensor*/, std::int32_t /*columns*/,
+                              std::int32_t /*first_position*/, cudaStream_t /*stream*/) {}
+};
+
+struct ForwardState {
+    const DecoderState* kv           = nullptr; // Main pool (attention blocks)
+    LinearAttentionStatePool* linear = nullptr; // GDP recurrent and convolution state
+    ForwardTaps* taps                = nullptr;
+    // The rank's routed-expert backend (execution/m5_experts.h) and the stored banks of every
+    // expert layer (MoeParameters::moe_layer: the MoE blocks, then the MTP layer); without it the
+    // routed experts run ops::moe_bank_relu2 on the layer banks.
+    M5RoutedExperts* experts = nullptr;
+    std::span<const M5ExpertBank> expert_banks;
+};
+
+// The expert geometry of a Text config (the latent width, the expert width, the routed experts
+// and top-k).
+[[nodiscard]] inline ops::Relu2ExpertGeometry routed_expert_geometry(const TextConfig& config) {
+    return {dimension(config.expert_latent), dimension(config.expert_intermediate),
+            dimension(config.num_experts), dimension(config.experts_per_token)};
+}
+
+// Workspace of the routed experts of one call over [first, last] columns, for either path (the
+// backend's routed() and run(), or ops::moe_bank_relu2).
+[[nodiscard]] inline std::size_t routed_experts_workspace_bytes(const TextConfig& config,
+                                                                std::int32_t last) {
+    const ops::Relu2ExpertGeometry g = routed_expert_geometry(config);
+    return std::max(ops::moe_bank_relu2_workspace_bytes(g.top_k, g.intermediate, last),
+                    M5RoutedExperts::routed_workspace_bytes(g, last) +
+                        M5RoutedExperts::workspace_bytes(g, last));
+}
+
+// The routed stream R of one rank and its two events (created on the rank's device).
+struct RoutedStream {
+    cudaStream_t stream        = nullptr;
+    cudaEvent_t shortcut_ready = nullptr; // recorded on M after the shortcut read
+    cudaEvent_t routed_ready   = nullptr; // recorded on R after the routed partial
+};
+
+// One rank's operands. `config` is the rank's geometry (shard_text_config at tp 2). At tp 2 the
+// rank's M stream must be the ExecutionContext's stream of its device (the collectives run there).
+template <class Arena>
+struct ForwardRank {
+    const TextConfig* config     = nullptr;
+    const Parameters* parameters = nullptr;
+    Arena* work                  = nullptr; // M's arena
+    Arena* routed_work           = nullptr; // R's arena (with `routed`)
+    cudaStream_t stream          = nullptr;
+    std::optional<RoutedStream> routed; // none: the serial order on M
+    DeviceExecutionView execution{};
+    int device = 0;
+    ForwardColumns columns;
+    ForwardState state;
+};
+
+// The two-device transport of an executing tp 2 forward.
+struct ForwardCollectives {
+    const ExecutionContext* execution = nullptr;
+    const ops::PeerEvents* events     = nullptr;
+};
+
+template <class Arena>
+class Forward {
+public:
+    static constexpr bool kExecute = std::is_same_v<Arena, WorkspaceArena>;
+    using Rank                     = ForwardRank<Arena>;
+    using RankTensors              = std::array<Tensor, 2>;
+
+    // One device.
+    Forward(const TextConfig& config, Rank rank, std::int32_t first, std::int32_t last)
+        : Forward(config, std::array<Rank, 2>{std::move(rank), Rank{}}, 1, {}, first, last) {}
+
+    // `width` ranks of `ranks` (rank 0 first). `config` is the logical Text config; [first, last]
+    // is the interval of column counts this forward is planned for.
+    Forward(const TextConfig& config, std::array<Rank, 2> ranks, int width,
+            ForwardCollectives collectives, std::int32_t first, std::int32_t last);
+
+    [[nodiscard]] std::int32_t hidden() const { return dimension(config_.hidden_size); }
+
+    // ids I32 [T] per rank; x_final BF16 [H,T] per rank receives the readout of the last
+    // residual, normalized with text/final_norm (the output head's input and the MTP's hidden).
+    void run(const RankTensors& ids, RankTensors& x_final);
+
+    // One device.
+    void run(const Tensor& ids, Tensor& x_final);
+
+private:
+    // ---- Operands and arenas (forward/core.h) -------------------------------------------------
+    [[nodiscard]] static std::size_t at(int r) { return static_cast<std::size_t>(r); }
+
+    [[nodiscard]] const Parameters& parameters(int r) const { return *r_[at(r)].parameters; }
+
+    [[nodiscard]] const BlockParameters& block(int r, std::size_t b) const {
+        return parameters(r).text.blocks[b];
+    }
+
+    [[nodiscard]] Arena& work(int r) const { return *r_[at(r)].work; }
+
+    [[nodiscard]] Arena& routed_work(int r) const {
+        return r_[at(r)].routed ? *r_[at(r)].routed_work : *r_[at(r)].work;
+    }
+
+    [[nodiscard]] cudaStream_t s(int r) const { return r_[at(r)].stream; }
+
+    [[nodiscard]] cudaStream_t routed_stream(int r) const {
+        return r_[at(r)].routed ? r_[at(r)].routed->stream : r_[at(r)].stream;
+    }
+
+    [[nodiscard]] const ForwardColumns& c(int r) const { return r_[at(r)].columns; }
+
+    [[nodiscard]] const ForwardState& state(int r) const { return r_[at(r)].state; }
+
+    // The per-rank geometry; identical on both ranks.
+    [[nodiscard]] const TextConfig& rc() const { return *r_[0].config; }
+
+    [[nodiscard]] std::int32_t columns() const {
+        if constexpr (kExecute) {
+            return r_[0].columns.width * r_[0].columns.batch;
+        } else {
+            return last_;
+        }
+    }
+
+    template <class Body>
+    void each(Body&& body) {
+        if constexpr (kExecute) {
+            if (width_ == 2) {
+                const ScopedCurrentDevice restore;
+                for (int r = 0; r < width_; ++r) {
+                    ScopedCurrentDevice::select(r_[at(r)].device);
+                    body(r);
+                }
+                return;
+            }
+        }
+        for (int r = 0; r < width_; ++r) { body(r); }
+    }
+
+    [[nodiscard]] RankTensors alloc(DType dtype, std::initializer_list<std::int32_t> shape);
+    [[nodiscard]] RankTensors alloc_routed(DType dtype, std::initializer_list<std::int32_t> shape);
+
+    // Planning: scratch of `bytes` on M's arena (`routed`: R's) of `rank` (every rank: -1).
+    void reserve(std::size_t bytes, int rank = -1, bool routed = false);
+
+    // Rank r's Linear on `stream` with the arena of that stream; in planning its scratch over
+    // [first, last].
+    void linear(int r, const Tensor& x, const LinearParameters& p, Tensor& out,
+                bool routed = false);
+
+    // Rows [row0, row0 + rows) of a contiguous [R,T] matrix as a contiguous [rows,T] tensor: a
+    // view for one column, else a copy into `destination`.
+    Tensor split_rows(int r, const Tensor& source, std::int32_t row0, std::int32_t rows,
+                      const Tensor& destination);
+
+    // At tp 2 one BF16 all-reduce of `x` (the ranks' row-parallel partials) on M; nothing at one
+    // device.
+    void exchange(RankTensors& x, const RankTensors& staging);
+
+    // Rank r's intermediate `name` of block b to the taps that want it (ForwardTaps), read on
+    // the stream that wrote it (`routed`: R).
+    void tap(std::size_t b, const char* name, int r, const Tensor& tensor, bool routed = false);
+
+    // ---- Wide residual (forward/residual.h) -----------------------------------------------------
+    // The pending residual write: the last sublayer's output (u1: the shared expert's, beside the
+    // routed u0) under its connection's write and retention logits; `block` names the block whose
+    // last write it is (its S is tapped right after the write).
+    struct Pending {
+        RankTensors u0, u1;
+        bool second = false;
+        std::array<const ConnectionParameters*, 2> connection{};
+        std::int32_t block = -1;
+        bool ffn           = false; // the FFN's write (else the mixer's)
+    };
+
+    struct Residual {
+        RankTensors streams; // FP32 [H,3,T]
+        std::optional<Pending> pending;
+    };
+
+    // One read of a step: the rank's read logit and norm weight, normalized into `out`.
+    struct Read {
+        std::array<const Tensor*, 2> logit{};
+        std::array<const Tensor*, 2> norm{};
+        RankTensors* out = nullptr;
+    };
+
+    void embed(const RankTensors& ids, Residual& residual);
+    // The pending write (if any), then one or two reads of the updated S (wide_residual_step).
+    void step(Residual& residual, const Read& first, const Read* second);
+    void readout(Residual& residual, RankTensors& x_final);
+    [[nodiscard]] Read attention_read(std::size_t b, RankTensors& out) const;
+    [[nodiscard]] Read shortcut_read(std::size_t b, RankTensors& out) const;
+    [[nodiscard]] Read ffn_read(std::size_t b, RankTensors& out) const;
+    void set_pending(Residual& residual, std::size_t b, const RankTensors& u0,
+                     const RankTensors* u1, bool ffn);
+
+    // ---- Blocks (forward/blocks.h) --------------------------------------------------------------
+    struct Buffers {
+        RankTensors x_mix, sc, x_ffn, u_mix, ffn_out, routed, staging; // M, BF16 [H,T]
+        RankTensors ids, weights, latent, partial;                     // R: [k,T] I32/FP32, [L,T]
+        RankTensors partial_staging;                                   // M: X1 staging FP32 [L,T]
+    };
+
+    Buffers buffers();
+    void run_block(std::size_t b, Residual& residual, Buffers& buffers);
+    void gdp_mixer(std::size_t b, const RankTensors& x, RankTensors& u, const RankTensors& staging);
+    void dsa_mixer(std::size_t b, const RankTensors& x, RankTensors& u, const RankTensors& staging);
+    // R1-R2 on R: router and latent down projection of the shortcut, the routed partial.
+    void moe_routed(std::size_t b, Buffers& buffers);
+    // The join on M: X1 at tp 2, the latent norm and the up projection into buffers.routed.
+    void moe_join(std::size_t b, Buffers& buffers);
+    // tp 2: tells each rank's expert backend that MoE block b's routed all-reduce (X1) is
+    // enqueued on M (M5RoutedExperts::exchanged).
+    void experts_exchanged(std::size_t b);
+    // relu² FFN on M (the shared expert or the dense FFN): up with relu², down, X2 at tp 2.
+    void relu2_ffn(std::size_t b, const RankTensors& x, std::array<const LinearParameters*, 2> up,
+                   std::array<const LinearParameters*, 2> down, std::int32_t intermediate,
+                   RankTensors& out, const RankTensors& staging);
+
+    const TextConfig& config_;
+    std::array<Rank, 2> r_;
+    int width_ = 1;
+    ForwardCollectives tp_;
+    std::int32_t first_ = 1;
+    std::int32_t last_  = 1;
+};
+
+extern template class Forward<WorkspaceArena>;
+extern template class Forward<WorkspaceLayoutBuilder>;
+
+} // namespace ninfer::models::mistral5::execution

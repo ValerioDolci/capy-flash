@@ -141,6 +141,9 @@ struct DeviceKVMirror {
     // (rank 1's kernels and the replayed page copies); the caller awaits its completion.
     cudaStream_t transfer_stream        = nullptr;
     CudaCompletionEvent* transfer_order = nullptr;
+    // The mirror's pages hold the same bytes as the origin's (a replicated KV): a Host page record
+    // holds one copy, which the mirror does not send and restores from as the origin does.
+    bool identical = false;
 };
 
 /** Copyable, non-owning physical-page capability minted by one DeviceKVPagePool. */
@@ -324,6 +327,7 @@ public:
     // (another device's pool of identical page capacity) on `where.stream`. Host transfers move
     // both ranks' halves: a Host page record holds host_replicas() copies of the page, rank 0's
     // first, and the mirror's half travels on `where.transfer_stream`.
+    // With `where.identical` the record holds rank 0's copy only and both ranks restore it.
     void attach_mirror(const DeviceKVPagePool& mirror, DeviceKVMirror where);
 
     void zero_pages(std::span<const DeviceKVPageHandle> pages, cudaStream_t stream = nullptr) const;
@@ -331,7 +335,7 @@ public:
                    cudaStream_t stream = nullptr) const;
 
     [[nodiscard]] std::uint32_t host_replicas() const noexcept {
-        return mirror_ != nullptr ? 2U : 1U;
+        return mirror_ != nullptr && !mirror_where_.identical ? 2U : 1U;
     }
 
     /**
@@ -375,6 +379,8 @@ private:
     void require_no_mirror(const char* what) const;
     void require_host_replicas(const HostKVPageLayout& host) const;
     void order_mirror_transfer() const;
+    // Offset of the mirror's copy in a Host page record (rank 0's own with an identical mirror).
+    [[nodiscard]] std::size_t mirror_replica(const HostKVPageLayout& host) const noexcept;
     void copy_to_host_local(std::span<const DeviceKVPageHandle> source, std::byte* destination,
                             const HostKVPageLayout& host, std::size_t replica_offset,
                             cudaStream_t stream) const;

@@ -672,7 +672,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --expert-cpu-threads <N>\n"
            "    CPU threads of the missing experts; default auto from the machine, logged at "
            "startup: max(6, cores/2, 2 per L3 domain), one per physical core with ggml block "
-           "expert banks.\n"
+           "expert banks and with MXFP4 relu2 banks (Mistral 5).\n"
            "  --expert-cpus <LIST>\n"
            "    CPUs of the missing experts as taskset writes them (0-7,16): one thread per listed "
            "CPU, pinned in that order, SMT siblings allowed; replaces the automatic list and "

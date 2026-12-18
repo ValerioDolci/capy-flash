@@ -130,6 +130,11 @@ class TestPlan(EngineCase):
             [current + "/capy-serve-inkling2-mini.sh", models + "/inkling2-mini/capy-flash-inkling2-mini-nvfp4.ninfer"],
         )
         self.assertEqual((p["env"]["NINFER_DEVICES"], p["gpus"]), ("0,1", 2))
+        p = self.plan("nemochonk-nano")
+        self.assertEqual(
+            p["argv"],
+            [current + "/serve-nemochonk-nano.sh", models + "/nemochonk-nano/nemochonk_nano_95b_a7b_mxfp4_a16.ninfer"],
+        )
 
     def test_usable_gpus_only(self):
         mixed = "0, NVIDIA GeForce GTX 1080, 8192, 6.1\n1, NVIDIA GeForce RTX 5080, 16303, 12.0\n2, NVIDIA GeForce RTX 5080, 16303, 12.0\n"

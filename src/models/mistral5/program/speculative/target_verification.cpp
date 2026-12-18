@@ -1,0 +1,52 @@
+#include "core/device.h"
+#include "models/mistral5/program/internal.h"
+#include "models/mistral5/program/context.h"
+#include "ninfer/ops/scatter.h"
+#include "ninfer/ops/speculative_round.h"
+
+#include <cuda_runtime.h>
+
+namespace ninfer::models::mistral5::execution {
+
+void accept_verified_drafts(ExecutionCore& execution, Tensor& continuation_hidden_store,
+                            TargetVerifyFrameView& frame) {
+    if (frame.forced_targets.data != nullptr) {
+        // Replay: the reference continuation stands in for the computed argmax.
+        CUDA_CHECK(
+            ::ninfer::memcpy_device_async(frame.target_tokens.data, frame.forced_targets.data,
+                                          frame.target_tokens.bytes(), execution.device.stream));
+    }
+    if (frame.proposal_q.data != nullptr) {
+        ops::speculative_accept_sparse_drafts(
+            frame.target_tokens, frame.target_logits, frame.drafts, frame.candidate_ids,
+            frame.proposal_q, frame.current_extents, frame.frontiers, frame.anchors,
+            frame.licensed_tokens, frame.licensed_counts, frame.accepted_drafts,
+            dimension(execution.parameters.model.config().text.vocab_size), frame.sampling, {false},
+            execution.work, execution.device.stream);
+    } else {
+        ops::speculative_accept_greedy_drafts(
+            frame.target_tokens, frame.target_logits, frame.drafts, frame.current_extents,
+            frame.frontiers, frame.anchors, frame.licensed_tokens, frame.licensed_counts,
+            frame.accepted_drafts, dimension(execution.parameters.model.config().text.vocab_size),
+            frame.sampling, execution.work, execution.device.stream);
+    }
+    ops::speculative_select_accepted_hidden(frame.target_hidden, frame.accepted_drafts,
+                                            frame.selected_hidden, execution.device.stream);
+    ops::scatter(frame.selected_hidden, frame.state_destination_slots, continuation_hidden_store,
+                 execution.device.stream);
+}
+
+void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
+                          TextContext& card, TargetVerifyFrameView frame,
+                          ops::CausalAttentionExecutionEnvelope envelope) {
+    if (frame.replay_records == nullptr) {
+        throw std::logic_error("speculative target verify has no ReplaySSM record storage");
+    }
+    card.set_gdn_state_action(GdnStateAction::RecordForReplay, frame.replay_records);
+    card.target_verify_batch(frame.ids, frame.cache_positions, frame.valid_columns,
+                             frame.kv_table_rows, frame.state_source_slots, envelope,
+                             frame.target_hidden, frame.target_logits, frame.target_tokens);
+    accept_verified_drafts(execution, continuation_hidden_store, frame);
+}
+
+} // namespace ninfer::models::mistral5::execution

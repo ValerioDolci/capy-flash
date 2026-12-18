@@ -313,7 +313,8 @@ struct RoutedExpertOptions {
     std::size_t slot_headroom_bytes = kDefaultExpertSlotHeadroomBytes;
     // Host threads computing the missing experts (pinned, spread over the L3 domains); 0 = from the
     // machine at load (process affinity, physical cores, L3 domains: max(6, cores/2, 2 per L3
-    // domain), capped by the cores; 6 on the 9900X).
+    // domain), capped by the cores; 6 on the 9900X; one per physical core for the MXFP4 relu2
+    // banks of Mistral 5).
     std::uint32_t cpu_threads = 0;
     // The executor's CPUs, one thread per entry, pinned in this order (SMT siblings may be
     // listed); replaces the automatic list and cpu_threads. Empty: NINFER_HOST_MOE_CPUS if set,
@@ -447,6 +448,39 @@ enum class MaskedScript : std::uint8_t {
     ThaiLao,
 };
 
+// Residency of the routed experts kept in VRAM, for runs that must compare exactly:
+// FreezeAfterPrompt decides it by the prompt windows alone (decode windows insert nothing),
+// FreezeAll never inserts or evicts.
+enum class ExpertResidencyFreeze : std::uint8_t {
+    Off,
+    FreezeAfterPrompt,
+    FreezeAll,
+};
+
+// Validation knobs of the Mistral 5 Program, for tests and validation drivers (no server flag). The
+// ones that change the generated tokens on purpose (forced tokens, frozen expert residency) are
+// refused unless `enabled`. Files of token sequences hold one whole sequence (prompt and a
+// reference continuation) of decimal ids per line.
+struct ValidationOptions {
+    bool enabled = false;
+    // MTP drafts taken from the matching sequence instead of the MTP layer's proposals.
+    std::filesystem::path mtp_oracle;
+    // Committed tokens taken from the matching sequence (needs `enabled`; with mtp_no_drafts one
+    // token per round).
+    std::filesystem::path forced_tokens;
+    // Every MTP round verifies its anchor alone: the no-draft control of an MTP run.
+    bool mtp_no_drafts = false;
+    // At most this many proposals verified per round; 0 = no cap.
+    std::uint32_t mtp_extent_cap = 0;
+    // Appended logs: one line per verified MTP round with the proposals' log-probabilities; one
+    // line per decode round; the target's top-2 logits of every decoded or verified column.
+    std::filesystem::path mtp_calibration_log;
+    std::filesystem::path round_log;
+    std::filesystem::path top2_log;
+    // Needs `enabled`.
+    ExpertResidencyFreeze expert_freeze = ExpertResidencyFreeze::Off;
+};
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
@@ -556,6 +590,8 @@ struct EngineOptions {
     ContextCacheOptions context_cache;
     ContextCostOptions context_cost;
     StartupObserver startup_observer;
+    // Mistral 5 only.
+    ValidationOptions validation;
     // Structured output: input limits, compilation limits, grammar cache and matcher time budgets
     // (output_constraint.h). Unconstrained requests never read them.
     OutputConstraintLimits constraint_limits;
@@ -847,6 +883,9 @@ enum class ChatFormat : std::uint8_t {
     // xhigh, high, low and off.
     Qwen4,
     Inkling2,
+    // "[THINK]" + reasoning + "[/THINK]" + content; tool calls "[TOOL_CALLS]name[ARGS]{json}"
+    // (Mistral 5, template v15); efforts low, high and max.
+    Mistral5,
 };
 
 [[nodiscard]] constexpr std::string_view chat_format_name(ChatFormat format) noexcept {
@@ -857,6 +896,8 @@ enum class ChatFormat : std::uint8_t {
         return "qwen4";
     case ChatFormat::Inkling2:
         return "inkling2";
+    case ChatFormat::Mistral5:
+        return "mistral5";
     }
     return {};
 }

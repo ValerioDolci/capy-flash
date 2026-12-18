@@ -197,6 +197,28 @@ inkling2_reasoning_effort(RequestedReasoningEffort effort) noexcept {
     return std::nullopt;
 }
 
+// The Mistral 5 template takes low, high and max: none, minimal and off fold to low, medium to
+// high, xhigh to max; adaptive leaves the effort to the template's default.
+std::optional<ninfer::ReasoningEffort>
+mistral5_reasoning_effort(RequestedReasoningEffort effort) noexcept {
+    switch (effort) {
+    case RequestedReasoningEffort::None:
+    case RequestedReasoningEffort::Off:
+    case RequestedReasoningEffort::Minimal:
+    case RequestedReasoningEffort::Low:
+        return ninfer::ReasoningEffort::Low;
+    case RequestedReasoningEffort::Medium:
+    case RequestedReasoningEffort::High:
+        return ninfer::ReasoningEffort::High;
+    case RequestedReasoningEffort::XHigh:
+    case RequestedReasoningEffort::Max:
+        return ninfer::ReasoningEffort::Max;
+    case RequestedReasoningEffort::Adaptive:
+        break;
+    }
+    return std::nullopt;
+}
+
 std::optional<ninfer::ReasoningEffort>
 family_reasoning_effort(RequestedReasoningEffort effort, ReasoningEffortFamily family) noexcept {
     switch (family) {
@@ -206,6 +228,8 @@ family_reasoning_effort(RequestedReasoningEffort effort, ReasoningEffortFamily f
         return qwen4_reasoning_effort(effort);
     case ReasoningEffortFamily::Inkling2:
         return inkling2_reasoning_effort(effort);
+    case ReasoningEffortFamily::Mistral5:
+        return mistral5_reasoning_effort(effort);
     }
     return qwen_reasoning_effort(effort);
 }
@@ -220,6 +244,8 @@ ReasoningEffortFamily reasoning_effort_family(ninfer::ChatFormat format) noexcep
         return ReasoningEffortFamily::Qwen4;
     case ninfer::ChatFormat::Inkling2:
         return ReasoningEffortFamily::Inkling2;
+    case ninfer::ChatFormat::Mistral5:
+        return ReasoningEffortFamily::Mistral5;
     }
     return ReasoningEffortFamily::Qwen;
 }

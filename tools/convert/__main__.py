@@ -10,6 +10,7 @@ import sys
 from collections.abc import Mapping
 
 from .inkling2 import build_model as build_inkling2_model, is_inkling2
+from .mistral5 import build_model as build_mistral5_model, is_mistral5
 from .official_recipes import RECIPES
 from .pipeline import convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
@@ -137,7 +138,11 @@ def main(argv=None):
         base = stack.enter_context(SafetensorsSource(args.model))
         sources = SourceInputs(base, paths, stack)
         companions = {"dflash2": sources["dflash2"]} if "dflash2" in components else {}
-        if is_inkling2(base.config):
+        if is_mistral5(base.root):
+            if companions:
+                raise ValueError("Mistral 5 has no DFlash companions")
+            model = build_mistral5_model(base, components=components, resource_overrides=overrides)
+        elif is_inkling2(base.config):
             model = build_inkling2_model(
                 base, components=components, companions=companions, resource_overrides=overrides
             )

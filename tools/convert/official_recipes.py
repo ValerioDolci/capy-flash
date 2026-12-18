@@ -770,6 +770,13 @@ def inkling2_mini(model, recipe, sources):
     configure(model, recipe, sources)
 
 
+def mistral5_nano(model, recipe, sources):
+    """NemoChonk Nano as published (``mistralai/NemoChonk-Nano-95B-A7B-Preview``): see ``mistral5_recipes.py``."""
+    from .mistral5_recipes import mistral5_nano as configure
+
+    configure(model, recipe, sources)
+
+
 RECIPES = {
     "qwen3_8_27b_gsq3": qwen3_8_27b_gsq3,
     "qwen3_6_27b": qwen3_6_27b,
@@ -791,4 +798,5 @@ RECIPES = {
     "qwen4_nvfp4_rtn_all": qwen4_nvfp4_rtn_all,
     "qwen4_moe_nvfp4": qwen4_moe_nvfp4,
     "inkling2_mini": inkling2_mini,
+    "mistral5_nano": mistral5_nano,
 }

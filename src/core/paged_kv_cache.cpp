@@ -788,6 +788,10 @@ void DeviceKVPagePool::copy_page(DeviceKVPageHandle source, DeviceKVPageHandle d
     }
 }
 
+std::size_t DeviceKVPagePool::mirror_replica(const HostKVPageLayout& host) const noexcept {
+    return mirror_where_.identical ? 0U : host.replica_stride;
+}
+
 void DeviceKVPagePool::order_mirror_transfer() const {
     if (mirror_where_.transfer_stream == nullptr || mirror_where_.transfer_order == nullptr) {
         throw std::logic_error("Paged KV mirror has no Host transfer stream");
@@ -856,7 +860,7 @@ void DeviceKVPagePool::copy_to_host(std::span<const DeviceKVPageHandle> source,
     const HostKVPageLayout& host = destination.layout();
     require_host_replicas(host);
     copy_to_host_local(source, destination.data(), host, 0, stream);
-    if (mirror_ != nullptr) {
+    if (mirror_ != nullptr && !mirror_where_.identical) {
         // Same physical indices on rank 1; its half of each record follows rank 0's.
         const ScopedCurrentDevice scope(mirror_where_.device);
         order_mirror_transfer();
@@ -926,7 +930,7 @@ void DeviceKVPagePool::copy_from_host(HostKVAllocationConstView source,
     if (mirror_ != nullptr) {
         const ScopedCurrentDevice scope(mirror_where_.device);
         order_mirror_transfer();
-        mirror_->copy_from_host_local(source.data(), host, host.replica_stride, destination,
+        mirror_->copy_from_host_local(source.data(), host, mirror_replica(host), destination,
                                       mirror_where_.transfer_stream);
     }
 }
@@ -940,7 +944,7 @@ void DeviceKVPagePool::copy_to_host_buffer(std::span<const DeviceKVPageHandle> s
     for (DeviceKVPageHandle page : source) { (void)physical_index(page); }
     require_host_replicas(host);
     copy_to_host_local(source, destination, host, 0, stream);
-    if (mirror_ != nullptr) {
+    if (mirror_ != nullptr && !mirror_where_.identical) {
         const ScopedCurrentDevice scope(mirror_where_.device);
         order_mirror_transfer();
         mirror_->copy_to_host_local(source, destination, host, host.replica_stride,
@@ -960,7 +964,7 @@ void DeviceKVPagePool::copy_from_host_buffer(const std::byte* source, const Host
     if (mirror_ != nullptr) {
         const ScopedCurrentDevice scope(mirror_where_.device);
         order_mirror_transfer();
-        mirror_->copy_from_host_local(source, host, host.replica_stride, destination,
+        mirror_->copy_from_host_local(source, host, mirror_replica(host), destination,
                                       mirror_where_.transfer_stream);
     }
 }

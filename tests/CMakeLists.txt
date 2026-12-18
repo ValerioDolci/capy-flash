@@ -10,6 +10,7 @@ include(cmake/BenchSupportTests.cmake)
 include(models/qwen3_5/tests.cmake)
 include(models/inkling2/tests.cmake)
 include(models/vision/tests.cmake)
+include(models/mistral5/tests.cmake)
 include(ops/tests.cmake)
 include(cmake/TestLabels.cmake)
 

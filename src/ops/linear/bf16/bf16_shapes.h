@@ -20,6 +20,11 @@ template <int Rows, int K>
 template <int Rows, int K>
 [[nodiscard]] Bf16Launch select_bf16_inkling2(std::int32_t tokens);
 
+// Mistral 5 Nano BF16 projections (shapes/mistral5.cu): the arithmetic of the generic route at
+// every T, on tensor cores at prefill widths.
+template <int Rows, int K>
+[[nodiscard]] Bf16Launch select_bf16_mistral5(std::int32_t tokens);
+
 // Generic BF16 A16 linear (bf16_generic.cu) for every shape the registry does not name.
 void launch_bf16_generic(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 

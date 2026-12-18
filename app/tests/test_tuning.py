@@ -96,6 +96,7 @@ class TestBench(unittest.TestCase):
         self.assertEqual(ids("flash-next", long=True), ["threads", "miss_split", "stream", "kv_ram"])
         self.assertEqual(ids("flash-next-64gb"), ["threads", "stream", "gpus"], "no miss split with GGUF experts")
         self.assertEqual(ids("flash-next-64gb", {"usable_gpus": 1}), ["threads", "stream"])
+        self.assertEqual(ids("nemochonk-nano"), ["threads"], "Mistral 5: the expert CPU threads only")
         self.assertEqual(ids("27b"), [])
         self.assertEqual(ids("27b-16gb", long=True), [])
 

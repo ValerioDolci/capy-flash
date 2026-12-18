@@ -188,24 +188,14 @@ HostCpuTopology host_cpu_topology() {
     return t;
 }
 
-std::int32_t auto_expert_cpu_threads(const HostCpuTopology& topology, bool gguf,
-                                     std::string* reason) {
+namespace {
+
+// Caps the count of a rule at the allowed cores and leaves one to the main thread when it has no
+// free SMT sibling; `reason` gets the rule and the topology.
+std::int32_t finish_auto_threads(const HostCpuTopology& topology, std::int32_t n, std::string why,
+                                 std::string* reason) {
     const std::int32_t cores = std::max<std::int32_t>(1, topology.physical_cores);
-    std::int32_t n           = 0;
-    std::string why;
-    if (gguf) {
-        // ggml block banks: the decode-once kernels are compute-bound below one thread per core
-        // (9900X: 6 -> 12 threads = +4 % decode; 10 vs 12 within 3 %).
-        n   = cores;
-        why = "one per physical core (ggml block banks)";
-    } else {
-        // NVFP4: the dots are bound by the memory bandwidth (9900X: 68 GB/s at 6 threads,
-        // per-expert cost flat from 6 to 12): half the physical cores, at least 6, and at least two
-        // per L3 domain, since one core cannot fill a CCD's link to memory.
-        n   = std::max({std::int32_t{6}, cores / 2, 2 * topology.l3_domains});
-        why = "max(6, cores/2, 2 per L3 domain) (NVFP4 banks, memory-bound)";
-    }
-    n = std::min({n, cores, std::int32_t{64}});
+    n                        = std::min({n, cores, std::int32_t{64}});
     // The main thread spin-waits on the GPU (NINFER_CUDA_SYNC=spin) and is not pinned. With one
     // allowed logical CPU per core (a cpuset such as taskset -c 0-15, or SMT off) it has no free
     // sibling and shares a worker's core: 16 workers on a 16-CPU cpuset dropped decode from ~144
@@ -222,6 +212,33 @@ std::int32_t auto_expert_cpu_threads(const HostCpuTopology& topology, bool gguf,
         if (topology.numa_nodes > 1) *reason += " (bank pages are not NUMA-placed)";
     }
     return n;
+}
+
+} // namespace
+
+std::int32_t auto_expert_cpu_threads(const HostCpuTopology& topology, bool gguf,
+                                     std::string* reason) {
+    const std::int32_t cores = std::max<std::int32_t>(1, topology.physical_cores);
+    if (gguf) {
+        // ggml block banks: the decode-once kernels are compute-bound below one thread per core
+        // (9900X: 6 -> 12 threads = +4 % decode; 10 vs 12 within 3 %).
+        return finish_auto_threads(topology, cores, "one per physical core (ggml block banks)",
+                                   reason);
+    }
+    // NVFP4: the dots are bound by the memory bandwidth (9900X: 68 GB/s at 6 threads, per-expert
+    // cost flat from 6 to 12): half the physical cores, at least 6, and at least two per L3
+    // domain, since one core cannot fill a CCD's link to memory.
+    return finish_auto_threads(
+        topology, std::max({std::int32_t{6}, cores / 2, 2 * topology.l3_domains}),
+        "max(6, cores/2, 2 per L3 domain) (NVFP4 banks, memory-bound)", reason);
+}
+
+std::int32_t auto_relu2_expert_cpu_threads(const HostCpuTopology& topology, std::string* reason) {
+    // MXFP4 relu² banks: the CPU decodes the codes to BF16 before its dots, compute-bound below one
+    // thread per core (9900X, Mistral 5 Nano decode with MTP 1: 6, 8, 10, 12 threads = 136.4,
+    // 140.9, 143.9, 145.1 tok/s).
+    return finish_auto_threads(topology, std::max<std::int32_t>(1, topology.physical_cores),
+                               "one per physical core (MXFP4 relu2 banks, compute-bound)", reason);
 }
 
 std::vector<int> spread_cpus(std::int32_t count) {

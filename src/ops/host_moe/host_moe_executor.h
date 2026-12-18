@@ -138,6 +138,10 @@ struct HostCpuTopology {
 // `reason` (optional) gets a one-line explanation for the startup log.
 [[nodiscard]] std::int32_t auto_expert_cpu_threads(const HostCpuTopology& topology, bool gguf,
                                                    std::string* reason = nullptr);
+// The same for the MXFP4 relu² banks of Mistral 5 (ops/host_relu2), which the CPU decodes to BF16
+// before its dots.
+[[nodiscard]] std::int32_t auto_relu2_expert_cpu_threads(const HostCpuTopology& topology,
+                                                         std::string* reason = nullptr);
 
 // A Linux cpu list as taskset and sysfs write it ("0-7,16,18-19") as cpu ids, in order. Throws
 // std::invalid_argument on anything else (empty items, negative or reversed ranges, ids >= 1024).

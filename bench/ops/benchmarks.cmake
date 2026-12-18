@@ -13,6 +13,7 @@ ninfer_add_op_bench(ninfer_linear_dynamic_grouped_conv_add_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear_dynamic_grouped_conv_add_bench.cu")
 ninfer_add_op_bench(ninfer_gated_delta_net_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/gated_delta_net_bench.cu")
 ninfer_add_op_bench(ninfer_qsa_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/qsa_bench.cu")
+ninfer_add_op_bench(ninfer_dsa_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/dsa_bench.cu")
 ninfer_add_op_bench(ninfer_qsa_staging_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/qsa_staging_bench.cu")
 ninfer_add_op_bench(ninfer_gdn_replay_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/gdn_replay_bench.cu")
 ninfer_add_op_bench(ninfer_rope_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/rope_bench.cu")
@@ -76,6 +77,7 @@ add_executable(ninfer_host_gguf_bench "${CMAKE_CURRENT_LIST_DIR}/bench_host_gguf
 ninfer_internal_includes(ninfer_host_gguf_bench)
 target_link_libraries(ninfer_host_gguf_bench PRIVATE ninfer_host_moe ninfer::json)
 ninfer_add_op_bench(ninfer_moe_bank_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/moe_bank_bench.cu")
+ninfer_add_op_bench(ninfer_moe_relu2_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/moe_relu2_bench.cu")
 ninfer_add_op_bench(ninfer_message_gate_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/message_gate_bench.cu")
 ninfer_add_op_bench(ninfer_message_gate_wide_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/message_gate_wide_bench.cu")
 ninfer_add_op_bench(ninfer_short_conv_record_bench
@@ -86,3 +88,15 @@ ninfer_add_op_bench(ninfer_residual_stream_ops_bench
 ninfer_add_op_bench(ninfer_inkling2_linear_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/inkling2_linear_bench.cu")
 ninfer_add_op_bench(ninfer_inkling2_l2_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/inkling2_l2_bench.cu")
+ninfer_add_op_bench(ninfer_launch_floor_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/launch_floor_bench.cu")
+ninfer_add_op_bench(ninfer_m5_ops_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/m5_ops_bench.cu")
+
+# The relu² routed experts on the CPU (HostRelu2Executor) at the decode's shapes (CPU only).
+add_executable(ninfer_host_relu2_bench "${CMAKE_CURRENT_LIST_DIR}/host_relu2_bench.cpp")
+ninfer_internal_includes(ninfer_host_relu2_bench)
+target_link_libraries(ninfer_host_relu2_bench PRIVATE ninfer_host_relu2)
+# moe_slots_relu2 in a decode chain (CUDA Graph, cold weights) against bytes read / bandwidth.
+ninfer_add_op_bench(ninfer_moe_relu2_chain_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/moe_relu2_chain_bench.cu")
+# The Mistral 5 output head with FP32 logits against the BF16 ops::linear head (decode and verification T).
+ninfer_add_op_bench(ninfer_m5_head_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/m5_head_bench.cu")
+ninfer_add_op_bench(ninfer_gdp_prefill_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/gdp_prefill_bench.cu")
