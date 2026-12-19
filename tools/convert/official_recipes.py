@@ -770,6 +770,13 @@ def inkling2_mini(model, recipe, sources):
     configure(model, recipe, sources)
 
 
+def muse_glimmer_nvfp4(model, recipe, sources):
+    """Muse Glimmer from its NVFP4 serving package, words kept: see ``glimmer_recipes.py``."""
+    from .glimmer_recipes import muse_glimmer_nvfp4 as configure
+
+    configure(model, recipe, sources)
+
+
 def mistral5_nano(model, recipe, sources):
     """NemoChonk Nano as published (``mistralai/NemoChonk-Nano-95B-A7B-Preview``): see ``mistral5_recipes.py``."""
     from .mistral5_recipes import mistral5_nano as configure
@@ -799,4 +806,5 @@ RECIPES = {
     "qwen4_moe_nvfp4": qwen4_moe_nvfp4,
     "inkling2_mini": inkling2_mini,
     "mistral5_nano": mistral5_nano,
+    "muse_glimmer_nvfp4": muse_glimmer_nvfp4,
 }

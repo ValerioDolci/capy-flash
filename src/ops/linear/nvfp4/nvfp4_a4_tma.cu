@@ -47,6 +47,15 @@ void launch_nvfp4_a4_tma_linear(Nvfp4GeometryId problem, const Nvfp4A4Operands& 
     case Nvfp4GeometryId::N5120K3072:
         launch<3072>(p, output, stream);
         return;
+    // The hidden-6656 FFN shards promote their weight codes to L2: one cold call at 96 columns
+    // (128-column tiles) 131 -> 110 us on [19968,6656], 72 -> 57 us on [6656,9984]; no loss at the
+    // 256-column tiles.
+    case Nvfp4GeometryId::N19968K6656:
+        launch<6656, CU_TENSOR_MAP_L2_PROMOTION_L2_128B>(p, output, stream);
+        return;
+    case Nvfp4GeometryId::N6656K9984:
+        launch<9984, CU_TENSOR_MAP_L2_PROMOTION_L2_128B>(p, output, stream);
+        return;
     }
     throw std::invalid_argument("NVFP4 TMA linear: unsupported geometry");
 }

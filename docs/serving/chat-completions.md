@@ -23,7 +23,8 @@ The endpoint supports:
 - nonnegative `max_completion_tokens` and the legacy `max_tokens` spelling; zero performs prompt
   processing without generation;
 - `temperature`, `top_p`, presence/frequency penalties, and signed integer `seed`;
-- the compatible `top_k` (`0..20`) and `min_p` (`0..1`) sampler extensions;
+- the compatible `top_k` (`0` up to the model's cap: 20, 64 on Muse Glimmer; above it HTTP 400 on
+  `top_k`) and `min_p` (`0..1`) sampler extensions;
 - up to four non-empty stop strings, applied to both reasoning and answer output;
 - `n:1` and text-only `modalities`;
 - structured output: `response_format` `text`, `json_object` and `json_schema`, and the

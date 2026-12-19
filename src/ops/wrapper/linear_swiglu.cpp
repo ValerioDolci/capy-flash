@@ -8,6 +8,7 @@
 #include "ops/linear/q3/q3_arena.h"
 #include "ops/linear/q3/q3_linear.h"
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
+#include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_glimmer.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q8/q8_linear_swiglu_plan.h"
@@ -32,9 +33,9 @@ void validate_policy(LinearPolicy policy) {
         throw std::invalid_argument("linear_swiglu: invalid compute policy");
 }
 
-// The gate|up problems, all with K = 5120: the single-device [34816,5120] and its two-device
+// The gate|up problems with K = 5120: the single-device [34816,5120] and its two-device
 // output-row half [17408,5120], and the dense FFN-14336 gate|up [28672,5120] and its half
-// [14336,5120].
+// [14336,5120]; with K = 6656, one two-device rank's half [19968,6656] of a FFN-19968 gate|up.
 constexpr std::int32_t kGateUpRows              = detail::Nvfp4N34816K5120::kOutputRows;
 constexpr std::int32_t kShardGateUpRows         = detail::Nvfp4N17408K5120::kOutputRows;
 constexpr std::int32_t kFfn14336GateUpRows      = detail::Nvfp4N28672K5120::kOutputRows;
@@ -49,12 +50,14 @@ static_assert(detail::Fp8N34816K5120::kOutputRows == kGateUpRows &&
               detail::Nvfp4N14336K5120::kInputRows == kGateUpInputRows);
 
 // The registry, read by registration, workspace sizing and validation: which format runs which
-// gate|up problem. NVFP4 runs every one on its one plan (nvfp4/nvfp4_linear_swiglu_plan.h, the
-// launchers read the output rows from the weight); FP8 and Q3 the [34816,5120] pair; Q4 and Q8
-// the single-device problem.
+// gate|up problem. NVFP4 runs every K = 5120 one on its one plan (nvfp4/nvfp4_linear_swiglu_plan.h,
+// the launchers read the output rows from the weight) and [19968,6656] on its own
+// (nvfp4/nvfp4_linear_swiglu_glimmer.h); FP8 and Q3 the [34816,5120] pair; Q4 and Q8 the
+// single-device problem.
 struct GateUpProblem {
     QType qtype;
     std::int32_t gate_up_rows;
+    std::int32_t input_rows = kGateUpInputRows;
 };
 
 constexpr std::array kGateUpProblems{
@@ -68,21 +71,26 @@ constexpr std::array kGateUpProblems{
     GateUpProblem{QType::FP8_E4M3FN_ROW_BF16, kShardGateUpRows},
     GateUpProblem{QType::Q3_G128_FP16, kGateUpRows},
     GateUpProblem{QType::Q3_G128_FP16, kShardGateUpRows},
+    GateUpProblem{QType::NVFP4, detail::kNvfp4GlimmerGateUpRows,
+                  detail::kNvfp4GlimmerGateUpInputRows},
 };
 
 bool gate_up_problem(std::int32_t gate_up_rows, std::int32_t input_rows) {
-    return input_rows == kGateUpInputRows &&
-           std::any_of(kGateUpProblems.begin(), kGateUpProblems.end(),
-                       [&](const GateUpProblem& p) { return p.gate_up_rows == gate_up_rows; });
+    return std::any_of(kGateUpProblems.begin(), kGateUpProblems.end(), [&](const GateUpProblem& p) {
+        return p.gate_up_rows == gate_up_rows && p.input_rows == input_rows;
+    });
+}
+
+bool glimmer_gate_up(QType qtype, std::int32_t input_rows) {
+    return qtype == QType::NVFP4 && input_rows == detail::kNvfp4GlimmerGateUpInputRows;
 }
 
 } // namespace
 
 bool linear_swiglu_registered(QType qtype, std::int32_t gate_up_rows, std::int32_t input_rows) {
-    return input_rows == kGateUpInputRows &&
-           std::any_of(kGateUpProblems.begin(), kGateUpProblems.end(), [&](const GateUpProblem& p) {
-               return p.qtype == qtype && p.gate_up_rows == gate_up_rows;
-           });
+    return std::any_of(kGateUpProblems.begin(), kGateUpProblems.end(), [&](const GateUpProblem& p) {
+        return p.qtype == qtype && p.gate_up_rows == gate_up_rows && p.input_rows == input_rows;
+    });
 }
 
 std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
@@ -109,6 +117,11 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
     if (qtype == QType::Q4_G64_FP16) {
         return detail::q4_linear_swiglu_capacity_workspace_bytes(
             gate_up_rows, gate_up_rows / 2, input_rows, input_rows, min_tokens, max_tokens);
+    }
+    if (glimmer_gate_up(qtype, input_rows) &&
+        linear_swiglu_registered(qtype, gate_up_rows, input_rows)) {
+        return detail::nvfp4_glimmer_linear_swiglu_workspace_capacity_bytes(policy, min_tokens,
+                                                                            max_tokens);
     }
     if (qtype == QType::NVFP4 && linear_swiglu_registered(qtype, gate_up_rows, input_rows)) {
         return detail::nvfp4_linear_swiglu_workspace_capacity_bytes(policy, min_tokens, max_tokens);
@@ -145,8 +158,8 @@ void validate_linear_swiglu(const Tensor& x, const Weight& gate_up_weight, const
         throw std::invalid_argument("linear_swiglu: x/out must be BF16");
     }
     const std::int32_t t = x.ne[1];
-    const bool shape     = gate_up_problem(gate_up_weight.n, kGateUpInputRows) &&
-                       matches_problem(x, gate_up_weight, out, gate_up_weight.n, kGateUpInputRows);
+    const bool shape     = gate_up_problem(gate_up_weight.n, gate_up_weight.k) &&
+                       matches_problem(x, gate_up_weight, out, gate_up_weight.n, gate_up_weight.k);
     if (t <= 0 || x.ne[2] != 1 || x.ne[3] != 1 || out.ne[1] != t || out.ne[2] != 1 ||
         out.ne[3] != 1 || !shape) {
         throw std::invalid_argument("linear_swiglu: invalid tensor shape");
@@ -220,6 +233,11 @@ void dispatch_linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tenso
         return;
     case QType::NVFP4:
         // Every NVFP4 problem of kGateUpProblems (validated above).
+        if (glimmer_gate_up(gate_up_weight.qtype, gate_up_weight.k)) {
+            detail::nvfp4_glimmer_linear_swiglu_dispatch(x, gate_up_weight, out, policy, ws,
+                                                         stream);
+            return;
+        }
         detail::nvfp4_linear_swiglu_dispatch(x, gate_up_weight, out, policy, ws, stream);
         return;
     case QType::Q8_G32_FP16:

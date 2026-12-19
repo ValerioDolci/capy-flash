@@ -1087,6 +1087,26 @@ void HostExchange::sum_finish(int lane_index, const ExecutionContext& ec) {
     lane.active  = false;
 }
 
+void HostExchange::sum_receive(int lane_index, const ExecutionContext& ec) {
+    require(serves(ec), "HostExchange: serves another device pair");
+    require(lane_index >= 0 && lane_index < kSumLanes, "HostExchange: sum lane out of range");
+    Lane& lane = lanes_[static_cast<std::size_t>(lane_index)];
+    require(lane.active, "HostExchange: sum_receive without sum_begin");
+    const CurrentDeviceGuard guard;
+    for (int rank = 0; rank < 2; ++rank) {
+        const auto r = static_cast<std::size_t>(rank);
+        CurrentDeviceGuard::set(ec.dev[rank]->device);
+        const cudaStream_t stream = ec.dev[rank]->stream;
+        // sum_finish's waits: the inbound data in staging[r], the peer's reads of rank r's host
+        // buffer behind rank r's reads of buffer[r].
+        CUDA_CHECK(cudaStreamWaitEvent(stream, lane.received[r], 0));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, lane.received[1 - r], 0));
+    }
+    lane.buffer  = {};
+    lane.staging = {};
+    lane.active  = false;
+}
+
 // ---- Split-phase lanes over the direct cross-device copy ----------------------------------------
 
 PeerLanes::PeerLanes(const ExecutionContext& ec, bool direct) : direct_(direct) {
@@ -1198,6 +1218,25 @@ void PeerLanes::sum_finish(int lane_index, const ExecutionContext& ec) {
     lane.active  = false;
 }
 
+void PeerLanes::sum_receive(int lane_index, const ExecutionContext& ec) {
+    require(serves(ec), "PeerLanes: serves another device pair");
+    require(lane_index >= 0 && lane_index < kSumLanes, "PeerLanes: sum lane out of range");
+    Lane& lane = lanes_[static_cast<std::size_t>(lane_index)];
+    require(lane.active, "PeerLanes: sum_receive without sum_begin");
+    const CurrentDeviceGuard guard;
+    for (int rank = 0; rank < 2; ++rank) {
+        const auto r = static_cast<std::size_t>(rank);
+        CurrentDeviceGuard::set(ec.dev[rank]->device);
+        const cudaStream_t stream = ec.dev[rank]->stream;
+        // sum_finish's waits: the inbound data in staging[r], the peer's pull of buffer[r].
+        CUDA_CHECK(cudaStreamWaitEvent(stream, lane.received[r], 0));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, lane.received[1 - r], 0));
+    }
+    lane.buffer  = {};
+    lane.staging = {};
+    lane.active  = false;
+}
+
 bool allreduce_sum_split_available(const ExecutionContext& ec, const PeerEvents& events) {
     if (ec.tp != 2 || !ec.dev[0].has_value() || !ec.dev[1].has_value() || !events.live()) {
         return false;
@@ -1238,6 +1277,17 @@ void allreduce_sum_finish(const ExecutionContext& ec, const PeerEvents& events, 
     require(exchange != nullptr && exchange->sum_open(lane),
             "allreduce_sum_finish: the lane has no open call");
     exchange->sum_finish(lane, ec);
+}
+
+void allreduce_sum_receive(const ExecutionContext& ec, const PeerEvents& events, int lane) {
+    if (PeerLanes* lanes = events.peer_lanes(); lanes != nullptr && lanes->sum_open(lane)) {
+        lanes->sum_receive(lane, ec);
+        return;
+    }
+    HostExchange* exchange = events.host_exchange();
+    require(exchange != nullptr && exchange->sum_open(lane),
+            "allreduce_sum_receive: the lane has no open call");
+    exchange->sum_receive(lane, ec);
 }
 
 void allreduce_sum(const std::array<Tensor, 2>& buffer, const std::array<Tensor, 2>& staging,

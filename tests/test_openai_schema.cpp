@@ -1,3 +1,5 @@
+#include "models/qwen3_5/frontend/frontend.h"
+#include "runtime/contract/sampling.h"
 #include "serve/generation_service.h"
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
@@ -950,11 +952,41 @@ int test_stops_and_ranges() {
     failures +=
         check(api_error([&] { (void)parse(body); }).param == "stop", "empty stop string rejected");
 
-    body                                  = base_request();
-    body["top_k"]                         = 21;
-    const GenerationRequest invalid_top_k = parse(body).generation;
-    failures += check(api_error([&] { (void)options(invalid_top_k); }).param == "top_k",
-                      "Engine translator owns sampler value range");
+    // top_k against the loaded model's cap: the translator passes it on, the Engine's sampling
+    // contract refuses it at submit and the error reaches the client as before on the top_k
+    // field (HTTP 400); a model with a 64-candidate sampler (Muse Glimmer) takes up to 64.
+    body                                    = base_request();
+    body["top_k"]                           = 21;
+    const GenerationRequest over_qwen_cap   = parse(body).generation;
+    const ninfer::SamplingOverrides over_20 = options(over_qwen_cap).execution.sampling;
+    failures += check(over_20.top_k == 21, "top_k 21 did not reach the Engine request options");
+    const auto submit_error = [](const ninfer::ModelSamplingDefaults& model,
+                                 const ninfer::SamplingOverrides& sampling) {
+        try {
+            (void)ninfer::runtime::resolve_sampling(model, ninfer::SamplingMode::Thinking,
+                                                    sampling);
+        } catch (const ninfer::RequestError& exception) {
+            return request_error_to_api_error(exception);
+        }
+        return ApiError{.status = 0, .message = "no exception"};
+    };
+    const ApiError qwen_error = submit_error(ninfer::models::qwen3_5::default_sampling(), over_20);
+    failures +=
+        check(qwen_error.status == 400 && qwen_error.type == "invalid_request_error" &&
+                  qwen_error.param == "top_k" && qwen_error.message == "top_k must be in [0,20]",
+              "top_k over a Qwen model's cap is not HTTP 400 on top_k");
+    ninfer::ModelSamplingDefaults wide = ninfer::models::qwen3_5::default_sampling();
+    wide.top_k_cap                     = 64;
+    body["top_k"]                      = 64;
+    failures +=
+        check(submit_error(wide, options(parse(body).generation).execution.sampling).status == 0,
+              "top_k 64 was refused under a 64-candidate cap");
+    body["top_k"] = 65;
+    const ApiError wide_error =
+        submit_error(wide, options(parse(body).generation).execution.sampling);
+    failures += check(wide_error.status == 400 && wide_error.param == "top_k" &&
+                          wide_error.message == "top_k must be in [0,64]",
+                      "top_k over a 64-candidate cap is not HTTP 400 on top_k");
     body["top_k"]                         = 5;
     body["min_p"]                         = 1.1;
     const GenerationRequest invalid_min_p = parse(body).generation;

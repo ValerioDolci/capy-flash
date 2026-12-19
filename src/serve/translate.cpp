@@ -1,6 +1,8 @@
 #include "serve/translate.h"
 #include "serve/request_json.h"
 
+#include "runtime/contract/sampling.h"
+
 #include <nlohmann/json.hpp>
 
 #include <cmath>
@@ -89,9 +91,8 @@ ninfer::SamplingOverrides resolve_sampling_overrides(const SamplingParams& reque
     if (sampling.top_p && (*sampling.top_p < 0.0F || *sampling.top_p > 1.0F)) {
         invalid_sampling("top_p must be in [0,1]", "top_p");
     }
-    if (sampling.top_k && (*sampling.top_k < 0 || *sampling.top_k > 20)) {
-        invalid_sampling("top_k must be in [0,20]", "top_k");
-    }
+    // top_k: the loaded model's sampling contract checks it against its cap when the request is
+    // submitted (InvalidSampling, HTTP 400 on the top_k field).
     if (sampling.min_p && (*sampling.min_p < 0.0F || *sampling.min_p > 1.0F)) {
         invalid_sampling("min_p must be in [0,1]", "min_p");
     }
@@ -219,6 +220,30 @@ mistral5_reasoning_effort(RequestedReasoningEffort effort) noexcept {
     return std::nullopt;
 }
 
+// The Muse Glimmer template raises on every effort but low, medium, high and xhigh (its default is
+// xhigh): none, off and minimal fold to low (it has no thinking switch), max to xhigh; adaptive
+// leaves the effort to the template's default.
+std::optional<ninfer::ReasoningEffort>
+glimmer_reasoning_effort(RequestedReasoningEffort effort) noexcept {
+    switch (effort) {
+    case RequestedReasoningEffort::None:
+    case RequestedReasoningEffort::Off:
+    case RequestedReasoningEffort::Minimal:
+    case RequestedReasoningEffort::Low:
+        return ninfer::ReasoningEffort::Low;
+    case RequestedReasoningEffort::Medium:
+        return ninfer::ReasoningEffort::Medium;
+    case RequestedReasoningEffort::High:
+        return ninfer::ReasoningEffort::High;
+    case RequestedReasoningEffort::XHigh:
+    case RequestedReasoningEffort::Max:
+        return ninfer::ReasoningEffort::XHigh;
+    case RequestedReasoningEffort::Adaptive:
+        break;
+    }
+    return std::nullopt;
+}
+
 std::optional<ninfer::ReasoningEffort>
 family_reasoning_effort(RequestedReasoningEffort effort, ReasoningEffortFamily family) noexcept {
     switch (family) {
@@ -230,6 +255,8 @@ family_reasoning_effort(RequestedReasoningEffort effort, ReasoningEffortFamily f
         return inkling2_reasoning_effort(effort);
     case ReasoningEffortFamily::Mistral5:
         return mistral5_reasoning_effort(effort);
+    case ReasoningEffortFamily::Glimmer:
+        return glimmer_reasoning_effort(effort);
     }
     return qwen_reasoning_effort(effort);
 }
@@ -246,6 +273,8 @@ ReasoningEffortFamily reasoning_effort_family(ninfer::ChatFormat format) noexcep
         return ReasoningEffortFamily::Inkling2;
     case ninfer::ChatFormat::Mistral5:
         return ReasoningEffortFamily::Mistral5;
+    case ninfer::ChatFormat::Glimmer:
+        return ReasoningEffortFamily::Glimmer;
     }
     return ReasoningEffortFamily::Qwen;
 }
@@ -514,6 +543,18 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
         }
     }
     return options;
+}
+
+void validate_server_sampling(const ninfer::ModelSamplingDefaults& defaults,
+                              const ninfer::SamplingOverrides& overrides) {
+    for (const ninfer::SamplingMode mode :
+         {ninfer::SamplingMode::Thinking, ninfer::SamplingMode::NonThinking}) {
+        try {
+            (void)ninfer::runtime::resolve_sampling(defaults, mode, overrides);
+        } catch (const ninfer::RequestError& error) {
+            throw std::invalid_argument(std::string("server sampling options: ") + error.what());
+        }
+    }
 }
 
 } // namespace ninfer::serve

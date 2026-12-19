@@ -1,12 +1,13 @@
 # capy-flash serving
 
-capy-flash serves five models with the same `ninfer-serve` binary: **Qwen3.8-Flash-Next** (MoE; the routed
+capy-flash serves six models with the same `ninfer-serve` binary: **Qwen3.8-Flash-Next** (MoE; the routed
 experts that do not fit in VRAM stay in host RAM and run on the CPU), the dense **Qwen3.8-27B**, on one or
 two 16 GB `sm_120` boards, **Qwen4-35B-A3B** (MoE, every routed expert resident on two 16 GB boards, Vision with `--vision`:
 [Qwen4-35B-A3B](../../README.md#qwen4-35b-a3b)), **Inkling 2 Mini** (MoE, entirely on two 16 GB boards; the published artifact is text only, images with its tower added:
 [On Inkling 2 Mini](#on-inkling-2-mini), [Vision](#vision)) and **NemoChonk Nano** (Mistral 5 Nano, MoE; its MXFP4
 routed experts stay in host RAM with a VRAM cache of the hot ones on two 16 GB boards, the CPU computes the others; text
-only: [On NemoChonk Nano](#on-nemochonk-nano)). The rest of this page is NInfer's general server reference; this section is what is
+only: [On NemoChonk Nano](#on-nemochonk-nano)) and the dense **Muse Glimmer 1.5** (entirely on two 16 GB boards, with its
+DFlash2 drafter; text only: [On Muse Glimmer 1.5](#on-muse-glimmer-15)). The rest of this page is NInfer's general server reference; this section is what is
 specific to capy-flash: launchers, profiles, RAM, chat template, CPU threads and client setup.
 
 ## Launchers and profiles
@@ -24,13 +25,15 @@ the profile:
 | `27b-16gb` | `Feyd89/Qwen3.8-27B-GSQ-3bit-capy-flash` | `serve-27b-16gb.sh` | `27b-16gb` | 1 |
 | `qwen4-35b` | `Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash` | `serve-qwen4-35b.sh` (the artifact's chat template; `NINFER_CHAT_TEMPLATE` names another file) | `35b-a3b` | 2 |
 | `nemochonk-nano` | `Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash` | `serve-nemochonk-nano.sh` (one request at a time, 131,072-token context, MTP with one draft token over the draft shortlist beside the artifact; [KV in RAM up to 1,048,576 tokens](#on-nemochonk-nano)) | none (flags in the launcher) | 2 (1 with `NINFER_DEVICES=0`) |
+| `muse-glimmer` | `Feyd89/Muse-Glimmer-1.5-30B-NVFP4-capy-flash` | `serve-muse-glimmer.sh` (one request at a time, BF16 KV, the artifact's DFlash2 drafter: a round of 7 drafts or an ordinary step, chosen for every step; `--spec off` after the artifact decodes without it, `--spec dflash2` drafts at every step; two ids in `NINFER_DEVICES`) | `muse-glimmer` | 2 |
 | `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` | `capy-serve-inkling2-mini.sh` (one request at a time; [images](#vision) need an artifact with its tower and `--vision --vision-device 1`, with which the launcher reserves a smaller context; both drafters (`--spec auto`), `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none; `NINFER_LOOPCD=1` turns LoopCD on; `NINFER_DEVICES=0` = one 32 GB GPU, not verified) | none (flags in the launcher) | 2 |
 
 RAM, disk and download size of each model: [Pick a model](../../README.md#pick-a-model).
 
 Launcher environment (defaults in brackets): `NINFER_HOST` (`127.0.0.1`), `NINFER_PORT` (`8080`),
 `NINFER_MAX_CONTEXT` (the profile's; `131072` for NemoChonk Nano, `253952` for Inkling, `229376` there with `NINFER_LOOPCD=1` and both drafters, with `NINFER_PREFILL_CHUNK` `4096`), `NINFER_MODEL_ID` (`capy-flash` for Flash-Next, `qwen3.8-27b`
-for the 27B, `qwen4-35b-a3b` for Qwen4-35B-A3B, `inkling-2-mini` for Inkling, `nemochonk-nano` for NemoChonk Nano),
+for the 27B, `qwen4-35b-a3b` for Qwen4-35B-A3B, `inkling-2-mini` for Inkling, `nemochonk-nano` for NemoChonk Nano,
+`muse-glimmer-1.5` for Muse Glimmer 1.5),
 `NINFER_DEVICES` (`0,1`; `serve-flash-next.sh` switches to `flash-next-1gpu` when it holds one id),
 `NINFER_MAX_CONCURRENCY` (`1`, `serve-nemochonk-nano.sh`), `NINFER_DEVICE` (`0`, `serve-27b-16gb.sh`), `NINFER_VISION=0` (the two 27B launchers: `--no-vision`) and
 `NINFER_DRAFTER` (`capy-serve-inkling2-mini.sh`: `auto` or unset `--spec auto --draft-tokens 3`, `1` or `mtp` `--spec mtp
@@ -51,6 +54,7 @@ unless the profile sets it. `ninfer-serve --help` prints the same expansions.
 | `27b` | `--tp 2 --devices 0,1 --kv-dtype int8 --max-context 196608 --device-state-slots 4 --max-concurrency 1 --spec mtp --draft-tokens 3 --vision --vision-device 0 --max-vision-tokens 4096 --host-state-slots 8 --host-kv-mib 8192 --prefill-chunk 2048`; with an artifact that carries the DFlash2 drafter (a `dflash2` component, as `qwen3_8_27b_quasar_nvfp4_dflash2.ninfer`) and no `--spec` on the command line, `--spec dflash2 --draft-tokens 7 --lm-head-draft` instead of `--spec mtp --draft-tokens 3` |
 | `27b-16gb` | `--device 0 --kv-dtype int8 --max-context 65536 --kv-capacity auto --vram-headroom-mib 384 --device-state-slots 2 --max-concurrency 1 --spec mtp --draft-tokens 3 --lm-head-draft --prompt-lookup --embedding-host --vision --vision-device 0 --max-vision-tokens 4096 --host-state-slots 8 --host-kv-mib 4096 --prefill-chunk 2048` |
 | `35b-a3b` | `--tp 2 --devices 0,1 --kv-dtype int8 --experts resident --max-context 262144 --max-concurrency 1 --spec mtp --draft-tokens 3 --round-columns 8 --host-kv-mib 4096 --host-state-slots 8 --embedding-host --prefill-chunk auto` (Qwen4-35B-A3B: every routed expert resident on the GPUs, no elastic KV) |
+| `muse-glimmer` | `--tp 2 --devices 0,1 --kv-dtype bf16 --max-context 786432 --max-concurrency 1 --embedding-host --prefill-chunk 2048`; with an artifact that carries the DFlash2 drafter (a `dflash2` component, as the published `muse-glimmer-1.5-nvfp4.ninfer`) and no `--spec` on the command line, also `--spec auto --draft-tokens 7` |
 
 `flash-next-multi` is `flash-next` for two or three clients at once (agents, several chats): three requests run
 together instead of queueing, the KV of the generating conversations lives in RAM (`--kv-ram-active`) so the VRAM
@@ -437,5 +441,73 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   `xhigh` to `max`, and `enable_thinking=false` selects `low`. Requests that set no sampling get Mistral's
   recommended temperature 1.0, top_p 1.0 and min_p 0.005. The reasoning EOS guard is off for this model.
 - Architecture, validation and limits: [Mistral 5 model reference](../maintainer/mistral5-model.md).
+
+### On Muse Glimmer 1.5
+
+- Muse Glimmer 1.5 is Meta's dense 30B model (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`), served from the NVFP4
+  release as published: the ModelOpt codes, group scales and divisors are copied, nothing is requantized
+  ([weight conversion](../weight-conversion.md)). Text only: the checkpoint's vision tower is not converted and
+  `--vision` stops the start.
+- Two GPUs (`--tp 2`): each holds 16 of the 32 query heads and one of the two KV heads, half of the feed-forward width
+  and half of the output head's rows; the token embedding, the norms and the residual stream are replicated, and the
+  two partial sums of each layer's attention and feed-forward outputs are added across the GPUs. Nothing runs on the
+  CPU. The released model does not fit one 16 GB board; its launcher refuses a single id in `NINFER_DEVICES`.
+- Attention: of the 52 layers, 39 attend over a sliding window of 2,048 tokens with RoPE, and 13 (every fourth) over
+  the whole context without RoPE. The windowed layers keep a fixed ring of K/V per layer, so only the 13 global layers
+  grow with the context: BF16 K/V pages of 6,656 bytes per token on each GPU. `--kv-dtype` must be `bf16`.
+- Context: `--max-context` up to the model's 1,048,576 positions. The profile's 786,432 leave 1.89 GiB free on
+  each 16 GB GPU after startup (the startup line `capacity | KV … | free …`). The whole 1,048,576 fits two GPUs that
+  run nothing else, with about 0.25 GiB free on each (1.62 GiB more of K/V pages per GPU):
+
+  ```bash
+  NINFER_MAX_CONTEXT=1048576 ./serve-muse-glimmer.sh /path/to/muse-glimmer-1.5-nvfp4.ninfer
+  ```
+
+  At such contexts a round of drafts costs much more than an ordinary step (below), so `--spec auto` takes ordinary
+  steps unless the answer gets many drafts accepted.
+- Precision: the feed-forward projections run W4A4 with the checkpoint's static activation scales on prompt chunks of
+  more than 16 tokens, and with BF16 activations (W4A16) when decoding and verifying drafts; the attention
+  projections, the token embedding and the output head are W4A16. The output head applies the checkpoint's output
+  multiplier and logit softcap (20) in FP32 and the logits stay FP32.
+- Speculative decoding: `--spec dflash2 --draft-tokens K` (K from 1 to 15) with the artifact's `dflash2` component,
+  Meta's NVFP4 DFlash2 drafter (`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`, W4A16): it reads five of the
+  target's hidden states and proposes up to 15 tokens per round through the target's token embedding and output
+  head. A verified position computes the same bits as a decode step, so the greedy text is the same with and without
+  the drafter; with sampling, every token is drawn on the host from the target's FP32 logits and a draft is kept only
+  where it equals that draw. `--spec mtp` and `--lm-head-draft` stop the start.
+  A round verifies K + 1 positions over the whole context, so its cost grows with the context much faster than an
+  ordinary step's: `--spec auto --draft-tokens K` (K from 1 to 7) chooses for every step a round or an ordinary step,
+  weighing how many drafts the answer gets accepted against what a round and a step cost at its context (the engine
+  times both at startup and while it runs; [Muse Glimmer model reference](../maintainer/glimmer-model.md#choosing-the-step---spec-auto)).
+  `--profile muse-glimmer` adds `--spec auto --draft-tokens 7` when the artifact has the drafter; `--spec dflash2`
+  drafts at every step, `--spec off` decodes without drafts. Measured on two RTX 5070 Ti (one request, 256 tokens,
+  T 0): about 2.7 times `--spec off` on short prompts and 2.2 times at 67k tokens, as `--spec dflash2`; at 523k
+  tokens 0.98 to 1.29 times `--spec off` by text, where `--spec dflash2` would be 0.88 to 1.30 (from its
+  measured round cost); from about 1M tokens as `--spec off`.
+- Several requests: `--max-concurrency` up to 16 with `--no-prefix-reuse`; the requests share a pool of K/V pages of
+  `--kv-capacity` tokens (default `--max-context`) and decode together in one forward per step. The drafter follows one
+  of them and stops following it once it decodes together with others. The context cache serves one request at a
+  time: a `--max-concurrency` above 1 without `--no-prefix-reuse` stops the start with `Glimmer with
+  --max-concurrency above 1 has no context cache: pass --no-prefix-reuse`. With the launcher:
+
+  ```bash
+  ./serve-muse-glimmer.sh /path/to/muse-glimmer-1.5-nvfp4.ninfer --max-concurrency 3 --no-prefix-reuse
+  ```
+- The context cache (one request at a time, the profile's setting) keeps the last conversation on the GPUs, so a
+  follow-up that extends it reuses its prefix. It has no Host or disk tier: `--disk-cache-dir` stops the start.
+- Stops the start: `--vision`, `--loopcd`, `--mask-scripts`, a `--kv-dtype` other than `bf16`, `--spec` other than
+  `dflash2`, `auto` or `off`, `--draft-tokens` above 15 (above 7 with `--spec auto`), `--lm-head-draft`, `--max-concurrency` above 16 or above 1 without
+  `--no-prefix-reuse`, `--disk-cache-dir`, a `--max-context` above the model's 1,048,576 positions. Refused per
+  request: structured output and grammars, `tool_choice` other than automatic.
+- Chat format: the checkpoint's own Jinja template and tokenizer, carried in the artifact. The model addresses each
+  message (`to=self` for its reasoning, `to=user` for the answer, the tool's name for a call); the server returns the
+  reasoning as reasoning content, the answer as content and the calls as tool calls (one call per message, several
+  calls as consecutive messages). Generation stops at `<|end_of_text|>` and `<|eot|>`; `<|eom|>` ends a message and
+  the model goes on with the next. The reasoning of earlier turns stays in the prompt, as the template writes it.
+- `reasoning_effort` takes `low`, `medium`, `high` and `xhigh` (the template's default when a request names none); the
+  server maps `none`, `minimal` and `off` to `low` and `max` to `xhigh`, and `enable_thinking=false` selects `low`.
+  Requests that set no sampling get the checkpoint's `generation_config.json`: temperature 1.0, top_p 0.95, top_k 64
+  (64 is also the highest top_k accepted). The reasoning EOS guard is off for this model.
+- Architecture, validation and limits: [Muse Glimmer model reference](../maintainer/glimmer-model.md).
 
 Environment variables (production settings, A/B switches, dumps): [docs/capy-flash/diagnostics.md](../capy-flash/diagnostics.md).

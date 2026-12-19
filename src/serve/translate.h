@@ -24,8 +24,10 @@ using MediaAcquirer = std::function<ninfer::OwnedMedia(const ContentPart&)>;
 //   onto those tiers, off is none; a number is rejected.
 // - Inkling2: its template maps every name itself (minimal 0.1, low 0.2, medium 0.7, high 0.9,
 //   xhigh and max 0.99) and takes a number in [0, 0.99]; both pass through unchanged.
+// - Glimmer: its template knows low, medium, high and xhigh only; none, off and minimal fold to
+//   low, max to xhigh, adaptive leaves the template's default (xhigh); a number is rejected.
 // off is none for every family.
-enum class ReasoningEffortFamily : std::uint8_t { Qwen, Qwen4, Inkling2, Mistral5 };
+enum class ReasoningEffortFamily : std::uint8_t { Qwen, Qwen4, Inkling2, Mistral5, Glimmer };
 
 // The family of a loaded model, from LoadSummary::chat_format.
 [[nodiscard]] ReasoningEffortFamily reasoning_effort_family(ninfer::ChatFormat format) noexcept;
@@ -60,5 +62,11 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& req,
 ninfer::RequestOptions to_request_options(const GenerationRequest& req, const ServeOptions& server,
                                           const ResolvedPromptSemantics& semantics,
                                           bool allow_prefix_reuse);
+
+// The process-level sampling overrides (--temperature, --top-k, ...) resolved in both modes
+// through the loaded model's sampling contract, as every request is: a value outside the model's
+// domain (a top_k above its sampler's cap) throws std::invalid_argument.
+void validate_server_sampling(const ninfer::ModelSamplingDefaults& defaults,
+                              const ninfer::SamplingOverrides& overrides);
 
 } // namespace ninfer::serve

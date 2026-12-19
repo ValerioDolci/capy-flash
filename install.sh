@@ -9,7 +9,8 @@
 #                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
 #                      qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images),
 #                      inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
-#                      or nemochonk-nano (Mistral 5 Nano, one or two GPUs and 60 GiB of RAM, 58.7 GB, text only)
+#                      nemochonk-nano (Mistral 5 Nano, one or two GPUs and 60 GiB of RAM, 58.7 GB, text only)
+#                      or muse-glimmer (Muse Glimmer 1.5, two GPUs, 17.6 GB, text only)
 #   --version vX.Y.Z   release tag (default: the latest release)
 #   --check            only check the machine, download nothing
 #   --no-model         download the release only
@@ -18,13 +19,14 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-usage: install.sh [--dir DIR] [--model flash-next|flash-next-64gb|27b|27b-16gb|qwen4-35b|inkling2-mini|nemochonk-nano] [--version vX.Y.Z] [--check] [--no-model] [--verify-model]
+usage: install.sh [--dir DIR] [--model flash-next|flash-next-64gb|27b|27b-16gb|qwen4-35b|inkling2-mini|nemochonk-nano|muse-glimmer] [--version vX.Y.Z] [--check] [--no-model] [--verify-model]
   --dir DIR          where the release and the model go (default ~/capy-flash)
   --model NAME       flash-next (default, Qwen3.8-Flash-Next, 126.6 GB), flash-next-64gb (64 GB of RAM,
                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
                      qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images),
                      inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
-                     or nemochonk-nano (Mistral 5 Nano, one or two GPUs and 60 GiB of RAM, 58.7 GB, text only)
+                     nemochonk-nano (Mistral 5 Nano, one or two GPUs and 60 GiB of RAM, 58.7 GB, text only)
+                     or muse-glimmer (Muse Glimmer 1.5, two GPUs, 17.6 GB, text only)
   --version vX.Y.Z   release tag (default: the latest release)
   --check            only check the machine, download nothing
   --no-model         download the release only
@@ -105,7 +107,15 @@ case $model in
     launcher=serve-nemochonk-nano.sh
     model_id=nemochonk-nano
     need_ram_gib=60 need_disk_gb=62 need_simd=2 need_gpus=1 ;;
-  *) echo "install.sh: --model must be flash-next, flash-next-64gb, 27b, 27b-16gb, qwen4-35b, inkling2-mini or nemochonk-nano" >&2; exit 2 ;;
+  muse-glimmer)
+    # Muse Glimmer 1.5, text only, on two GPUs: the release's NVFP4 weights and its NVFP4 DFlash2 drafter, copied
+    # without requantizing; everything runs on the GPUs.
+    hf_repo=Feyd89/Muse-Glimmer-1.5-30B-NVFP4-capy-flash
+    artifact=muse-glimmer-1.5-nvfp4.ninfer
+    launcher=serve-muse-glimmer.sh
+    model_id=muse-glimmer-1.5
+    need_ram_gib=8 need_disk_gb=21 need_simd=0 need_gpus=2 ;;
+  *) echo "install.sh: --model must be flash-next, flash-next-64gb, 27b, 27b-16gb, qwen4-35b, inkling2-mini, nemochonk-nano or muse-glimmer" >&2; exit 2 ;;
 esac
 convert_model=0
 if [ -z "$hf_repo" ] && [ "$fetch_model" = 1 ]; then fetch_model=0; convert_model=1; fi
@@ -262,7 +272,9 @@ $( case "$model" in 27b|27b-16gb) echo "
   nemochonk-nano) echo "
 (one GPU and 64 GB of RAM: NINFER_DEVICES=0 $dir/current/$launcher $dir/models/$model/$artifact)
 (three requests at once: NINFER_MAX_CONCURRENCY=3 $dir/current/$launcher $dir/models/$model/$artifact --spec off)
-(up to 1,048,576 tokens with the KV cache in RAM: NINFER_MAX_CONTEXT=1048576 $dir/current/$launcher $dir/models/$model/$artifact --kv-capacity 1048576 --kv-ram-active)" ;; esac )
+(up to 1,048,576 tokens with the KV cache in RAM: NINFER_MAX_CONTEXT=1048576 $dir/current/$launcher $dir/models/$model/$artifact --kv-capacity 1048576 --kv-ram-active)" ;;
+  muse-glimmer) echo "
+(without the DFlash2 drafter: $dir/current/$launcher $dir/models/$model/$artifact --spec off)" ;; esac )
 
 then, from another shell (the first start takes a minute or two):
 

@@ -101,6 +101,7 @@ class TestBench(unittest.TestCase):
         )
         self.assertEqual(ids("nemochonk-nano", {"usable_gpus": 1}), ["threads"])
         self.assertEqual(ids("27b"), [])
+        self.assertEqual(ids("muse-glimmer", long=True), [], "Muse Glimmer: two GPUs only, nothing to tune")
         self.assertEqual(ids("27b-16gb", long=True), [])
 
 

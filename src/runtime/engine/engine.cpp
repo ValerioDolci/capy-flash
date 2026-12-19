@@ -13,6 +13,7 @@
 #include "models/qwen3_5/execution/reasoning_eos_guard.h"
 #include "models/inkling2/engine_family.h"
 #include "models/mistral5/engine_family.h"
+#include "models/glimmer/engine_family.h"
 
 #include <algorithm>
 #include <limits>
@@ -76,12 +77,17 @@ public:
         : summary(prompt.summary), prepare(prompt.preparation), sampling_mode(prompt.sampling_mode),
           mistral5(std::move(prompt.value)) {}
 
+    explicit Impl(models::glimmer::EnginePrompt prompt)
+        : summary(prompt.summary), prepare(prompt.preparation), sampling_mode(prompt.sampling_mode),
+          glimmer(std::move(prompt.value)) {}
+
     PromptSummary summary;
     PromptPreparationStats prepare;
     SamplingMode sampling_mode = SamplingMode::Thinking;
     models::qwen3_5::PreparedPrompt value;
     models::inkling2::PreparedPrompt inkling2;
     models::mistral5::PreparedPrompt mistral5;
+    models::glimmer::PreparedPrompt glimmer;
 };
 
 PreparedPrompt::PreparedPrompt() noexcept                            = default;
@@ -104,6 +110,7 @@ const PromptPreparationStats& PreparedPrompt::preparation_stats() const noexcept
 std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
     if (impl_ != nullptr && impl_->inkling2) { return impl_->inkling2.token_ids(); }
     if (impl_ != nullptr && impl_->mistral5) { return impl_->mistral5.token_ids(); }
+    if (impl_ != nullptr && impl_->glimmer) { return impl_->glimmer.token_ids(); }
     return impl_ != nullptr ? impl_->value.token_ids() : std::span<const TokenId>{};
 }
 
@@ -223,6 +230,16 @@ public:
                                                              sampling_defaults);
             return;
         }
+        if (models::glimmer::is_glimmer_artifact(options.artifact_path)) {
+            if (!options.masked_scripts.empty() ||
+                options.loop_contrast.mode != LoopContrast::Off) {
+                throw std::invalid_argument(
+                    "masked scripts and loop contrast are not supported on Glimmer");
+            }
+            glimmer = models::glimmer::EngineFamily::start(options, execution, peer_access, load,
+                                                           sampling_defaults);
+            return;
+        }
         if (options.loop_contrast.mode != LoopContrast::Off) {
             throw std::invalid_argument("loop contrast needs a looped model (Inkling 2)");
         }
@@ -246,6 +263,7 @@ public:
         device.bind_to_current_thread_noexcept();
         inkling2.reset();
         mistral5.reset();
+        glimmer.reset();
         core.emplace<std::monostate>();
         try {
             if (execution.tp == 2) { execution.dev[1]->synchronize(); }
@@ -263,6 +281,7 @@ public:
     Core core;
     std::unique_ptr<models::inkling2::EngineFamily> inkling2; // set for an Inkling 2 artifact
     std::unique_ptr<models::mistral5::EngineFamily> mistral5; // set for a Mistral 5 artifact
+    std::unique_ptr<models::glimmer::EngineFamily> glimmer;   // set for a Glimmer artifact
 };
 
 Engine::Engine(EngineOptions options) {
@@ -286,6 +305,10 @@ PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& cont
     if (impl_->mistral5) {
         return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
             impl_->mistral5->prepare(std::move(input), control)));
+    }
+    if (impl_->glimmer) {
+        return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+            impl_->glimmer->prepare(std::move(input), control)));
     }
     auto prepared      = impl_->active->frontend.prepare(std::move(input), control);
     PromptSummary info = prepared.summary();
@@ -311,6 +334,10 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
     if (impl_->mistral5) {
         return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
             impl_->mistral5->prepare_tokens(std::move(token_ids), allow_prefix_identity)));
+    }
+    if (impl_->glimmer) {
+        return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+            impl_->glimmer->prepare_tokens(std::move(token_ids), allow_prefix_identity)));
     }
     if (token_ids.size() > impl_->active->capacity) {
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
@@ -339,6 +366,10 @@ PreparedPrompt Engine::prepare_continuation(PromptInput input, std::span<const T
         return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
             impl_->mistral5->prepare_continuation(std::move(input), appended, control)));
     }
+    if (impl_->glimmer) {
+        return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+            impl_->glimmer->prepare_continuation(std::move(input), appended, control)));
+    }
     auto prepared =
         impl_->active->frontend.prepare_continuation(std::move(input), appended, control);
     PromptSummary info = prepared.summary();
@@ -356,6 +387,7 @@ ReasoningGuardTokens Engine::reasoning_guard_tokens() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->inkling2) { return impl_->inkling2->reasoning_guard_tokens(); }
     if (impl_->mistral5) { return impl_->mistral5->reasoning_guard_tokens(); }
+    if (impl_->glimmer) { return impl_->glimmer->reasoning_guard_tokens(); }
     return impl_->active->frontend.reasoning_guard_tokens();
 }
 
@@ -363,6 +395,7 @@ void Engine::configure_reasoning_eos_guard(bool enabled) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->inkling2) { return impl_->inkling2->configure_reasoning_eos_guard(enabled); }
     if (impl_->mistral5) { return impl_->mistral5->configure_reasoning_eos_guard(enabled); }
+    if (impl_->glimmer) { return impl_->glimmer->configure_reasoning_eos_guard(enabled); }
     models::qwen3_5::execution::ReasoningEosGuardConfig config;
     config.enabled = enabled;
     if (enabled) {
@@ -385,6 +418,7 @@ std::vector<TokenId> Engine::tokenize_text(std::string_view text) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->inkling2) { return impl_->inkling2->tokenize_text(text); }
     if (impl_->mistral5) { return impl_->mistral5->tokenize_text(text); }
+    if (impl_->glimmer) { return impl_->glimmer->tokenize_text(text); }
     return impl_->active->frontend.tokenize_text(text);
 }
 
@@ -392,6 +426,7 @@ std::string Engine::detokenize_text(std::span<const TokenId> token_ids) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->inkling2) { return impl_->inkling2->detokenize_text(token_ids); }
     if (impl_->mistral5) { return impl_->mistral5->detokenize_text(token_ids); }
+    if (impl_->glimmer) { return impl_->glimmer->detokenize_text(token_ids); }
     return impl_->active->frontend.detokenize_text(token_ids);
 }
 
@@ -416,6 +451,9 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
     if (impl_->mistral5) {
         return impl_->mistral5->score(std::move(prompt.impl_->mistral5), first_target, expected);
     }
+    if (impl_->glimmer) {
+        return impl_->glimmer->score(std::move(prompt.impl_->glimmer), first_target, expected);
+    }
     std::vector<float> result = std::visit(
         [&](auto& core) -> std::vector<float> {
             using CoreState = std::remove_cvref_t<decltype(core)>;
@@ -436,6 +474,7 @@ std::uint32_t Engine::count_tokens(PromptInput input, const PreparationControl& 
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->inkling2) { return impl_->inkling2->count_tokens(std::move(input), control); }
     if (impl_->mistral5) { return impl_->mistral5->count_tokens(std::move(input), control); }
+    if (impl_->glimmer) { return impl_->glimmer->count_tokens(std::move(input), control); }
     return impl_->active->frontend.count_tokens(std::move(input), control);
 }
 
@@ -522,6 +561,14 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                                     observation, pending_deadline),
             resolved_sampling));
     }
+    if (impl_->glimmer) {
+        return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
+            impl_,
+            impl_->glimmer->submit(std::move(prompt.impl_->glimmer), prompt_summary,
+                                   prepare_seconds, std::move(resolved_options), consumer_mode,
+                                   observation, pending_deadline),
+            resolved_sampling));
+    }
     return std::visit(
         [&](auto& core) -> GenerationHandle {
             using CoreState = std::remove_cvref_t<decltype(core)>;
@@ -562,6 +609,7 @@ MemorySummary Engine::memory_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->inkling2) { return impl_->inkling2->memory_summary(); }
     if (impl_->mistral5) { return impl_->mistral5->memory_summary(); }
+    if (impl_->glimmer) { return impl_->glimmer->memory_summary(); }
     return std::visit(
         [](const auto& core) -> MemorySummary {
             using CoreState = std::remove_cvref_t<decltype(core)>;
@@ -578,6 +626,7 @@ MediaCacheSummary Engine::media_cache_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->inkling2) { return impl_->inkling2->media_cache_summary(); }
     if (impl_->mistral5) { return impl_->mistral5->media_cache_summary(); }
+    if (impl_->glimmer) { return impl_->glimmer->media_cache_summary(); }
     return impl_->active->frontend.media_cache_summary();
 }
 
@@ -585,6 +634,7 @@ RuntimeStats Engine::runtime_stats() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->inkling2) { return impl_->inkling2->runtime_stats(); }
     if (impl_->mistral5) { return impl_->mistral5->runtime_stats(); }
+    if (impl_->glimmer) { return impl_->glimmer->runtime_stats(); }
     return std::visit(
         [](const auto& core) -> RuntimeStats {
             using CoreState = std::remove_cvref_t<decltype(core)>;
@@ -601,6 +651,7 @@ bool Engine::is_available() const {
     if (impl_ == nullptr) { return false; }
     if (impl_->inkling2) { return impl_->inkling2->is_available(); }
     if (impl_->mistral5) { return impl_->mistral5->is_available(); }
+    if (impl_->glimmer) { return impl_->glimmer->is_available(); }
     return std::visit(
         [](const auto& core) {
             using CoreState = std::remove_cvref_t<decltype(core)>;
@@ -615,6 +666,7 @@ bool Engine::is_available() const {
 
 std::shared_ptr<artifact::RetainedHostWeights> Engine::release_host_weights() {
     if (impl_ != nullptr && impl_->mistral5) { return nullptr; }
+    if (impl_ != nullptr && impl_->glimmer) { return nullptr; }
     if (impl_ == nullptr || impl_->inkling2 || impl_->active == nullptr ||
         impl_->active->model == nullptr) {
         return nullptr;
@@ -649,6 +701,7 @@ void Engine::reset_memory_peaks() noexcept {
     if (impl_ == nullptr) { return; }
     if (impl_->inkling2) { return impl_->inkling2->reset_memory_peaks(); }
     if (impl_->mistral5) { return impl_->mistral5->reset_memory_peaks(); }
+    if (impl_->glimmer) { return impl_->glimmer->reset_memory_peaks(); }
     std::visit(
         [](auto& core) {
             using CoreState = std::remove_cvref_t<decltype(core)>;

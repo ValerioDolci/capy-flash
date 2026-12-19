@@ -1,0 +1,163 @@
+{
+ "about": "What the constants and the cost table of drafter_tuning.h were set from (docs/maintainer/glimmer-model.md, Choosing the step: --spec auto). The table is the shape between its knots: the startup timing scales every knot the capacity holds, and the measured steps follow.",
+ "status": "tuned on the build with the choice (gl/auto 2f1e0d5d5, then 2b5215011, on gl/int 84c164698); checked on 2b5215011",
+ "board": "2x RTX 5070 Ti 16 GB (sm_120, PCIe 5.0 x8 without P2P), tp 2, perf-max clocks, driver 595.99.02, CUDA 13.1",
+ "artifact": "glimmer-1.5-nvfp4.ninfer (Muse Glimmer 1.5 NVFP4 with the dflash2 component)",
+ "serving": "--profile muse-glimmer (786 432 tokens, prefill chunk 2048, --embedding-host), one request at a time, 256 tokens, T 0",
+ "k": 7,
+ "constants": {
+  "kPriorMean": 2.5,
+  "kPriorRounds": 1,
+  "kWeight": 0.05,
+  "kProbeRounds": 3,
+  "kMargin": 0.0,
+  "kProbeShare": 0.01
+ },
+ "measured": {
+  "how": "round = decode time / rounds of --spec dflash2 (and of --spec auto where it took only rounds), step = decode time / (tokens - 1) of --spec off",
+  "costs_ms": [
+   {
+    "context": "168-477",
+    "round": 14.83,
+    "step": 10.56
+   },
+   {
+    "context": "67121-68000",
+    "round": 18.05,
+    "step": 11.18
+   },
+   {
+    "context": "523227-524100",
+    "round": 48.54,
+    "step": 14.85
+   }
+  ],
+  "accepted_per_round": {
+   "short corto (prose, Italian)": 2.04,
+   "short codice": 3.4,
+   "short ragionamento": 4.0,
+   "short tool": 2.31,
+   "67k prose": 1.83,
+   "67k code": 2.64,
+   "67k reasoning": 3.25,
+   "523k prose": 1.86,
+   "523k code": 2.55,
+   "523k reasoning": 3.25,
+   "all, per round": 2.65
+  },
+  "startup_ms": {
+   "how": "the startup timing of 2b5215011 (five calls per kind, median of the last three), --max-context 786432 and 1048576",
+   "round_step": [
+    {
+     "position": 2049,
+     "round": 15.34,
+     "step": 10.62
+    },
+    {
+     "position": 16384,
+     "round": 16.03,
+     "step": 10.74
+    },
+    {
+     "position": 65536,
+     "round": 17.78,
+     "step": 11.16
+    },
+    {
+     "position": 262144,
+     "round": 31.69,
+     "step": 12.76
+    },
+    {
+     "position": 524288,
+     "round": 48.93,
+     "step": 14.9
+    },
+    {
+     "position": 786424,
+     "round": 65.86,
+     "step": 17.02
+    },
+    {
+     "position": 1048568,
+     "round": 82.92,
+     "step": 19.08
+    }
+   ],
+   "against the table": "within 4 % at every knot (the shortest knot's round 3.6 % above the table, taken at 0.2-0.5k)"
+  }
+ },
+ "table_ms": [
+  {
+   "context": 2048,
+   "round": 14.8,
+   "step": 10.6,
+   "from": "measured at 0.2-0.5k"
+  },
+  {
+   "context": 16384,
+   "round": 15.6,
+   "step": 10.7,
+   "from": "linear between 0.3k and 67k"
+  },
+  {
+   "context": 65536,
+   "round": 18.0,
+   "step": 11.2,
+   "from": "measured at 67k"
+  },
+  {
+   "context": 262144,
+   "round": 31.1,
+   "step": 12.8,
+   "from": "linear between 67k and 523k"
+  },
+  {
+   "context": 524288,
+   "round": 48.5,
+   "step": 14.9,
+   "from": "measured at 523k"
+  },
+  {
+   "context": 1048576,
+   "round": 83.5,
+   "step": 19.1,
+   "from": "linear beyond 523k (the step agrees with 52.4 tok/s measured at 1 047k on an earlier build)"
+  }
+ ],
+ "choices": {
+  "kPriorMean": "about the mean over all texts (2.65), rounded down: a request at 523k starts with rounds (pays from 2.27) and at 1M with ordinary steps",
+  "kProbeRounds": "the first session restarted nothing and gave a probe the weight 0.5: at 523k prose (1.86 accepted, rounds pay from 2.27) lucky probes brought 28 rounds back among 175 ordinary steps, 0.955 times --spec off; a probe that restarts the running mean from the mean held as 3 rounds limits that to the few rounds the next acceptances take to pull the mean down",
+  "kMargin": "0: the costs are measured, ties cost nothing",
+  "kProbeShare": "a probe's expected loss at most 1 % of the ordinary steps' time"
+ },
+ "check": {
+  "how": "--spec auto of 2b5215011 against --spec off and dflash2 K 7 (off at 523k in the same session, the rest one session before with the same code paths), 256 tokens, T 0",
+  "decode_tok_s": {
+   "short (8 requests)": {
+    "off": 94.61,
+    "dflash2": 254.63,
+    "auto": 253.87
+   },
+   "67k (3 turns)": {
+    "off": 89.45,
+    "dflash2": 192.68,
+    "auto": 192.4
+   },
+   "523k prose / code / reasoning": {
+    "off": [
+     67.32,
+     67.32,
+     67.32
+    ],
+    "auto": [
+     65.7,
+     73.63,
+     87.07
+    ]
+   }
+  },
+  "worst against the better fixed mode": "0.976 (523k prose: 16 rounds, 208 ordinary steps)",
+  "texts": "the same as --spec off on all 14 requests"
+ }
+}

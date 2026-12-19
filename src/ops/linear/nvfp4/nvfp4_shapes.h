@@ -45,4 +45,18 @@ extern const Nvfp4LinearShape kNvfp4N1280K2560;
 extern const Nvfp4LinearShape kNvfp4N248320K2560;
 extern const Nvfp4LinearShape kNvfp4N2560K6144;
 extern const Nvfp4LinearShape kNvfp4N2560K640;
+// Hidden 6656 (FFN 19968, 32/2 attention heads of 128): the two-device rank shapes, then the
+// one-device parents.
+extern const Nvfp4LinearShape kNvfp4N4352K6656;
+extern const Nvfp4LinearShape kNvfp4N6656K2048;
+extern const Nvfp4LinearShape kNvfp4N19968K6656;
+extern const Nvfp4LinearShape kNvfp4N6656K9984;
+extern const Nvfp4LinearShape kNvfp4N2048K6656;
+extern const Nvfp4LinearShape kNvfp4N1024K6656;
+extern const Nvfp4LinearShape kNvfp4N6656K33280;
+extern const Nvfp4LinearShape kNvfp4N8704K6656;
+extern const Nvfp4LinearShape kNvfp4N6656K4096;
+extern const Nvfp4LinearShape kNvfp4N39936K6656;
+extern const Nvfp4LinearShape kNvfp4N6656K19968;
+extern const Nvfp4LinearShape kNvfp4N4096K6656;
 } // namespace ninfer::ops::detail

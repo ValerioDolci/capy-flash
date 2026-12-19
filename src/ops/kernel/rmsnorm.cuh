@@ -291,4 +291,61 @@ __launch_bounds__(256) __global__
     }
 }
 
+// rmsnorm_generic_kernel's arithmetic at a row width D fixed at compile time, for the ungated
+// epilogues: thread t squares and adds elements t, t + 256, ... in that order and the block adds
+// the 256 partial sums over the same tree, so every output bit is the generic kernel's at d = D.
+// The row's loads (x and the weight) are all issued before the sum and x stays in registers for
+// the epilogue; the tree's last five steps run on warp shuffles, which add the same pairs. `d`
+// is D, passed at run time so the mean takes the generic kernel's division.
+template <RmsEpilogue Epilogue, int D>
+__launch_bounds__(256) __global__
+    void rmsnorm_generic_fixed_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
+                                      __nv_bfloat16* out, std::int32_t d, std::int64_t rows,
+                                      float eps) {
+    static_assert(!is_gated(Epilogue));
+    constexpr int kBlock = 256;
+    static_assert(D % kBlock == 0);
+    constexpr int kPerThread = D / kBlock;
+    const std::int64_t row   = static_cast<std::int64_t>(blockIdx.x);
+    if (row >= rows) { return; }
+
+    const std::int64_t base = row * static_cast<std::int64_t>(D);
+    const int t             = static_cast<int>(threadIdx.x);
+    float values[kPerThread];
+    float weights[kPerThread];
+#pragma unroll
+    for (int k = 0; k < kPerThread; ++k) {
+        values[k]  = __bfloat162float(x[base + t + k * kBlock]);
+        weights[k] = __bfloat162float(weight[t + k * kBlock]);
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kPerThread; ++k) { sum += values[k] * values[k]; }
+
+    __shared__ float scratch[kBlock];
+    __shared__ float inv_shared;
+    scratch[t] = sum;
+    __syncthreads();
+#pragma unroll
+    for (int stride = kBlock / 2; stride >= kWarpSize; stride >>= 1) {
+        if (t < stride) { scratch[t] += scratch[t + stride]; }
+        __syncthreads();
+    }
+    if (t < kWarpSize) {
+        float partial = scratch[t];
+#pragma unroll
+        for (int stride = kWarpSize / 2; stride > 0; stride >>= 1) {
+            partial += __shfl_down_sync(kFullWarpMask, partial, stride);
+        }
+        if (t == 0) { inv_shared = rsqrtf(partial / static_cast<float>(d) + eps); }
+    }
+    __syncthreads();
+    const float inv = inv_shared;
+#pragma unroll
+    for (int k = 0; k < kPerThread; ++k) {
+        out[base + t + k * kBlock] =
+            __float2bfloat16_rn(rmsnorm_epilogue<Epilogue>(values[k], inv, weights[k], 0.0f));
+    }
+}
+
 } // namespace ninfer::ops

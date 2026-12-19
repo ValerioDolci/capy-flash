@@ -47,6 +47,9 @@ set(ninfer_op_tests
   short_conv_record
   dspark_draft
   dflash2_draft
+  glimmer_draft
+  glimmer_norm
+  glimmer_argmax
   depth_attention
   message_gate
   message_gate_batch
@@ -88,6 +91,11 @@ ninfer_add_op_test(ninfer_decode_policy_routes_test
 add_test(NAME ninfer_allreduce_f32_copy_test COMMAND ninfer_allreduce_f32_test)
 set_tests_properties(ninfer_allreduce_f32_copy_test PROPERTIES ENVIRONMENT "NINFER_TP_XIN_KERNEL=0"
                      SKIP_RETURN_CODE 77)
+# swiglu_linear against silu_mul + Linear bit for bit (the hidden-6656 down projection).
+ninfer_add_op_test(ninfer_swiglu_linear_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_swiglu_linear.cpp"
+  LIBRARIES ninfer_linear_test_support)
+
 # Q8 prefill on int8 tensor cores (ops/linear/q8/q8_a8.h) against an exact float oracle.
 ninfer_add_op_test(ninfer_q8_a8_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_a8.cu"
@@ -213,6 +221,10 @@ ninfer_add_op_test(ninfer_sliding_window_attention_test
 
 ninfer_add_op_test(ninfer_relative_sink_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_relative_sink_attention.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_glimmer_attention_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_attention.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_kv_cache_append_test
@@ -343,3 +355,9 @@ ninfer_add_op_test(ninfer_yarn_test
 ninfer_add_op_test(ninfer_moe_grouped_scan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_grouped_scan.cu"
   LIBRARIES ninfer_core)
+
+# glimmer_embedding_nvfp4 and glimmer_head against FP64 oracles; one part per run with its argument
+# (embedding, head or columns).
+ninfer_add_op_test(ninfer_glimmer_head_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_head.cpp"
+  LIBRARIES ninfer_ops)

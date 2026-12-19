@@ -518,12 +518,26 @@ int main() {
                           sampling.sampling_overrides.frequency_penalty == -0.5F &&
                           sampling.sampling_overrides.seed == 0,
                       "server sampling flags did not preserve explicit values and zeros");
+    // --top-k is bounded by the loaded model's cap, checked at start through its sampling
+    // contract (validate_server_sampling): over 20 a Qwen model refuses, Muse Glimmer takes 64.
+    const ServeOptions wide_top_k = parse({"ninfer-serve", "model.ninfer", "--top-k", "64"});
+    failures += check(wide_top_k.sampling_overrides.top_k == 64, "--top-k 64 was not parsed");
     bool oversized_top_k_rejected = false;
     try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--top-k", "21"});
-    } catch (const std::invalid_argument&) { oversized_top_k_rejected = true; }
+        validate_server_sampling(ninfer::ModelSamplingDefaults{}, wide_top_k.sampling_overrides);
+    } catch (const std::invalid_argument& error) {
+        oversized_top_k_rejected =
+            std::string(error.what()) == "server sampling options: top_k must be in [0,20]";
+    }
     failures += check(oversized_top_k_rejected,
-                      "server accepted top_k beyond the executable candidate domain");
+                      "server start accepted --top-k beyond the model's top-20 cap");
+    ninfer::ModelSamplingDefaults wide_model;
+    wide_model.top_k_cap = 64;
+    bool wide_accepted   = true;
+    try {
+        validate_server_sampling(wide_model, wide_top_k.sampling_overrides);
+    } catch (const std::invalid_argument&) { wide_accepted = false; }
+    failures += check(wide_accepted, "server start refused --top-k 64 under a 64-candidate cap");
 
     // --mask-scripts: off by default, every group by name, the non-latin preset, refusals.
     {
@@ -1348,6 +1362,33 @@ int main() {
             moe35.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
             moe35.speculative.draft_tokens == 3 && moe35.speculative.round_columns == 8,
         "--profile 35b-a3b does not apply the Qwen4-35B-A3B configuration");
+    // --profile muse-glimmer: no drafter without the artifact's DFlash2 component ("model.ninfer"
+    // does not exist); with one, --spec auto with 7 drafts and the full proposal head.
+    const ServeOptions glimmer =
+        parse({"ninfer-serve", "model.ninfer", "--profile", "muse-glimmer"});
+    failures += check(
+        glimmer.tp == 2 && glimmer.devices == std::vector<int>{0, 1} &&
+            glimmer.kv_cache == ninfer::KvCacheStorage::BFloat16 && glimmer.max_context == 786432 &&
+            glimmer.kv_capacity.explicit_tokens == 786432 && glimmer.max_concurrency == 1 &&
+            glimmer.embedding_host && glimmer.prefill_chunk == 2048 && !glimmer.enable_vision &&
+            glimmer.context_cache.host_state_slots == 0 &&
+            glimmer.context_cache.host_kv_capacity_bytes == 0 &&
+            glimmer.speculative.backend == ninfer::SpeculativeBackend::None,
+        "--profile muse-glimmer does not apply the Muse Glimmer configuration");
+    {
+        std::vector<std::string> args{"ninfer-serve", "model.ninfer"};
+        for (const std::string_view flag :
+             ninfer::serve::serve_profile_flags("muse-glimmer", true)) {
+            args.emplace_back(flag);
+        }
+        const ServeOptions drafted = parse(args);
+        failures += check(drafted.speculative.backend == ninfer::SpeculativeBackend::Auto &&
+                              drafted.speculative.draft_tokens == 7 &&
+                              drafted.speculative.proposal_head == ninfer::ProposalHead::Full &&
+                              drafted.max_context == 786432 && drafted.embedding_host,
+                          "--profile muse-glimmer with a DFlash2 drafter is not --spec auto K=7 "
+                          "with the full head and the rest of the profile");
+    }
     // --prefill-chunk auto (0: the Engine picks the chunk) is the 35B profile's; an explicit
     // number after the profile overrides it, and a number must be a positive multiple of 128.
     failures += check(moe35.prefill_chunk == 0 &&

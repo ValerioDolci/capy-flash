@@ -130,10 +130,11 @@ int test_envelope_and_field_policy() {
     body["temperature"] = 1.01;
     failures += check(api_param([&] { (void)parse(body); }) == "temperature",
                       "Anthropic temperature range was not enforced");
+    // The loaded model's sampling contract bounds top_k when the request is submitted.
     body          = base_request();
-    body["top_k"] = 21;
-    failures += check(api_param([&] { (void)parse(body); }) == "top_k",
-                      "Engine top_k range was not enforced");
+    body["top_k"] = 64;
+    failures += check(parse(body).generation.sampling.top_k == 64,
+                      "top_k above 20 did not reach the Engine request");
     body                  = base_request();
     body["output_config"] = Json{{"format", Json{{"type", "json_schema"}}}};
     failures += check(api_param([&] { (void)parse(body); }) == "output_config.format.schema",

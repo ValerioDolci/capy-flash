@@ -621,6 +621,9 @@ struct SamplingPreset {
 struct ModelSamplingDefaults {
     SamplingPreset thinking;
     SamplingPreset non_thinking;
+    // The exact candidate domain of the model's sampler: a top_k of zero (preset or override)
+    // resolves to it, and a larger top_k is refused.
+    std::int32_t top_k_cap = 20;
 
     [[nodiscard]] constexpr const SamplingPreset& for_mode(SamplingMode mode) const noexcept {
         return mode == SamplingMode::Thinking ? thinking : non_thinking;
@@ -886,6 +889,10 @@ enum class ChatFormat : std::uint8_t {
     // "[THINK]" + reasoning + "[/THINK]" + content; tool calls "[TOOL_CALLS]name[ARGS]{json}"
     // (Mistral 5, template v15); efforts low, high and max.
     Mistral5,
+    // Messages "<|start|>assistant to=RECIPIENT<|message|>" + body + "<|eom|>" or "<|eot|>":
+    // reasoning to=self, tool calls "<atem:invoke>" to the tool, the answer to=user (Muse
+    // Glimmer); efforts low, medium, high and xhigh.
+    Glimmer,
 };
 
 [[nodiscard]] constexpr std::string_view chat_format_name(ChatFormat format) noexcept {
@@ -898,6 +905,8 @@ enum class ChatFormat : std::uint8_t {
         return "inkling2";
     case ChatFormat::Mistral5:
         return "mistral5";
+    case ChatFormat::Glimmer:
+        return "glimmer";
     }
     return {};
 }
@@ -1029,11 +1038,15 @@ enum class RequestErrorKind : std::uint8_t {
     // reserved them (the running requests' leases took the pool's free pages meanwhile). It
     // fails alone, before its first token; the client may retry.
     KvCacheFull,
+    // A sampling value outside the model's domain (for example a top_k above its sampler's cap),
+    // refused when the request is submitted; pointer() names the field.
+    InvalidSampling,
 };
 
 enum class RequestErrorSource : std::uint8_t { OutputConstraint, Tools };
 
-// pointer is a JSON Pointer into the constraint or tool schema (empty when not applicable).
+// pointer is a JSON Pointer into the constraint or tool schema, or the sampling field of
+// InvalidSampling (empty when not applicable).
 class RequestError final : public std::invalid_argument {
 public:
     RequestError(RequestErrorKind kind, std::string message, std::string pointer = {},

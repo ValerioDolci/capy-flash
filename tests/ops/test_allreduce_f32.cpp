@@ -16,6 +16,7 @@
 // 4, 8 on a mailbox whose slot fits the FP32 payload (the Program's sizing). Informative.
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/peer_mailbox.h"
+#include "ninfer/ops/residual_add.h"
 #include "ops/op_tester.h"
 #include "ops/split_test_support.h"
 
@@ -653,6 +654,96 @@ int run_split_lane_case(const char* label, std::int32_t ne0, std::int32_t ne1, s
     return failures;
 }
 
+// The split-phase sum closed by allreduce_sum_receive (a caller folding the combine into the Op
+// that reads the sum), on two lanes over the column halves [0,split) and [split,ne1), each begun
+// behind a 64 MB memset skewing rank 1: after both receives each rank's buffer still holds its
+// own operand and its staging the peer's, bit for bit, both lanes are closed, and residual_add of
+// the two (the folded combine) gives allreduce_sum()'s RNE_bf16(x0 + x1) on both ranks.
+int run_split_receive_case(const char* label, std::int32_t ne0, std::int32_t ne1,
+                           std::int32_t split, std::uint32_t seed, const ExecutionContext& ec,
+                           const ops::PeerEvents& host, const ops::HostExchange& exchange) {
+    const std::size_t count = static_cast<std::size_t>(ne0) * static_cast<std::size_t>(ne1);
+    std::array<std::vector<std::uint16_t>, 2> input;
+    for (int rank = 0; rank < 2; ++rank) {
+        std::vector<float> v(count);
+        fill_uniform(v, seed + static_cast<std::uint32_t>(rank), -2.0F, 2.0F);
+        input[rank].resize(count);
+        for (std::size_t i = 0; i < count; ++i) { input[rank][i] = f32_to_bf16(v[i]); }
+    }
+    std::array<std::unique_ptr<GuardedDeviceBuffer>, 2> buffer, staging;
+    std::array<Tensor, 2> buffer_t, staging_t;
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        buffer[rank]  = std::make_unique<GuardedDeviceBuffer>(count * 2);
+        staging[rank] = std::make_unique<GuardedDeviceBuffer>(count * 2);
+        buffer[rank]->copy_from_host(input[rank].data(), count * 2);
+        buffer_t[rank]  = Tensor(buffer[rank]->data(), DType::BF16, {ne0, ne1});
+        staging_t[rank] = Tensor(staging[rank]->data(), DType::BF16, {ne0, ne1});
+    }
+    std::array<std::array<Tensor, 2>, 2> half_buffer, half_staging;
+    for (int h = 0; h < 2; ++h) {
+        const std::int32_t first = h == 0 ? 0 : split;
+        const std::int32_t n     = h == 0 ? split : ne1 - split;
+        for (int rank = 0; rank < 2; ++rank) {
+            half_buffer[h][rank]  = buffer_t[rank].slice(1, first, n);
+            half_staging[h][rank] = staging_t[rank].slice(1, first, n);
+        }
+    }
+    set_device(ec, 1);
+    DeviceBuffer skew(64u << 20);
+    synchronize_both(ec);
+    for (int h = 0; h < 2; ++h) {
+        set_device(ec, 1);
+        cuda_check(cudaMemsetAsync(skew.p, h + 1, skew.bytes, ec.dev[1]->stream), "skew memset");
+        ops::allreduce_sum_begin(half_buffer[h], half_staging[h], ec, host, h);
+    }
+    ops::allreduce_sum_receive(ec, host, 0);
+    ops::allreduce_sum_receive(ec, host, 1);
+    int failures = 0;
+    if (exchange.sum_open(0) || exchange.sum_open(1)) {
+        std::cerr << label << ": a lane is still open after allreduce_sum_receive\n";
+        ++failures;
+    }
+    std::array<std::vector<std::uint16_t>, 2> own, peer;
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        cuda_synchronize(ec.dev[rank]->stream);
+        own[rank]  = from_device<std::uint16_t>(buffer[rank]->data(), count);
+        peer[rank] = from_device<std::uint16_t>(staging[rank]->data(), count);
+    }
+    for (int rank = 0; rank < 2; ++rank) {
+        const std::string r = " rank " + std::to_string(rank);
+        failures +=
+            verify_exact((std::string(label) + r + " own operand").c_str(), own[rank], input[rank]);
+        failures += verify_exact((std::string(label) + r + " peer operand").c_str(), peer[rank],
+                                 input[1 - rank]);
+    }
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        ops::residual_add(staging_t[rank], buffer_t[rank], ec.dev[rank]->stream);
+    }
+    synchronize_both(ec);
+    const auto widen = [](std::uint16_t b) {
+        const std::uint32_t u = static_cast<std::uint32_t>(b) << 16;
+        float v               = 0.0F;
+        std::memcpy(&v, &u, sizeof(v));
+        return v;
+    };
+    std::vector<std::uint16_t> oracle(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const volatile float sum = widen(input[0][i]) + widen(input[1][i]);
+        oracle[i]                = f32_to_bf16(sum);
+    }
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        const auto result = from_device<std::uint16_t>(buffer[rank]->data(), count);
+        failures += verify_exact(
+            (std::string(label) + " rank " + std::to_string(rank) + " folded sum").c_str(), result,
+            oracle);
+    }
+    return failures;
+}
+
 // With PeerLanes attached next to a HostExchange, a split-phase sum opens on the
 // lanes, never on the HostExchange, and allreduce_sum_finish closes it there.
 int run_peer_lane_selection(const ExecutionContext& ec, const ops::PeerEvents& events,
@@ -1056,6 +1147,8 @@ int main(int argc, char** argv) {
         // Prefill-sized halves: 5 MiB per lane, three 2 MiB chunks each.
         failures += run_split_lane_case("split lanes bf16 [2560,2048] 1024+1024 x2 + sum", kHidden,
                                         2048, 1024, 2, 215u, ec, wide_events);
+        failures += run_split_receive_case("split lanes received [2560,1000] 384+616", kHidden,
+                                           1000, 384, 217u, ec, wide_events, wide);
     }
 
     {

@@ -355,9 +355,14 @@ public:
     // that neither stream is capturing); the lanes' pinned buffers are their own (Capacity::
     // lane_bytes). Eight lanes: the 27B prefill overlap opens two (one per half-chunk); the sliced
     // prefill one per column slice, up to eight.
+    //
+    //   sum_receive(lane, ec)  sum_finish without the combine: the same waits on rank r's stream,
+    //                          the lane closes, buffer[r] keeps rank r's operand and staging[r]
+    //                          holds the peer's (allreduce_sum_receive).
     void sum_begin(int lane, const std::array<Tensor, 2>& buffer,
                    const std::array<Tensor, 2>& staging, const ExecutionContext& ec);
     void sum_finish(int lane, const ExecutionContext& ec);
+    void sum_receive(int lane, const ExecutionContext& ec);
 
     [[nodiscard]] bool sum_open(int lane) const noexcept {
         return lane >= 0 && lane < kSumLanes && lanes_[static_cast<std::size_t>(lane)].active;
@@ -464,6 +469,8 @@ public:
     void sum_begin(int lane, const std::array<Tensor, 2>& buffer,
                    const std::array<Tensor, 2>& staging, const ExecutionContext& ec);
     void sum_finish(int lane, const ExecutionContext& ec);
+    // sum_finish without the combine (HostExchange::sum_receive).
+    void sum_receive(int lane, const ExecutionContext& ec);
 
     [[nodiscard]] bool sum_open(int lane) const noexcept {
         return lane >= 0 && lane < kSumLanes && lanes_[static_cast<std::size_t>(lane)].active;
@@ -526,6 +533,16 @@ void allreduce_sum(const std::array<Tensor, 2>& buffer, const std::array<Tensor,
 void allreduce_sum_begin(const std::array<Tensor, 2>& buffer, const std::array<Tensor, 2>& staging,
                          const ExecutionContext& ec, const PeerEvents& events, int lane);
 void allreduce_sum_finish(const ExecutionContext& ec, const PeerEvents& events, int lane);
+
+/**
+ * allreduce_sum_finish() without its combine, for a caller that folds the sum into the Op that
+ * reads it. Afterwards rank r's stream is ordered after every copy of the lane, as after
+ * allreduce_sum_finish(), and the lane is closed, but buffer[r] still holds rank r's operand and
+ * staging[r] the peer's. allreduce_sum()'s result is RNE_bf16(fl32(buffer[r]) + fl32(staging[r]))
+ * on either rank (the combine's arithmetic, commutative); the caller enqueues the Op that forms it
+ * on rank r's stream before anything that writes buffer[r] or begins the lane again.
+ */
+void allreduce_sum_receive(const ExecutionContext& ec, const PeerEvents& events, int lane);
 
 /**
  * Two-device summing all-reduce of FP32 partials, rounded once:

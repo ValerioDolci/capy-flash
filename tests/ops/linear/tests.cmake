@@ -75,3 +75,9 @@ ninfer_add_op_test(ninfer_linear_bf16_mistral5_test
 ninfer_add_op_test(ninfer_linear_bf16_bias_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bf16_bias.cpp"
   LIBRARIES ninfer_ops)
+
+# NVFP4 problems at hidden 6656: two-device rank shapes and one-device parents against the FP64
+# oracle; one shape per run with its NxK argument.
+ninfer_add_op_test(ninfer_linear_nvfp4_glimmer_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_glimmer.cpp"
+  LIBRARIES ninfer_linear_test_support)

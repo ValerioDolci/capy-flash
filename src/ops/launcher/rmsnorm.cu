@@ -45,6 +45,14 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
                     reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps);
             return;
         }
+        if (aligned2 && d == 6656) {
+            // The generic kernel's arithmetic bit for bit (unaligned rows of this width keep the
+            // generic kernel), with the row's loads in flight together.
+            rmsnorm_generic_fixed_kernel<Epilogue, 6656>
+                <<<static_cast<unsigned>(rows), 256, 0, stream>>>(x_bf16, w_bf16, out_bf16, d, rows,
+                                                                  eps);
+            return;
+        }
     }
     if constexpr (Epilogue == RmsEpilogue::Offset) {
         if (aligned2 && d == 256) {

@@ -1,0 +1,135 @@
+# Glimmer Text config on the released checkpoint's config.json (a copy in this directory, without
+# its quantized-layer list) and on a synthetic 8-layer one derived from it (CPU only).
+ninfer_add_test(ninfer_glimmer_config_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_config.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_loading)
+
+# Tensor-parallel placement of every logical parameter of the released and the synthetic
+# geometry (CPU only).
+ninfer_add_test(ninfer_glimmer_shard_map_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_shard_map.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_runtime)
+
+# The per-rank KV state: its plan at tp 1 and tp 2, the draft margin and the rings' wrap simulated
+# over the planned capacity, a pool of several lanes (CPU only).
+ninfer_add_test(ninfer_glimmer_kv_state_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_state.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_runtime)
+
+# The rotary table against the reference's 64 FP32 words, bit for bit (CPU only).
+ninfer_add_test(ninfer_glimmer_rotary_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rotary.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_runtime)
+
+# Loading at tp 1 and tp 2: every device parent byte-compared with the host-applied slice, the
+# per-rank views and Parameters. The artifacts are not built here: tools/convert/glimmer.py
+# writes them from the synthetic reference checkpoint (tools/ref_gl/synthetic.py) and from the
+# released checkpoint. Left empty, the tests skip (77).
+set(NINFER_TEST_GLIMMER_SYNTH_ARTIFACT "" CACHE FILEPATH
+  "Synthetic Glimmer artifact (tools/ref_gl/synthetic.py + tools/convert) for the loading tests")
+set(NINFER_TEST_GLIMMER_ARTIFACT "" CACHE FILEPATH
+  "Muse Glimmer 1.5 artifact for the tests on the released model")
+set(glimmer_synth_args)
+if(NINFER_TEST_GLIMMER_SYNTH_ARTIFACT)
+  set(glimmer_synth_args --artifact "${NINFER_TEST_GLIMMER_SYNTH_ARTIFACT}")
+endif()
+set(glimmer_real_args)
+if(NINFER_TEST_GLIMMER_ARTIFACT)
+  set(glimmer_real_args --artifact "${NINFER_TEST_GLIMMER_ARTIFACT}")
+endif()
+ninfer_add_test(ninfer_glimmer_loading_tp2_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loading_tp2.cpp"
+  LIBRARIES ninfer_model_runtime
+  ARGS ${glimmer_synth_args} --tp 2)
+add_test(NAME ninfer_glimmer_loading_tp1_test
+  COMMAND ninfer_glimmer_loading_tp2_test ${glimmer_synth_args} --tp 1)
+add_test(NAME ninfer_glimmer_loading_tp2_real_test
+  COMMAND ninfer_glimmer_loading_tp2_test ${glimmer_real_args} --tp 2)
+# The same with the token embedding in one mapped page-locked host copy (--embedding-host).
+add_test(NAME ninfer_glimmer_loading_embedding_host_tp2_test
+  COMMAND ninfer_glimmer_loading_tp2_test ${glimmer_synth_args} --tp 2 --embedding-host)
+add_test(NAME ninfer_glimmer_loading_embedding_host_tp1_test
+  COMMAND ninfer_glimmer_loading_tp2_test ${glimmer_synth_args} --tp 1 --embedding-host)
+set_tests_properties(
+  ninfer_glimmer_loading_tp2_test
+  ninfer_glimmer_loading_tp1_test
+  ninfer_glimmer_loading_tp2_real_test
+  ninfer_glimmer_loading_embedding_host_tp2_test
+  ninfer_glimmer_loading_embedding_host_tp1_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# The Text forward below the Engine (glimmer_tf_driver.cpp): teacher-forcing dumps (tfdump/1),
+# greedy generation by hand, and registered checks on the synthetic artifact with the reference's
+# ids (NINFER_TEST_GLIMMER_SYNTH_IDS): prefill blocks of 1, 7 and 16 against token-by-token decode
+# and four rows decoded together against each alone, bit for bit, at tp 2 (the two-device NVFP4
+# shapes keep one arithmetic per column up to 16 columns; the one-device shapes do not); the decode
+# graph against eager. Without the artifact they skip (77).
+set(NINFER_TEST_GLIMMER_SYNTH_IDS "" CACHE FILEPATH
+  "Token ids (text or reference JSON) for the forward tests on the synthetic Glimmer artifact")
+ninfer_add_test(ninfer_glimmer_tf_driver
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/glimmer_tf_driver.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_glimmer_tf_driver PROPERTIES DISABLED TRUE)
+set(glimmer_forward_args)
+if(NINFER_TEST_GLIMMER_SYNTH_ARTIFACT AND NINFER_TEST_GLIMMER_SYNTH_IDS)
+  set(glimmer_forward_args --artifact "${NINFER_TEST_GLIMMER_SYNTH_ARTIFACT}"
+    --ids "${NINFER_TEST_GLIMMER_SYNTH_IDS}")
+endif()
+# tp 2 against tp 1 in blocks of 16 (A16 on every projection at both widths): KL of the capped
+# logits within twice the synthetic reference's floor-a16 distance from its FP64 oracle
+# (floor-a16/gls-8l-corto.json: KL mean 4.42e-2, max 9.39e-2), every replicated value
+# bit-identical on the two ranks.
+add_test(NAME ninfer_glimmer_forward_tp2_test
+  COMMAND ninfer_glimmer_tf_driver ${glimmer_forward_args} --mode tp-parity --block 16
+  --kl-mean 8.85e-2 --kl-max 1.88e-1)
+add_test(NAME ninfer_glimmer_forward_blocks_tp2_test
+  COMMAND ninfer_glimmer_tf_driver ${glimmer_forward_args} --mode blocks --tp 2 --block 1,7,16
+  --lanes 4)
+add_test(NAME ninfer_glimmer_forward_graph_tp2_test
+  COMMAND ninfer_glimmer_tf_driver ${glimmer_forward_args} --mode generate --tp 2 --block 16
+  --max-new 32 --graph-check)
+set_tests_properties(
+  ninfer_glimmer_forward_tp2_test
+  ninfer_glimmer_forward_blocks_tp2_test
+  ninfer_glimmer_forward_graph_tp2_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# The decode step from the captured CUDA Graphs against the same step run eagerly, through the
+# Program's execution (test_decode_graph.cpp): KV state and capped logits byte for byte after
+# every step, one lane and four lanes decoded as rows of one call, on the synthetic artifact at
+# tp 1 and tp 2 and on the real one at tp 2. Without the artifacts they skip (77).
+ninfer_add_test(ninfer_glimmer_decode_graph_tp2_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decode_graph.cpp"
+  LIBRARIES ninfer_engine ninfer_model_runtime
+  ARGS ${glimmer_synth_args} --tp 2)
+add_test(NAME ninfer_glimmer_decode_graph_tp1_test
+  COMMAND ninfer_glimmer_decode_graph_tp2_test ${glimmer_synth_args} --tp 1)
+add_test(NAME ninfer_glimmer_decode_graph_rows_tp2_test
+  COMMAND ninfer_glimmer_decode_graph_tp2_test ${glimmer_synth_args} --tp 2 --lanes 4)
+add_test(NAME ninfer_glimmer_decode_graph_tp2_real_test
+  COMMAND ninfer_glimmer_decode_graph_tp2_test ${glimmer_real_args} --tp 2)
+set_tests_properties(
+  ninfer_glimmer_decode_graph_tp2_test
+  ninfer_glimmer_decode_graph_tp1_test
+  ninfer_glimmer_decode_graph_rows_tp2_test
+  ninfer_glimmer_decode_graph_tp2_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# Prefix reuse through the public Engine on the real artifact at tp 2 (test_prefix_reuse.cpp):
+# endpoint and prompt-anchor resumes against the same requests from the root, and an eviction;
+# blocks of 16 make the resumed and the cold runs compare bit for bit. Without the artifact it
+# skips (77).
+ninfer_add_test(ninfer_glimmer_prefix_reuse_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_reuse.cpp"
+  LIBRARIES ninfer_engine
+  ARGS ${glimmer_real_args} --tp 2 --prefill-chunk 16)
+set_tests_properties(ninfer_glimmer_prefix_reuse_test PROPERTIES SKIP_RETURN_CODE 77
+  RESOURCE_LOCK ninfer_gpu_memory)
+
+# The frontend's tests and the drafter's join with their own fragments.
+include(${CMAKE_CURRENT_LIST_DIR}/frontend_tests.cmake OPTIONAL)
+include(${CMAKE_CURRENT_LIST_DIR}/dflash2_tests.cmake OPTIONAL)

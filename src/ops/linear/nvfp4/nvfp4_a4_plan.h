@@ -61,5 +61,12 @@ inline std::size_t nvfp4_a4_workspace_capacity_bytes(std::int32_t tokens, std::i
 void launch_nvfp4_a4_quantize(const Tensor& x, const Weight& weight, Nvfp4A4Workspace workspace,
                               Nvfp4ScaleLayout layout, cudaStream_t stream);
 
+// The quantizer of u = silu_mul(gate_up[0, K), gate_up[K, 2K)) for `weight` (K its input rows),
+// from the gate|up projection gate_up [2K, T]: the codes and scales launch_nvfp4_a4_quantize()
+// writes for the BF16 u silu_mul() stores (nvfp4_a4_swiglu_quantize_kernel). K = 9984.
+void launch_nvfp4_a4_swiglu_quantize(const Tensor& gate_up, const Weight& weight,
+                                     Nvfp4A4Workspace workspace, Nvfp4ScaleLayout layout,
+                                     cudaStream_t stream);
+
 
 } // namespace ninfer::ops::detail

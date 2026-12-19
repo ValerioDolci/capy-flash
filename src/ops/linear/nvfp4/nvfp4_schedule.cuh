@@ -267,6 +267,26 @@ struct Nvfp4ScheduleInstance : Schedule {
     static constexpr bool kExactTokens  = ExactTokens;
 };
 
+// A schedule whose kernel runs as a programmatic dependent of the kernel before it on the stream
+// (ops/common/pdl_launch.cuh): it loads the first stages of its weight tiles, which no kernel
+// writes, before it waits for that kernel, and lets the next kernel launch once it has read its
+// last tiles.
+// The loads are the same as without it, so it selects speed and not results.
+template <class Schedule>
+struct Nvfp4DependentLaunch : Schedule {
+    static constexpr bool kDependentLaunch = true;
+};
+
+template <class Schedule>
+inline constexpr bool nvfp4_dependent_launch = requires { requires Schedule::kDependentLaunch; };
+
+// A schedule keyed by the output rows of the shape that instantiates it (Nvfp4ShapeGeometry): the
+// same schedule under a name of that shape's own.
+template <class Schedule, int OutputRows>
+struct Nvfp4ShapeKeyed : Schedule {
+    static constexpr int kShapeOutputRows = OutputRows;
+};
+
 struct Nvfp4IdentityRows {
     static constexpr bool kPaired     = false;
     static constexpr bool kContiguous = true;

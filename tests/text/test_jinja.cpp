@@ -59,6 +59,34 @@ int language_semantics() {
          Json::object(), "[value]"},
         {"{{ number }}", {{"number", 1.23456789}}, "1.23456789"},
         {"{% filter upper %}{{ text }}{% endfilter %}", {{"text", "straße"}}, "STRASSE"},
+        // sameas: none, true and false are singletons, other values their own instance.
+        {"{{ none is sameas none }}|{{ false is sameas false }}|{{ x is sameas false }}|{{ y is "
+         "sameas false }}|{{ z is not sameas false }}|{{ u is sameas false }}|{{ x is sameas none "
+         "}}",
+         {{"x", false}, {"y", 0}, {"z", true}},
+         "True|True|True|False|True|False|False"},
+        {"{% set a = [1] %}{{ a is sameas a }}|{{ [1] is sameas [1] }}|{{ m is sameas m }}|{{ m.k "
+         "is sameas m.k }}|{{ m.k is sameas m }}",
+         {{"m", {{"k", Json::array({1})}}}},
+         "True|False|True|True|False"},
+        // A test's single argument without parentheses.
+        {"{{ 6 is divisibleby 3 }}|{{ 7 is divisibleby 3 }}|{{ 'a' if x is sameas false else 'b' "
+         "}}|{{ 1 is eq 1 and 2 is ne 3 }}|{{ x is sameas false or y }}",
+         {{"x", false}, {"y", 0}},
+         "True|False|a|True|True"},
+        // unique: first item of each key; strings case-insensitive unless asked; attributes.
+        {"{{ ['b','A','a','B','c']|unique|join(',') }}|{{ ['b','A','a','B']|unique(case_sensitive="
+         "true)|join(',') }}|{{ [1, 1.0, true, 2]|unique|join(',') }}|{{ "
+         "items|unique(attribute='n')"
+         "|map(attribute='v')|join(',') }}|{{ "
+         "items|unique(attribute='p.q')|map(attribute='v')|join("
+         "',') }}|{{ ['b.*', 'a.*', 'b.*']|unique(case_sensitive=true)|sort(case_sensitive=true)|"
+         "join(', ') }}",
+         {{"items",
+           {{{"n", "x"}, {"v", 1}, {"p", {{"q", 1}}}},
+            {{"n", "X"}, {"v", 2}, {"p", {{"q", 1}}}},
+            {{"n", "y"}, {"v", 3}, {"p", {{"q", 2}}}}}}},
+         "b,A,c|b,A,a,B|1,2|1,3|1,3|a.*, b.*"},
     };
     int failures = 0;
     for (const auto& item : cases) {
@@ -71,7 +99,7 @@ int language_semantics() {
         }
     }
     for (const char* source : {"{{ none + 'x' }}", "{{ 'abc'[::0] }}", "{{ missing|tojson }}",
-                               "{{ value|unknown_filter }}"}) {
+                               "{{ value|unknown_filter }}", "{{ [[1]]|unique|join }}"}) {
         try {
             (void)JinjaTemplate(source, "error-test").render(Json::object());
             ++failures;

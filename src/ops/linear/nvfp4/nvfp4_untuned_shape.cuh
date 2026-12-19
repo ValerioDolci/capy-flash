@@ -17,9 +17,8 @@ using NarrowRows = Nvfp4A16SimtSchedule<4, 1, 2, 16, 2, 1, Nvfp4SimtActivationAc
                                         Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1,
                                         Nvfp4SimtBlockOrder::RowsContiguous, 1>;
 
-template <int N, int K, class Simt>
+template <class Geometry, class Simt>
 Nvfp4Launch select_a16(int tokens) {
-    using Geometry = Nvfp4Geometry<N, K>;
     if (tokens == 1) return nvfp4_linear_a16_gemv<Geometry, Gemv>;
     if (tokens <= 2) return nvfp4_linear_a16_simt<Geometry, 2, Simt, true>;
     if (tokens <= 8) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<8, 8, 2>>;
@@ -31,7 +30,13 @@ Nvfp4Launch select_a16(int tokens) {
 
 inline bool uses_a4(std::int32_t, std::int32_t) { return false; }
 
+// The shape at a geometry (an Nvfp4ShapeGeometry keys its kernel instances by the shape), and at
+// Nvfp4Geometry<N, K>.
+template <class Geometry, class Simt>
+constexpr Nvfp4LinearShape shape_at{Geometry::kOutputRows, Geometry::kInputRows,
+                                    select_a16<Geometry, Simt>, nullptr, uses_a4};
+
 template <int N, int K, class Simt>
-constexpr Nvfp4LinearShape shape{N, K, select_a16<N, K, Simt>, nullptr, uses_a4};
+constexpr Nvfp4LinearShape shape = shape_at<Nvfp4Geometry<N, K>, Simt>;
 
 } // namespace ninfer::ops::detail::nvfp4_untuned

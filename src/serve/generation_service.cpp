@@ -221,6 +221,11 @@ ApiError request_error_to_api_error(const ninfer::RequestError& exception,
         error.type   = "server_error";
         error.code   = "service_unavailable";
         break;
+    // The sampling contract of the loaded model (runtime/contract/sampling.cpp) names the field.
+    case ninfer::RequestErrorKind::InvalidSampling:
+        error.status = 400;
+        error.param  = exception.pointer();
+        break;
     }
     return error;
 }
@@ -497,6 +502,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     const std::vector<std::size_t> free_before =
         options_.load_min_free_auto ? free_device_memory() : std::vector<std::size_t>{};
     build_engine(std::move(startup_observer));
+    validate_server_sampling(sampling_defaults_, options_.sampling_overrides);
     engine_options_ = engine_->options();
     effort_family_  = reasoning_effort_family(load_summary_.chat_format);
     if (options_.default_reasoning_effort_level &&

@@ -107,7 +107,8 @@ struct ServeProfile {
     std::string_view name;
     std::vector<std::string_view> flags;
     // With a DFlash2 drafter in the artifact (a `dflash2` component) and no `--spec` on the
-    // command line: these replace the profile's `--spec` and `--draft-tokens` values.
+    // command line: these replace the profile's `--spec` and `--draft-tokens` values, or are
+    // added when it has none.
     std::vector<std::string_view> dflash2 = {};
 };
 
@@ -292,6 +293,30 @@ const std::vector<ServeProfile>& serve_profiles() {
           "4096",
           "--prefill-chunk",
           "2048"}},
+        // Muse Glimmer 1.5 on two 16 GB GPUs (the family's only placement for the released
+        // model): BF16 KV, the one format it keeps; one request at a time, so the device context
+        // cache stays on; the token embedding and the drafter's codebooks in pinned host memory,
+        // which leaves their VRAM to the KV. With the artifact's DFlash2 drafter, a round of 7
+        // drafts or an ordinary step, chosen for every step (the rounds stop paying at long
+        // contexts).
+        {"muse-glimmer",
+         {"--tp",
+          "2",
+          "--devices",
+          "0,1",
+          "--kv-dtype",
+          "bf16",
+          "--max-context",
+          "786432",
+          "--max-concurrency",
+          "1",
+          "--embedding-host",
+          "--prefill-chunk",
+          "2048"},
+         {"--spec",
+          "auto",
+          "--draft-tokens",
+          "7"}},
     };
     return profiles;
 }
@@ -304,7 +329,8 @@ const ServeProfile& find_profile(std::string_view name) {
     }
     throw std::invalid_argument(
         "unknown --profile " + std::string(name) +
-        " (known: flash-next, flash-next-multi, flash-next-1gpu, 27b, 27b-16gb, 35b-a3b)");
+        " (known: flash-next, flash-next-multi, flash-next-1gpu, 27b, 27b-16gb, 35b-a3b, "
+        "muse-glimmer)");
 }
 
 std::string profile_text(std::string_view name) {
@@ -397,7 +423,7 @@ std::vector<std::string_view> serve_profile_flags(std::string_view name, bool df
 std::string serve_usage_text(const char* argv0) {
     return std::string("usage: ") + argv0 +
            " <model.ninfer> [--profile "
-           "flash-next|flash-next-multi|flash-next-1gpu|27b|27b-16gb|35b-a3b] "
+           "flash-next|flash-next-multi|flash-next-1gpu|27b|27b-16gb|35b-a3b|muse-glimmer] "
            "[--host H] "
            "[--port N] [--api-key KEY|--api-key-file FILE] "
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--max-concurrency N] "
@@ -454,7 +480,8 @@ std::string serve_usage_text(const char* argv0) {
            "Serves OpenAI Responses/Chat Completions and Anthropic Messages endpoints.\n"
            "\n"
            "General:\n"
-           "  --profile <flash-next|flash-next-multi|flash-next-1gpu|27b|27b-16gb|35b-a3b>\n"
+           "  --profile "
+           "<flash-next|flash-next-multi|flash-next-1gpu|27b|27b-16gb|35b-a3b|muse-glimmer>\n"
            "    Apply the tested configuration of a model before the other flags, which override "
            "it (27b-16gb: one 16 GB GPU, 3-bit GSQ 27B artifact).\n"
            "    flash-next: " +
@@ -474,6 +501,9 @@ std::string serve_usage_text(const char* argv0) {
            "\n"
            "    35b-a3b: " +
            profile_text("35b-a3b") +
+           "\n"
+           "    muse-glimmer: " +
+           profile_text("muse-glimmer") +
            "\n"
            "  --model-id <ID>\n"
            "    Override the artifact metadata.name reported by the server.\n"
@@ -727,7 +757,8 @@ std::string serve_usage_text(const char* argv0) {
            "Speculative decoding:\n"
            "  --spec <mtp|dflash2|auto|off>\n"
            "    Speculative decoding mode. auto (Inkling 2, an artifact with the mtp and\n"
-           "    dflash2 drafters): the drafter that proposes, or none, is chosen every round.\n"
+           "    dflash2 drafters): the drafter that proposes, or none, is chosen every round;\n"
+           "    (Muse Glimmer, its dflash2 drafter): a round or an ordinary step, every step.\n"
            "  --draft-tokens <N>\n"
            "    Draft tokens per speculative step: 1..5 with mtp, 1..15 with dflash2,\n"
            "    1..7 with auto.\n"
@@ -1556,9 +1587,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.sampling_overrides.top_p =
                 parse_float_in(require_value("--top-p"), "top-p", 0.0f, 1.0f);
         } else if (arg == "--top-k") {
-            const int top_k = parse_nonnegative_int(require_value("--top-k"), "top-k");
-            if (top_k > 20) { throw std::invalid_argument("top-k must be in [0,20]"); }
-            options.sampling_overrides.top_k = top_k;
+            // The loaded model's cap bounds it (checked at start).
+            options.sampling_overrides.top_k =
+                parse_nonnegative_int(require_value("--top-k"), "top-k");
         } else if (arg == "--min-p") {
             options.sampling_overrides.min_p =
                 parse_float_in(require_value("--min-p"), "min-p", 0.0f, 1.0f);

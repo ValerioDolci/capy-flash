@@ -135,6 +135,11 @@ class TestPlan(EngineCase):
             p["argv"],
             [current + "/serve-nemochonk-nano.sh", models + "/nemochonk-nano/nemochonk_nano_95b_a7b_mxfp4_a16.ninfer"],
         )
+        p = self.plan("muse-glimmer")
+        self.assertEqual(
+            p["argv"], [current + "/serve-muse-glimmer.sh", models + "/muse-glimmer/muse-glimmer-1.5-nvfp4.ninfer"]
+        )
+        self.assertEqual((p["env"]["NINFER_DEVICES"], p["gpus"]), ("0,1", 2))
 
     def test_usable_gpus_only(self):
         mixed = "0, NVIDIA GeForce GTX 1080, 8192, 6.1\n1, NVIDIA GeForce RTX 5080, 16303, 12.0\n2, NVIDIA GeForce RTX 5080, 16303, 12.0\n"

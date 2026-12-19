@@ -4,9 +4,9 @@
   <img alt="capy-flash" src="docs/logo/capy-flash-lockup.svg" width="560">
 </picture></h1>
 
-**Qwen3.8-Flash-Next (125B MoE), Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini and NemoChonk Nano (Mistral 5 Nano) on one or two 16 GB RTX 50-series GPUs, built for agents.**
+**Qwen3.8-Flash-Next (125B MoE), Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini, NemoChonk Nano (Mistral 5 Nano) and Muse Glimmer 1.5 on one or two 16 GB RTX 50-series GPUs, built for agents.**
 
-capy-flash is an inference server. It runs five models on consumer GPUs with 16 GB of VRAM and exposes an OpenAI- and
+capy-flash is an inference server. It runs six models on consumer GPUs with 16 GB of VRAM and exposes an OpenAI- and
 Anthropic-compatible HTTP API, so agent tools such as Claude Code, Codex CLI and OpenCode can use it like a hosted model.
 
 - **Qwen3.8-Flash-Next** is a mixture-of-experts model too large for the GPUs. capy-flash keeps the experts that do
@@ -27,6 +27,10 @@ Anthropic-compatible HTTP API, so agent tools such as Claude Code, Codex CLI and
   split over two 16 GB cards (or on one, on a 64 GB machine). The weights are the release's own, nothing is
   requantized; MTP speculative decoding, and up to 1,048,576 tokens of context with the KV cache in RAM. Text only
   ([what it does and does not do](#nemochonk-nano)).
+- **Muse Glimmer 1.5** (Meta) is a dense 30B model that runs entirely on two 16 GB cards, from Meta's NVFP4 release
+  with nothing requantized, with Meta's DFlash2 drafter for speculative decoding. Three of every four layers attend
+  over a 2,048-token window with a cache of fixed size; only the other 13 layers' cache grows with the context. Text
+  only ([what it does and does not do](#muse-glimmer-15)).
 - For agents: a prefix cache across turns, idle conversations moved to RAM (and optionally to disk) instead of being
   recomputed, and the expert cache follows the conversation. For long contexts Flash-Next can also keep the KV cache
   of the conversations being generated in RAM (`--kv-ram-active`), with one request or several at once.
@@ -34,10 +38,10 @@ Anthropic-compatible HTTP API, so agent tools such as Claude Code, Codex CLI and
 capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism to
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
-that do not fit in VRAM kept in host RAM and computed on the CPU), and Inkling 2 Mini and Mistral 5 as model families of their own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.18.1**.
+that do not fit in VRAM kept in host RAM and computed on the CPU), and Inkling 2 Mini, Mistral 5 and Muse Glimmer as model families of their own.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.19.0**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
-NVIDIA, Thinking Machines or Mistral.
+NVIDIA, Thinking Machines, Mistral or Meta.
 
 ## Pick a model
 
@@ -52,6 +56,7 @@ NVIDIA, Thinking Machines or Mistral.
 | Qwen4-35B-A3B, NVFP4 experts | **two** with 16 GB | ~10 GB free; the artifact on an SSD | 447 tok/s (below) | 42.8 GB / 47 GB | `--model qwen4-35b` |
 | Inkling 2 Mini, NVFP4 + MXFP8 (the checkpoint's own) | **two** with 16 GB | nothing special | 255.1 tok/s (205.0 with the DSpark drafter alone) | 20.3 GB / 23 GB | `--model inkling2-mini` |
 | NemoChonk Nano, MXFP4 experts (the release's own) | **one** or two with 16 GB | a **96 GB** machine (~60 GiB free); one GPU: a **64 GB** machine | 73.8 tok/s on one, 144.2 on two | 58.7 GB / 62 GB | `--model nemochonk-nano` |
+| Muse Glimmer 1.5, NVFP4 (the release's own) | **two** with 16 GB | nothing special | 167.0 tok/s (98.2 without the drafter) | 17.6 GB / 21 GB | `--model muse-glimmer` |
 
 Decode on RTX 5070 Ti cards, as many as the GPUs column says, measured on v0.16.6 with the launchers' defaults
 (Inkling 2 Mini with `--spec auto`, its launcher's default since v0.16.7): 8 prose prompts, 256-token answers,
@@ -59,6 +64,7 @@ temperature 0 ([benchmarks](#benchmarks)). Qwen4-35B-A3B, measured on v0.17.0 wi
 way: the 60 short prompts of our greedy gate, 128-token answers, temperature 0 ([its section](#qwen4-35b-a3b)).
 NemoChonk Nano, measured on v0.18.0 with its launcher's flags at 65,536 tokens of context, as the first rows
 (one GPU: v0.18.1 at the launcher's 131,072 tokens, in a 64 GiB memory limit; [its section](#nemochonk-nano)).
+Muse Glimmer 1.5, measured on v0.19.0 with its launcher's flags as the first rows ([its section](#muse-glimmer-15)).
 
 - **One GPU, little RAM:** the 3-bit 27B. It costs quality: GSM8K on par with the NVFP4 27B, MMLU-Pro about 0.72
   against 0.78 ([benchmarks](#benchmarks)).
@@ -68,6 +74,9 @@ NemoChonk Nano, measured on v0.18.0 with its launcher's flags at 65,536 tokens o
   For the 27B on two cards, the NVFP4 27B is the better choice than the 3-bit one.
 - **Inkling 2 Mini** needs two 16 GB cards: its weights take about 10 GB per card. It does not run on one 16 GB
   card. One 32 GB card (RTX 5090) is expected to hold it at `--tp 1` but has **not been verified**.
+- **Muse Glimmer 1.5** needs two 16 GB cards and runs only at `--tp 2`: its weights and drafter take about 7.9 GiB per
+  card (the token embedding and the drafter's codebooks, 0.9 GiB, stay in pinned host memory), and the rest of the VRAM
+  goes to the context. No special RAM or CPU: nothing runs on the CPU.
 - **Qwen4-35B-A3B** needs two 16 GB cards and runs only at `--tp 2`: each card holds half of the routed experts
   (8.65 GiB). Its quantized experts and Q8 projections reduce precision against the BF16 release: KL divergence
   0.095 ([its section](#qwen4-35b-a3b)).
@@ -123,7 +132,9 @@ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   Mini, two GPUs, model id `inkling-2-mini`) passes its flags without a profile or template and uses both
   drafters (`--spec auto --draft-tokens 3`; `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none;
   `NINFER_LOOPCD=1` turns on [LoopCD](#inkling-2-mini)). `serve-qwen4-35b.sh` (Qwen4-35B-A3B, two GPUs, model id
-  `qwen4-35b-a3b`) runs `--profile 35b-a3b` with the artifact's chat template. `NINFER_PORT=9000` changes the port;
+  `qwen4-35b-a3b`) runs `--profile 35b-a3b` with the artifact's chat template. `serve-muse-glimmer.sh` (Muse Glimmer
+  1.5, two GPUs, model id `muse-glimmer-1.5`) runs `--profile muse-glimmer` with the artifact's chat template and its
+  DFlash2 drafter. `NINFER_PORT=9000` changes the port;
   extra `ninfer-serve` flags go after the model path and win over the profile.
 - **Vision.** The two 27B artifacts include the vision tower and their launchers load it (it takes VRAM from the
   context); `NINFER_VISION=0` before the launcher, or `--no-vision` after the model path, turns it off. The Flash-Next
@@ -567,6 +578,113 @@ experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to M
   (a modified MIT license: companies that offer the model as a service or earn more than 1 billion US dollars a year
   need a commercial license from Mistral); the artifact repository carries it with Mistral's attribution notice.
 
+## Muse Glimmer 1.5
+
+Muse Glimmer 1.5 is Meta's 30B model for agentic work and coding
+([`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)), with 1,048,576 tokens of
+context. Its text model is a dense transformer of 52 layers: 39 attend over a sliding window of 2,048 tokens with RoPE
+and 13, every fourth, over the whole context without RoPE; each layer normalizes before and after its attention and
+its feed-forward block, gates the attention output with a sigmoid, and the logits are softcapped. Meta trained it with
+quantization in the loop and publishes the NVFP4 weights as a ModelOpt checkpoint, together with an NVFP4 DFlash2
+drafter. capy-flash runs it as a model family of its own, `src/models/glimmer/`
+([model reference](docs/maintainer/glimmer-model.md)), entirely on two 16 GB GPUs, from that release as published: the
+NVFP4 codes, scales and divisors are copied and nothing is requantized. The feed-forward projections take the
+checkpoint's static activation scales (W4A4) on prompt chunks of more than 16 tokens and BF16 activations when
+decoding; the attention projections, the token embedding and the output head take BF16 activations; the logits are
+FP32.
+
+- **What you need:** two `sm_120` GPUs with 16 GB, as for the other models; no special RAM or CPU (nothing runs on the
+  CPU). It does not run on one 16 GB card.
+- **Weights:** `install.sh --model muse-glimmer` downloads the release and the artifact
+  [`Feyd89/Muse-Glimmer-1.5-30B-NVFP4-capy-flash`](https://huggingface.co/Feyd89/Muse-Glimmer-1.5-30B-NVFP4-capy-flash)
+  (17.6 GB, with the DFlash2 drafter). Converting the checkpoints yourself gives the same weights: 17.4 GB for the NVFP4
+  checkpoint and 1.9 GB for the drafter, converted on the CPU with Python 3.11, PyTorch and NumPy, from the repository
+  root ([weight conversion](docs/weight-conversion.md#start-with-an-official-recipe)):
+  ```bash
+  hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --revision 10be8b0abc62ea899ac715f7d9ad29517b203604 \
+    --local-dir /path/to/Muse-Glimmer-1.5-30B-NVFP4
+  hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --revision 29586efd3008f8df8f0c6fd573ec283e3cd85e43 \
+    --local-dir /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant
+  python3 -m tools.convert --model /path/to/Muse-Glimmer-1.5-30B-NVFP4 --recipe muse_glimmer_nvfp4 \
+    --components text,dflash2 --source dflash2=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant --device cpu \
+    --out models/muse-glimmer-1.5-nvfp4.ninfer
+  ```
+  Without `--components text,dflash2 --source ...` the artifact has no drafter, and the launcher decodes without one.
+- **Launch:**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/install.sh | bash -s -- --model muse-glimmer
+  ~/capy-flash/current/serve-muse-glimmer.sh ~/capy-flash/models/muse-glimmer/muse-glimmer-1.5-nvfp4.ninfer
+  curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+    -d '{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"What is 17*23?"}],"max_tokens":1024}'
+  ```
+  The launcher runs `--profile muse-glimmer`: `--tp 2 --devices 0,1 --kv-dtype bf16 --max-context 786432
+  --max-concurrency 1 --embedding-host --prefill-chunk 2048`, and `--spec auto --draft-tokens 7` when the artifact
+  has the drafter: for every decode step the engine takes a round of 7 drafts or an ordinary step, from the drafts the
+  answer gets accepted and what a round and a step cost at its context, which it times at startup and while it runs
+  (`NINFER_MAX_CONTEXT`, `NINFER_DEVICES`, `NINFER_PORT`, `NINFER_MODEL_ID` change them; extra flags after the artifact
+  win: `--spec off` decodes without drafts, `--spec dflash2` drafts in every step, `--draft-tokens N` takes 1 to 7, or
+  1 to 15 with `--spec dflash2`). The drafter leaves the greedy text as it is without it: a verified position computes
+  the same bits as a decode step. The 39 windowed layers keep a ring of K/V of fixed size; the 13 global layers keep
+  BF16 K/V pages, 6,656 bytes per token on each GPU.
+- **Long context:** the launcher's 786,432 tokens leave 1.89 GiB free on each card. The model's whole 1,048,576
+  tokens fit two cards that run nothing else, with about 0.25 GiB free on each:
+  ```bash
+  NINFER_MAX_CONTEXT=1048576 ~/capy-flash/current/serve-muse-glimmer.sh \
+    ~/capy-flash/models/muse-glimmer/muse-glimmer-1.5-nvfp4.ninfer
+  ```
+  A round verifies its 8 positions over the whole context, so at long contexts it costs much more than an ordinary
+  step: there `--spec auto` takes ordinary steps unless the answer gets many drafts accepted.
+- **Several requests:** `--max-concurrency N --no-prefix-reuse` (N up to 16) after the artifact decodes N requests
+  together; they share a K/V pool of `--kv-capacity` tokens (default the context), and the drafter follows one of them
+  while it decodes alone. The context cache serves one request at a time, so without `--no-prefix-reuse` the server
+  stops at startup with `Glimmer with --max-concurrency above 1 has no context cache: pass --no-prefix-reuse`:
+  ```bash
+  ~/capy-flash/current/serve-muse-glimmer.sh ~/capy-flash/models/muse-glimmer/muse-glimmer-1.5-nvfp4.ninfer \
+    --max-concurrency 3 --no-prefix-reuse
+  ```
+- **Reasoning:** `reasoning_effort` takes `low`, `medium`, `high` and `xhigh`, the template's default; the server maps
+  `none`, `minimal` and `off` to `low` and `max` to `xhigh`. Requests that set no sampling get the checkpoint's
+  temperature 1.0, top_p 0.95 and top_k 64. The chat template is the checkpoint's own, carried in the artifact: the
+  model writes its reasoning, its answer and each tool call as messages of their own, and the server returns them as
+  reasoning, content and tool calls, streamed or not, over the OpenAI and Anthropic endpoints.
+- **Measured** on our machine (Ryzen 9 9900X, 2x RTX 5070 Ti 16 GB without P2P), v0.19.0 with the launcher's flags:
+  - decode, one request, 8 prose prompts with 256-token answers at temperature 0 (the default effort, `xhigh`; the
+    server's answer reserve ends the reasoning at 128 of the 256 tokens): 167.0 tok/s with `--spec auto`, the
+    default; 169.0 with `--spec dflash2` (a round of 7 drafts in every step, 1.53 accepted per round); 98.2 without
+    drafts (`--spec off`); the same texts in all three;
+  - prefill through the server, no cached prefix: 7,430 tok/s on an 8,190-token prompt, 5,810 on a 63,283-token one
+    (10.9 s);
+  - long context, on the development branch of this release with `NINFER_MAX_CONTEXT=1048576`: the three passkeys
+    hidden at 10, 50 and 90 % of a prompt found at 130,027, 523,244 and 1,047,545 tokens; the 1,047,545-token prompt
+    prefilled in 934-946 s and the 523,244-token one in 266-269 s; a 256-token summary of them then decoded at 52.4
+    and 67.2 tok/s without drafts, 26.9 and 44.6 with `--spec dflash2`; with `--spec auto`, three 256-token answers
+    (prose, code, reasoning) over the 523,244-token prompt decoded at 65.7, 73.6 and 87.1 tok/s, where `--spec off`
+    gave 67.3.
+- **Checks:** the artifact matches the checkpoints bit for bit (`tools/ref_gl/check_conversion.py`: 709 parameters,
+  0 differences). Against a reference implementation written from vLLM's code and run on the CPU, teacher-forced
+  (development branch of this release), on 512 tokens of natural text (another model's README, no chat template):
+  perplexity 4.057 when the feed-forward projections take BF16 activations, as in decoding, and 4.117 when they take
+  the checkpoint's FP4 activations, as in prompt chunks; the reference with the NVFP4 weights gives 4.059 and 4.050 at
+  the same two precisions (the second is vLLM's serving precision), and with the BF16 release and FP32 activations
+  4.091. Mean KL divergence from the BF16 reference: 0.031 and 0.052, where the NVFP4 reference is at 0.032 and 0.054.
+  On a chat prompt of about 8k tokens of natural text, with FP4 activations: perplexity 9.748 against 9.814 for the
+  NVFP4 reference at vLLM's precision and 8.534 for the BF16 one, KL 0.224 against 0.226. Tokenizer, chat template
+  and tool-call parsing match the checkpoint's Hugging Face tokenizer, its Jinja template and vLLM's parser on the test
+  fixtures; greedy text is the same with and without the drafter.
+- **Accuracy** (development branch of this release, the profile with `--max-concurrency 3 --no-prefix-reuse` and the
+  DFlash2 drafter, three requests at once, temperature 0, effort `high`, 5-shot chat with lm-eval, up to 32,768 tokens
+  per answer): GSM8K, the first 330 questions, 98.8 % (95 % interval 96.9-99.5); MMLU-Pro, the first 18 questions of
+  each of its 14 subjects (252), 81.0 % (75.7-85.3). Meta's model card reports neither benchmark.
+- **Limits:** text only (the release reads images and video; its vision tower is not served); two 16 GB GPUs; BF16 KV
+  only; one request at a time with the context cache, which keeps the last conversation on the GPUs and has no Host
+  or disk tier; no structured output, `tool_choice` automatic only; accuracy measured on the parts of GSM8K and
+  MMLU-Pro above only, no agent benchmark; the whole 1,048,576 tokens of context only on two cards that run nothing
+  else.
+- **License:** the weights and the drafter are under the
+  [Apache License 2.0](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/blob/main/LICENSE), and their use
+  under Meta's [Muse Glimmer Usage Policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md);
+  the artifact repository carries both.
+
 ## The capy-flash app (alpha)
 
 [`app/`](app) is a local window for the engine, **in alpha**: it can change from one release to the next and has been
@@ -611,6 +729,7 @@ order. `ninfer-serve --help` and [docs/serving/capy-flash.md](docs/serving/capy-
 | `flash-next-1gpu` | the 64 GB edition on one GPU (`NINFER_DEVICES=0`) | the same on one device, 1 GiB of idle KV and 8 states in RAM |
 | `27b` | Qwen3.8-27B NVFP4 on two GPUs | `--tp 2`, INT8 KV, 196,608 tokens, DFlash2 7 (MTP 3 with an artifact without the DFlash2 drafter), Vision, 8 GiB of context cache in RAM |
 | `27b-16gb` | Qwen3.8-27B 3-bit on one GPU | INT8 KV, 65,536 tokens, MTP 3 with prompt lookup, Vision, embedding in RAM (13.9 GB of VRAM) |
+| `muse-glimmer` | Muse Glimmer 1.5 on two GPUs | `--tp 2`, BF16 KV, 786,432 tokens, one request at a time, a DFlash2 round of 7 or an ordinary step chosen for every step (`--spec auto`; no drafter with an artifact without it), embedding in RAM |
 | `35b-a3b` | Qwen4-35B-A3B on two GPUs | `--tp 2`, every routed expert resident on the GPUs, INT8 KV, 262,144 tokens, MTP 3 (one draft per request in rounds of three or more requests), 4 GiB of idle KV and 8 conversation states in RAM, embedding in RAM, the widest prefill chunk that fits (`--prefill-chunk auto`) |
 
 For the 64 GB edition on two GPUs add `--host-kv-mib 1024 --host-state-slots 2` to `--profile flash-next` (smaller RAM
@@ -674,6 +793,11 @@ Ready to serve on Hugging Face, all in the [capy-flash collection](https://huggi
   ([`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2), Apache-2.0); the recipe
   `inkling2_mini` with `--components text,mtp,dflash2` builds the same file with the checkpoint's original DSpark
   drafter ([above](#inkling-2-mini)). Revision `ceb67a49` keeps the previous file, with the DSpark drafter only.
+- [`Feyd89/Muse-Glimmer-1.5-30B-NVFP4-capy-flash`](https://huggingface.co/Feyd89/Muse-Glimmer-1.5-30B-NVFP4-capy-flash)
+  (17.6 GB, Muse Glimmer 1.5 with its DFlash2 drafter, for two GPUs): the NVFP4 release of
+  [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache-2.0 with Meta's
+  usage policy) and its NVFP4 drafter repackaged without requantizing; the recipe `muse_glimmer_nvfp4` with
+  `--components text,dflash2` builds the same file ([below](#muse-glimmer-15)).
 
 How the engine runs these models, every server flag, the RAM tiers, the chat template and the CPU threads:
 [docs/serving/capy-flash.md](docs/serving/capy-flash.md). Environment variables and diagnostics:
@@ -717,11 +841,12 @@ prefill and long context, memory and start-up, llama.cpp on the same machine, an
 | Flash-Next 64 GB | 2 | 136.2 → 197.5 (MTP 3) | 369.1 (no drafter) | 5,915 (22.1 s) |
 | Flash-Next 64 GB | 1 | 85.0 → 112.2 (MTP 3) | | 4,154 (31.5 s) |
 | Inkling 2 Mini | 2 | 205.0 → 255.1 (`--spec auto`); 205.0 with DSpark 3 alone, 255.1 with DFlash2 3 alone | | |
+| Muse Glimmer 1.5 | 2 | 98.2 → 167.0 (`--spec auto`); 169.0 with DFlash2 7 in every step | | 5,810 at 63,283 tokens (10.9 s) |
 
 One request: 8 prose prompts, 256-token answers, temperature 0, total tokens over total decode time. Concurrent
 clients: each sends its next prompt as soon as its answer ends, throughput over a 40 s window; with more clients the
 best draft window gets narrower (report §7). Prefill: cold source-code prompts, the launcher's flags. Empty cells were
-not measured in that configuration.
+not measured in that configuration. Muse Glimmer 1.5 was measured on v0.19.0, in the same way.
 
 **Reported by users** (not reproduced by us):
 
@@ -782,6 +907,10 @@ Claude Opus 5): [agentic coding bench](docs/reports/agentic-bench.md).
   text with MTP can part from the text without drafts at near-ties; past about 350,000 tokens a single instruction at
   the start of the prompt is followed less and less often (repeat it at the end); the full list is in
   [its section](#nemochonk-nano).
+- Muse Glimmer 1.5: text only (the release's vision tower is not served), two 16 GB GPUs only, one request at a time in
+  its profile (several with `--no-prefix-reuse`), BF16 KV only, no structured output, no Host or disk tier for idle
+  conversations, accuracy measured on the first 330 GSM8K and 252 MMLU-Pro questions only; the whole 1,048,576 tokens
+  of context only on two cards that run nothing else; the full list is in [its section](#muse-glimmer-15).
 - Qwen4-35B-A3B: two 16 GB GPUs only, one request at a time in its profile; its experts and projections are
   quantized from the BF16 release (KL divergence 0.095); the routed experts cannot run on the CPU, so it does not
   start on one 16 GB card.
@@ -797,13 +926,29 @@ GPU tests take the CMake cache paths `NINFER_TEST_MISTRAL5_ARTIFACT` and `NINFER
 `mtp` component; we run them on a synthetic checkpoint with the real layer widths, whose generator is not in this
 repository), `NINFER_TEST_MISTRAL5_IDS` and `NINFER_TEST_M5_SYNTH_{CHECKPOINT,OPS}`, and the tokenizer test a folder with
 the release's `tekken.json` (`NINFER_TEST_MISTRAL5_TOKENIZER_DIR`); without them they skip
-([validating a change](docs/maintainer/mistral5-model.md#validating-a-change)). `ctest -j4` is supported; tests that need a model too
+([validating a change](docs/maintainer/mistral5-model.md#validating-a-change)). Muse Glimmer's take
+`NINFER_TEST_GLIMMER_ARTIFACT`, `NINFER_TEST_GLIMMER_SYNTH_ARTIFACT` with `NINFER_TEST_GLIMMER_SYNTH_IDS`, and
+`NINFER_TEST_GLIMMER_TOKENIZER_DIR` ([validating a change](docs/maintainer/glimmer-model.md#validating-a-change)). `ctest -j4` is supported; tests that need a model too
 large for one 16 GB board skip with the sizes. For the 27B, `tools/tp2/gate.sh` is the reference run: it sets the
 artifacts, runs the integration tests (`GATE_CTEST_EXCLUDE` excludes more), then checks golden ids, perplexity and
 greedy texts against a recorded reference ([tools/tp2/README.md](tools/tp2/README.md)).
 The app's tests run without a GPU: `cd app && python3 -m unittest discover -s tests`.
 
 ## What's new
+
+**v0.19.0** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.19.0)): Muse Glimmer 1.5
+- A new model family, `src/models/glimmer/`: Muse Glimmer 1.5 (Meta, a dense 30B model) entirely on two 16 GB GPUs,
+  from Meta's NVFP4 release and its NVFP4 DFlash2 drafter with nothing requantized: `install.sh --model muse-glimmer`,
+  launcher `serve-muse-glimmer.sh` ([its section](#muse-glimmer-15)).
+- Decode 167.0 tok/s with the launcher's flags (one request, 8 prose prompts, 256-token answers), where
+  `--spec auto` takes a round of 7 drafts or an ordinary step for every step, from the accepted drafts and the costs the
+  engine times; 98.2 tok/s without drafts. Prefill 7,430 tok/s on an 8,190-token prompt. GSM8K (first
+  330 questions) 98.8 %, MMLU-Pro (first 252) 81.0 %.
+- 786,432 tokens of context by default; the model's whole 1,048,576 fit two GPUs that run nothing else
+  (`NINFER_MAX_CONTEXT=1048576`). Several requests at once with `--max-concurrency N --no-prefix-reuse`.
+- New Ops for its sliding-window and global attention with an output gate, its NVFP4 token embedding and softcapped
+  output head, its sandwich norms and the drafter's block attention; NVFP4 Linear routes for its shapes; the
+  converter recipe `muse_glimmer_nvfp4`.
 
 **v0.18.1** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.18.1)): NemoChonk Nano on one
 GPU, faster decode on two

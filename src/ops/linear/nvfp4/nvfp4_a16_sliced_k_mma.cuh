@@ -6,6 +6,7 @@
 
 #include "ops/common/mma.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/common/pdl_launch.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_schedule.cuh"
 #include "ops/linear/common/epilogue.cuh"
@@ -130,12 +131,29 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     const int warp_k0                            = warp * kTileK;
     float accumulators[kRowTiles][kTokenMmas][4] = {};
 
+    if constexpr (nvfp4_dependent_launch<Schedule>) {
+        // The first stages' weight tiles load while the kernel before this one finishes; their
+        // activation tiles after it. The first commit group holds every early weight tile.
 #pragma unroll
-    for (int stage = 0; stage < Schedule::kStages; ++stage) {
-        if (stage < kGroups) {
-            stage_codes(stage, stage * kBlockK);
-            stage_activation(stage, stage * kBlockK);
-            cp_commit();
+        for (int stage = 0; stage < Schedule::kStages; ++stage) {
+            if (stage < kGroups) stage_codes(stage, stage * kBlockK);
+        }
+        pdl::wait_for_dependencies();
+#pragma unroll
+        for (int stage = 0; stage < Schedule::kStages; ++stage) {
+            if (stage < kGroups) {
+                stage_activation(stage, stage * kBlockK);
+                cp_commit();
+            }
+        }
+    } else {
+#pragma unroll
+        for (int stage = 0; stage < Schedule::kStages; ++stage) {
+            if (stage < kGroups) {
+                stage_codes(stage, stage * kBlockK);
+                stage_activation(stage, stage * kBlockK);
+                cp_commit();
+            }
         }
     }
 #pragma unroll
@@ -192,6 +210,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
         }
     }
 
+    // The next kernel may launch once every CTA has read its last tiles. Letting it launch from
+    // the start would make its CTAs resident while this kernel's last wave runs, packed onto the
+    // SMs that free first: the down projection after the gate|up projection ran on half the SMs.
+    if constexpr (nvfp4_dependent_launch<Schedule>) pdl::trigger_dependents();
     __syncthreads();
     auto* partial         = shared.partial;
     const auto partial_at = [&](int split, int tile, int token_mma) {

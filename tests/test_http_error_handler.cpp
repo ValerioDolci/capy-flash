@@ -48,6 +48,14 @@ int main() {
                           thinking_capacity.code == "thinking_budget_capacity_insufficient" &&
                           thinking_capacity.param.empty(),
                       "thinking budget capacity error mapping mismatch");
+    const ninfer::serve::ApiError invalid_sampling =
+        ninfer::serve::request_error_to_api_error(ninfer::RequestError(
+            ninfer::RequestErrorKind::InvalidSampling, "top_k must be in [0,20]", "top_k"));
+    failures +=
+        check(invalid_sampling.status == 400 && invalid_sampling.type == "invalid_request_error" &&
+                  invalid_sampling.param == "top_k" && invalid_sampling.code.empty() &&
+                  invalid_sampling.message == "top_k must be in [0,20]",
+              "a sampling value outside the model's domain is not HTTP 400 on its field");
     const ninfer::serve::ApiError cancelled =
         ninfer::serve::request_error_to_api_error(ninfer::RequestError(
             ninfer::RequestErrorKind::Cancelled, "request cancelled during preparation"));

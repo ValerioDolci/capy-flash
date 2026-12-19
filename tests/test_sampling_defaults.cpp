@@ -3,9 +3,11 @@
 #include "models/qwen3_5/frontend/frontend.h"
 
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -27,6 +29,13 @@ bool throws_invalid(const auto& operation) {
         operation();
     } catch (const std::invalid_argument&) { return true; }
     return false;
+}
+
+bool resolves_top_k(const ninfer::ModelSamplingDefaults& defaults, ninfer::SamplingMode mode,
+                    const ninfer::SamplingOverrides& overrides, std::int32_t expected) {
+    try {
+        return ninfer::runtime::resolve_sampling(defaults, mode, overrides).top_k == expected;
+    } catch (const std::invalid_argument&) { return false; }
 }
 
 
@@ -79,12 +88,45 @@ int main() {
                       "explicit zero sampling overrides were not normalized to the target cap");
 
     overrides.top_k = 21;
+    bool refused    = false;
+    try {
+        (void)ninfer::runtime::resolve_sampling(defaults, ninfer::SamplingMode::Thinking,
+                                                overrides);
+    } catch (const ninfer::RequestError& error) {
+        refused = error.kind() == ninfer::RequestErrorKind::InvalidSampling &&
+                  error.pointer() == "top_k" &&
+                  std::string(error.what()) == "top_k must be in [0,20]";
+    }
+    failures += check(refused, "top_k beyond the model's cap was not refused on its field");
+    overrides.top_k = 0;
+
+    // A model whose sampler ranks 64 candidates exactly: zero resolves to 64, 64 is accepted,
+    // 65 is not; the preset's own top_k of 64 resolves without an override.
+    ninfer::ModelSamplingDefaults wide = defaults;
+    wide.top_k_cap                     = 64;
+    wide.thinking.top_k                = 64;
+    failures +=
+        check(resolves_top_k(wide, ninfer::SamplingMode::Thinking, ninfer::SamplingOverrides{}, 64),
+              "a preset top_k of 64 inside the declared cap was refused");
+    overrides.top_k = 0;
+    failures += check(resolves_top_k(wide, ninfer::SamplingMode::Thinking, overrides, 64),
+                      "top_k zero did not resolve to the declared cap");
+    overrides.top_k = 64;
+    failures += check(resolves_top_k(wide, ninfer::SamplingMode::NonThinking, overrides, 64),
+                      "an explicit top_k equal to the declared cap was refused");
+    overrides.top_k = 65;
     failures += check(throws_invalid([&] {
                           (void)ninfer::runtime::resolve_sampling(
-                              defaults, ninfer::SamplingMode::Thinking, overrides);
+                              wide, ninfer::SamplingMode::Thinking, overrides);
                       }),
-                      "top_k beyond the executable candidate domain was accepted");
+                      "top_k beyond the declared cap was accepted");
     overrides.top_k = 0;
+    wide.top_k_cap  = 0;
+    failures += check(throws_invalid([&] {
+                          (void)ninfer::runtime::resolve_sampling(
+                              wide, ninfer::SamplingMode::Thinking, overrides);
+                      }),
+                      "a non-positive top_k cap was accepted");
 
     overrides.temperature = std::numeric_limits<float>::quiet_NaN();
     failures += check(throws_invalid([&] {

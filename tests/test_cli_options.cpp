@@ -102,11 +102,10 @@ int main() {
                                        "--log-level", "verbose"});
                       }),
                       "CLI accepted an unknown log level");
-    failures +=
-        check(rejects([] {
-                  (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--top-k", "21"});
-              }),
-              "CLI accepted top_k beyond the executable candidate domain");
+    // The loaded model's sampling contract bounds --top-k when the request is submitted.
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--top-k", "64"})
+                              .sampling.top_k == 64,
+                      "CLI did not pass --top-k 64 to the Engine request");
     const ninfer::cli::Options single = parse({"ninfer-cli", "model.ninfer", "--prompt", "hello"});
     failures += check(single.tp == 1 && single.devices == std::vector<int>{0},
                       "CLI default is not one rank on device 0");

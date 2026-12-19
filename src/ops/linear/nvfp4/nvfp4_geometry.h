@@ -16,6 +16,20 @@ struct Nvfp4Geometry {
     static constexpr std::int32_t kCodeBytesPerRow  = InputRows / 2;
 };
 
+// A geometry whose launchers (nvfp4_launch.cuh) key every kernel instance by its output rows as
+// well as by K (Nvfp4ShapeKeyed). The device code of a translation unit is optimized as one module,
+// so one template instance compiled in the units of two shapes of the same K can come out as two
+// different codes under one name, of which the device link keeps one. The hidden-6656 shapes use
+// it; the shapes registered before them keep the instances keyed by K alone.
+template <std::int32_t OutputRows, std::int32_t InputRows>
+struct Nvfp4ShapeGeometry : Nvfp4Geometry<OutputRows, InputRows> {
+    static constexpr bool kShapeKeyedInstances = true;
+};
+
+template <class Geometry>
+inline constexpr bool nvfp4_shape_keyed_instances =
+    requires { requires Geometry::kShapeKeyedInstances; };
+
 template <std::int32_t InputRows>
 struct Nvfp4ActivationGeometry {
     static_assert(InputRows > 0);
@@ -41,6 +55,9 @@ using Nvfp4N8192K5120 = Nvfp4Geometry<8192, 5120>;
 // The gate|up parent of a dense FFN of intermediate width 14336 (one device; its two-device half
 // is [14336,5120], Nvfp4N14336K5120).
 using Nvfp4N28672K5120 = Nvfp4Geometry<28672, 5120>;
+// One two-device rank's gate|up and down projection of an FFN of width 19968 over hidden 6656.
+using Nvfp4N19968K6656 = Nvfp4ShapeGeometry<19968, 6656>;
+using Nvfp4N6656K9984  = Nvfp4ShapeGeometry<6656, 9984>;
 
 // First token count at which nvfp4 linear_add over the attention output ([5120,6144] and its
 // two-device half [5120,3072]) and over the MLP down projection ([5120,17408] and [5120,8704])
@@ -74,6 +91,9 @@ using Nvfp4Activation17408Geometry = Nvfp4ActivationGeometry<17408>;
 // The dense FFN-14336 down projection's activation and its two-device half.
 using Nvfp4Activation14336Geometry = Nvfp4ActivationGeometry<14336>;
 using Nvfp4Activation7168Geometry  = Nvfp4ActivationGeometry<7168>;
+// The activations of the hidden-6656 FFN: the hidden state and one two-device rank's product.
+using Nvfp4Activation6656Geometry = Nvfp4ActivationGeometry<6656>;
+using Nvfp4Activation9984Geometry = Nvfp4ActivationGeometry<9984>;
 
 enum class Nvfp4GeometryId : std::uint8_t {
     N14336K5120,
@@ -86,6 +106,9 @@ enum class Nvfp4GeometryId : std::uint8_t {
     N17408K5120,
     N5120K8704,
     N5120K3072,
+    // One two-device rank's gate|up and down of the FFN of width 19968 over hidden 6656.
+    N19968K6656,
+    N6656K9984,
 };
 
 inline Nvfp4GeometryId resolve_nvfp4_geometry(std::int32_t output_rows, std::int32_t input_rows) {
@@ -117,6 +140,13 @@ inline Nvfp4GeometryId resolve_nvfp4_geometry(std::int32_t output_rows, std::int
     }
     if (output_rows == Nvfp4N5120K3072::kOutputRows && input_rows == Nvfp4N5120K3072::kInputRows) {
         return Nvfp4GeometryId::N5120K3072;
+    }
+    if (output_rows == Nvfp4N19968K6656::kOutputRows &&
+        input_rows == Nvfp4N19968K6656::kInputRows) {
+        return Nvfp4GeometryId::N19968K6656;
+    }
+    if (output_rows == Nvfp4N6656K9984::kOutputRows && input_rows == Nvfp4N6656K9984::kInputRows) {
+        return Nvfp4GeometryId::N6656K9984;
     }
     throw std::invalid_argument("unsupported NVFP4 problem");
 }

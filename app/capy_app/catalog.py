@@ -178,6 +178,31 @@ MODELS: List[Dict[str, Any]] = [
         "flags_2gpu": [],
         "optional": True,
     },
+    {
+        # Muse Glimmer 1.5 (Meta): text only, one request at a time on two 16 GB GPUs (its launcher refuses one). The
+        # artifact holds the released NVFP4 weights and the released NVFP4 DFlash2 drafter, which the launcher uses;
+        # nothing is requantized and nothing runs on the CPU. Its launcher ships only in the releases that serve it.
+        "key": "muse-glimmer",
+        "family": "glimmer",
+        "title": "Muse Glimmer 1.5",
+        "edition": "NVFP4",
+        "hf_repo": "Feyd89/Muse-Glimmer-1.5-30B-NVFP4-capy-flash",
+        "artifact": "muse-glimmer-1.5-nvfp4.ninfer",
+        "launcher": "serve-muse-glimmer.sh",
+        "model_id": "muse-glimmer-1.5",
+        "experts": "",
+        "need_gpus": 2,
+        "gpus": [2],
+        "need_ram_gib": 8,
+        "need_disk_gb": 21,
+        "need_simd": False,
+        "size_gb": 17.6,
+        "context": 786432,
+        "vision": False,
+        "flags": [],
+        "flags_2gpu": [],
+        "optional": True,
+    },
 ]
 
 # "Pick a model" in the README, as an order of preference for each number of usable GPUs.

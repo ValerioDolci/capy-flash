@@ -81,6 +81,25 @@ private:
         return peek().t == token::identifier && peek().value == name;
     }
 
+    // A token that opens the unparenthesized argument of a test, as Jinja2 reads it: a name, a
+    // literal, a list or a dict. The keywords that can follow a test end it instead.
+    bool starts_test_argument() const {
+        switch (peek().t) {
+        case token::numeric_literal:
+        case token::string_literal:
+        case token::open_square_bracket:
+        case token::open_curly_bracket:
+            return true;
+        case token::identifier:
+            for (const char* keyword : {"and", "or", "not", "in", "is", "if", "else", "recursive"}) {
+                if (peek().value == keyword) { return false; }
+            }
+            return true;
+        default:
+            return false;
+        }
+    }
+
     bool is_statement(const std::vector<std::string>& names) const {
         if (peek(0).t != token::open_statement || peek(1).t != token::identifier) { return false; }
         std::string val = peek(1).value;
@@ -420,8 +439,15 @@ private:
                 negate = true;
             }
             auto test_id = parse_primary_expression();
-            // FIXME: tests can also be expressed like this: if x is eq 3
-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
+            if (is(token::open_paren)) {
+                test_id = parse_call_expression(std::move(test_id));
+            } else if (starts_test_argument()) {
+                // Jinja2's single argument without parentheses: `x is divisibleby 3`,
+                // `x is sameas false`.
+                statements args;
+                args.push_back(parse_call_member_expression());
+                test_id = mk_stmt<call_expression>(start_pos, std::move(test_id), std::move(args));
+            }
             operand =
                 mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }

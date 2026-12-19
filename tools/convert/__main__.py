@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 from collections.abc import Mapping
 
+from .glimmer import build_model as build_glimmer_model, is_glimmer
 from .inkling2 import build_model as build_inkling2_model, is_inkling2
 from .mistral5 import build_model as build_mistral5_model, is_mistral5
 from .official_recipes import RECIPES
@@ -144,6 +145,10 @@ def main(argv=None):
             model = build_mistral5_model(base, components=components, resource_overrides=overrides)
         elif is_inkling2(base.config):
             model = build_inkling2_model(
+                base, components=components, companions=companions, resource_overrides=overrides
+            )
+        elif is_glimmer(base.config):
+            model = build_glimmer_model(
                 base, components=components, companions=companions, resource_overrides=overrides
             )
         elif is_qwen4_exp(base.config):

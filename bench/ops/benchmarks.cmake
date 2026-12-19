@@ -55,6 +55,8 @@ ninfer_add_op_bench(ninfer_sliding_window_attention_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/sliding_window_attention_bench.cu")
 ninfer_add_op_bench(ninfer_relative_sink_attention_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/relative_sink_attention_bench.cu")
+ninfer_add_op_bench(ninfer_glimmer_attention_bench
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/glimmer_attention_bench.cu")
 ninfer_add_op_bench(ninfer_kv_cache_append_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/kv_cache_append_bench.cu")
 ninfer_add_op_bench(ninfer_prepare_masked_block_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/prepare_masked_block_bench.cu")
@@ -100,3 +102,6 @@ ninfer_add_op_bench(ninfer_moe_relu2_chain_bench SOURCES "${CMAKE_CURRENT_LIST_D
 # The Mistral 5 output head with FP32 logits against the BF16 ops::linear head (decode and verification T).
 ninfer_add_op_bench(ninfer_m5_head_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/m5_head_bench.cu")
 ninfer_add_op_bench(ninfer_gdp_prefill_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/gdp_prefill_bench.cu")
+# Hidden-6656 NVFP4 Ops (Linear problems, glimmer_head, glimmer_embedding_nvfp4): decode chains
+# against the bandwidth rule and prefill FLOP/s against the reference problems.
+ninfer_add_op_bench(ninfer_glimmer_head_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/glimmer_head_bench.cu")

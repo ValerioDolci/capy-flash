@@ -42,7 +42,7 @@ LONG_WORDS = 18000  # about 24k tokens
 BENCH_SECONDS = 18.0  # estimates, replaced by what is measured as the run goes
 LONG_SECONDS = 20.0
 CALIBRATE_SECONDS = 75.0  # --miss-split calibrate fits its costs on the first 4,096 decode calls
-DEFAULT_LOAD = {"flash-next": 90.0, "27b": 30.0, "mistral5": 30.0}
+DEFAULT_LOAD = {"flash-next": 90.0, "27b": 30.0, "mistral5": 30.0, "glimmer": 30.0}
 LOWER_IS_BETTER = ("short_ms",)
 
 DECODE_PROMPTS = (

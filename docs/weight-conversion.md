@@ -200,6 +200,26 @@ The MTP layer proposes over a draft token shortlist when `<stem>.draft_shortlist
 most frequent other tokens of measured corpora); every draft is still verified over the whole vocabulary, so the
 list changes which tokens can be drafted, not which are accepted.
 
+Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`, text only) converts with `muse_glimmer_nvfp4`. Nothing
+is requantized: the ModelOpt NVFP4 codes, E4M3 group scales and per-tensor divisors are copied as released, the
+feed-forward projections keep their static activation divisor (`input_scale`, W4A4 above the token threshold), the
+attention projections, embedding and output head stay W4A16, and the output head is padded to 202 240 rows with empty
+rows. `--components text,dflash2 --source dflash2=DIR` adds the released NVFP4 DFlash2 drafter
+(`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`); the vision tower is not converted:
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+  --recipe muse_glimmer_nvfp4 \
+  --components text,dflash2 \
+  --source dflash2=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --device cpu \
+  --out models/muse-glimmer-1.5-nvfp4.ninfer
+```
+
+`tools/ref_gl/check_conversion.py --checkpoint DIR --draft DIR --artifact X.ninfer` compares every parameter of the
+artifact with the checkpoint tensors it comes from and exits non-zero on any mismatch.
+
 These names select conversion choices. Runtime execution is selected from the architecture,
 configuration and actual bindings stored in the artifact. `--name` sets the public model name;
 it does not select kernels.

@@ -220,7 +220,7 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--greedy` | exact argmax decoding | off |
 | `--temperature F` | sampling temperature override | prompt-mode default |
 | `--top-p F` | nucleus-threshold override | prompt-mode default |
-| `--top-k N` | top-k-threshold override (`0..20`; zero selects the top-20 cap) | prompt-mode default |
+| `--top-k N` | top-k-threshold override (`0` up to the model's cap, 20, 64 on Muse Glimmer; zero selects the cap; a larger value is refused when the request is submitted) | prompt-mode default |
 | `--min-p F` | min-p-threshold override | prompt-mode default |
 | `--presence-penalty F` | presence-penalty override | prompt-mode default |
 | `--frequency-penalty F` | frequency-penalty override | prompt-mode default (`0`) |

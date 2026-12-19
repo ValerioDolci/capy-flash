@@ -5,7 +5,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 
 | Option | Meaning | Default |
 |---|---|---:|
-| `--profile NAME` | insert a tested configuration (`flash-next`, `flash-next-multi`, `flash-next-1gpu`, `27b`, `27b-16gb`, `35b-a3b`; expansions in [Profiles](capy-flash.md#profiles)) before the other flags, which override it; must follow the artifact path | none |
+| `--profile NAME` | insert a tested configuration (`flash-next`, `flash-next-multi`, `flash-next-1gpu`, `27b`, `27b-16gb`, `35b-a3b`, `muse-glimmer`; expansions in [Profiles](capy-flash.md#profiles)) before the other flags, which override it; must follow the artifact path | none |
 | `--host H` | listen address | `127.0.0.1` |
 | `--port N` | listen port | `8080` |
 | `--api-key KEY` | required bearer or `x-api-key` value | unset |
@@ -52,7 +52,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
 | `--kv-dtype bf16\|int8\|fp8\|nvfp4\|k8v4` | KV-cache storage (Inkling 2 Mini: `bf16` only, K BF16 and V FP16) | `bf16` |
-| `--spec mtp\|dflash2\|auto` | speculative backend (Inkling 2 Mini: `mtp`, the artifact's DSpark drafter, `dflash2`, its DFlash2 drafter, or `auto`, both with the one that proposes, or none, chosen every round, which needs an artifact with both) | off |
+| `--spec mtp\|dflash2\|auto` | speculative backend (Inkling 2 Mini: `mtp`, the artifact's DSpark drafter, `dflash2`, its DFlash2 drafter, or `auto`, both with the one that proposes, or none, chosen every round, which needs an artifact with both; Muse Glimmer 1.5: `dflash2`, its DFlash2 drafter at every step, or `auto`, a round of it or an ordinary step chosen for every step) | off |
 | `--draft-tokens N` | MTP `1..5`; DFlash2 `1..15`; auto `1..7` | unset |
 | `--rope-yarn-factor F` | YaRN RoPE context extension, `[1,4]`: raises the accepted `max-context` ceiling to native × F (native stays 262,144) and rotates as Hugging Face's `rope_type: "yarn"` does (the same inverse frequencies, cos and sin multiplied by 0.1 ln F + 1). It covers every text RoPE on every GPU: attention at one and two GPUs, text after an image (MRoPE), the Flash-Next QSA indexer and the MTP layer; the Vision tower and the DFlash2 drafter keep their RoPE. `1` installs nothing and leaves greedy output byte-identical; above 1 it costs perplexity and is experimental: its quality past the native window is not measured. Opt-in, ported from @splickz's work ([#28](https://github.com/ValerioDolci/capy-flash/issues/28), [PR #29](https://github.com/ValerioDolci/capy-flash/pull/29)) | `1.0` |
 | `--rope-original-max-position N` | the native window YaRN scales from (Hugging Face `original_max_position_embeddings`), used only when `--rope-yarn-factor` > 1 | `262144` |
@@ -120,7 +120,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--cors` | permissive browser CORS headers | off |
 | `--temperature F` | process-level temperature override | unset |
 | `--top-p F` | process-level top-p override | unset |
-| `--top-k N` | process-level top-k override (`0..20`; zero selects the top-20 cap) | unset |
+| `--top-k N` | process-level top-k override (`0` up to the model's cap, 20, 64 on Muse Glimmer; zero selects the cap; a larger value stops the start) | unset |
 | `--min-p F` | process-level min-p override | unset |
 | `--presence-penalty F` | process-level presence-penalty override | unset |
 | `--frequency-penalty F` | process-level frequency-penalty override | unset |
@@ -135,9 +135,10 @@ A new representation without a matching measurement uses generic prefill coeffic
 file aborts startup; the operational context-cost record and JSONL `server_start` identify the
 selected source.
 
-Engine selects sampling defaults from the request's resolved thinking mode, the same for every
-model: `1.0/0.95/20/0/0` for temperature/top-p/top-k/min-p/presence penalty in thinking mode and
-`0.7/0.80/20/0/1.5` in non-thinking mode. Frequency penalty is `0` in both presets. Process flags override registered values,
+Engine selects sampling defaults from the request's resolved thinking mode; on the Qwen models
+`1.0/0.95/20/0/0` for temperature/top-p/top-k/min-p/presence penalty in thinking mode and
+`0.7/0.80/20/0/1.5` in non-thinking mode (Muse Glimmer: its `generation_config.json`, by default
+`1.0/0.95/64/0/0` in both). Frequency penalty is `0` in both presets. Process flags override registered values,
 request fields override process flags, and `--greedy` finally forces temperature `0`.
 
 A `seed` (request field or `--seed`) fixes the random draws, not the text. Each draw is a function of the seed, the

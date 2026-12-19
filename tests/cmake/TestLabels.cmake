@@ -25,6 +25,9 @@ set(NINFER_CPU_TESTS
   ninfer_expert_cache_policy_test
   ninfer_expert_host_pool_test
   ninfer_gdn_replay_records_test
+  ninfer_glimmer_effort_test
+  ninfer_glimmer_frontend_contract_test
+  ninfer_glimmer_frontend_test
   ninfer_grammar_test
   ninfer_host_gguf_avx2_test
   ninfer_host_gguf_isa_test
@@ -39,6 +42,12 @@ set(NINFER_CPU_TESTS
   ninfer_host_timing_test
   ninfer_http_error_handler_test
   ninfer_http_transport_test
+  ninfer_glimmer_config_test
+  ninfer_glimmer_dflash2_config_test
+  ninfer_glimmer_dflash2_shard_test
+  ninfer_glimmer_kv_state_test
+  ninfer_glimmer_rotary_test
+  ninfer_glimmer_shard_map_test
   ninfer_inkling2_config_test
   ninfer_inkling2_shard_map_test
   ninfer_inkling2_frontend_contract_test

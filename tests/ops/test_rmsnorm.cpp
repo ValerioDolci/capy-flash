@@ -113,15 +113,71 @@ int run_case(const char* label, const Shape& shape, bool unit_offset, std::uint3
     return failures;
 }
 
+// The aligned width-6656 route against the generic kernel, which unaligned rows of that width
+// take: the same values in both layouts, every output bit equal.
+int run_generic_bits_case(const char* label, const Shape& shape, bool unit_offset,
+                          std::uint32_t seed, float input_scale) {
+    const std::size_t count = shape.elements();
+    std::vector<float> input(count), weight(shape.d);
+    fill_uniform(input, seed, -input_scale, input_scale);
+    fill_uniform(weight, seed + 1U, -1.5F, 1.5F);
+    round_to_bf16(input);
+    round_to_bf16(weight);
+    DeviceContext device;
+    std::vector<std::uint16_t> outputs[2];
+    for (int unaligned = 0; unaligned < 2; ++unaligned) {
+        DeviceInput device_input  = make_input(input, unaligned != 0);
+        DeviceInput device_weight = make_input(weight, unaligned != 0);
+        const std::size_t leading = unaligned ? sizeof(std::uint16_t) : 0;
+        GuardedDeviceBuffer output(leading + count * sizeof(std::uint16_t));
+        output.fill(0xff);
+        void* output_data    = static_cast<std::uint8_t*>(output.data()) + leading;
+        Tensor input_tensor  = tensor_for(device_input.data, shape);
+        Tensor output_tensor = tensor_for(output_data, shape);
+        Tensor weight_tensor(device_weight.data, DType::BF16, {shape.d});
+        ops::rmsnorm(input_tensor, weight_tensor, kEps, unit_offset, output_tensor, device.stream);
+        cuda_synchronize(device.stream);
+        outputs[unaligned] = from_device<std::uint16_t>(output_data, count);
+    }
+    return verify_exact(label, outputs[0], outputs[1]);
+}
+
+int run_generic_bits_cases() {
+    int failures = 0;
+    for (int t : {1, 2, 16, 17, 2048})
+        for (bool offset : {false, true})
+            for (float scale : {4.0F, 1.0e-5F, 4096.F}) {
+                const auto label = "rmsnorm hidden6656 generic bits T=" + std::to_string(t) +
+                                   (offset ? " offset" : " plain") +
+                                   " scale=" + std::to_string(scale);
+                failures += run_generic_bits_case(label.c_str(), {6656, 1, t}, offset,
+                                                  2100U + static_cast<std::uint32_t>(t), scale);
+            }
+    return failures;
+}
+
 } // namespace
 
-int main() {
+// With the argument `generic-bits` only the width-6656 bit comparison runs.
+int main(int argc, char** argv) {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
+    if (argc > 1 && std::string(argv[1]) == "generic-bits") {
+        const int failures = run_generic_bits_cases();
+        std::cout << (failures ? "FAIL" : "OK") << " rmsnorm generic-bits\n";
+        return failures ? 1 : 0;
+    }
 
-    int failures = 0;
+    int failures = run_generic_bits_cases();
+    for (int t : {1, 16, 2048})
+        for (bool offset : {false, true}) {
+            failures +=
+                run_case("rmsnorm hidden6656", {6656, 1, t}, offset, 2200U + t, 4.f, false, t == 1);
+            failures += run_case("rmsnorm hidden6656 unaligned", {6656, 1, t}, offset, 2300U + t,
+                                 4.f, true, t == 1);
+        }
     failures += run_case("rmsnorm offset [5120,1]", {5120, 1}, true, 1101U);
     failures += run_case("rmsnorm offset [5120,128]", {5120, 128}, true, 1102U);
     failures += run_case("rmsnorm offset [5120,1024]", {5120, 1024}, true, 1107U);
