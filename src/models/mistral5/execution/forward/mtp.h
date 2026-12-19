@@ -402,6 +402,12 @@ private:
         auto scopes          = scope_all();
         RankTensors ids      = alloc(DType::I32, {k, T});
         RankTensors weights  = alloc(DType::FP32, {k, T});
+        // The router's workspace serves decode and verification widths only.
+        const bool route_workspace = T <= ops::kMoeSigmoidRouteWorkspaceMaxColumns;
+        RankTensors rwork;
+        if (route_workspace) {
+            rwork = alloc(DType::FP32, {2 * dimension(config_.num_experts), T});
+        }
         RankTensors latent   = alloc(DType::BF16, {L, T});
         RankTensors partial  = alloc(DType::FP32, {L, T});
         RankTensors pstaging = alloc(DType::FP32, {L, T});
@@ -410,7 +416,8 @@ private:
             each([&](int r) {
                 const MoeParameters& m = mtp(r).moe;
                 ops::moe_sigmoid_route(sc[at(r)], m.router, m.router_bias, k, config_.route_scale,
-                                       ids[at(r)], weights[at(r)], s(r), c(r).valid_columns);
+                                       ids[at(r)], weights[at(r)], s(r), c(r).valid_columns,
+                                       route_workspace ? &rwork[at(r)] : nullptr);
             });
         }
         each([&](int r) { linear(r, sc[at(r)], mtp(r).moe.down, latent[at(r)]); });

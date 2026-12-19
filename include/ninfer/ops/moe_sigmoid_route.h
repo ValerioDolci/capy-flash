@@ -46,11 +46,25 @@ inline constexpr std::int32_t kMoeSigmoidRouteMaxTopK    = 64;
  *   in FP64; the selection may differ from the FP64 selection only between experts whose FP64
  *   keys are within the FP32 evaluation bound of each other, and exact FP32 key ties are
  *   resolved by the lower id.
- * Effects: writes ids and weights only; outputs must not overlap the inputs.
- * Workspace: none. Execution: stream ordered, no host synchronization, CUDA Graph capturable.
+ * Effects: writes ids and weights (and the workspace, when given) only; outputs must not overlap
+ * the inputs. Workspace: optional `workspace`, FP32 with at least
+ * moe_sigmoid_route_workspace_elements(E, T) elements, not overlapping the operands: with it,
+ * decode widths of large routers (e.g. 512 experts) spread the logits over the whole device (same
+ * bits as without it). Execution: stream ordered, no host synchronization, CUDA Graph capturable.
  */
 void moe_sigmoid_route(const Tensor& x, const Tensor& router, const Tensor& bias,
                        std::int32_t top_k, float route_scale, Tensor& ids, Tensor& weights,
-                       cudaStream_t stream, const Tensor* valid_columns = nullptr);
+                       cudaStream_t stream, const Tensor* valid_columns = nullptr,
+                       const Tensor* workspace = nullptr);
+
+// FP32 elements of the optional moe_sigmoid_route workspace for E experts and T columns.
+inline constexpr std::int64_t moe_sigmoid_route_workspace_elements(std::int32_t experts,
+                                                                   std::int32_t columns) {
+    return 2 * static_cast<std::int64_t>(experts) * columns;
+}
+
+// The widest call that reads the workspace (decode and verification widths); wider calls take the
+// routes without it, so callers need none past this width.
+inline constexpr std::int32_t kMoeSigmoidRouteWorkspaceMaxColumns = 4;
 
 } // namespace ninfer::ops
