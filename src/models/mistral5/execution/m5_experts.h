@@ -238,6 +238,17 @@ inline constexpr std::int32_t kM5ResidentGroupedColumns = 64;
 // against 5 400 with one group; four groups do not gain over two).
 inline constexpr std::int32_t kM5StreamCopyGroups = 2;
 
+// Streamed prefill calls of at least this many columns plan the next layer's copies ahead, right
+// after their expert kernels (M5ExpertStream::plan_ahead): every non-resident expert of the
+// partition, before the next layer's routing exists, so the copies overlap the next block's
+// mixer and exchanges instead of starting after its router (as Qwen4ExpertStream does). A chunk
+// this wide routes to nearly every expert (8192 tokens: ~90 of 512 get none), so the extra
+// copies cost little; a narrower chunk keeps the plan from its routing. tp 2, 2x 16 GB: 8k
+// prompt 4 733-4 901 -> 4 933-5 082 tok/s, 60k 5 688-5 712 -> 6 006-6 036 (+4-6 %), decode
+// unchanged. The groups of a layer planned ahead hold other experts than those of its routed
+// plan: the expert kernels' FP32 partials are summed in another order.
+inline constexpr std::int32_t kM5StreamAheadColumns = 4096;
+
 class M5ResidentExperts final : public M5RoutedExperts {
 public:
     // Program-owned device memory of one rank: four planar slot arrays (plane q of slot s at

@@ -274,6 +274,67 @@ void test_plans() {
     }
 }
 
+// Plans ahead of the routing (Relu2StreamPlan::every_expert): the plan of a routing that routes
+// every expert once, whatever `ids` holds (none on the device here).
+void every_case(const std::string& name, const std::vector<std::int32_t>* resident,
+                const ops::Relu2StreamPlan& p) {
+    std::vector<std::int32_t> all(kE);
+    std::iota(all.begin(), all.end(), 0);
+    const auto G = static_cast<std::size_t>(p.groups);
+    DeviceInts d_table(G * kE), d_plan(ops::kRelu2StreamPlanWords), d_resident(kE);
+    if (resident != nullptr) {
+        CUDA_CHECK(cudaMemcpy(d_resident.p, resident->data(), kE * 4, cudaMemcpyHostToDevice));
+    }
+    CUDA_CHECK(cudaMemset(d_table.p, 0x55, G * kE * 4));
+    CUDA_CHECK(cudaMemset(d_plan.p, 0xff, ops::kRelu2StreamPlanWords * 4));
+    const Tensor none(nullptr, DType::I32, {1, 1});
+    ops::moe_relu2_stream_plan(none, resident != nullptr ? d_resident.p : nullptr, p, d_table.p,
+                               G > 1 ? d_table.p + kE : nullptr, nullptr, d_plan.p, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const Expected x = reference(all, resident, p);
+    const auto table = read(d_table.p, G * kE);
+    const auto plan  = read(d_plan.p, ops::kRelu2StreamPlanWords);
+    const int n      = x.plan[ops::kRelu2StreamCopies];
+    bool plan_ok     = true;
+    for (int i = 0; i < ops::kRelu2StreamHeader + n; ++i) {
+        if (i == ops::kRelu2StreamHostExperts || i == ops::kRelu2StreamHostRoutes) { continue; }
+        plan_ok =
+            plan_ok && plan[static_cast<std::size_t>(i)] == x.plan[static_cast<std::size_t>(i)];
+    }
+    check(table == x.table, name + ": slot tables");
+    check(plan_ok, name + ": plan header and copy list");
+    std::cout << name << ": copies " << n << " in " << p.groups << " groups\n";
+}
+
+void test_plans_ahead() {
+    std::vector<std::int32_t> resident(kE, -1);
+    for (int e = 0; e < kE; e += 3) { resident[static_cast<std::size_t>(e)] = 7 + e / 3; }
+    ops::Relu2StreamPlan p;
+    p.ring_first   = 1000;
+    p.ring_slots   = 512;
+    p.every_expert = true;
+    every_case("every expert, one GPU", nullptr, p);
+    p.groups = 2;
+    every_case("every expert, one GPU, residents, 2 groups", &resident, p);
+    p.partitions = 2;
+    p.ring_slots = 256;
+    for (int r = 0; r < 2; ++r) {
+        p.partition = r;
+        every_case("every expert, GPU " + std::to_string(r) + "/2, residents, 2 groups", &resident,
+                   p);
+    }
+    // A host share needs the routing: refused.
+    p.host_share = true;
+    bool refused = false;
+    try {
+        DeviceInts d_table(2 * kE), d_plan(ops::kRelu2StreamPlanWords);
+        const Tensor none(nullptr, DType::I32, {1, 1});
+        ops::moe_relu2_stream_plan(none, nullptr, p, d_table.p, d_table.p + kE, nullptr, d_plan.p,
+                                   nullptr);
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "every expert with a host share is refused");
+}
+
 void test_copy() {
     constexpr int kBankExperts              = 48;
     const std::array<std::int64_t, 4> bytes = {
@@ -424,6 +485,7 @@ int main() {
     }
     try {
         test_plans();
+        test_plans_ahead();
         test_copy();
         test_merge();
     } catch (const std::exception& e) {

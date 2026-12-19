@@ -51,6 +51,9 @@ struct Relu2StreamPlan {
     Relu2StreamCost cost;
     // Copy groups, 1 to kRelu2StreamMaxGroups.
     std::int32_t groups = 1;
+    // Plan every expert as routed (c(e) = 1 for all e; `ids` is not read and may be empty):
+    // the plan of a layer issued before its routing is known (a copy ahead). No host share.
+    bool every_expert = false;
 };
 
 inline constexpr std::int32_t kRelu2StreamMaxGroups = 4;
@@ -89,7 +92,9 @@ inline constexpr std::int32_t kRelu2StreamPlanWords   = kRelu2StreamHeader + 512
  *   [kRelu2StreamGroupEnds + g] = ceil((g + 1) * n / G) for g < G (n for the others: group g
  *   copies [end of g - 1, end of g)), [kRelu2StreamHeader + i] = the i-th copied expert, the
  *   other header words as named above.
- * Logical shapes: ids I32 [K,T] (moe_sigmoid_route's), resident I32 [E] or null.
+ *   With plan.every_expert, c(e) = 1 for every e (R = every expert) and `ids` is not read.
+ * Logical shapes: ids I32 [K,T] (moe_sigmoid_route's; any, even empty, with every_expert),
+ *   resident I32 [E] or null.
  * Supported domain: E = kMoeM5Nano.experts; T >= 1, K * T < 2^22; 1 <= P <= 2,
  *   0 <= partition < P, ring_slots >= ceil(E / P); non-negative costs;
  *   1 <= G <= kRelu2StreamMaxGroups; distinct buffers.

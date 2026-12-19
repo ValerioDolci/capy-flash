@@ -1320,6 +1320,16 @@ void M5OffloadExperts::stream_call(int rank, std::int32_t layer, const M5ExpertB
     }
     if (last > 0) { ops::moe_relu2_stream_merge(partial, part, stream); }
     if (host_experts) { mailbox_->accumulate(stream, layer, T, static_cast<float*>(partial.data)); }
+    // The next layer's copies ahead (kM5StreamAheadColumns): after this layer's expert kernels on
+    // the same stream, so they overwrite no ring slot those kernels read.
+    const std::int32_t next = layer + 1;
+    if (T >= kM5StreamAheadColumns && !host_share && next < s.config().layers && s.streams(next)) {
+        s.plan_ahead(next,
+                     cache_->lent(next) ? nullptr
+                                        : (rank == 0 ? memory_.table : peer_.table) +
+                                              static_cast<std::size_t>(next) * kExperts,
+                     stream);
+    }
 }
 
 // The id of the capture `stream` takes part in, 0 when it is not capturing.

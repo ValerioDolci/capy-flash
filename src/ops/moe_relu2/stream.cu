@@ -24,6 +24,7 @@ static_assert(kRelu2StreamPlanWords == kRelu2StreamHeader + kExperts);
 struct PlanArgs {
     const std::int32_t* ids;
     int routes;
+    bool every;
     const std::int32_t* resident;
     int partitions, partition, ring_first;
     bool host_share;
@@ -45,6 +46,7 @@ __global__ void __launch_bounds__(kPlanThreads) stream_plan_kernel(PlanArgs a) {
     count[e]    = 0;
     host[e]     = 0;
     __syncthreads();
+    if (a.every) { count[e] = 1; }
     for (int i = e; i < a.routes; i += kPlanThreads) {
         const std::int32_t id = a.ids[i];
         if (id >= 0 && id < kExperts) { atomicAdd(&count[id], 1U); }
@@ -227,10 +229,12 @@ void moe_relu2_stream_plan(const Tensor& ids, const std::int32_t* resident,
                            std::int32_t* group_tables, std::int32_t* host_table,
                            std::int32_t* plan_out, cudaStream_t stream) {
     constexpr const char* kOp = "moe_relu2_stream_plan";
-    require(ids.dtype == DType::I32 && ids.data != nullptr && ids.is_contiguous() &&
-                ids.ne[2] == 1 && ids.ne[3] == 1 && ids.ne[0] >= 1 && ids.ne[1] >= 1,
+    const bool every          = plan.every_expert;
+    require(every || (ids.dtype == DType::I32 && ids.data != nullptr && ids.is_contiguous() &&
+                      ids.ne[2] == 1 && ids.ne[3] == 1 && ids.ne[0] >= 1 && ids.ne[1] >= 1),
             kOp, "ids must be a contiguous I32 [K,T]");
-    const std::int64_t routes = ids.ne[0] * ids.ne[1];
+    require(!every || !plan.host_share, kOp, "a plan of every expert takes no host share");
+    const std::int64_t routes = every ? 0 : ids.ne[0] * ids.ne[1];
     require(routes < (std::int64_t{1} << 22), kOp, "K * T must be below 2^22");
     require(plan.partitions >= 1 && plan.partitions <= 2 && plan.partition >= 0 &&
                 plan.partition < plan.partitions,
@@ -251,8 +255,9 @@ void moe_relu2_stream_plan(const Tensor& ids, const std::int32_t* resident,
                                          group_tables != plan_out)),
         kOp, "slot_table and plan_out are required and the outputs distinct");
     PlanArgs a{};
-    a.ids          = static_cast<const std::int32_t*>(ids.data);
+    a.ids          = every ? nullptr : static_cast<const std::int32_t*>(ids.data);
     a.routes       = static_cast<int>(routes);
+    a.every        = every;
     a.resident     = resident;
     a.partitions   = plan.partitions;
     a.partition    = plan.partition;
