@@ -23,14 +23,19 @@ auto Forward<Arena>::buffers() -> Buffers {
     const std::int32_t T = columns(), H = hidden();
     const std::int32_t k = dimension(config_.experts_per_token);
     const std::int32_t L = dimension(config_.expert_latent);
+    const std::int32_t E = dimension(config_.num_experts);
     Buffers out;
     for (RankTensors* t :
          {&out.x_mix, &out.sc, &out.x_ffn, &out.u_mix, &out.ffn_out, &out.routed, &out.staging}) {
         *t = alloc(DType::BF16, {H, T});
     }
     if (config_.count(Ffn::Moe) != 0) {
-        out.ids             = alloc_routed(DType::I32, {k, T});
-        out.weights         = alloc_routed(DType::FP32, {k, T});
+        out.ids     = alloc_routed(DType::I32, {k, T});
+        out.weights = alloc_routed(DType::FP32, {k, T});
+        // The router's workspace serves decode and verification widths only.
+        if (T <= ops::kMoeSigmoidRouteWorkspaceMaxColumns) {
+            out.route_work = alloc_routed(DType::FP32, {2 * E, T});
+        }
         out.latent          = alloc_routed(DType::BF16, {L, T});
         out.partial         = alloc_routed(DType::FP32, {L, T});
         out.partial_staging = alloc(DType::FP32, {L, T});
@@ -327,9 +332,11 @@ void Forward<Arena>::moe_routed(std::size_t b, Buffers& buffers) {
                 CUDA_CHECK(cudaStreamWaitEvent(routed->stream, routed->shortcut_ready, 0));
             }
             const cudaStream_t R = routed_stream(r);
-            ops::moe_sigmoid_route(buffers.sc[at(r)], m.router, m.router_bias, k,
-                                   config_.route_scale, buffers.ids[at(r)], buffers.weights[at(r)],
-                                   R, c(r).valid_columns);
+            ops::moe_sigmoid_route(
+                buffers.sc[at(r)], m.router, m.router_bias, k, config_.route_scale,
+                buffers.ids[at(r)], buffers.weights[at(r)], R, c(r).valid_columns,
+                columns() <= ops::kMoeSigmoidRouteWorkspaceMaxColumns ? &buffers.route_work[at(r)]
+                                                                      : nullptr);
             if (r == 0 && state(0).taps != nullptr &&
                 state(0).taps->wants(static_cast<std::int32_t>(b))) {
                 state(0).taps->route(static_cast<std::int32_t>(b), buffers.ids[0],

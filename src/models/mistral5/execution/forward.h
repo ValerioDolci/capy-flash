@@ -318,7 +318,8 @@ private:
     struct Buffers {
         RankTensors x_mix, sc, x_ffn, u_mix, ffn_out, routed, staging; // M, BF16 [H,T]
         RankTensors ids, weights, latent, partial;                     // R: [k,T] I32/FP32, [L,T]
-        RankTensors partial_staging;                                   // M: X1 staging FP32 [L,T]
+        RankTensors route_work; // R: router FP32 [2E,T] (T <= kMoeSigmoidRouteWorkspaceMaxColumns)
+        RankTensors partial_staging; // M: X1 staging FP32 [L,T]
     };
 
     Buffers buffers();

@@ -14,6 +14,9 @@
 // (k + 4) FP32 roundings of the result. Masked columns hold ids -1 and weights 0 exactly.
 // Replication: a column's bits do not depend on T (the T=1 call of a column equals that column of
 // the T=16 call) and, with two devices, device 1 gives the same bits as device 0.
+// Workspace: the Mistral 5 Nano decode cases also run with the optional workspace (the spread
+// routes of src/ops/moe_sigmoid_route/kernels.cu at T <= 4) and must give the bits of the same
+// call without it, as well as passing the oracle.
 #include "core/device.h"
 #include "ninfer/ops/moe_sigmoid_route.h"
 #include "ops/op_tester.h"
@@ -44,7 +47,8 @@ struct RouteCase {
     std::uint32_t seed = 0;
     bool ties          = false;
     std::vector<std::int32_t> valid; // empty: every column routes
-    bool graph = false;
+    bool graph     = false;
+    bool workspace = false;
 };
 
 struct RouteInputs {
@@ -99,7 +103,10 @@ RouteOutputs run_op(const RouteCase& c, const RouteInputs& in, int device, int f
     GuardedDeviceBuffer dx(x_bits.size() * 2), drouter(in.router.size() * 4),
         dbias(in.bias.size() * 4), dids(static_cast<std::size_t>(c.top_k) * columns * 4),
         dweights(static_cast<std::size_t>(c.top_k) * columns * 4),
-        dvalid(std::max<std::size_t>(c.valid.size(), 1) * 4);
+        dvalid(std::max<std::size_t>(c.valid.size(), 1) * 4),
+        dwork(static_cast<std::size_t>(
+                  c.workspace ? ops::moe_sigmoid_route_workspace_elements(c.experts, columns) : 1) *
+              4);
     dx.copy_from_host(x_bits.data(), dx.bytes());
     drouter.copy_from_host(in.router.data(), drouter.bytes());
     dbias.copy_from_host(in.bias.data(), dbias.bytes());
@@ -114,13 +121,16 @@ RouteOutputs run_op(const RouteCase& c, const RouteInputs& in, int device, int f
     Tensor tvalid(dvalid.data(), DType::I32,
                   {std::max<std::int32_t>(static_cast<std::int32_t>(c.valid.size()), 1)});
     const Tensor* valid = c.valid.empty() ? nullptr : &tvalid;
+    Tensor twork(dwork.data(), DType::FP32, {static_cast<std::int32_t>(dwork.bytes() / 4)});
+    const Tensor* work = c.workspace ? &twork : nullptr;
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     if (c.graph) {
         cudaGraph_t captured;
         cudaGraphExec_t executable;
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-        ops::moe_sigmoid_route(tx, trouter, tbias, c.top_k, c.scale, tids, tweights, stream, valid);
+        ops::moe_sigmoid_route(tx, trouter, tbias, c.top_k, c.scale, tids, tweights, stream, valid,
+                               work);
         CUDA_CHECK(cudaStreamEndCapture(stream, &captured));
         CUDA_CHECK(cudaGraphInstantiate(&executable, captured, nullptr, nullptr, 0));
         CUDA_CHECK(cudaGraphLaunch(executable, stream));
@@ -128,7 +138,8 @@ RouteOutputs run_op(const RouteCase& c, const RouteInputs& in, int device, int f
         CUDA_CHECK(cudaGraphExecDestroy(executable));
         CUDA_CHECK(cudaGraphDestroy(captured));
     } else {
-        ops::moe_sigmoid_route(tx, trouter, tbias, c.top_k, c.scale, tids, tweights, stream, valid);
+        ops::moe_sigmoid_route(tx, trouter, tbias, c.top_k, c.scale, tids, tweights, stream, valid,
+                               work);
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
     CUDA_CHECK(cudaStreamDestroy(stream));
@@ -138,7 +149,8 @@ RouteOutputs run_op(const RouteCase& c, const RouteInputs& in, int device, int f
     const int guards =
         dx.verify_guards(c.label + " x") + drouter.verify_guards(c.label + " router") +
         dbias.verify_guards(c.label + " bias") + dids.verify_guards(c.label + " ids") +
-        dweights.verify_guards(c.label + " weights") + dvalid.verify_guards(c.label + " valid");
+        dweights.verify_guards(c.label + " weights") + dvalid.verify_guards(c.label + " valid") +
+        dwork.verify_guards(c.label + " workspace");
     if (guards != 0) { throw std::runtime_error(c.label + ": guard overwritten"); }
     CUDA_CHECK(cudaSetDevice(0));
     return out;
@@ -247,6 +259,16 @@ int check_case(const RouteCase& c, int devices) {
             ++failures;
         }
     }
+    if (c.workspace) {
+        RouteCase plain       = c;
+        plain.workspace       = false;
+        plain.graph           = false;
+        const RouteOutputs ws = run_op(plain, in, 0, 0, c.tokens);
+        if (!same_bits(out, ws, 0, static_cast<std::size_t>(K) * c.tokens)) {
+            std::cerr << c.label << ": the workspace route differs from the call without it\n";
+            ++failures;
+        }
+    }
     if (devices >= 2) {
         const RouteOutputs other = run_op(c, in, 1, 0, c.tokens);
         if (!same_bits(out, other, 0, static_cast<std::size_t>(K) * c.tokens)) {
@@ -257,7 +279,8 @@ int check_case(const RouteCase& c, int devices) {
     std::cout << "CASE " << c.label << " H=" << H << " E=" << E << " k=" << K << " T=" << c.tokens
               << " max_weight_err=" << worst_weight << " (limit ratio " << worst_weight_ratio
               << ") near_tie_positions=" << near_tie_positions
-              << (devices >= 2 ? " device1=same" : "") << (failures ? " FAIL" : " ok") << '\n';
+              << (devices >= 2 ? " device1=same" : "") << (c.workspace ? " workspace=same" : "")
+              << (failures ? " FAIL" : " ok") << '\n';
     return failures;
 }
 
@@ -286,6 +309,26 @@ int main() {
             {"real valid columns wide", 2304, 128, 8, 256, 8.0F, 306U, false, {40, 128}});
         cases.push_back({"real graph", 2304, 128, 8, 4, 8.0F, 304U, false, {}, true});
         cases.push_back({"odd geometry", 100, 7, 7, 3, 2.5F, 305U});
+        // Mistral 5 Nano decode (H 3072, E 512, k 10, scale 3.16) with the workspace.
+        for (const int tokens : {1, 2, 3, 4}) {
+            RouteCase m5{"m5 workspace T=" + std::to_string(tokens), 3072, 512, 10, tokens, 3.16F,
+                         400U + static_cast<std::uint32_t>(tokens)};
+            m5.workspace = true;
+            cases.push_back(m5);
+        }
+        RouteCase m5_ties{"m5 workspace ties", 3072, 512, 10, 4, 3.16F, 410U, true};
+        m5_ties.workspace = true;
+        cases.push_back(m5_ties);
+        RouteCase m5_valid{
+            "m5 workspace valid columns", 3072, 512, 10, 4, 3.16F, 411U, false, {2, 0}};
+        m5_valid.workspace = true;
+        cases.push_back(m5_valid);
+        RouteCase m5_graph{"m5 workspace graph", 3072, 512, 10, 2, 3.16F, 412U, false, {}, true};
+        m5_graph.workspace = true;
+        cases.push_back(m5_graph);
+        RouteCase odd_ws{"odd geometry workspace", 1000, 129, 7, 3, 2.5F, 413U};
+        odd_ws.workspace = true;
+        cases.push_back(odd_ws);
         for (const auto& c : cases) { failures += check_case(c, devices); }
     } catch (const std::exception& error) {
         std::cerr << "moe_sigmoid_route test error: " << error.what() << '\n';

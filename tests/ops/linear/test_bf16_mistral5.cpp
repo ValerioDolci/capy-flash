@@ -139,7 +139,7 @@ int main() {
         for (const Shape& s : kShapes) {
             const DeviceWeight weight(make_patterned(s.n, s.k, s.seed));
             for (const std::int32_t t :
-                 {1, 4, 16, 17, 64, 65, 127, 128, 129, 200, 512, 513, 1031, 4096}) {
+                 {1, 2, 4, 16, 17, 64, 65, 127, 128, 129, 200, 512, 513, 1031, 4096}) {
                 failures += run_case(weight, t, false, stream);
             }
             failures += run_case(weight, 129, true, stream);
