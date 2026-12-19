@@ -117,7 +117,10 @@ struct Parameters {
 };
 
 // The parameters of rank `device` (its shards at tp 2). Throws std::invalid_argument, naming the
-// parameter, for a view the family's Ops do not take.
-[[nodiscard]] Parameters make_parameters(const Model& model, int device = 0);
+// parameter, for a view the family's Ops do not take. `gdp_q8` (--m5-gdp-q8, lossy) re-encodes
+// the rank's GDP input projections (query|key|value|gate|decay|beta rows over the hidden size,
+// BF16 in the artifact) in place as Q8_G32 (ops::detail::q8_reencode_bf16_weight_in_place): a
+// Model's ranks are made once (Model::gdp_inputs_q8).
+[[nodiscard]] Parameters make_parameters(const Model& model, int device = 0, bool gdp_q8 = false);
 
 } // namespace ninfer::models::mistral5::execution

@@ -127,6 +127,9 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.kv_cache         = options.kv;
     engine_options.embedding_host   = options.embedding_host;
     engine_options.startup_observer = startup_log.observer();
+
+    // Lossy (NemoChonk Nano): the GDP input projections in Q8, as ninfer-serve --m5-gdp-q8.
+    engine_options.lossy_weights.m5_gdp_q8 = options.m5_gdp_q8;
     ninfer::Engine engine(std::move(engine_options));
     const ninfer::LoadSummary load = engine.load_summary();
     startup_log.engine_ready(load);
@@ -288,6 +291,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
         execution["devices"] = options.devices;
     }
     if (options.embedding_host) { execution["embedding_host"] = true; }
+    if (options.m5_gdp_q8) { execution["m5_gdp_q8"] = true; }
     json report{
         {"schema_version", 2},
         {"metric",

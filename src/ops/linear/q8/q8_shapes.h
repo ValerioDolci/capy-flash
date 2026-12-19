@@ -68,4 +68,7 @@ template <class Geometry>
 [[nodiscard]] Q8Launch select_q8_qwen4_rows_k2048(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_qwen4_n2048_k512(std::int32_t tokens);
 
+// Mistral 5 K 3072 rows: the opt-in Q8 GDP input projection (shapes/mistral5_rows.cpp).
+[[nodiscard]] Q8Launch select_q8_m5_rows_k3072(std::int32_t tokens);
+
 } // namespace ninfer::ops::detail

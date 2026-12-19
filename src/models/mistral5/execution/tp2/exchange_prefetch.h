@@ -24,7 +24,7 @@ namespace ninfer::models::mistral5::execution {
 using ExchangePrefetch = std::vector<ops::PeerL2Range>;
 
 // Bytes of `w` one row occupies (codes plus scales) in the family's dense formats (BF16, MXFP8
-// G32 in BlockScaleK32); 0 otherwise.
+// G32 in BlockScaleK32, the opt-in Q8 G32 RowSplit GDP input); 0 otherwise.
 [[nodiscard]] std::size_t prefetch_row_bytes(const Weight& w) noexcept;
 
 // Appends the ranges holding the leading whole rows of `w` that fit `bytes` (codes, then

@@ -439,7 +439,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--vision|--no-vision] [--vision-device N] [--max-vision-tokens N] "
            "[--max-prompt-vision-tokens N] [--no-cuda-graph] "
            "[--no-tp-mailbox] [--embedding-host] [--host-pinned-max-gib G] [--no-prefix-reuse] "
-           "[--q8-a8 32|128] [--attn-pv-f16acc] [--tp-ar-payload fp16|int8] "
+           "[--q8-a8 32|128] [--attn-pv-f16acc] [--tp-ar-payload fp16|int8] [--m5-gdp-q8] "
            "[--reasoning-close-retry|--no-reasoning-close-retry] "
            "[--reasoning-eos-guard|--no-reasoning-eos-guard] "
            "[--chat-template FILE] [--lm-head-draft] [--prompt-lookup] [--adaptive-draft N] "
@@ -786,6 +786,10 @@ std::string serve_usage_text(const char* argv0) {
            "    Changes the numbers (opt-in): the INT8-KV prefill attention sums P x V of each "
            "64-key tile in FP16 (the 27B on long prompts: prefill +6 % at 16k, +25 % at 128k; "
            "NINFER_ATTN_PV_F16ACC=1 also sets it).\n"
+           "    default: off\n"
+           "  --m5-gdp-q8\n"
+           "    Changes the numbers (opt-in): NemoChonk Nano's GDP input projections are "
+           "re-encoded at load as Q8 (int8, one FP16 scale per 32 columns; decode +10-14 %).\n"
            "    default: off\n"
            "  --tp-ar-payload <fp16|int8>\n"
            "    int8 changes the numbers (opt-in): at tp 2 Flash-Next's prefill exchange between "
@@ -1511,6 +1515,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--q8-a8 must be 32 or 128");
             }
             options.lossy_prefill.q8_a8 = value == "32" ? 32 : 128;
+        } else if (arg == "--m5-gdp-q8") {
+            options.lossy_weights.m5_gdp_q8 = true;
         } else if (arg == "--attn-pv-f16acc") {
             options.lossy_prefill.attn_pv_f16acc = true;
         } else if (arg == "--tp-ar-payload") {

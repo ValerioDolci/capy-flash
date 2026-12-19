@@ -445,6 +445,7 @@ ninfer::EngineOptions to_engine_options(const ServeOptions& options) {
     out.embedding_host             = options.embedding_host;
     out.host_pinned_max_bytes      = options.host_pinned_max_bytes;
     out.lossy_prefill              = options.lossy_prefill;
+    out.lossy_weights              = options.lossy_weights;
     out.speculative                = options.speculative;
     out.loop_contrast              = options.loop_contrast;
     out.context_cache              = options.context_cache;

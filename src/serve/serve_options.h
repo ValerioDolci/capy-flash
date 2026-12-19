@@ -78,6 +78,9 @@ struct ServeOptions {
     // --q8-a8, --attn-pv-f16acc, --tp-ar-payload int8: prefill speed for a small change in the
     // numbers, all off (README «Optional speed switches»).
     LossyPrefillOptions lossy_prefill;
+    // --m5-gdp-q8: decode speed for a small change in the numbers, off (README «Optional speed
+    // switches»).
+    LossyWeightOptions lossy_weights;
     bool allow_prefix_reuse = true;
     // --reasoning-close-retry (on by default, every model; --no-reasoning-close-retry):
     // a reply that ends with the model's terminal token inside its thinking (or right after

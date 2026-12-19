@@ -107,9 +107,10 @@ void synchronize_ranks(const ExecutionContext& execution) {
 } // namespace
 
 ModelInstance::ModelInstance(std::unique_ptr<Model> source, const EngineOptions& options)
-    : model(std::move(source)), parameters(*model, 0),
+    : model(std::move(source)), parameters(*model, 0, options.lossy_weights.m5_gdp_q8),
       peer_parameters(model->device_count() == 2
-                          ? std::make_unique<const execution::ProgramParameters>(*model, 1)
+                          ? std::make_unique<const execution::ProgramParameters>(
+                                *model, 1, options.lossy_weights.m5_gdp_q8)
                           : nullptr),
       frontend(make_model_frontend(model->resources(), options)), capacity(options.max_context) {}
 

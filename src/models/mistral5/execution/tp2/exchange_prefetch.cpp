@@ -23,6 +23,10 @@ RowGeometry row_geometry(const Weight& w) noexcept {
         return {k, w.scales != nullptr ? k / 32 : 0};
     }
     if (w.qtype == QType::BF16) { return {2 * k, 0}; }
+    if (w.qtype == QType::Q8_G32_FP16 && w.layout == QuantLayout::RowSplit) {
+        const auto padded = static_cast<std::size_t>(w.padded_shape[1]);
+        return {padded, w.scales != nullptr ? padded / 32 * 2 : 0};
+    }
     return {};
 }
 

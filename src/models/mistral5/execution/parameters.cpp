@@ -1,5 +1,10 @@
 #include "models/mistral5/execution/parameters.h"
 
+#include "ops/linear/q8/q8_encode.h"
+
+#include <stdexcept>
+#include <string>
+
 #include <array>
 #include <span>
 #include <string>
@@ -21,7 +26,8 @@ std::int32_t rows(const BoundWeight& weight) { return dimension(weight.view.shap
 
 class Prepare {
 public:
-    Prepare(const Model& model, int device) : model_(model), device_(device) {}
+    Prepare(const Model& model, int device, bool gdp_q8)
+        : model_(model), device_(device), gdp_q8_(gdp_q8) {}
 
     [[nodiscard]] const BoundWeight& weight(WeightId id) const {
         return model_.weight(id, device_);
@@ -68,7 +74,12 @@ public:
 
     [[nodiscard]] GdpParameters gdp(const GdpWeights& w) const {
         GdpParameters out;
-        out.input       = stacked({w.query, w.key, w.value, w.gate, w.decay, w.beta});
+        out.input = stacked({w.query, w.key, w.value, w.gate, w.decay, w.beta});
+        if (gdp_q8_) {
+            out.input.weight = with_context(weight(w.query).name, [&] {
+                return ops::detail::q8_reencode_bf16_weight_in_place(out.input.weight);
+            });
+        }
         out.query_rows  = rows(weight(w.query));
         out.key_rows    = rows(weight(w.key));
         out.value_rows  = rows(weight(w.value));
@@ -153,13 +164,22 @@ public:
 
 private:
     const Model& model_;
-    int device_ = 0;
+    int device_  = 0;
+    bool gdp_q8_ = false;
 };
 
 } // namespace
 
-Parameters make_parameters(const Model& model, int device) {
-    const Prepare prepare(model, device);
+Parameters make_parameters(const Model& model, int device, bool gdp_q8) {
+    // --m5-gdp-q8 re-encodes the GDP input bytes in place, under views that stay BF16: a rank
+    // whose parameters did so is not made again (marked before the first encode).
+    if (model.gdp_inputs_q8(device)) {
+        throw std::logic_error("make_parameters: rank " + std::to_string(device) +
+                               " holds its GDP input projections in Q8 (--m5-gdp-q8); a Model's "
+                               "ranks are made once");
+    }
+    if (gdp_q8) { model.mark_gdp_inputs_q8(device); }
+    const Prepare prepare(model, device, gdp_q8);
     const auto& config = model.config().text;
     const auto& w      = model.weights();
     Parameters out;

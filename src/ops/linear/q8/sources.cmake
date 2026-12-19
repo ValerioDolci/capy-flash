@@ -26,4 +26,6 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/generic.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/qwen4_dense.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/qwen4_warp_row.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/mistral5_rows.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/q8_encode.cu"
 )

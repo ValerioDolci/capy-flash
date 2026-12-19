@@ -32,12 +32,14 @@ std::string usage_text() {
            "(--corpus <manifest.json> [--quick] | --text <utf8-file>)\n"
            "       [--context N] [--stride N] [--prefill-chunk N] [--device N]\n"
            "       [--tp 1|2 --devices A,B]\n"
-           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4] [--embedding-host]\n"
+           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4] [--embedding-host] [--m5-gdp-q8]\n"
            "       [--output <directory>]\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n"
            "--tp 2 --devices A,B scores on two GPUs (rank 0 on A); it needs --kv-dtype "
            "bf16|int8|nvfp4.\n"
            "--embedding-host reads the token embedding table in place from pinned host memory.\n"
+           "--m5-gdp-q8 scores NemoChonk Nano with its GDP input projections in Q8, as the server\n"
+           "option of the same name.\n"
            "--prefill-chunk N tokens per prefill step (multiple of 128, default 1024); a wider\n"
            "chunk reads each offloaded expert once for more tokens.\n";
 }
@@ -82,6 +84,8 @@ Options parse_options(int argc, char** argv) {
             out.kv = ninfer::product::parse_kv_dtype(value("--kv-dtype"));
         } else if (option == "--embedding-host") {
             out.embedding_host = true;
+        } else if (option == "--m5-gdp-q8") {
+            out.m5_gdp_q8 = true;
         } else if (option == "--output") {
             out.output = std::filesystem::path(value("--output"));
         } else if (option == "--log-level") {

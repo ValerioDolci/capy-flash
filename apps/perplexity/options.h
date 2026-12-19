@@ -26,6 +26,7 @@ struct Options {
     ninfer::KvCacheStorage kv           = ninfer::KvCacheStorage::Fp8E4M3Row256;
     bool quick                          = false;
     bool embedding_host                 = false;
+    bool m5_gdp_q8                      = false; // --m5-gdp-q8 (lossy, NemoChonk Nano)
     ninfer::product::LogLevel log_level = ninfer::product::LogLevel::Info;
 };
 

@@ -1003,6 +1003,11 @@ int main() {
                               help.find("--attn-pv-f16acc") != std::string::npos &&
                               help.find("--tp-ar-payload") != std::string::npos,
                           "serve help omits a lossy prefill switch");
+        failures += check(!defaults.lossy_weights.m5_gdp_q8, "--m5-gdp-q8 on by default");
+        failures +=
+            check(parse({"ninfer-serve", "model.ninfer", "--m5-gdp-q8"}).lossy_weights.m5_gdp_q8 &&
+                      help.find("--m5-gdp-q8") != std::string::npos,
+                  "--m5-gdp-q8 did not reach serving options or the help");
     }
     // Prompt streaming threshold.
     failures += check(!defaults.stream_min_tokens.has_value(),
