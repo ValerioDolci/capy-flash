@@ -23,7 +23,7 @@ the profile:
 | `27b` | `Feyd89/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer` | `serve-tp2.sh` | `27b` | 2 |
 | `27b-16gb` | `Feyd89/Qwen3.8-27B-GSQ-3bit-capy-flash` | `serve-27b-16gb.sh` | `27b-16gb` | 1 |
 | `qwen4-35b` | `Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash` | `serve-qwen4-35b.sh` (the artifact's chat template; `NINFER_CHAT_TEMPLATE` names another file) | `35b-a3b` | 2 |
-| `nemochonk-nano` | `Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash` | `serve-nemochonk-nano.sh` (one request at a time, 131,072-token context, MTP with one draft token over the draft shortlist beside the artifact; [KV in RAM up to 1,048,576 tokens](#on-nemochonk-nano)) | none (flags in the launcher) | 2 |
+| `nemochonk-nano` | `Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash` | `serve-nemochonk-nano.sh` (one request at a time, 131,072-token context, MTP with one draft token over the draft shortlist beside the artifact; [KV in RAM up to 1,048,576 tokens](#on-nemochonk-nano)) | none (flags in the launcher) | 2 (1 with `NINFER_DEVICES=0`) |
 | `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` | `capy-serve-inkling2-mini.sh` (one request at a time; [images](#vision) need an artifact with its tower and `--vision --vision-device 1`, with which the launcher reserves a smaller context; both drafters (`--spec auto`), `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none; `NINFER_LOOPCD=1` turns LoopCD on; `NINFER_DEVICES=0` = one 32 GB GPU, not verified) | none (flags in the launcher) | 2 |
 
 RAM, disk and download size of each model: [Pick a model](../../README.md#pick-a-model).
@@ -392,6 +392,10 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   MXFP4 routed experts as released, the other weights BF16 or the MXFP8 words Mistral's own implementation computes
   from them ([weight conversion](../weight-conversion.md)). Text only: the checkpoint's vision tower is not converted
   and `--vision` stops the start.
+- One GPU (`--tp 1`, one id in the launcher's `NINFER_DEVICES`): the GPU holds every weight but the routed experts
+  and a cache of them; the CPU computes the rest, so the decode is about half the two-GPU one. The launcher then
+  passes `--host-kv-mib 1024 --host-state-slots 2`, and the server fits a 64 GiB memory limit (53.7 GiB in use at
+  131,072 tokens of context).
 - Two GPUs (`--tp 2`): each holds half of the Gated DeltaProduct and attention
   heads, half of the shared expert and dense FFN, its own copy of the attention K/V and indexer keys, and a VRAM
   cache of the routed experts of its ID parity. The routed experts stay page-locked in host RAM; an expert that

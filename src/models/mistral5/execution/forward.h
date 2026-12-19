@@ -38,6 +38,7 @@
 #include "models/mistral5/execution/kv_staging.h"
 #include "models/mistral5/execution/m5_experts.h"
 #include "models/mistral5/execution/parameters.h"
+#include "models/mistral5/execution/tp2/exchange_prefetch.h"
 #include "models/mistral5/state/decoder_state.h"
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/dsa.h"
@@ -257,6 +258,27 @@ private:
     // Rank r's intermediate `name` of block b to the taps that want it (ForwardTaps), read on
     // the stream that wrote it (`routed`: R).
     void tap(std::size_t b, const char* name, int r, const Tensor& tensor, bool routed = false);
+
+    // ---- tp 2 decode L2 prefetch (forward/prefetch.h) -------------------------------------------
+    // Bytes of the block's BF16 exchanges X0 and X2 ([H,T]).
+    [[nodiscard]] std::size_t exchange_bytes() const;
+    // The mailbox budget of X0 and X2 in captured tp 2 decode; 0 otherwise (prefill, one device,
+    // eager or staged exchanges, prefetch off).
+    [[nodiscard]] std::size_t exchange_prefetch() const;
+    // Hands each rank's hint to its next exchange.
+    void stage_prefetch(const std::array<ExchangePrefetch, 2>& hint);
+    // Appends the leading rows of block b's mixer input that fit `bytes` (past the last block:
+    // the output head); returns their bytes.
+    std::size_t append_mixer_input(int r, std::size_t b, std::size_t bytes,
+                                   ExchangePrefetch& out) const;
+    // After block b's mixer exchange (X0): the FFN's up projection, or without an FFN the next
+    // block's mixer input.
+    [[nodiscard]] std::array<ExchangePrefetch, 2> mixer_hint(std::size_t b,
+                                                             std::size_t bytes) const;
+    // After block b's FFN exchange (X2): with routed experts, where the join then waits for the
+    // host's experts, up to half the L2: the latent up projection, then the next block's mixer
+    // input; else the next block's mixer input.
+    [[nodiscard]] std::array<ExchangePrefetch, 2> ffn_hint(std::size_t b, std::size_t bytes) const;
 
     // ---- Wide residual (forward/residual.h) -----------------------------------------------------
     // The pending residual write: the last sublayer's output (u1: the shared expert's, beside the

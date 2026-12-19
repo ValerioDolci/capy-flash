@@ -20,7 +20,7 @@ boards. Source and documentation: https://github.com/ValerioDolci/capy-flash.
 | `serve-27b-16gb.sh` | launcher for the 3-bit Qwen3.8-27B on one 16 GB board (`--profile 27b-16gb`) |
 | `serve-qwen4-35b.sh` | launcher for Qwen4-35B-A3B on two 16 GB boards (`--profile 35b-a3b`: every routed expert resident on the GPUs) |
 | `capy-serve-inkling2-mini.sh` | launcher for Inkling 2 Mini on two 16 GB boards (one request at a time, 253,952-token context with 4096-token prefill blocks, both of its drafters (`--spec auto`); `NINFER_DRAFTER=1` uses the DSpark drafter alone; `NINFER_LOOPCD=1` adds LoopCD; `--vision --vision-device 1` after an artifact with its tower serves images and reserves less context, 221,184 tokens with both drafters) |
-| `serve-nemochonk-nano.sh` | launcher for NemoChonk Nano (Mistral 5 Nano) on two 16 GB boards (one request at a time, 131,072-token context, MTP with one draft token over the draft shortlist beside the artifact; the MXFP4 routed experts in page-locked RAM, about 60 GiB free needed; `NINFER_MAX_CONCURRENCY=3` with `--spec off` for three requests; `--kv-capacity 1048576 --kv-ram-active` with `NINFER_MAX_CONTEXT=1048576` for the whole context) |
+| `serve-nemochonk-nano.sh` | launcher for NemoChonk Nano (Mistral 5 Nano) on two 16 GB boards, or one with `NINFER_DEVICES=0` (64 GB of RAM) (one request at a time, 131,072-token context, MTP with one draft token over the draft shortlist beside the artifact; the MXFP4 routed experts in page-locked RAM, about 60 GiB free needed; `NINFER_MAX_CONCURRENCY=3` with `--spec off` for three requests; `--kv-capacity 1048576 --kv-ram-active` with `NINFER_MAX_CONTEXT=1048576` for the whole context) |
 | `chat_templates/` | `qwen3_8.jinja` (NInfer's Qwen3.8 chat template, which the launchers pass with `--chat-template`; it accepts the `developer` role and Responses `instructions`, needed by Codex CLI) and its `LICENSE` |
 | `SHA256SUMS` | digests of every file above; check with `sha256sum -c SHA256SUMS` |
 
@@ -59,6 +59,7 @@ NINFER_DRAFTER=1 ./capy-serve-inkling2-mini.sh /path/to/capy-flash-inkling2-mini
 NINFER_DRAFTER=0 ./capy-serve-inkling2-mini.sh /path/to/capy-flash-inkling2-mini-nvfp4.ninfer                 # without a drafter
 NINFER_LOOPCD=1 ./capy-serve-inkling2-mini.sh /path/to/capy-flash-inkling2-mini-nvfp4.ninfer                  # with LoopCD (opt-in)
 ./serve-nemochonk-nano.sh /path/to/nemochonk_nano_95b_a7b_mxfp4_a16.ninfer                            # NemoChonk Nano, two GPUs
+NINFER_DEVICES=0 ./serve-nemochonk-nano.sh /path/to/nemochonk_nano_95b_a7b_mxfp4_a16.ninfer           # NemoChonk Nano, one GPU
 NINFER_PORT=8099 ./serve-flash-next.sh /path/to/model.ninfer --api-key secret      # extra flags are appended
 ```
 The launchers add `--chat-template chat_templates/qwen3_8.jinja`, the model id and the profile; extra flags win

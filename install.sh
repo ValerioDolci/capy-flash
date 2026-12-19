@@ -9,7 +9,7 @@
 #                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
 #                      qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images),
 #                      inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
-#                      or nemochonk-nano (Mistral 5 Nano, two GPUs and 60 GiB of RAM, 58.7 GB, text only)
+#                      or nemochonk-nano (Mistral 5 Nano, one or two GPUs and 60 GiB of RAM, 58.7 GB, text only)
 #   --version vX.Y.Z   release tag (default: the latest release)
 #   --check            only check the machine, download nothing
 #   --no-model         download the release only
@@ -24,7 +24,7 @@ usage: install.sh [--dir DIR] [--model flash-next|flash-next-64gb|27b|27b-16gb|q
                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
                      qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images),
                      inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
-                     or nemochonk-nano (Mistral 5 Nano, two GPUs and 60 GiB of RAM, 58.7 GB, text only)
+                     or nemochonk-nano (Mistral 5 Nano, one or two GPUs and 60 GiB of RAM, 58.7 GB, text only)
   --version vX.Y.Z   release tag (default: the latest release)
   --check            only check the machine, download nothing
   --no-model         download the release only
@@ -104,7 +104,7 @@ case $model in
     artifact=nemochonk_nano_95b_a7b_mxfp4_a16.ninfer
     launcher=serve-nemochonk-nano.sh
     model_id=nemochonk-nano
-    need_ram_gib=60 need_disk_gb=62 need_simd=2 need_gpus=2 ;;
+    need_ram_gib=60 need_disk_gb=62 need_simd=2 need_gpus=1 ;;
   *) echo "install.sh: --model must be flash-next, flash-next-64gb, 27b, 27b-16gb, qwen4-35b, inkling2-mini or nemochonk-nano" >&2; exit 2 ;;
 esac
 convert_model=0
@@ -260,6 +260,7 @@ $( case "$model" in 27b|27b-16gb) echo "
 (LoopCD, opt-in for agentic coding, 229,376 tokens of context: NINFER_LOOPCD=1 $dir/current/$launcher $dir/models/$model/$artifact)
 (one 32 GB GPU, not verified: NINFER_DEVICES=0 $dir/current/$launcher $dir/models/$model/$artifact)" ;;
   nemochonk-nano) echo "
+(one GPU and 64 GB of RAM: NINFER_DEVICES=0 $dir/current/$launcher $dir/models/$model/$artifact)
 (three requests at once: NINFER_MAX_CONCURRENCY=3 $dir/current/$launcher $dir/models/$model/$artifact --spec off)
 (up to 1,048,576 tokens with the KV cache in RAM: NINFER_MAX_CONTEXT=1048576 $dir/current/$launcher $dir/models/$model/$artifact --kv-capacity 1048576 --kv-ram-active)" ;; esac )
 

@@ -57,7 +57,10 @@ void Forward<Arena>::run_block(std::size_t b, Residual& residual, Buffers& buffe
     if (moe) { tap(b, "sc", 0, buffers.sc[0]); }
     // R1-R2 on the routed stream, ordered after M1 by shortcut_ready.
     if (moe) { moe_routed(b, buffers); }
+    // Captured tp 2 decode: X0 and X2 prefetch the weights the GEMMs after them stream.
+    const std::size_t prefetch = exchange_prefetch();
     // M2: the mixer.
+    if (prefetch != 0) { stage_prefetch(mixer_hint(b, prefetch)); }
     if (kind.mixer == Mixer::Gdp) {
         gdp_mixer(b, buffers.x_mix, buffers.u_mix, buffers.staging);
     } else {
@@ -82,6 +85,7 @@ void Forward<Arena>::run_block(std::size_t b, Residual& residual, Buffers& buffe
         down[at(r)]   = moe ? &p.moe->shared_down : &p.dense->down;
     }
     const std::uint32_t intermediate = moe ? rc().shared_intermediate : rc().dense_intermediate;
+    if (prefetch != 0) { stage_prefetch(ffn_hint(b, prefetch)); }
     relu2_ffn(b, buffers.x_ffn, up, down, dimension(intermediate), buffers.ffn_out,
               buffers.staging);
     if (moe) {

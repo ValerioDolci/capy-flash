@@ -6,8 +6,9 @@
 # once: NINFER_MAX_CONCURRENCY=3 with --spec off --draft-tokens 0 (MTP verifies more columns per round there and
 # serves less).
 # The expert CPU threads follow the machine (logged at startup); --expert-cpu-threads N sets them (the app's tuning).
+# One GPU (one id in NINFER_DEVICES): --tp 1 with smaller RAM caches (1 GiB of host KV, 2 host states), for 64 GB of RAM.
 # Environment overrides:
-#   NINFER_HOST (127.0.0.1)  NINFER_PORT (8080)  NINFER_DEVICES (0,1)  NINFER_MAX_CONTEXT (131072)
+#   NINFER_HOST (127.0.0.1)  NINFER_PORT (8080)  NINFER_DEVICES (0,1; one id = one GPU)  NINFER_MAX_CONTEXT (131072)
 #   NINFER_MAX_CONCURRENCY (1)  NINFER_MODEL_ID (nemochonk-nano: the `model` name requests must use)
 # Extra flags are appended and win over these. Run it under a supervisor that restarts on a
 # non-zero exit: ninfer-serve exits with status 2 once the Engine fails (docs/serving/endpoints.md).
@@ -16,8 +17,14 @@ here=$(cd "$(dirname "$0")" && pwd)
 [ $# -ge 1 ] || { echo "usage: $0 <artifact.ninfer> [ninfer-serve flags...]" >&2; exit 2; }
 artifact=$1; shift
 export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec "$here/bin/ninfer-serve" "$artifact" --tp 2 --devices "${NINFER_DEVICES:-0,1}" \
+devices=${NINFER_DEVICES:-0,1}
+if [ "${devices#*,}" = "$devices" ]; then
+  placement=(--tp 1 --devices "$devices" --host-kv-mib 1024 --host-state-slots 2)
+else
+  placement=(--tp 2 --devices "$devices" --host-kv-mib 4096 --host-state-slots 8)
+fi
+exec "$here/bin/ninfer-serve" "$artifact" "${placement[@]}" \
   --host "${NINFER_HOST:-127.0.0.1}" --port "${NINFER_PORT:-8080}" \
   --max-context "${NINFER_MAX_CONTEXT:-131072}" --max-concurrency "${NINFER_MAX_CONCURRENCY:-1}" \
-  --spec mtp --draft-tokens 1 --host-kv-mib 4096 --host-state-slots 8 --embedding-host \
+  --spec mtp --draft-tokens 1 --embedding-host \
   --model-id "${NINFER_MODEL_ID:-nemochonk-nano}" "$@"
