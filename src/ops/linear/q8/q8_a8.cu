@@ -140,7 +140,9 @@ __device__ __forceinline__ float q8_a8_store_value<float>(float v) {
 }
 
 // codes [M][K] int8, ws [M][K / 32] binary16, xq [padded][K] int8, sx [K / G][padded] FP32, out
-// [T][M] (the piece's first token at out). grid (padded / 128, M / 128).
+// [T][M] (the piece's first token at out). grid (padded / 128, ceil(M / 128)): the rows of a
+// last partial row tile past M load row M - 1 and store nothing (q8_a8_run asks M % 16 == 0, so
+// every 16-byte store of a BF16 or FP32 output is inside M or past it).
 template <int G, class Out>
 __global__ void __launch_bounds__(kThreads, 1)
     q8_a8_gemm_kernel(const signed char* __restrict__ codes, const __half* __restrict__ ws,
@@ -162,12 +164,13 @@ __global__ void __launch_bounds__(kThreads, 1)
             const int c = tid + i * kThreads; // 512 chunks of 16 B: row c / 4, part c % 4
             const int r = c >> 2, p = c & 3;
             cp16(&S.a[r * kPitch + p * 16],
-                 codes + static_cast<std::int64_t>(m0 + r) * k + k0 + p * 16);
+                 codes + static_cast<std::int64_t>(min(m0 + r, m - 1)) * k + k0 + p * 16);
             cp16(&S.b[r * kPitch + p * 16],
                  xq + static_cast<std::int64_t>(t0 + r) * k + k0 + p * 16);
         }
         if (tid < kBm)
-            cp4(&S.sw[tid * 2], ws + static_cast<std::int64_t>(m0 + tid) * wgroups + kt * 2);
+            cp4(&S.sw[tid * 2],
+                ws + static_cast<std::int64_t>(min(m0 + tid, m - 1)) * wgroups + kt * 2);
         if (tid < 32 * kSxRows) {
             const int row = tid >> 5, q = tid & 31;
             const int g = G == 32 ? kt * 2 + row : (kt * kBk) / 128;
@@ -282,7 +285,7 @@ __global__ void __launch_bounds__(kThreads, 1)
     constexpr int kPer = 16 / static_cast<int>(sizeof(Out));
     for (int c = tid; c < kBn * (kBm / kPer); c += kThreads) {
         const int t = c / (kBm / kPer), p = c % (kBm / kPer);
-        if (t0 + t >= tokens) continue;
+        if (t0 + t >= tokens || m0 + p * kPer >= m) continue;
         *reinterpret_cast<uint4*>(out + static_cast<std::int64_t>(t0 + t) * m + m0 + p * kPer) =
             *reinterpret_cast<const uint4*>(&tile[t * kTp + p * kPer]);
     }
@@ -302,7 +305,8 @@ void launch_piece(const __nv_bfloat16* x, const Weight& w, Out* out, std::int32_
     CUDA_CHECK(cudaGetLastError());
     static FuncAttrPerDevice attr;
     attr.ensure(q8_a8_gemm_kernel<G, Out>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
-    const dim3 grid(static_cast<unsigned>(padded / kBn), static_cast<unsigned>(w.n / kBm));
+    const dim3 grid(static_cast<unsigned>(padded / kBn),
+                    static_cast<unsigned>((w.n + kBm - 1) / kBm));
     q8_a8_gemm_kernel<G, Out><<<grid, kThreads, kSmem, stream>>>(
         static_cast<const signed char*>(w.qdata), static_cast<const __half*>(w.scales), xq, sx, out,
         w.n, k, tokens, padded);
@@ -363,7 +367,9 @@ void q8_a8_force_mode(Q8A8Mode mode) {
 }
 
 bool q8_a8_admitted(std::int32_t n, std::int32_t k) {
-    return (k == 2560 && (n == 8192 || n == 6656 || n == 1280)) || (n == 2560 && k == 3072);
+    return (k == 2560 && (n == 8192 || n == 6656 || n == 1280)) || (n == 2560 && k == 3072) ||
+           // Mistral 5 GDP input re-encoded as Q8: one tp 2 rank, tp 1.
+           (k == 3072 && (n == 9264 || n == 18528));
 }
 
 std::size_t q8_a8_workspace_bytes(std::int32_t k, std::int32_t tokens, Q8A8Mode mode) {
@@ -376,10 +382,10 @@ std::size_t q8_a8_workspace_bytes(std::int32_t k, std::int32_t tokens, Q8A8Mode 
 void q8_a8_run(const Tensor& x, const Weight& w, Tensor& out, Q8A8Mode mode, void* workspace,
                std::size_t bytes, cudaStream_t stream) {
     if (mode == Q8A8Mode::Off) throw std::invalid_argument("q8 A8: mode Off");
-    if (w.qtype != QType::Q8_G32_FP16 || w.n % kBm != 0 || w.k % 128 != 0 ||
+    if (w.qtype != QType::Q8_G32_FP16 || w.n % 16 != 0 || w.k % 128 != 0 ||
         w.padded_shape[1] != w.k) {
         throw std::invalid_argument(
-            "q8 A8: needs Q8_G32 with N % 128 == 0 and K % 128 == 0, unpadded");
+            "q8 A8: needs Q8_G32 with N % 16 == 0 and K % 128 == 0, unpadded");
     }
     if (x.dtype != DType::BF16 || x.ne[0] != w.k || x.ne[1] <= 0 || out.ne[0] != w.n ||
         out.ne[1] != x.ne[1] || (out.dtype != DType::BF16 && out.dtype != DType::FP32)) {

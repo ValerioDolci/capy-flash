@@ -31,7 +31,8 @@ Q8A8Mode q8_a8_mode();
 void q8_a8_force_mode(Q8A8Mode mode);
 
 // The shapes the route takes (one rank's shard of the Qwen3.8 Flash dense projections at tp 2):
-// 8192 x 2560, 6656 x 2560, 1280 x 2560 and 2560 x 3072.
+// 8192 x 2560, 6656 x 2560, 1280 x 2560 and 2560 x 3072; and the Mistral 5 GDP input re-encoded
+// as Q8 (9264 x 3072 per tp 2 rank, 18528 x 3072 at tp 1), whose last row tile is partial.
 bool q8_a8_admitted(std::int32_t n, std::int32_t k);
 
 inline constexpr std::int32_t kQ8A8MinTokens   = 64;

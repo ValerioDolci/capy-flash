@@ -191,6 +191,9 @@ int run_case(const std::string& label, int n, int k, int t, Q8A8Mode mode, bool 
         for (int i = 0; i < 48; ++i) rows.push_back(rr(rng));
     }
     rows.push_back(n - 1);
+    if (n % 128 != 0) { // the partial last row tile, whole, and the row before it
+        for (int r = n / 128 * 128 - 1; r < n; ++r) rows.push_back(r);
+    }
     if (t <= 320) {
         for (int c = 0; c < t; ++c) toks.push_back(c);
     } else {
@@ -305,6 +308,9 @@ int main() {
                                  false, 11U + t);
         }
         failures += run_case("q8 a8 2560x3072 fp32 T=300" + m, 2560, 3072, 300, mode, true, 21U);
+        failures += run_case("q8 a8 9264x3072 T=129 (partial row tile)" + m, 9264, 3072, 129, mode,
+                             false, 71U);
+        failures += run_case("q8 a8 18528x3072 fp32 T=64" + m, 18528, 3072, 64, mode, true, 73U);
         failures += run_case("q8 a8 6656x2560 T=129" + m, 6656, 2560, 129, mode, false, 31U);
         failures += run_case("q8 a8 8192x2560 T=2048" + m, 8192, 2560, 2048, mode, false, 41U);
         failures +=

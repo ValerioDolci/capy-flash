@@ -8,6 +8,7 @@
 #include "core/device.h"
 #include "core/tp2/device_tuning.h"
 #include "ninfer/ops/linear.h"
+#include "ops/linear/q8/q8_a8.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include <algorithm>
@@ -539,13 +540,29 @@ void validate_target_options(const execution::ProgramParameters& parameters,
         throw std::invalid_argument("Mistral 5: elastic KV is not implemented");
     }
     const LossyPrefillOptions& lossy = options.lossy_prefill;
-    if (lossy.q8_a8 != 0 || lossy.attn_pv_f16acc || lossy.tp_ar_payload_int8) {
-        throw std::invalid_argument("Mistral 5 has no lossy prefill modes");
+    if (lossy.attn_pv_f16acc || lossy.tp_ar_payload_int8) {
+        throw std::invalid_argument(
+            "Mistral 5: --attn-pv-f16acc and --tp-ar-payload int8 do not apply");
+    }
+    if (lossy.q8_a8 != 0) {
+        if (lossy.q8_a8 != 32 && lossy.q8_a8 != 128) {
+            throw std::invalid_argument("Engine lossy_prefill.q8_a8: 32 or 128 (0 = off)");
+        }
+        if (!options.lossy_weights.m5_gdp_q8) {
+            throw std::invalid_argument(
+                "Mistral 5: --q8-a8 runs the Q8 GDP input projections; pass --m5-gdp-q8 too");
+        }
     }
     if (device.compute_capability() != 120) {
         throw std::invalid_argument("Mistral 5 runtime requires compute capability 12.0");
     }
     validate_tensor_parallel_options(parameters, peer_parameters, options);
+    // --q8-a8: the Q8 GDP input projections (--m5-gdp-q8) of a prompt chunk on int8 tensor
+    // cores (ops/linear/q8/q8_a8.h), set once every check passed.
+    if (lossy.q8_a8 != 0) {
+        ops::detail::q8_a8_force_mode(lossy.q8_a8 == 32 ? ops::detail::Q8A8Mode::G32
+                                                        : ops::detail::Q8A8Mode::G128);
+    }
 }
 
 // Prompt chunks wider than the Program's prefill chunk on the workspace the offload expert backend
