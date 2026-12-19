@@ -124,6 +124,25 @@ Tensor Forward<Arena>::split_rows(int r, const Tensor& source, std::int32_t row0
 
 template <class Arena>
 void Forward<Arena>::exchange(RankTensors& x, const RankTensors& staging) {
+    if (width_ == 2 && c(0).prefill && m5_prefill_int8_exchange()) {
+        // INT8 payload (m5_force_prefill_int8_exchange): the codes go out of `staging` (2 bytes
+        // per element hold the 17 / 16 of the payload) and the peer's come into `receive`.
+        std::array<std::optional<typename Arena::Scope>, 2> scopes;
+        for (int r = 0; r < width_; ++r) { scopes[at(r)].emplace(work(r).scope()); }
+        const std::int64_t rows    = x[0].ne[0];
+        const std::int64_t columns = static_cast<std::int64_t>(x[0].numel()) / rows;
+        RankTensors receive =
+            alloc(DType::U8, {dimension(ops::HostExchange::bf16_int8_bytes(rows, columns))});
+        if constexpr (kExecute) {
+            ops::HostExchange* pipe = tp_.events->host_exchange();
+            if (pipe == nullptr || !pipe->sum_bf16_int8(x, staging, receive, *tp_.execution)) {
+                ops::allreduce_sum(x, staging, *tp_.execution, *tp_.events);
+            }
+        } else {
+            (void)staging;
+        }
+        return;
+    }
     if constexpr (kExecute) {
         if (width_ == 2) { ops::allreduce_sum(x, staging, *tp_.execution, *tp_.events); }
     } else {

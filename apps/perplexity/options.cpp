@@ -32,7 +32,8 @@ std::string usage_text() {
            "(--corpus <manifest.json> [--quick] | --text <utf8-file>)\n"
            "       [--context N] [--stride N] [--prefill-chunk N] [--device N]\n"
            "       [--tp 1|2 --devices A,B]\n"
-           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4] [--embedding-host]\n"
+           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4] [--embedding-host] [--tp-ar-payload "
+           "fp16|int8]\n"
            "       [--output <directory>]\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n"
            "--tp 2 --devices A,B scores on two GPUs (rank 0 on A); it needs --kv-dtype "
@@ -82,6 +83,12 @@ Options parse_options(int argc, char** argv) {
             out.kv = ninfer::product::parse_kv_dtype(value("--kv-dtype"));
         } else if (option == "--embedding-host") {
             out.embedding_host = true;
+        } else if (option == "--tp-ar-payload") {
+            const std::string payload(value("--tp-ar-payload"));
+            if (payload != "fp16" && payload != "int8") {
+                usage_error("--tp-ar-payload must be fp16 or int8");
+            }
+            out.tp_ar_payload_int8 = payload == "int8";
         } else if (option == "--output") {
             out.output = std::filesystem::path(value("--output"));
         } else if (option == "--log-level") {

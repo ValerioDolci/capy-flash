@@ -325,6 +325,25 @@ public:
     // errors are ignored (the caller is already propagating a failure).
     void abandon_sum_f32() noexcept;
 
+    // In-place summing all-reduce of BF16 `buffer` ([rows, columns], rows a multiple of 32, the
+    // same shape on both ranks) with the INT8 payload of begin_sum_f32: each rank narrows its
+    // operand into the first B = bf16_int8_bytes(rows, columns) bytes of send[r] on its stream;
+    // the bytes go device-to-host on its side stream in chunks and host-to-device into
+    // receive[1-r] on the peer's receive stream; then each rank's stream waits for both receive
+    // streams and writes buffer[r] = RNE_bf16(fl32(value(own) + value(peer))), the values both
+    // ranks decode from the same bytes: identical bits on both. send[r] and receive[r]: at least
+    // B bytes each, 16-byte aligned, disjoint from each other and from buffer[r] (the BF16
+    // staging of allreduce_sum holds 2 x rows x columns bytes, enough for send). Lossy (an opt-in
+    // prefill payload: Mistral 5 with --tp-ar-payload int8). Eager only: returns false, enqueuing
+    // nothing, when either rank's stream is capturing or rows is not a multiple of 32. No
+    // begin_sum_f32 call may be open.
+    [[nodiscard]] bool sum_bf16_int8(const std::array<Tensor, 2>& buffer,
+                                     const std::array<Tensor, 2>& send,
+                                     const std::array<Tensor, 2>& receive,
+                                     const ExecutionContext& ec);
+    // B of sum_bf16_int8: per column `rows` int8 codes and rows / 32 binary16 scales.
+    [[nodiscard]] static std::size_t bf16_int8_bytes(std::int64_t rows, std::int64_t columns);
+
     // Columns of rank r reported in the open call (0 when none is open).
     [[nodiscard]] std::int64_t columns_done(int rank) const noexcept {
         return pending_.active ? pending_.done[static_cast<std::size_t>(rank)] : 0;

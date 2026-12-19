@@ -55,6 +55,13 @@
 
 namespace ninfer::models::mistral5::execution {
 
+// EngineOptions::lossy_prefill.tp_ar_payload_int8 (--tp-ar-payload int8, opt-in, lossy): at tp 2
+// the prefill exchanges carry int8 codes with an FP16 scale per 32 rows (ops::HostExchange):
+// the BF16 mixer and FFN outputs (X0, X2) through sum_bf16_int8, the FP32 routed partial (X1)
+// through begin_sum_f32. Decode keeps its exchanges. Process-wide, set before planning.
+void m5_force_prefill_int8_exchange();
+[[nodiscard]] bool m5_prefill_int8_exchange();
+
 // The columns one forward processes: W columns of B lanes (prefill: W = T, B = 1).
 struct ForwardColumns {
     std::int32_t width              = 0;

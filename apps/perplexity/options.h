@@ -26,6 +26,7 @@ struct Options {
     ninfer::KvCacheStorage kv           = ninfer::KvCacheStorage::Fp8E4M3Row256;
     bool quick                          = false;
     bool embedding_host                 = false;
+    bool tp_ar_payload_int8             = false; // --tp-ar-payload int8 (lossy, tp 2)
     ninfer::product::LogLevel log_level = ninfer::product::LogLevel::Info;
 };
 

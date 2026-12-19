@@ -887,6 +887,118 @@ int run_int8_special_case(const ExecutionContext& ec, ops::HostExchange& exchang
     return failures;
 }
 
+// HostExchange::sum_bf16_int8: BF16 operands in place with the INT8 payload. Exact oracle: per call
+// out = RNE_bf16(fl32(n(x0) + n(x1))) with n the INT8 payload of narrow_columns_host on the widened
+// BF16 columns; `calls` back to back on the same buffers (call k sums call k-1's result with
+// itself), the same bits on both ranks. `edges`: a zero column, a NaN and an Inf (their 32-row
+// blocks become NaN on both ranks).
+int run_bf16_int8_case(const char* label, std::int32_t ne0, std::int32_t ne1, int calls,
+                       std::uint32_t seed, bool edges, const ExecutionContext& ec,
+                       ops::HostExchange& exchange) {
+    const std::size_t count = static_cast<std::size_t>(ne0) * static_cast<std::size_t>(ne1);
+    const auto widen        = [](std::uint16_t b) {
+        const std::uint32_t u = static_cast<std::uint32_t>(b) << 16;
+        float v               = 0.0F;
+        std::memcpy(&v, &u, sizeof(v));
+        return v;
+    };
+    std::array<std::vector<std::uint16_t>, 2> input;
+    for (int rank = 0; rank < 2; ++rank) {
+        auto v = make_partial(count, seed + static_cast<std::uint32_t>(rank));
+        if (edges) {
+            for (std::int32_t i = 0; i < ne0; ++i) { v[static_cast<std::size_t>(i)] = 0.0F; }
+            if (rank == 0) {
+                v[static_cast<std::size_t>(ne0 + 3)] = std::numeric_limits<float>::quiet_NaN();
+            } else {
+                v[static_cast<std::size_t>(2 * ne0 + 40)] = std::numeric_limits<float>::infinity();
+            }
+        }
+        input[rank].resize(count);
+        for (std::size_t i = 0; i < count; ++i) { input[rank][i] = f32_to_bf16(v[i]); }
+    }
+    const std::size_t bytes = ops::HostExchange::bf16_int8_bytes(ne0, ne1);
+    std::array<std::unique_ptr<GuardedDeviceBuffer>, 2> buffer, scratch, receive;
+    std::array<Tensor, 2> buffer_t, scratch_t, receive_t;
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        buffer[rank]  = std::make_unique<GuardedDeviceBuffer>(count * 2);
+        scratch[rank] = std::make_unique<GuardedDeviceBuffer>(2 * bytes);
+        receive[rank] = std::make_unique<GuardedDeviceBuffer>(bytes);
+        buffer[rank]->copy_from_host(input[rank].data(), count * 2);
+        scratch[rank]->fill(0x5a);
+        receive[rank]->fill(0x5a);
+        buffer_t[rank] = Tensor(buffer[rank]->data(), DType::BF16, {ne0, ne1});
+        scratch_t[rank] =
+            Tensor(scratch[rank]->data(), DType::U8, {static_cast<std::int32_t>(2 * bytes)});
+        receive_t[rank] =
+            Tensor(receive[rank]->data(), DType::U8, {static_cast<std::int32_t>(bytes)});
+    }
+    synchronize_both(ec);
+    for (int call = 0; call < calls; ++call) {
+        if (!exchange.sum_bf16_int8(buffer_t, scratch_t, receive_t, ec)) {
+            std::cerr << label << ": sum_bf16_int8 refused an eager call\n";
+            return 1;
+        }
+    }
+    synchronize_both(ec);
+    std::array<std::vector<float>, 2> cur;
+    for (int rank = 0; rank < 2; ++rank) {
+        cur[rank].resize(count);
+        for (std::size_t i = 0; i < count; ++i) { cur[rank][i] = widen(input[rank][i]); }
+    }
+    std::vector<std::uint16_t> oracle(count);
+    for (int call = 0; call < calls; ++call) {
+        const auto n0 = narrow_columns_host(cur[0], ne0, ops::HostExchange::Payload::INT8);
+        const auto n1 = narrow_columns_host(cur[1], ne0, ops::HostExchange::Payload::INT8);
+        for (std::size_t i = 0; i < count; ++i) {
+            const volatile float v = n0[i] + n1[i];
+            oracle[i]              = f32_to_bf16(v);
+        }
+        for (int rank = 0; rank < 2; ++rank) {
+            for (std::size_t i = 0; i < count; ++i) { cur[rank][i] = widen(oracle[i]); }
+        }
+    }
+    int failures = 0;
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        const auto got = from_device<std::uint16_t>(buffer[rank]->data(), count);
+        int bad        = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const bool nan_want = (oracle[i] & 0x7FFFu) > 0x7F80u;
+            const bool ok       = nan_want ? (got[i] & 0x7FFFu) > 0x7F80u : got[i] == oracle[i];
+            if (!ok && bad++ < 4) {
+                std::cerr << label << " rank " << rank << " [" << i % ne0 << "," << i / ne0
+                          << "]: got " << widen(got[i]) << " want " << widen(oracle[i]) << '\n';
+            }
+        }
+        failures += bad != 0 ? 1 : 0;
+        failures += buffer[rank]->verify_guards(std::string(label) + " buffer");
+        failures += scratch[rank]->verify_guards(std::string(label) + " scratch");
+        failures += receive[rank]->verify_guards(std::string(label) + " receive");
+    }
+    std::cout << label << ": " << (failures ? "FAIL" : "ok") << '\n';
+    return failures;
+}
+
+// sum_bf16_int8 declines rows that are not a multiple of 32 (the caller's BF16 exchange runs).
+int run_bf16_int8_decline(const ExecutionContext& ec, ops::HostExchange& exchange) {
+    std::array<std::unique_ptr<GuardedDeviceBuffer>, 2> buffer, send, receive;
+    std::array<Tensor, 2> buffer_t, send_t, receive_t;
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        buffer[rank]    = std::make_unique<GuardedDeviceBuffer>(17 * 3 * 2);
+        send[rank]      = std::make_unique<GuardedDeviceBuffer>(256);
+        receive[rank]   = std::make_unique<GuardedDeviceBuffer>(256);
+        buffer_t[rank]  = Tensor(buffer[rank]->data(), DType::BF16, {17, 3});
+        send_t[rank]    = Tensor(send[rank]->data(), DType::U8, {256});
+        receive_t[rank] = Tensor(receive[rank]->data(), DType::U8, {256});
+    }
+    const bool declined = !exchange.sum_bf16_int8(buffer_t, send_t, receive_t, ec);
+    std::cout << "bf16 int8 [17,3] declined: " << (declined ? "ok" : "FAIL") << '\n';
+    return declined ? 0 : 1;
+}
+
+
 } // namespace
 
 // HostExchange::copy, one way in each direction, sizes across many 4 KiB chunks, against the
@@ -1173,6 +1285,11 @@ int main(int argc, char** argv) {
         failures +=
             run_pipelined_case("pipelined fp16 [17,5] empty group", 17, 5, Payload::FP16,
                                {{{0, 5}, {2, 3}}}, 1, false, 307u, ec, exchange, host_events);
+        failures += run_bf16_int8_case("bf16 int8 [3072,100] x3, 4 KiB chunks", 3072, 100, 3, 331u,
+                                       false, ec, exchange);
+        failures += run_bf16_int8_case("bf16 int8 [64,7] edges (zero, NaN, Inf)", 64, 7, 1, 333u,
+                                       true, ec, exchange);
+        failures += run_bf16_int8_decline(ec, exchange);
         failures += run_pipelined_case("pipelined int8 [2560,100] groups 10+40+50 / 64+36 x3",
                                        kHidden, 100, Payload::INT8, {{{10, 40, 50}, {64, 36}}}, 3,
                                        false, 313u, ec, exchange, host_events);

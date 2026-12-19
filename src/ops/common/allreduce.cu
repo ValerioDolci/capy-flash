@@ -680,10 +680,16 @@ __host__ __device__ constexpr std::size_t int8_column_bytes(std::int64_t rows) {
     return static_cast<std::size_t>(rows + rows / 16);
 }
 
+__device__ __forceinline__ float exchange_load(const float* p) { return *p; }
+
+__device__ __forceinline__ float exchange_load(const __nv_bfloat16* p) {
+    return __bfloat162float(*p);
+}
+
 // One warp per 32-row block of `columns` columns starting at src (column-major, `rows` per column).
-__global__ void exchange_int8_narrow_kernel(const float* __restrict__ src,
-                                            std::byte* __restrict__ dst, std::int64_t rows,
-                                            std::int64_t columns) {
+template <class T>
+__global__ void exchange_int8_narrow_kernel(const T* __restrict__ src, std::byte* __restrict__ dst,
+                                            std::int64_t rows, std::int64_t columns) {
     const std::int64_t per_column = rows / kInt8Block;
     const std::int64_t blocks     = per_column * columns;
     const int lane                = static_cast<int>(threadIdx.x & 31U);
@@ -692,7 +698,7 @@ __global__ void exchange_int8_narrow_kernel(const float* __restrict__ src,
              static_cast<std::int64_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
          w < blocks; w += warps) {
         const std::int64_t column = w / per_column, block = w % per_column;
-        const float v  = src[column * rows + block * kInt8Block + lane];
+        const float v  = exchange_load(src + column * rows + block * kInt8Block + lane);
         const bool bad = __any_sync(0xFFFFFFFFU, !isfinite(v));
         float amax     = fabsf(v);
         for (int o = 16; o > 0; o >>= 1) {
@@ -738,6 +744,19 @@ __global__ void exchange_int8_combine_kernel(float* __restrict__ partial,
         const float sum = __fadd_rn(int8_value(own, rows, i), int8_value(peer, rows, i));
         partial[i]      = sum;
         if (bf16_out != nullptr) { bf16_out[i] = __float2bfloat16_rn(sum); }
+    }
+}
+
+// out <- RNE_bf16(fl32(value(own) + value(peer))): the BF16 in-place form (sum_bf16_int8).
+__global__ void exchange_int8_combine_bf16_kernel(__nv_bfloat16* __restrict__ out,
+                                                  const std::byte* __restrict__ own,
+                                                  const std::byte* __restrict__ peer,
+                                                  std::int64_t rows, std::size_t count) {
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += stride) {
+        out[i] =
+            __float2bfloat16_rn(__fadd_rn(int8_value(own, rows, i), int8_value(peer, rows, i)));
     }
 }
 
@@ -850,7 +869,7 @@ void HostExchange::columns_ready(int rank, std::int64_t first, std::int64_t coun
         // staging[peer] (where the 16-bit payloads' second half starts; staging holds 4 * total
         // bytes).
         std::byte* own = static_cast<std::byte*>(p.staging[r].data) + offset;
-        exchange_int8_narrow_kernel<<<grid_for(n), 256, 0, stream>>>(
+        exchange_int8_narrow_kernel<float><<<grid_for(n), 256, 0, stream>>>(
             static_cast<const float*>(p.partial[r].data) + begin, own, p.rows, count);
         CUDA_CHECK(cudaGetLastError());
         source      = own;
@@ -986,6 +1005,103 @@ void HostExchange::abandon_sum_f32() noexcept {
         (void)cudaStreamWaitEvent(ec.dev[r]->stream, received_[1 - r], 0);
     }
     if (restore) { (void)cudaSetDevice(previous); }
+}
+
+std::size_t HostExchange::bf16_int8_bytes(std::int64_t rows, std::int64_t columns) {
+    return int8_column_bytes(rows) * static_cast<std::size_t>(columns);
+}
+
+bool HostExchange::sum_bf16_int8(const std::array<Tensor, 2>& buffer,
+                                 const std::array<Tensor, 2>& send,
+                                 const std::array<Tensor, 2>& receive, const ExecutionContext& ec) {
+    require(serves(ec), "HostExchange: serves another device pair");
+    require(!pending_.active, "HostExchange: sum_bf16_int8 while a call is open");
+    for (int rank = 0; rank < 2; ++rank) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(ec.dev[rank]->stream, &status));
+        if (status != cudaStreamCaptureStatusNone) { return false; }
+    }
+    const std::int64_t rows = buffer[0].ne[0];
+    const std::int64_t columns =
+        static_cast<std::int64_t>(buffer[0].numel()) / std::max<std::int64_t>(rows, 1);
+    if (rows <= 0 || rows % kInt8Block != 0) { return false; } // the caller's BF16 exchange
+    const std::size_t bytes = bf16_int8_bytes(rows, columns);
+    const auto disjoint     = [](const Tensor& x, const Tensor& y) {
+        const auto* u = static_cast<const std::byte*>(x.data);
+        const auto* v = static_cast<const std::byte*>(y.data);
+        return u + x.bytes() <= v || v + y.bytes() <= u;
+    };
+    for (int rank = 0; rank < 2; ++rank) {
+        const Tensor& b = buffer[rank];
+        require(b.dtype == DType::BF16 && b.data != nullptr && b.is_contiguous(),
+                "sum_bf16_int8: buffer must be contiguous BF16");
+        for (int d = 0; d < 4; ++d) {
+            require(b.ne[d] == buffer[0].ne[d], "sum_bf16_int8: shapes must match on both ranks");
+        }
+        for (const Tensor* w : {&send[rank], &receive[rank]}) {
+            require(w->data != nullptr && w->is_contiguous() && w->bytes() >= bytes &&
+                        reinterpret_cast<std::uintptr_t>(w->data) % 16 == 0,
+                    "sum_bf16_int8: send and receive must hold bf16_int8_bytes, 16-byte aligned");
+            require(disjoint(b, *w), "sum_bf16_int8: send/receive overlap the buffer");
+        }
+        require(disjoint(send[rank], receive[rank]), "sum_bf16_int8: send overlaps receive");
+    }
+    reserve(bytes, 0, ec);
+    const std::size_t chunks = (bytes + chunk_bytes_ - 1) / chunk_bytes_;
+    const std::size_t count  = static_cast<std::size_t>(rows * columns);
+    const CurrentDeviceGuard guard;
+    for (int rank = 0; rank < 2; ++rank) {
+        const auto r = static_cast<std::size_t>(rank);
+        CurrentDeviceGuard::set(ec.dev[rank]->device);
+        // send[r] and receive[r] are free once rank r's stream got here.
+        CUDA_CHECK(cudaEventRecord(begun_[r], ec.dev[rank]->stream));
+        CUDA_CHECK(cudaStreamWaitEvent(receive_[r], begun_[r], 0));
+    }
+    for (int rank = 0; rank < 2; ++rank) {
+        const auto r              = static_cast<std::size_t>(rank);
+        const auto peer           = static_cast<std::size_t>(1 - rank);
+        const cudaStream_t stream = ec.dev[rank]->stream;
+        CurrentDeviceGuard::set(ec.dev[rank]->device);
+        auto* own = static_cast<std::byte*>(send[r].data);
+        exchange_int8_narrow_kernel<__nv_bfloat16><<<grid_for(count), 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(buffer[r].data), own, rows, columns);
+        CUDA_CHECK(cudaGetLastError());
+        grow(group_ready_[r], 1, ec.dev[rank]->device);
+        grow(pipe_chunk_[r], chunks, ec.dev[rank]->device);
+        CurrentDeviceGuard::set(ec.dev[rank]->device);
+        CUDA_CHECK(cudaEventRecord(group_ready_[r][0], stream));
+        CUDA_CHECK(cudaStreamWaitEvent(side_[r], group_ready_[r][0], 0));
+        auto* destination = static_cast<std::byte*>(receive[peer].data);
+        for (std::size_t c = 0; c < chunks; ++c) {
+            const std::size_t o = c * chunk_bytes_;
+            const std::size_t m = std::min(chunk_bytes_, bytes - o);
+            CurrentDeviceGuard::set(ec.dev[rank]->device);
+            CUDA_CHECK(cudaMemcpyAsync(host_[r] + o, own + o, m, cudaMemcpyDeviceToHost, side_[r]));
+            CUDA_CHECK(cudaEventRecord(pipe_chunk_[r][c], side_[r]));
+            CurrentDeviceGuard::set(ec.dev[1 - rank]->device);
+            CUDA_CHECK(cudaStreamWaitEvent(receive_[peer], pipe_chunk_[r][c], 0));
+            receive_to_device(destination + o, host_[r] + o, m, receive_[peer], receive_by_kernel_);
+        }
+    }
+    for (int rank = 0; rank < 2; ++rank) {
+        CurrentDeviceGuard::set(ec.dev[rank]->device);
+        CUDA_CHECK(cudaEventRecord(received_[static_cast<std::size_t>(rank)],
+                                   receive_[static_cast<std::size_t>(rank)]));
+    }
+    for (int rank = 0; rank < 2; ++rank) {
+        const auto r = static_cast<std::size_t>(rank);
+        CurrentDeviceGuard::set(ec.dev[rank]->device);
+        const cudaStream_t stream = ec.dev[rank]->stream;
+        // Inbound bytes complete, and the peer has read rank r's host buffer.
+        CUDA_CHECK(cudaStreamWaitEvent(stream, received_[r], 0));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, received_[1 - r], 0));
+        exchange_int8_combine_bf16_kernel<<<grid_for(count), 256, 0, stream>>>(
+            static_cast<__nv_bfloat16*>(buffer[r].data),
+            static_cast<const std::byte*>(send[r].data),
+            static_cast<const std::byte*>(receive[r].data), rows, count);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    return true;
 }
 
 namespace {

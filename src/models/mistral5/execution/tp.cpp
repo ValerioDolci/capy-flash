@@ -1,9 +1,20 @@
 #include "models/mistral5/execution/tp.h"
 
+#include <atomic>
 #include <stdexcept>
 #include <string>
 
 namespace ninfer::models::mistral5::execution {
+
+namespace {
+std::atomic<bool> g_prefill_int8_exchange{false};
+} // namespace
+
+void m5_force_prefill_int8_exchange() {
+    g_prefill_int8_exchange.store(true, std::memory_order_relaxed);
+}
+
+bool m5_prefill_int8_exchange() { return g_prefill_int8_exchange.load(std::memory_order_relaxed); }
 
 TextConfig shard_text_config(const TextConfig& config, int width) {
     if (width < 1) { throw std::invalid_argument("tensor-parallel width must be positive"); }

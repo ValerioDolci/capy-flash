@@ -539,13 +539,23 @@ void validate_target_options(const execution::ProgramParameters& parameters,
         throw std::invalid_argument("Mistral 5: elastic KV is not implemented");
     }
     const LossyPrefillOptions& lossy = options.lossy_prefill;
-    if (lossy.q8_a8 != 0 || lossy.attn_pv_f16acc || lossy.tp_ar_payload_int8) {
-        throw std::invalid_argument("Mistral 5 has no lossy prefill modes");
+    if (lossy.q8_a8 != 0 || lossy.attn_pv_f16acc) {
+        throw std::invalid_argument(
+            "Mistral 5: --q8-a8 and --attn-pv-f16acc do not apply (--tp-ar-payload int8 does)");
     }
     if (device.compute_capability() != 120) {
         throw std::invalid_argument("Mistral 5 runtime requires compute capability 12.0");
     }
     validate_tensor_parallel_options(parameters, peer_parameters, options);
+    // The INT8 payload rides the host-staged exchange (ops::HostExchange), which a pair
+    // without peer access takes; with peer access the exchanges stay as they are, and no
+    // scratch is planned for them.
+    if (lossy.tp_ar_payload_int8 && options.tp == 2 && options.devices.size() == 2) {
+        int forward = 0, reverse = 0;
+        CUDA_CHECK(cudaDeviceCanAccessPeer(&forward, options.devices[0], options.devices[1]));
+        CUDA_CHECK(cudaDeviceCanAccessPeer(&reverse, options.devices[1], options.devices[0]));
+        if (forward == 0 || reverse == 0) { execution::m5_force_prefill_int8_exchange(); }
+    }
 }
 
 // Prompt chunks wider than the Program's prefill chunk on the workspace the offload expert backend

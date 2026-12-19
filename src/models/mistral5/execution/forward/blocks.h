@@ -384,7 +384,23 @@ void Forward<Arena>::moe_join(std::size_t b, Buffers& buffers) {
                 CUDA_CHECK(cudaStreamWaitEvent(s(r), routed->routed_ready, 0));
             }
         });
-        if (width_ == 2) {
+        ops::HostExchange* pipe = width_ == 2 && c(0).prefill && m5_prefill_int8_exchange()
+                                      ? tp_.events->host_exchange()
+                                      : nullptr;
+        if (pipe != nullptr &&
+            pipe->begin_sum_f32(buffers.partial, buffers.partial_staging, nullptr,
+                                ops::HostExchange::Payload::INT8, *tp_.execution)) {
+            const std::int64_t n =
+                static_cast<std::int64_t>(buffers.partial[0].numel()) / buffers.partial[0].ne[0];
+            try {
+                pipe->columns_ready(0, 0, n);
+                pipe->columns_ready(1, 0, n);
+                pipe->finish_sum_f32();
+            } catch (...) {
+                pipe->abandon_sum_f32();
+                throw;
+            }
+        } else if (width_ == 2) {
             ops::allreduce_sum_f32(buffers.partial, buffers.partial_staging, nullptr,
                                    *tp_.execution, *tp_.events);
         }

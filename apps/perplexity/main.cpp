@@ -127,6 +127,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.kv_cache         = options.kv;
     engine_options.embedding_host   = options.embedding_host;
     engine_options.startup_observer = startup_log.observer();
+
+    engine_options.lossy_prefill.tp_ar_payload_int8 = options.tp_ar_payload_int8;
     ninfer::Engine engine(std::move(engine_options));
     const ninfer::LoadSummary load = engine.load_summary();
     startup_log.engine_ready(load);
@@ -288,6 +290,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
         execution["devices"] = options.devices;
     }
     if (options.embedding_host) { execution["embedding_host"] = true; }
+    if (options.tp_ar_payload_int8 && options.tp == 2) { execution["tp_ar_payload"] = "int8"; }
     json report{
         {"schema_version", 2},
         {"metric",
