@@ -436,6 +436,15 @@ struct LossyPrefillOptions {
     bool tp_ar_payload_int8 = false;
 };
 
+// Weight re-encodings that trade a small change in the numbers for decode speed (README «Optional
+// speed switches»); off by default. Applied when the engine makes a rank's parameters at load.
+struct LossyWeightOptions {
+    // NemoChonk Nano (Mistral 5): each GDP block's input projection, BF16 in the artifact,
+    // re-encoded in place as Q8_G32 (int8 codes, one FP16 scale per 32 columns). Other families
+    // refuse it. ninfer-serve and ninfer-perplexity --m5-gdp-q8.
+    bool m5_gdp_q8 = false;
+};
+
 // Script groups the sampler can be kept from writing (EngineOptions::masked_scripts, serve
 // --mask-scripts). The code points of each group are in text/script_mask.cpp.
 enum class MaskedScript : std::uint8_t {
@@ -573,6 +582,7 @@ struct EngineOptions {
     // places exactly the same parents; otherwise freed and loaded as usual. Null = none.
     std::shared_ptr<artifact::RetainedHostWeights> retained_host_weights;
     LossyPrefillOptions lossy_prefill;
+    LossyWeightOptions lossy_weights;
     RoutedExpertOptions routed_experts;
     ElasticKvOptions elastic_kv;
     // Active KV in RAM (Qwen4Exp, docs/maintainer/active-kv-in-ram.md): the text KV pool's K/V and

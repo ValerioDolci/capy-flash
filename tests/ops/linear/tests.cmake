@@ -38,6 +38,11 @@ ninfer_add_op_test(ninfer_linear_q8_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_a16.cpp"
   LIBRARIES ninfer_linear_test_support)
 
+# The BF16 -> Q8_G32_FP16 re-encoding of the opt-in Q8 GDP input (ops/linear/q8/q8_encode.h).
+ninfer_add_op_test(ninfer_q8_encode_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_encode.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_linear_nvfp4_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_a16.cpp"
   LIBRARIES ninfer_linear_test_support)

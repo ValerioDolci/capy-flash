@@ -34,6 +34,9 @@ void validate_options(const EngineOptions& options, const ExecutionContext& exec
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
+    if (options.lossy_weights.m5_gdp_q8) {
+        throw std::invalid_argument("--m5-gdp-q8 applies to NemoChonk Nano (Mistral 5) only");
+    }
     // More than one request: the lanes share one pool of KV pages (--kv-capacity) and decode
     // together in one forward per step; the context cache keeps one lane's sequence and needs one
     // lane.

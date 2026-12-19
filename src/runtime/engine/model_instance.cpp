@@ -286,6 +286,9 @@ ConstructedModel construct_model_on(const EngineOptions& requested, DeviceContex
         throw std::invalid_argument("max_concurrency must be in [1,8] on the Qwen models: pass "
                                     "--max-concurrency 1..8");
     }
+    if (requested.lossy_weights.m5_gdp_q8) {
+        throw std::invalid_argument("--m5-gdp-q8 applies to NemoChonk Nano (Mistral 5) only");
+    }
     // Adjusted below once the routed-expert storage is known (ggml block banks).
     EngineOptions options = requested;
     if ((execution != nullptr) != (options.tp == 2)) {

@@ -691,6 +691,12 @@ one for the 27B on long prompts. All three are **off by default**. Pass them to 
 | `--q8-a8 128` or `32` (`NINFER_Q8_A8`) | Flash-Next | the dense Q8 projections of the prefill run with int8 activations on the int8 tensor cores | +7-8 % | perplexity +0.21 % (NVFP4), +0.004 % (GSQ-RCO): within noise |
 | `--attn-pv-f16acc` (`NINFER_ATTN_PV_F16ACC=1`) | the 27B (Flash-Next unchanged) | the INT8-KV prefill attention sums P x V of each 64-key tile in FP16 before adding it to the FP32 accumulator (GeForce Blackwell runs FP16 accumulation at twice the rate) | +6 % at 16k, +18 % at 64k, +25 % at 128k | perplexity +1.1 % on the full 64k corpus (p 0.29, all of it from one English domain); GSM8K (1,319) 0.9629 vs 0.9666 (p 0.23); MMLU-Pro (504) 0.8095 = 0.8095; long-context retrieval at 64k and 126k unchanged |
 
+One server option makes NemoChonk Nano's decode faster the same way, also **off by default**:
+
+| Option | Applies to | What it changes | Decode gain (2x RTX 5070 Ti / 5080, MTP 1) | Loss, our measurements |
+|---|---|---|---|---|
+| `--m5-gdp-q8` | NemoChonk Nano (other models refuse it) | the GDP blocks' input projections, BF16 in the artifact, are re-encoded at load as Q8 (int8 codes, one FP16 scale per 32 columns; VRAM unchanged) | +14 % English, +10 % Czech (prefill -1 %) | perplexity 4.25463 -> 4.25482 (+0.004 %, quick corpus at 8k); greedy text differs only at near-tie choices |
+
 The lossy switches change individual tokens, so they stay opt-in. On Flash-Next the loss is negligible in our tests;
 `--attn-pv-f16acc` moves the 27B's perplexity more, but its answers and long-context retrieval held. The two
 Flash-Next switches together on Flash-Next NVFP4, with the lossless kernel receive of the prefill exchange (on by default

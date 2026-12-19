@@ -42,6 +42,8 @@ constexpr std::array kGeometries{
     Geometry{6656, 2560, 409U}, Geometry{2560, 3072, 419U},
     // ... and of the GDN q|k|v|z and a|b projections (warp-row decode routes).
     Geometry{8192, 2560, 433U}, Geometry{48, 2560, 439U},
+    // Mistral 5 Nano GDP input re-encoded as Q8 (--m5-gdp-q8): one tp 2 rank, tp 1.
+    Geometry{9264, 3072, 653U}, Geometry{18528, 3072, 659U},
     // Two-device vocabulary-row half of a Q8 output head.
     Geometry{124160, 5120, 421U},
     // The dense projections of the Q8 recipe at hidden 2048 (Qwen4-35B-A3B): QSA q|k|gate|v (16

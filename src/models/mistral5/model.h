@@ -76,6 +76,14 @@ public:
 
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
 
+    // --m5-gdp-q8: whether make_parameters re-encoded `device`'s GDP input projections in place.
+    // Their views stay BF16, so that rank's parameters are not made again.
+    [[nodiscard]] bool gdp_inputs_q8(int device) const {
+        return gdp_inputs_q8_.at(checked_device(device));
+    }
+
+    void mark_gdp_inputs_q8(int device) const { gdp_inputs_q8_.at(checked_device(device)) = true; }
+
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
         return backing_.stats();
     }
@@ -113,6 +121,7 @@ private:
     int device_count_ = 1;
     FrontendResources resources_;
     InstanceInfo info_;
+    mutable std::array<bool, artifact::kMaximumDevices> gdp_inputs_q8_{};
 };
 
 // Throws unless `expert` of `moe` binds an up and a down matrix that are each a row block of one

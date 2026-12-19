@@ -38,5 +38,8 @@ using WarpRowR4P8    = Q8A16WarpRowSchedule<4, 4, 1, 8, 8>;
 using WarpRowR4P8T8  = Q8A16WarpRowSchedule<4, 8, 1, 8, 4>;
 using WarpRowR4P2    = Q8A16WarpRowSchedule<4, 4, 1, 2, 1>;
 using WarpRowR4P2T8  = Q8A16WarpRowSchedule<4, 8, 1, 2, 1>;
+// Mistral 5 K 3072 rows (the opt-in Q8 GDP input projection), one warp per row.
+using WarpRowR4P12   = Q8A16WarpRowSchedule<4, 4, 1, 12, 6>;
+using WarpRowR4P12T8 = Q8A16WarpRowSchedule<4, 8, 1, 12, 4>;
 } // namespace q8_instances
 } // namespace ninfer::ops::detail

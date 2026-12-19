@@ -75,6 +75,9 @@ constexpr std::array kShapes{
     ShapeEntry{20480, 640, select_q8_generic},
     // Qwen4Exp MTP stem: fc_embedding and fc_hidden (the latter over S columns per token).
     ShapeEntry{2560, 2560, select_q8_qwen4_rows_k2560},
+    // Mistral 5 GDP input projection re-encoded as Q8 (--m5-gdp-q8): one tp 2 rank, tp 1.
+    ShapeEntry{9264, 3072, select_q8_m5_rows_k3072},
+    ShapeEntry{18528, 3072, select_q8_m5_rows_k3072},
     // Qwen4Exp Vision merger output (the Qwen3.5 tower's [4608 -> H] projection at H = 2560 and at
     // H = 2048): the 27B merger's K and T selection (its MMA and SIMT routes are generic over
     // 64-row multiples).
