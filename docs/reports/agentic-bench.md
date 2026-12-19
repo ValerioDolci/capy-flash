@@ -137,9 +137,13 @@ run: its minutes are not comparable with the other rows. Tokens and minutes per 
 |---|---|---|---|---|---|---|---|
 | Omega | 0.47 [0.33-0.61] | 27 | 0 | 2 of 27 | 0.47 | 81k | – |
 | Temple Agent | 0.42 [0.26-0.58] | 54 (2 sessions) | 6 | 3 of 48 | 0.47 | 68k | 6 |
+| OpenCode, 1M context | 0.41 [0.19-0.62] | 27 | 9 | 1 of 18 | 0.61 | 108k | 4 |
 | OpenCode | 0.32 [0.14-0.51] | 81 (3 sessions) | 39 | 2 of 42 | 0.61 | 93k | 7 |
 | pi | 0.31 [0.16-0.48] | 27 | 8 | 3 of 19 | 0.45 | 49k | 4 |
 
+- **1M context** (18-19 December, v0.18.0, the model's native context with the KV cache in host RAM, two runs at a
+  time, 2-hour limit; minutes as total time divided by runs): +0.09 against the three 262k sessions ([−0.08; +0.26],
+  P(>0) 0.85), with fewer runs without a patch (9 of 27 against 39 of 81) and more tokens per task (108k). One session.
 - **Sessions.** Three OpenCode sessions of the same configuration scored 0.41, 0.25 and 0.30: one session can move
   by 0.16, more than its own interval suggests. Until 15 December this page showed only the first one (0.41).
 - **Agents against OpenCode** (bootstrap over sessions, tasks and runs): Omega +0.15 [−0.02; +0.32] (P(>0) 0.96),
@@ -187,18 +191,25 @@ experts; OpenUncensored also the shared expert's), checked object by object.
 ## NemoChonk Nano (December 2026)
 
 NemoChonk Nano, the Mistral 5 Nano preview (95B parameters, 6.7B active), on capy-flash v0.18.0 with the release
-artifact (Mistral's MXFP4 routed experts as released, BF16 activations), 2x RTX 5070 Ti, OpenCode, 18 December. The
+artifact (Mistral's MXFP4 routed experts as released, BF16 activations), 2x RTX 5070 Ti, on three agents: OpenCode (18 December), pi and Temple Agent (night of 18-19 December). The
 server ran the release launcher (MTP with one draft token over the draft shortlist, reasoning effort high, Mistral's
 recommended sampling) with a 1M-token context per request and the KV cache in host RAM, three runs at a time and a
-2-hour limit per run. Minutes per task are the total time of the session divided by the 27 runs. On the public
+2-hour limit per run, the same for the three agents. Minutes per task are the total time of the session divided by the 27 runs. On the public
 [basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) reference (Mistral's own vLLM serving,
 491k tokens) the same weights and kernels give a mean KLD of 0.0025 and 98.4 % top-1 agreement.
 
 | Model | Agent | Score [95 %] | Runs without a patch | Patches that do not compile | Mean score of the patches written | Tokens per task | Minutes per task |
 |---|---|---|---|---|---|---|---|
-| NemoChonk Nano | OpenCode | 0.56 [0.38-0.73] | 1 of 27 | 3 of 26 | 0.58 | 39k | 5 |
+| NemoChonk Nano | pi | 0.67 [0.52-0.81] | 0 of 27 | 1 of 27 | 0.69 | 46k | 6 |
+| NemoChonk Nano | Temple Agent | 0.58 [0.43-0.74] | 0 of 27 | 0 of 27 | 0.58 | 39k | 5 |
+| NemoChonk Nano | OpenCode | 0.56 [0.38-0.73] | 1 of 27 | 3 of 26 | 0.60 | 39k | 5 |
 
-- **Against the other models, paired on the same tasks**: +0.06 against Flash-Next NVFP4 on OpenCode ([−0.11; +0.24],
+- **On pi** it is the highest local score on this bench: +0.13 against Flash-Next NVFP4 on pi ([−0.10; +0.38],
+  P(>0) 0.85), +0.08 against Sonnet 5.5 ([−0.16; +0.32], P 0.74), −0.07 against Opus 5.5 ([−0.25; +0.07]), +0.19
+  against Haiku 5.5 ([0.00; +0.38]), +0.11 against its own OpenCode row (P 0.90). It writes a patch in every run and
+  is the first local configuration to score on c6 (0.75, the same as Opus 5.5); Temple Agent also gets c6 (0.67)
+  with every patch compiling. Temple Agent against OpenCode: +0.03 ([−0.19; +0.22]).
+- **OpenCode, against the other models, paired on the same tasks**: +0.06 against Flash-Next NVFP4 on OpenCode ([−0.11; +0.24],
   P(>0) 0.72), +0.02 against Flash-Next NVFP4 on pi ([−0.19; +0.25]), −0.03 against Sonnet 5.5 ([−0.28; +0.25]), +0.08
   against Haiku 5.5 (P 0.85), −0.19 against Opus 5.5 ([−0.36; −0.02]), +0.24 against Qwen4-35B-A3B on OpenCode
   ([+0.09; +0.40]). The highest score of a local model on this bench so far, but within noise of Flash-Next NVFP4;
@@ -225,7 +236,9 @@ multiples of 1/12.
 | Configuration | b6 | c3 | c5 | c6 | d3 | d4 | e2 | e3 | e4 | Mean |
 |---|---|---|---|---|---|---|---|---|---|---|
 | Opus 5.5 | 0.83 | 0.75 | 0.58 | 0.75 | 0.75 | 0.67 | 1.00 | 0.50 | 0.83 | 0.74 |
+| NemoChonk Nano, pi | 0.83 | 0.50 | 0.75 | 0.75 | 0.67 | 0.50 | 1.00 | 0.67 | 0.33 | 0.67 |
 | Sonnet 5.5 | 0.50 | 0.50 | 0.50 | 0.58 | 0.67 | 0.92 | 0.33 | 0.50 | 0.75 | 0.58 |
+| NemoChonk Nano, Temple Agent | 0.50 | 0.25 | 0.75 | 0.67 | 0.67 | 0.50 | 1.00 | 0.67 | 0.25 | 0.58 |
 | NemoChonk Nano, OpenCode | 0.83 | 0.67 | 0.67 | 0.25 | 0.42 | 0.50 | 1.00 | 0.33 | 0.33 | 0.56 |
 | Flash-Next NVFP4, pi | 1.00 | 0.25 | 0.08 | 0.00 | 0.75 | 0.67 | 1.00 | 0.50 | 0.58 | 0.54 |
 | Flash-Next NVFP4, OpenCode | 0.75 | 0.25 | 0.33 | 0.00 | 0.58 | 0.50 | 1.00 | 0.50 | 0.58 | 0.50 |
@@ -234,6 +247,7 @@ multiples of 1/12.
 | Qwen4-35B-A3B, Omega | 0.67 | 0.50 | 0.42 | 0.25 | 0.50 | 0.50 | 0.75 | 0.50 | 0.17 | 0.47 |
 | 27B NVFP4, pi | 0.50 | 0.92 | 0.50 | 0.08 | 0.42 | 0.67 | 0.67 | 0.33 | 0.08 | 0.46 |
 | Inkling 2 Mini, pi, LoopCD, effort 0.7 | 0.67 | 0.25 | 0.25 | 0.00 | 0.67 | 0.50 | 0.83 | 0.50 | 0.25 | 0.44 |
+| Qwen4-35B-A3B, OpenCode, 1M context | 0.75 | 0.58 | 0.00 | 0.00 | 0.67 | 0.50 | 0.67 | 0.50 | 0.00 | 0.41 |
 | Qwen4-35B-A3B, Temple Agent | 0.83 | 0.21 | 0.38 | 0.12 | 0.50 | 0.50 | 0.67 | 0.42 | 0.12 | 0.42 |
 | 27B 3-bit, OpenCode | 1.00 | 0.92 | 0.33 | 0.00 | 0.17 | 0.50 | 0.42 | 0.17 | 0.00 | 0.39 |
 | Inkling 2 Mini, pi, LoopCD, effort none | 0.50 | 0.25 | 0.25 | 0.08 | 0.67 | 0.50 | 0.42 | 0.58 | 0.25 | 0.39 |
@@ -249,7 +263,7 @@ multiples of 1/12.
 | Haiku 4.5 | 0.08 | 0.08 | 0.00 | 0.08 | 0.00 | 0.50 | 0.08 | 0.17 | 0.17 | 0.13 |
 | Gemma 4 26B, thinking on | 0.25 | 0.00 | 0.00 | 0.00 | 0.08 | 0.33 | 0.00 | 0.00 | 0.00 | 0.07 |
 
-c6 scores above 0.17 only with Opus 5.5, Sonnet 5.5, Qwen4-35B-A3B on Omega and NemoChonk Nano (whose three c6 patches do not compile). c5 is the noisiest task (spread between runs 0.43 on the
+c6 scores above 0.17 only with Opus 5.5, Sonnet 5.5, Qwen4-35B-A3B on Omega and NemoChonk Nano (0.75 on pi, 0.67 on Temple Agent; on OpenCode its three c6 patches do not compile). c5 is the noisiest task (spread between runs 0.43 on the
 October automatic score).
 
 ## Limits
@@ -262,5 +276,5 @@ October automatic score).
   edit-build-test loop. Patches are compiled afterwards, only to apply the 0.25 cap.
 - The runs span engine builds from October (v0.7) to v0.18.0 (December); the bench measures the model and its
   settings, not the engine's speed. The Omega and uncensored rows ran six at a time, NemoChonk Nano three at a time
-  with a 1M context, the others one at a time.
-- The Omega, uncensored and NemoChonk Nano rows are one session each; a single session can move by 0.16.
+  and Qwen4-35B-A3B at 1M two at a time, both with a 1M context, the others one at a time.
+- The Omega, uncensored, NemoChonk Nano and 1M rows are one session each; a single session can move by 0.16.
