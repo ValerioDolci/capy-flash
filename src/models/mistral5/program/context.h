@@ -60,6 +60,8 @@ struct PrefillContext {
     // Tensor-parallel width 2 under MTP: rank 1's column of the StateImage rank 0's
     // `rewrite_checkpoint_hidden` names (the same slot of rank 1's mirror pool).
     Tensor* peer_rewrite_checkpoint_hidden = nullptr;
+    // The prompt's rewrite execution frontiers (TextContext::set_prefill_rewrite_frontiers).
+    std::span<const std::uint32_t> rewrite_frontiers;
 };
 
 struct OrdinaryBatchContext {

@@ -72,6 +72,9 @@ struct ForwardColumns {
     // Speculative verification (W columns per lane): GDP writes its records instead of its
     // state; the commit folds the accepted prefix (GdpReplayFoldPlan).
     const GdnReplayRecords* replay_records = nullptr;
+    // A prefill chunk across rewrite execution frontiers: the chunk-relative columns where the
+    // GDP recurrence restarts (sorted, inside (0, width)); the rest of the block runs once.
+    std::span<const std::int32_t> gdp_restarts;
 };
 
 // Teacher-forcing and diagnostic taps (execution/m5_tfdump.h): called with the rank-0 tensors

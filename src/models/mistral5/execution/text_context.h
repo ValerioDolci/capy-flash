@@ -226,6 +226,12 @@ public:
 
     void set_sampling(const ops::SamplingConfig* config) noexcept { sampling_config_ = config; }
 
+    // The prompt's rewrite execution frontiers (absolute, sorted): a prefill chunk ends on the
+    // last one inside it unless something else ends it, and its GDP recurrence restarts at each.
+    void set_prefill_rewrite_frontiers(std::span<const std::uint32_t> frontiers) noexcept {
+        prefill_rewrite_frontiers_ = frontiers;
+    }
+
     void set_prefill_split_frontier(std::int64_t position) noexcept {
         prefill_split_frontier_ = position;
     }
@@ -389,11 +395,12 @@ private:
     std::uint32_t text_kv_base_;
     const TpExecution* tp_ = nullptr;
     std::optional<TextConfig> shard_config_;
-    std::int32_t linear_state_source_slot_         = 0;
-    std::int32_t linear_state_destination_slot_    = 0;
-    GdnStateAction gdn_state_action_               = GdnStateAction::UpdateInPlace;
-    const GdnReplayRecords* replay_records_        = nullptr;
-    std::int64_t prefill_split_frontier_           = -1;
+    std::int32_t linear_state_source_slot_      = 0;
+    std::int32_t linear_state_destination_slot_ = 0;
+    GdnStateAction gdn_state_action_            = GdnStateAction::UpdateInPlace;
+    const GdnReplayRecords* replay_records_     = nullptr;
+    std::int64_t prefill_split_frontier_        = -1;
+    std::span<const std::uint32_t> prefill_rewrite_frontiers_;
     Tensor* rewrite_checkpoint_hidden_output_      = nullptr;
     Tensor* peer_rewrite_checkpoint_hidden_output_ = nullptr;
     std::uint32_t mtp_proposal_extent_             = 0;

@@ -172,13 +172,29 @@ void Forward<Arena>::gdp_mixer(std::size_t b, const RankTensors& x, RankTensors&
             Tensor state_in  = state(r).linear->recurrent_slot(layer, col.source_slot);
             Tensor state_out = state(r).linear->recurrent_slot(layer, col.destination_slot);
             {
-                auto scope = work(r).scope();
-                ops::gated_delta_product(
-                    q[at(r)].view({ops::kGdpKeyDim, heads, T}),
-                    k[at(r)].view({ops::kGdpKeyDim, ops::kGdpHouseholder, heads, T}),
-                    v[at(r)].view({ops::kGdpValueDim, ops::kGdpHouseholder, heads, T}), a3, b3,
-                    g.a_log, g.dt_bias, work(r), state_in, state_out, out,
-                    DeviceExecutionView{s(r), r_[at(r)].execution.multiprocessor_count});
+                // One call per piece between the chunk's GDP restarts: the first from the
+                // source slot, the others from the destination the previous piece wrote.
+                const Tensor q4 = q[at(r)].view({ops::kGdpKeyDim, heads, T});
+                const Tensor k4 = k[at(r)].view({ops::kGdpKeyDim, ops::kGdpHouseholder, heads, T});
+                const Tensor v4 =
+                    v[at(r)].view({ops::kGdpValueDim, ops::kGdpHouseholder, heads, T});
+                std::int32_t begin = 0;
+                for (std::size_t i = 0; i <= col.gdp_restarts.size(); ++i) {
+                    const std::int32_t end = i < col.gdp_restarts.size() ? col.gdp_restarts[i] : T;
+                    if (end <= begin || end > T) {
+                        throw std::invalid_argument(
+                            "Mistral 5 GDP restarts are not inside the chunk");
+                    }
+                    const std::int32_t n = end - begin;
+                    auto scope           = work(r).scope();
+                    Tensor piece_out     = out.slice(2, begin, n);
+                    ops::gated_delta_product(
+                        q4.slice(2, begin, n), k4.slice(3, begin, n), v4.slice(3, begin, n),
+                        a3.slice(1, begin, n), b3.slice(2, begin, n), g.a_log, g.dt_bias, work(r),
+                        begin == 0 ? state_in : state_out, state_out, piece_out,
+                        DeviceExecutionView{s(r), r_[at(r)].execution.multiprocessor_count});
+                    begin = end;
+                }
             }
             tap(b, "gdp.o", r, out);
             ops::gdp_output_gate_norm(out, z.view({ops::kGdpValueDim, heads, T}), g.output_norm,

@@ -49,6 +49,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
                                               state.peer_rewrite_checkpoint_hidden);
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
                                                    : -1);
+    card.set_prefill_rewrite_frontiers(state.rewrite_frontiers);
     const std::span<const int> prompt(ids.data(), ids.size());
     return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end);
 }
@@ -1024,18 +1025,12 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                         ? std::optional<std::uint32_t>(
                               staged.capture_groups[staged.next_capture].frontier)
                         : std::nullopt;
-                std::optional<std::uint32_t> split_frontier = capture_frontier;
-                bool content_frontier                       = false;
-                const auto rewrite_split                    = std::upper_bound(
-                    staged.prompt.identity.rewrite_execution_frontiers.begin(),
-                    staged.prompt.identity.rewrite_execution_frontiers.end(), staged.cursor);
+                const std::optional<std::uint32_t> split_frontier = capture_frontier;
                 // Rewrite frontiers only keep resumed and root GDP decompositions bit-identical
-                // (they are not captures).
-                if (rewrite_split != staged.prompt.identity.rewrite_execution_frontiers.end() &&
-                    (!split_frontier || *rewrite_split < *split_frontier)) {
-                    split_frontier   = *rewrite_split;
-                    content_frontier = true;
-                }
+                // (they are not captures): the chunk restarts the recurrence at them and ends on
+                // the last one it reaches (TextContext::prefill_chunk).
+                schedule_state.rewrite_frontiers = std::span<const std::uint32_t>(
+                    staged.prompt.identity.rewrite_execution_frontiers);
                 execution::PrefillChunkResult result;
                 timing.pause();
                 result = execution::prefill_text_chunk(
@@ -1078,18 +1073,15 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
 
                 finalized = result.finalized;
                 if (finalized) { break; }
-                // The chunk grid restarts at a content frontier, so the passes after it are the
-                // ones a request resumed at that frontier runs. The step goes on with a full
-                // chunk: ending it there would cost every prompt one more prefill unit, and with
-                // it the decode round the scheduler owes after each unit.
-                if (content_frontier && staged.cursor == *split_frontier) {
-                    remaining = prompt_step_tokens(step_segment());
-                    if (row_constrained(0) && staged.cursor + remaining >= staged.prompt_tokens) {
-                        bind_prefill_grammar_mask(sequence, request);
-                    }
-                    continue;
-                }
                 if (remaining == 0) { break; }
+                // A chunk that ended on a rewrite frontier before the step's tokens ends the
+                // step: the next one starts a full chunk there (the passes a request resumed at
+                // that frontier runs), and the Engine sees the progress of each chunk.
+                if (std::binary_search(staged.prompt.identity.rewrite_execution_frontiers.begin(),
+                                       staged.prompt.identity.rewrite_execution_frontiers.end(),
+                                       staged.cursor)) {
+                    break;
+                }
             }
 
             if (!finalized) {

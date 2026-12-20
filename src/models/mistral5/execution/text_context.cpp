@@ -567,6 +567,32 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
     const bool lends = lend_plan != nullptr && experts0 != nullptr &&
                        experts0->prompt_arena_columns() <= lend_plan->base_chunk;
     if (lend_plan != nullptr && !lends) { len = std::min(len, lend_plan->base_chunk); }
+    // Rewrite frontiers: a chunk whose end only its width decides ends on the last frontier
+    // inside it, so every GDP piece (between frontiers, or from a frontier to a width cap) is the
+    // one a chunk starting at that frontier computes; the recurrence restarts at the frontiers
+    // inside the chunk. The prompt's end and a split frontier stay where they are.
+    std::vector<std::int32_t> gdp_restarts;
+    {
+        const auto end = static_cast<std::uint32_t>(base_i + len);
+        const auto first_it =
+            std::upper_bound(prefill_rewrite_frontiers_.begin(), prefill_rewrite_frontiers_.end(),
+                             static_cast<std::uint32_t>(base_i));
+        const auto last_it =
+            std::lower_bound(first_it, prefill_rewrite_frontiers_.end(), end); // first >= end
+        const bool ends_on_frontier =
+            last_it != prefill_rewrite_frontiers_.end() && *last_it == end;
+        const bool hard_end =
+            end == full_ids.size() || (split_rel > 0 && len == split_rel) || ends_on_frontier;
+        auto inside_end = last_it;
+        if (!hard_end && first_it != last_it) {
+            len        = static_cast<int>(*(last_it - 1) - static_cast<std::uint32_t>(base_i));
+            inside_end = last_it - 1; // the new end is a frontier, not a restart
+        }
+        for (auto it = first_it; it != inside_end; ++it) {
+            gdp_restarts.push_back(
+                static_cast<std::int32_t>(*it - static_cast<std::uint32_t>(base_i)));
+        }
+    }
     const bool lent_arena = lends && len > lend_plan->base_chunk;
     if (experts0 != nullptr) {
         experts0->prepare_prompt(len, base_i, static_cast<std::int64_t>(full_ids.size()));
@@ -662,6 +688,7 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
             columns.source_slots     = &source_slots[r];
             columns.destination_slots = &destination_slots[r];
             columns.first_position    = base_i;
+            columns.gdp_restarts      = gdp_restarts;
             rank_ops[r]               = forward_rank(rank, columns,
                                                      {.kv     = &rank_decoder(rank, "prefill"),
                                                       .linear = &rank_state(rank),
@@ -711,7 +738,8 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
         CUDA_CHECK(
             ::ninfer::memcpy_device_async(target.data, last.data, last.bytes(), rank_stream(rank)));
     }
-    prefill_split_frontier_ = -1;
+    prefill_split_frontier_    = -1;
+    prefill_rewrite_frontiers_ = {};
     timing.begin_wait();
     window.observe();
     ctx_.synchronize();
