@@ -26,6 +26,13 @@ struct FrontendOptions {
     // FrontendOptions::prefill_splits_at_rewrite_frontiers): without it, a private anchor before a
     // later message keeps its message boundary.
     bool prefill_splits_at_rewrite_frontiers = true;
+    // Images (frontend/processor.h); without Vision a prompt with media is refused.
+    bool vision_enabled                    = false;
+    std::size_t media_cache_bytes          = kDefaultMediaCacheBytes;
+    std::size_t media_live_bytes           = kDefaultMediaLiveBytes;
+    std::uint32_t media_preprocess_threads = 0;
+    std::uint32_t max_item_vision_tokens   = 3025;
+    std::uint32_t max_prompt_vision_tokens = kDefaultMaxPromptVisionTokens;
 };
 
 struct PreparedPromptData;

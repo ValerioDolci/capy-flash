@@ -1,3 +1,5 @@
+#include "models/mistral5/frontend/processor.h"
+#include "models/vision/media_cache.h"
 #include "models/mistral5/frontend/frontend.h"
 
 #include "models/mistral5/frontend/chat_template.h"
@@ -429,6 +431,20 @@ public:
             }
         }
         defaults.token_ids = tokenizer->default_stop_token_ids();
+        if (options.vision_enabled) {
+            media_limits = {
+                .decode        = {.max_bytes = kMaximumPromptMediaBytes},
+                .item_tokens   = options.max_item_vision_tokens,
+                .prompt_tokens = std::min<std::uint64_t>(options.max_prompt_vision_tokens,
+                                                         options.max_context),
+            };
+            media_family = fi::media_family(media_limits.item_tokens);
+            media_cache  = std::make_shared<vision::MediaPreprocessCache>(
+                options.media_cache_bytes, options.media_live_bytes,
+                options.media_preprocess_threads,
+                vision::require_live_capacity(fi::kMediaGeometry, media_limits.prompt_tokens,
+                                              options.media_live_bytes));
+        }
         think_open         = {tokenizer->require_special_token("[THINK]")};
         think_close        = {tokenizer->require_special_token("[/THINK]")};
         thinking_control   = std::make_shared<const std::vector<TokenId>>(think_close);
@@ -443,7 +459,69 @@ public:
     std::shared_ptr<const std::vector<TokenId>> thinking_control;
     std::uint32_t max_context                = 0;
     bool prefill_splits_at_rewrite_frontiers = true;
+    vision::MediaLimits media_limits;
+    vision::MediaFamily media_family;
+    std::shared_ptr<vision::MediaPreprocessCache> media_cache;
+
+    // The media parts of `messages` in message and part order (user messages only).
+    [[nodiscard]] std::vector<vision::MediaInput>
+    media_inputs(std::vector<ChatMessage>& messages) const {
+        std::vector<vision::MediaInput> inputs;
+        for (ChatMessage& message : messages) {
+            for (MessagePart& part : message.parts) {
+                if (part.kind != MessagePartKind::Media) { continue; }
+                if (!media_cache) {
+                    throw std::invalid_argument("Vision is disabled for this Engine");
+                }
+                if (message.role != ChatRole::User) {
+                    throw std::invalid_argument("Mistral 5 takes images in user messages only");
+                }
+                inputs.push_back(vision::MediaInput{
+                    .modality      = part.media.kind == MediaKind::Image ? vision::Modality::Image
+                                                                         : vision::Modality::Video,
+                    .bytes         = &part.media.bytes,
+                    .resize_policy = part.media.image_resize_policy,
+                });
+            }
+        }
+        if (!inputs.empty()) {
+            try {
+                vision::check_media_inputs(inputs, media_limits);
+            } catch (const vision::MediaError& error) { vision::throw_request_error(error); }
+        }
+        return inputs;
+    }
 };
+
+namespace {
+
+std::vector<std::pair<std::uint32_t, std::uint32_t>> image_grids(std::span<const vision::Item> items) {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> out;
+    for (const vision::Item& item : items) {
+        out.emplace_back(static_cast<std::uint32_t>(item.grid.width / 2),
+                         static_cast<std::uint32_t>(item.grid.height / 2));
+    }
+    return out;
+}
+
+PromptPreparationStats media_preparation_stats(const vision::MediaStats& media) {
+    return PromptPreparationStats{
+        .media_preprocess_seconds      = media.media_preprocess_seconds,
+        .media_preprocess_work_seconds = media.media_preprocess_work_seconds,
+        .media_items                   = media.media_items,
+        .media_bytes                   = media.media_bytes,
+        .raw_patches                   = media.raw_patches,
+        .vision_tokens                 = media.vision_tokens,
+        .patch_bytes                   = media.patch_bytes,
+        .media_cache_hits              = media.media_cache_hits,
+        .media_cache_misses            = media.media_cache_misses,
+        .media_singleflight_waits      = media.media_singleflight_waits,
+        .built_patch_bytes             = media.built_patch_bytes,
+        .reused_patch_bytes            = media.reused_patch_bytes,
+    };
+}
+
+} // namespace
 
 PreparedPrompt::PreparedPrompt() noexcept = default;
 
@@ -458,13 +536,15 @@ PromptSummary PreparedPrompt::summary() const {
     if (data_ == nullptr) { throw std::logic_error("prepared prompt is empty"); }
     return PromptSummary{.starts_in_reasoning = data_->starts_in_reasoning,
                          .prompt_tokens       = checked_token_count(data_->token_ids.size()),
-                         .has_media           = false};
+                         .has_media           = !data_->vision_items.empty()};
 }
 
 PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
     if (data_ == nullptr) { return {}; }
-    return PromptPreparationStats{.seconds          = data_->prepare.seconds,
-                                  .tokenize_seconds = data_->prepare.tokenize_seconds};
+    PromptPreparationStats out = media_preparation_stats(data_->prepare.media);
+    out.seconds                = data_->prepare.seconds;
+    out.tokenize_seconds       = data_->prepare.tokenize_seconds;
+    return out;
 }
 
 std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
@@ -601,6 +681,19 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
     result.has_active_tools    = !options.tool_jsons.empty();
+    std::vector<vision::MediaInput> media = impl_->media_inputs(input.messages);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> grids;
+    if (!media.empty()) {
+        try {
+            vision::PreparedMediaSet set =
+                vision::prepare_media(media, fi::kMediaGeometry, impl_->media_limits,
+                                      impl_->media_family, *impl_->media_cache, control);
+            result.vision_items   = std::move(set.items);
+            result.media_payloads = std::move(set.payloads);
+            result.prepare.media  = set.stats;
+        } catch (const vision::MediaError& error) { vision::throw_request_error(error); }
+        grids = image_grids(result.vision_items);
+    }
     result.continuation = options.continuation == PromptContinuationMode::ContinueFinalAssistant;
     fi::ChatEncodeOptions encode_options{
         .continuation = options.continuation,
@@ -608,6 +701,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             fi::resolve_reasoning_effort(impl_->tokenizer->reasoning_effort(), options),
         .tool_jsons = options.tool_jsons,
         .max_tokens = std::size_t{impl_->max_context} + 1U,
+        .images     = grids,
     };
     const auto tokenize_started = Clock::now();
     fi::EncodedChat encoded = fi::encode_chat(*impl_->tokenizer, input.messages, encode_options);
@@ -623,6 +717,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         throw_context_length_exceeded(counted, impl_->max_context, counted > bound);
     }
     result.token_ids.assign(encoded.ids.begin(), encoded.ids.end());
+    for (std::size_t index = 0; index < result.vision_items.size(); ++index) {
+        result.vision_items[index].token_spans = std::move(encoded.image_spans[index]);
+    }
     const std::uint32_t prompt_tokens = checked_token_count(result.token_ids.size());
     result.identity.reusable          = true;
     assign_rewrite_identity(result, encoded);
@@ -655,11 +752,21 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
     check_preparation_control(control);
     const PromptOptions& options = input.options;
+    std::vector<vision::MediaInput> media = impl_->media_inputs(input.messages);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> grids;
+    if (!media.empty()) {
+        try {
+            grids = image_grids(vision::inspect_media(media, fi::kMediaGeometry,
+                                                      impl_->media_limits, impl_->media_family,
+                                                      *impl_->media_cache, control));
+        } catch (const vision::MediaError& error) { vision::throw_request_error(error); }
+    }
     const fi::ChatEncodeOptions encode_options{
         .continuation = options.continuation,
         .reasoning_effort =
             fi::resolve_reasoning_effort(impl_->tokenizer->reasoning_effort(), options),
         .tool_jsons = options.tool_jsons,
+        .images     = grids,
     };
     const std::uint32_t count = checked_token_count(
         fi::encode_chat(*impl_->tokenizer, input.messages, encode_options).ids.size());
@@ -745,7 +852,10 @@ Frontend::script_token_mask(std::span<const MaskedScript> scripts) const {
         });
 }
 
-MediaCacheSummary Frontend::media_cache_summary() const { return {}; }
+MediaCacheSummary Frontend::media_cache_summary() const {
+    return impl_->media_cache ? vision::media_cache_summary(impl_->media_cache->stats())
+                              : MediaCacheSummary{};
+}
 
 OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const StopPolicy& caller_stop,
