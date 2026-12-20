@@ -159,13 +159,15 @@ private:
     std::size_t active_handoff_bytes_ = 0;
     std::vector<std::uint32_t> encoded_payloads_pending_release_;
     std::vector<CudaEventTimer> timers_;
+
     // Multi-item mode: the handoff's token capacity (0: one item per chunk), the items in the
     // handoff (use span index, token offset, merged tokens) and the chunk's positions.
     struct Placed {
-        std::size_t use     = 0;
-        std::size_t offset  = 0;
-        std::size_t tokens  = 0;
+        std::size_t use    = 0;
+        std::size_t offset = 0;
+        std::size_t tokens = 0;
     };
+
     std::uint32_t multi_tokens_ = 0;
     std::vector<Placed> placed_;
     std::vector<std::int32_t> chunk_positions_;

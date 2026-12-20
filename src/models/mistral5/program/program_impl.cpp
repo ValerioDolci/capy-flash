@@ -744,18 +744,18 @@ ProgramImpl::start_vision_prefill(PreparedPromptData& prompt, std::vector<vision
     if (tensor_parallel()) {
         const std::array<vision::Rank, 2> ranks{
             vision::Rank{&device, workspace, workspace_plan.rank_vision(0, vision_rank)},
-            vision::Rank{&peer->device,
-                         DeviceSpan{peer->workspace_storage.base(),
-                                    peer->workspace_storage.capacity()},
-                         workspace_plan.rank_vision(1, vision_rank)}};
+            vision::Rank{
+                &peer->device,
+                DeviceSpan{peer->workspace_storage.base(), peer->workspace_storage.capacity()},
+                workspace_plan.rank_vision(1, vision_rank)}};
         auto session = std::make_unique<vision::PrefillSession>(
-            ranks, vision_rank, prompt.vision_items, prompt.media_payloads,
-            prompt.token_ids.size(), std::move(uses), tower->patch_features(), std::move(encode),
-            vision_handoff_peak_bytes);
+            ranks, vision_rank, prompt.vision_items, prompt.media_payloads, prompt.token_ids.size(),
+            std::move(uses), tower->patch_features(), std::move(encode), vision_handoff_peak_bytes);
         session->enable_multi_item(workspace_plan.vision->handoff_tokens);
         return session;
     }
-    const std::array<vision::Rank, 1> ranks{vision::Rank{&device, workspace, &*workspace_plan.vision}};
+    const std::array<vision::Rank, 1> ranks{
+        vision::Rank{&device, workspace, &*workspace_plan.vision}};
     auto session = std::make_unique<vision::PrefillSession>(
         ranks, 0, prompt.vision_items, prompt.media_payloads, prompt.token_ids.size(),
         std::move(uses), tower->patch_features(), std::move(encode), vision_handoff_peak_bytes);

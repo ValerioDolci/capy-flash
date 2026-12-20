@@ -25,12 +25,12 @@ namespace v = ninfer::models::vision;
 
 namespace {
 
-constexpr std::int32_t kHidden        = 8;   // merged token width
-constexpr std::uint32_t kMaxItem      = 64;  // merged tokens of the largest item
-constexpr std::uint32_t kHandoff      = 160; // multi-item handoff tokens
-constexpr std::size_t kPatchFeatures  = 4;
-constexpr std::size_t kGeneral        = 8192;  // bytes of the general prefix
-constexpr std::size_t kEncodePeak     = 12288; // bytes of the fake encode region
+constexpr std::int32_t kHidden       = 8;   // merged token width
+constexpr std::uint32_t kMaxItem     = 64;  // merged tokens of the largest item
+constexpr std::uint32_t kHandoff     = 160; // multi-item handoff tokens
+constexpr std::size_t kPatchFeatures = 4;
+constexpr std::size_t kGeneral       = 8192;  // bytes of the general prefix
+constexpr std::size_t kEncodePeak    = 12288; // bytes of the fake encode region
 
 int failures = 0;
 
@@ -61,6 +61,7 @@ struct Rig {
     std::vector<std::unique_ptr<ninfer::DeviceContext>> devices;
     std::vector<void*> memory;
     std::vector<v::WorkspacePlan> plans;
+
     ~Rig() {
         for (void* p : memory) { cudaFree(p); }
     }
@@ -85,9 +86,10 @@ void run(int ranks, std::size_t prompt, const std::vector<Image>& images, std::u
         cuda(cudaMemset(p, 0, rig.plans[static_cast<std::size_t>(r)].capacity_bytes), "clear");
         cuda(cudaDeviceSynchronize(), "clear sync"); // the session streams do not order after it
         rig.memory.push_back(p);
-        bindings.push_back(v::Rank{rig.devices.back().get(),
-                                   ninfer::DeviceSpan{p, rig.plans[static_cast<std::size_t>(r)].capacity_bytes},
-                                   &rig.plans[static_cast<std::size_t>(r)]});
+        bindings.push_back(
+            v::Rank{rig.devices.back().get(),
+                    ninfer::DeviceSpan{p, rig.plans[static_cast<std::size_t>(r)].capacity_bytes},
+                    &rig.plans[static_cast<std::size_t>(r)]});
     }
     cuda(cudaSetDevice(0), "set device");
 
@@ -114,7 +116,8 @@ void run(int ranks, std::size_t prompt, const std::vector<Image>& images, std::u
         const auto merged = static_cast<std::size_t>(output.ne[1]);
         std::vector<std::uint16_t> host(merged * kHidden);
         for (std::size_t row = 0; row < merged; ++row) {
-            std::fill_n(host.begin() + static_cast<std::ptrdiff_t>(row * kHidden), kHidden, tag(item, row));
+            std::fill_n(host.begin() + static_cast<std::ptrdiff_t>(row * kHidden), kHidden,
+                        tag(item, row));
         }
         cuda(cudaMemcpyAsync(output.data, host.data(), host.size() * 2, cudaMemcpyHostToDevice,
                              rank.device->stream),
@@ -130,14 +133,17 @@ void run(int ranks, std::size_t prompt, const std::vector<Image>& images, std::u
     while (begin < prompt) {
         const v::Chunk chunk = session.prepare_chunk(begin, width);
         std::uint32_t len    = static_cast<std::uint32_t>(chunk.length);
-        if (len > caller_cut + 1 && caller_cut != 0) { len -= caller_cut; } // a cut after the session's
+        if (len > caller_cut + 1 && caller_cut != 0) {
+            len -= caller_cut;
+        } // a cut after the session's
         if (chunk.item) {
             for (int r = 0; r < ranks; ++r) {
                 const ninfer::Tensor& all = r == 0 ? chunk.embeddings : chunk.peer_embeddings;
                 cuda(cudaSetDevice(r), "set device");
                 cuda(cudaDeviceSynchronize(), "sync");
                 std::vector<std::uint16_t> host(static_cast<std::size_t>(all.numel()));
-                cuda(cudaMemcpy(host.data(), all.data, host.size() * 2, cudaMemcpyDeviceToHost), "read");
+                cuda(cudaMemcpy(host.data(), all.data, host.size() * 2, cudaMemcpyDeviceToHost),
+                     "read");
                 for (std::size_t i = 0; i < images.size(); ++i) {
                     for (std::size_t row = 0; row < images[i].tokens; ++row) {
                         const auto position = static_cast<std::int32_t>(images[i].begin + row);
@@ -145,16 +151,19 @@ void run(int ranks, std::size_t prompt, const std::vector<Image>& images, std::u
                             position >= static_cast<std::int32_t>(begin + len)) {
                             continue;
                         }
-                        const auto at = std::lower_bound(chunk.token_positions.begin(),
-                                                         chunk.token_positions.end(), position);
+                        const auto at     = std::lower_bound(chunk.token_positions.begin(),
+                                                             chunk.token_positions.end(), position);
                         const bool listed = at != chunk.token_positions.end() && *at == position;
-                        check(listed, name + ": position " + std::to_string(position) + " not listed");
+                        check(listed,
+                              name + ": position " + std::to_string(position) + " not listed");
                         if (!listed) { continue; }
-                        const auto index = static_cast<std::size_t>(at - chunk.token_positions.begin());
+                        const auto index =
+                            static_cast<std::size_t>(at - chunk.token_positions.begin());
                         const std::uint16_t got = host[index * kHidden + (row % kHidden)];
                         check(got == tag(static_cast<std::uint32_t>(i), row),
-                              name + " rank " + std::to_string(r) + ": position " + std::to_string(position) +
-                                  " reads " + std::to_string(got) + ", expected " +
+                              name + " rank " + std::to_string(r) + ": position " +
+                                  std::to_string(position) + " reads " + std::to_string(got) +
+                                  ", expected " +
                                   std::to_string(tag(static_cast<std::uint32_t>(i), row)));
                     }
                 }
@@ -166,9 +175,11 @@ void run(int ranks, std::size_t prompt, const std::vector<Image>& images, std::u
     }
     session.retire_handoff();
     for (std::size_t i = 0; i < images.size(); ++i) {
-        check(encodes[i] == 1, name + ": image " + std::to_string(i) + " encoded " + std::to_string(encodes[i]) + "x");
+        check(encodes[i] == 1, name + ": image " + std::to_string(i) + " encoded " +
+                                   std::to_string(encodes[i]) + "x");
     }
-    check(peak <= static_cast<std::size_t>(kHandoff) * kHidden * 2, name + ": handoff peak over its tokens");
+    check(peak <= static_cast<std::size_t>(kHandoff) * kHidden * 2,
+          name + ": handoff peak over its tokens");
 }
 
 } // namespace
@@ -181,13 +192,14 @@ int main() {
     }
     try {
         // Adjacent images, a large one, tiny ones next to a large one, one per chunk and several.
-        const std::vector<Image> images{{10, 30}, {40, 64}, {104, 2}, {106, 64}, {200, 1},
+        const std::vector<Image> images{{10, 30},  {40, 64},  {104, 2}, {106, 64}, {200, 1},
                                         {201, 50}, {300, 64}, {370, 3}, {380, 40}};
         for (int ranks = 1; ranks <= std::min(count, 2); ++ranks) {
             for (const std::uint32_t width : {7U, 33U, 64U, 100U, 257U, 1000U}) {
                 for (const std::uint32_t cut : {0U, 1U, 5U, 29U}) {
                     run(ranks, 480, images, width, cut,
-                        "tp" + std::to_string(ranks) + " width " + std::to_string(width) + " cut " + std::to_string(cut));
+                        "tp" + std::to_string(ranks) + " width " + std::to_string(width) + " cut " +
+                            std::to_string(cut));
                 }
             }
         }

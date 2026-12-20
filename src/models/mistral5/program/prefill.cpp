@@ -1206,7 +1206,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             std::copy_n(initial_drafts.begin(), staged.initial_mtp_extent,
                         sequence.mtp_drafts.begin());
         }
-        sequence.tail_hidden_valid      = true;
+        sequence.tail_hidden_valid = true;
         // The tower's encodes (their device timers), apart from the forward of the prompt.
         const double vision_seconds     = staged.vision ? staged.vision->elapsed_seconds() : 0.0;
         request.timings.vision_seconds  = vision_seconds;
