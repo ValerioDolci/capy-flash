@@ -60,7 +60,8 @@ struct CausalAttentionExecutionEnvelope {
 /**
  * Packed block-diagonal dense, non-causal attention over equal-length segments.
  *
- * The registered profiles are Hq=Hkv=16 with D=72, scale=1/sqrt(72), and D=64, scale=1/8.
+ * The registered profiles are Hq=Hkv=16 with D=72, scale=1/sqrt(72), D=64, scale=1/8, and D=128,
+ * scale=1/sqrt(128) (Mistral 5's Pixtral tower).
  * q/k/v are BF16 [D,16,T] with contiguous feature and head dimensions; their token stride may be
  * padded. out is contiguous BF16 [D,16,T]. T is divisible by segment_length and consecutive ranges
  * [s*segment_length,(s+1)*segment_length) are independent segments: each query attends every key
@@ -68,7 +69,7 @@ struct CausalAttentionExecutionEnvelope {
  * inputs are unchanged, out is completely overwritten, and the Op has no persistent state side
  * effect or transient workspace.
  *
- * Both profiles share one implementation profile: FP32 scores of the BF16 inputs, exponentials
+ * All profiles share one implementation profile: FP32 scores of the BF16 inputs, exponentials
  * relative to a running row maximum in FP32, rounded to BF16 for the product with V while the
  * denominator sums them unrounded, FP32 accumulation of that product, and one BF16 rounding of
  * the normalized output. The suite's criterion covers this profile against the oracle above.

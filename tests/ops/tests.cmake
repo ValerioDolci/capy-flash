@@ -16,6 +16,7 @@ set(ninfer_op_tests
   gdn_gating_proj
   rope
   rope_axial_2d
+  rope_pixtral_2d
   scaled_residual_add
   vision_pos_embed
   sampling

@@ -28,6 +28,7 @@ struct Profile {
 
 constexpr Profile kD72{72, 0.11785113019775792073F};
 constexpr Profile kD64{64, 0.125F};
+constexpr Profile kD128{128, 0.08838834764831844055F};
 
 constexpr ReductionCriterion kPackedAttentionBf16Criterion{
     .relative_l2                     = 2.5e-3,
@@ -246,6 +247,22 @@ int run_softmax_attention_packed_tests() {
         std::sort(rows.begin(), rows.end());
         rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
         failures += run_case(kD64, {0, length}, 53u + static_cast<std::uint32_t>(length),
+                             StorageProfile::InterleavedQkv, InputProfile::Random, rows);
+    }
+
+    // D=128 (Mistral 5 Pixtral tower, one image per segment of rows*cols patches): short segments,
+    // segment isolation, and sampled rows of a mid-size and the 1540x1540 (110x110) image.
+    failures += run_case(kD128, {0, 4}, 61u, StorageProfile::Contiguous);
+    failures += run_case(kD128, {0, 8, 16, 24}, 67u, StorageProfile::InterleavedQkv,
+                         InputProfile::SegmentIsolation);
+    failures += run_case(kD128, {0, 198, 396}, 71u, StorageProfile::InterleavedQkv);
+    for (const int length : {1584, 12100}) {
+        std::vector<int> rows{0,  1,  15,          16,          31,         32,        63,
+                              64, 65, length - 65, length - 64, length - 2, length - 1};
+        for (int row = 97; row < length; row += length / 24) rows.push_back(row);
+        std::sort(rows.begin(), rows.end());
+        rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+        failures += run_case(kD128, {0, length}, 73u + static_cast<std::uint32_t>(length),
                              StorageProfile::InterleavedQkv, InputProfile::Random, rows);
     }
 

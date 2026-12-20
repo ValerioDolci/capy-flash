@@ -21,8 +21,13 @@ void launch_flash(const Tensor& q, const Tensor& k, const Tensor& v, std::int32_
     constexpr int kSmemBytes = (Br + 2 * Bc) * kRow * static_cast<int>(sizeof(__nv_bfloat16));
     const dim3 grid(static_cast<unsigned>(query_tiles),
                     static_cast<unsigned>(kPackedAttentionHeads), 1u);
-    auto* kernel = HeadDim == kPackedAttentionD64 ? packed_attention_flash_d64_kernel<Br, Bc>
-                                                  : packed_attention_flash_kernel<Br, Bc>;
+    auto* kernel = [] {
+        if constexpr (HeadDim == kPackedAttentionD64) {
+            return packed_attention_flash_d64_kernel<Br, Bc>;
+        } else {
+            return packed_attention_flash_kernel<HeadDim, Br, Bc>;
+        }
+    }();
     kernel<<<grid, kThreads, kSmemBytes, stream>>>(
         static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
         static_cast<const __nv_bfloat16*>(v.data), segment_length,
@@ -81,6 +86,8 @@ void packed_attention_uniform_launch_with_tile(const Tensor& q, const Tensor& k,
                                                Tensor& out, cudaStream_t stream) {
     if (q.ne[0] == kPackedAttentionD64) {
         launch_with_tile<kPackedAttentionD64>(q, k, v, segment_length, tile_size, out, stream);
+    } else if (q.ne[0] == kPackedAttentionD128) {
+        launch_with_tile<kPackedAttentionD128>(q, k, v, segment_length, tile_size, out, stream);
     } else {
         launch_with_tile<kPackedAttentionHeadDim>(q, k, v, segment_length, tile_size, out, stream);
     }

@@ -14,11 +14,14 @@ constexpr std::int32_t kHeads = 16;
 
 void require_profile(AttentionHeadGeometry geometry, float scale, const char* op) {
     if (!valid_attention_head_geometry(geometry) ||
-        (geometry.head_dim != 72 && geometry.head_dim != 64) || geometry.query_heads != kHeads ||
+        (geometry.head_dim != 72 && geometry.head_dim != 64 && geometry.head_dim != 128) ||
+        geometry.query_heads != kHeads ||
         geometry.kv_heads != kHeads) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
-    const float expected = geometry.head_dim == 64 ? 0.125f : 0.11785113019775792073f;
+    const float expected = geometry.head_dim == 64    ? 0.125f
+                           : geometry.head_dim == 128 ? 0.08838834764831844055f
+                                                      : 0.11785113019775792073f;
     if (!std::isfinite(scale) || std::abs(scale - expected) > 1.0e-7f) {
         throw std::invalid_argument(std::string(op) + ": scale must be 1/sqrt(head_dim)");
     }
