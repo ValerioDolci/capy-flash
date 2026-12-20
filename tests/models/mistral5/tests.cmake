@@ -65,3 +65,10 @@ endforeach()
 include("${CMAKE_CURRENT_LIST_DIR}/frontend_tests.cmake" OPTIONAL)
 include("${CMAKE_CURRENT_LIST_DIR}/experts_tests.cmake" OPTIONAL)
 include("${CMAKE_CURRENT_LIST_DIR}/program_tests.cmake" OPTIONAL)
+
+# The vision tower below the Engine (m5_vision_driver.cpp): checkpoint tensors from a safetensors
+# file, streamed encode of preprocessed images, BF16 tap dumps for the reference; not run by ctest.
+ninfer_add_test(ninfer_mistral5_vision_driver
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/m5_vision_driver.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_mistral5_vision_driver PROPERTIES DISABLED TRUE)
