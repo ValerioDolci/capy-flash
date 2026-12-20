@@ -228,6 +228,38 @@ recommended sampling) with a 1M-token context per request and the KV cache in ho
 - At the 80-step limit OpenCode's closing request ends with an assistant message, which the server refuses for
   Mistral 5 (6 runs): the patch is kept and the score does not change, but the final summary is missing.
 
+## Muse Glimmer 1.5 (December 2026)
+
+Muse Glimmer 1.5, Meta's dense 30B model, on capy-flash v0.19.0 with the release artifact (Meta's NVFP4 weights and
+DFlash2 drafter as published), 2x RTX 5070 Ti, on OpenCode and pi (night of 19-20 December). The server ran the release
+launcher (`--spec auto`, 786,432 tokens of context, the context cache on), reasoning effort high in every request and
+the checkpoint's sampling (temperature 1.0, top_p 0.95, top_k 64), one run at a time, the same for the two agents.
+Minutes per task are the total time of the session divided by the 27 runs.
+
+| Model | Agent | Score [95 %] | Runs without a patch | Patches that do not compile | Mean score of the patches written | Tokens per task | Minutes per task |
+|---|---|---|---|---|---|---|---|
+| Muse Glimmer 1.5 | OpenCode | 0.65 [0.48-0.81] | 0 of 27 | 3 of 27 | 0.73 | 27k | 4.5 |
+| Muse Glimmer 1.5 | pi | 0.62 [0.44-0.79] | 0 of 27 | 2 of 27 | 0.64 | 31k | 5.0 |
+
+- **Against the other models, paired on the same tasks** (OpenCode row): +0.07 against Sonnet 5.5 ([−0.16; +0.27],
+  P(>0) 0.72), −0.09 against Opus 5.5 ([−0.32; +0.12]), +0.18 against Haiku 5.5 ([−0.08; +0.41], P 0.91), −0.02
+  against NemoChonk Nano on pi ([−0.21; +0.16]), +0.31 against the 27B NVFP4 on OpenCode ([+0.06; +0.54]) and +0.19
+  against the 27B NVFP4 on pi ([−0.07; +0.41], P 0.93), the dense model of about the same size. The pi row: +0.04
+  against Sonnet 5.5, −0.12 against Opus 5.5, −0.03 against its own OpenCode row ([−0.22; +0.19]). With NemoChonk Nano
+  on pi, the highest local scores on this bench, within noise of each other and of Sonnet 5.5; one session.
+- **How it works, against NemoChonk Nano on the same two agents.** About one tool call per step (1.2, NemoChonk
+  1.8-2.4), less read per step (8.0-8.2k characters of tool output against 13.5-14.1k) and less reasoning per step
+  (median 15 tokens on OpenCode and 35 on pi, against 58 and 68). It edits later (first edit at step 33-34, median,
+  against 16.5-20) and less (9-12 edits per run against 17-19), and generates fewer tokens per task (27-31k against
+  39-46k). No run compacted the conversation (largest prompt 164-170k tokens, median per run).
+- **Where it scores and where it does not.** c5 0.83 with both agents and e3 0.75-0.83, the highest on this bench for
+  those two tasks; c6 0.50 on OpenCode. Weak on c3 (0.25-0.42) and, on OpenCode, on e2 and e4: two of the three e2
+  patches do not compile, so a task most configurations solve in every run scores 0.50. Without the cap for patches
+  that do not compile the OpenCode row would be 0.73.
+- **One run at a time.** In v0.19.0 the context cache serves one request at a time. Three runs at once without it
+  re-prefilled the whole conversation at every turn: on a timed smoke run that would have taken at least 14.5 hours per
+  agent, against 2.5 hours one at a time with the cache.
+
 ## Per task
 
 Judge score, mean of 3 runs (9 for Qwen4-35B-A3B on OpenCode, 6 on Temple Agent). With 3 runs the possible values are
@@ -237,6 +269,8 @@ multiples of 1/12.
 |---|---|---|---|---|---|---|---|---|---|---|
 | Opus 5.5 | 0.83 | 0.75 | 0.58 | 0.75 | 0.75 | 0.67 | 1.00 | 0.50 | 0.83 | 0.74 |
 | NemoChonk Nano, pi | 0.83 | 0.50 | 0.75 | 0.75 | 0.67 | 0.50 | 1.00 | 0.67 | 0.33 | 0.67 |
+| Muse Glimmer 1.5, OpenCode | 1.00 | 0.42 | 0.83 | 0.50 | 0.75 | 0.75 | 0.50 | 0.75 | 0.33 | 0.65 |
+| Muse Glimmer 1.5, pi | 0.67 | 0.25 | 0.83 | 0.17 | 0.58 | 0.67 | 1.00 | 0.83 | 0.58 | 0.62 |
 | Sonnet 5.5 | 0.50 | 0.50 | 0.50 | 0.58 | 0.67 | 0.92 | 0.33 | 0.50 | 0.75 | 0.58 |
 | NemoChonk Nano, Temple Agent | 0.50 | 0.25 | 0.75 | 0.67 | 0.67 | 0.50 | 1.00 | 0.67 | 0.25 | 0.58 |
 | NemoChonk Nano, OpenCode | 0.83 | 0.67 | 0.67 | 0.25 | 0.42 | 0.50 | 1.00 | 0.33 | 0.33 | 0.56 |
@@ -263,7 +297,7 @@ multiples of 1/12.
 | Haiku 4.5 | 0.08 | 0.08 | 0.00 | 0.08 | 0.00 | 0.50 | 0.08 | 0.17 | 0.17 | 0.13 |
 | Gemma 4 26B, thinking on | 0.25 | 0.00 | 0.00 | 0.00 | 0.08 | 0.33 | 0.00 | 0.00 | 0.00 | 0.07 |
 
-c6 scores above 0.17 only with Opus 5.5, Sonnet 5.5, Qwen4-35B-A3B on Omega and NemoChonk Nano (0.75 on pi, 0.67 on Temple Agent; on OpenCode its three c6 patches do not compile). c5 is the noisiest task (spread between runs 0.43 on the
+c6 scores above 0.17 only with Opus 5.5, Sonnet 5.5, Qwen4-35B-A3B on Omega, NemoChonk Nano (0.75 on pi, 0.67 on Temple Agent; on OpenCode its three c6 patches do not compile) and Muse Glimmer 1.5 on OpenCode (0.50). c5 is the noisiest task (spread between runs 0.43 on the
 October automatic score).
 
 ## Limits
@@ -274,7 +308,7 @@ October automatic score).
 - The judge is a Claude model. The automatic score is there to check it (r = 0.77), but it is still a limit.
 - No builds or tests in the sandbox: this measures diagnosis and patching from reading code, not the full
   edit-build-test loop. Patches are compiled afterwards, only to apply the 0.25 cap.
-- The runs span engine builds from October (v0.7) to v0.18.0 (December); the bench measures the model and its
+- The runs span engine builds from October (v0.7) to v0.19.0 (December); the bench measures the model and its
   settings, not the engine's speed. The Omega and uncensored rows ran six at a time, NemoChonk Nano three at a time
   and Qwen4-35B-A3B at 1M two at a time, both with a 1M context, the others one at a time.
-- The Omega, uncensored, NemoChonk Nano and 1M rows are one session each; a single session can move by 0.16.
+- The Omega, uncensored, NemoChonk Nano, Muse Glimmer 1.5 and 1M rows are one session each; a single session can move by 0.16.
