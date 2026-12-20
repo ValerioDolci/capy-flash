@@ -152,7 +152,7 @@ def main(argv=None) -> None:
     ap.add_argument("--text", type=Path, required=True, help="the text artifact (directory or .ninfer entry)")
     ap.add_argument("--out", type=Path, required=True, help="output directory (created; must not hold an artifact)")
     ap.add_argument("--vision", help="Flash-Next: the Vision artifact (directory, .ninfer entry or URL)")
-    ap.add_argument("--checkpoint", type=Path, help="Inkling 2: a local copy of the checkpoint")
+    ap.add_argument("--checkpoint", type=Path, help="Inkling 2 or Mistral 5: a local copy of the checkpoint")
     ap.add_argument("--name", help="output entry stem (default: the text entry's stem + _vision)")
     a = ap.parse_args(argv)
 
@@ -166,7 +166,13 @@ def main(argv=None) -> None:
         if "vision" in text.directory.components:
             die("the text artifact already has a vision component")
         architectures = text.directory.components["text"]["config"].get("architectures")
-        if architectures == [INKLING2_ARCHITECTURE]:
+        if architectures == ["Mistral5ForCausalLM"]:
+            if a.vision:
+                die("--vision is for Flash-Next; a Mistral 5 tower comes from its checkpoint (--checkpoint)")
+            from tools.capy_flash.mistral5_vision import add_tower as add_mistral5_tower
+
+            add_mistral5_tower(text, a.checkpoint, out_entry)
+        elif architectures == [INKLING2_ARCHITECTURE]:
             if a.vision:
                 die("--vision is for Flash-Next; an Inkling 2 tower comes from its checkpoint (--checkpoint)")
             from tools.capy_flash.inkling2_vision import add_tower

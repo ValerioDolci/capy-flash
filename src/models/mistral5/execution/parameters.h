@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/weight_view.h"
+#include "models/mistral5/execution/vision.h"
 #include "models/mistral5/model.h"
 #include "ninfer/ops/weight_input.h"
 
@@ -114,6 +115,8 @@ struct MtpParameters {
 struct Parameters {
     TextParameters text;
     std::optional<MtpParameters> mtp;
+    // The tower's words in their one page-locked host copy, for the streaming encoder.
+    std::optional<VisionHostWeights> vision;
 };
 
 // The parameters of rank `device` (its shards at tp 2). Throws std::invalid_argument, naming the

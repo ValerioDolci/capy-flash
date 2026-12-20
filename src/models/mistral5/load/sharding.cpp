@@ -90,6 +90,8 @@ LogicalShard shard_rule(std::string_view name, const artifact::Shape& shape, con
         return whole(ShardAxis::HostMapped);
     }
     if (routed_expert(name)) { return whole(ShardAxis::HostMapped); }
+    // The vision tower streams from its one page-locked host copy (execution/vision.h).
+    if (name.starts_with("vision/")) { return whole(ShardAxis::HostMapped); }
     if (tp == 1) { return {}; }
     if (name == "text/token_embedding" || name == "text/final_norm" || name == "text/readout" ||
         name == "mtp/embedding_norm" || name == "mtp/hidden_norm" || name == "mtp/final_norm" ||
@@ -112,8 +114,9 @@ void validate_tensor_parallel_ranks(const LoadOptions& options) {
     if (options.tp < 1 || options.tp > static_cast<int>(artifact::kMaximumDevices)) {
         throw std::invalid_argument("tensor parallelism must be 1 or 2");
     }
-    if (options.vision || options.vision_rank != 0) {
-        throw std::invalid_argument("Mistral 5 has no vision tower");
+    if (options.vision_rank < 0 || options.vision_rank >= options.tp ||
+        (!options.vision && options.vision_rank != 0)) {
+        throw std::invalid_argument("Mistral 5 vision rank must be one of the devices");
     }
 }
 

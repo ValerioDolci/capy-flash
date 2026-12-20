@@ -95,9 +95,12 @@ def mistral5_nano(model, recipe, sources):
         for name, parameter in model.parameters.items()
         if "/moe/experts/" not in name and _encoded_format(parameter) == MXFP8
     ]
-    recipe.assign(grid, format=MXFP8, layout=LAYOUT, method=import_verbatim)
+    if grid:  # a vision-only model (add_vision.py) has none
+        recipe.assign(grid, format=MXFP8, layout=LAYOUT, method=import_verbatim)
     prefixes = {
-        name.rsplit("/", 2)[0] for name in model.parameters if name.endswith(("/gdp/query", "/attention/query"))
+        name.rsplit("/", 2)[0]
+        for name in model.parameters
+        if name.endswith(("/gdp/query", "/attention/query")) and not name.startswith("vision/")
     }
     for prefix in sorted(prefixes):
         if prefix + "/gdp/query" in model.parameters:
@@ -105,3 +108,8 @@ def mistral5_nano(model, recipe, sources):
         else:
             recipe.group([prefix + "/attention/key", prefix + "/attention/value"])
             recipe.group([prefix + "/indexer/key", prefix + "/indexer/head_weights"])
+    # The vision tower (tools/convert/mistral5_vision.py): BF16, one q|k|v and one gate|up parent per block.
+    for prefix in sorted({name.rsplit("/attention/", 1)[0] for name in model.parameters
+                          if name.startswith("vision/layers/") and "/attention/" in name}):
+        recipe.group([prefix + "/attention/" + role for role in ("query", "key", "value")])
+        recipe.group([prefix + "/mlp/gate", prefix + "/mlp/up"])

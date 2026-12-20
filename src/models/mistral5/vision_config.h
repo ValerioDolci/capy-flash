@@ -7,6 +7,9 @@
 
 namespace ninfer::models::mistral5 {
 
+// The largest image's merged tokens (1540 x 1540 px: 55 x 55): --max-vision-tokens' default.
+inline constexpr std::uint32_t kDefaultMaxVisionTokens = 3025;
+
 struct VisionConfig {
     std::uint32_t hidden_size       = 2048;
     std::uint32_t num_layers        = 30;

@@ -45,6 +45,7 @@ private:
 
 // `mtp`: the output head also has the MTP layer's Use (mtp/final_hidden).
 [[nodiscard]] TextWeights bind_text(Bindings& bindings, const TextConfig& config, bool mtp);
+[[nodiscard]] VisionWeights bind_vision(Bindings& bindings, const VisionConfig& config);
 [[nodiscard]] MtpWeights bind_mtp(Bindings& bindings, const TextConfig& config,
                                   const TextWeights& target);
 [[nodiscard]] std::vector<BoundWeight>

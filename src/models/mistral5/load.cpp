@@ -70,6 +70,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     if (out->config.mtp) {
         out->weights.mtp = loading::bind_mtp(bindings, text, out->weights.text);
     }
+    if (out->config.vision) {
+        out->weights.vision = loading::bind_vision(bindings, *out->config.vision);
+    }
     loading::install_shard_resolver(binder, bindings.weights, out->config, options);
     out->pending                                 = std::move(bindings.weights);
     out->materialization                         = std::move(binder).finish();

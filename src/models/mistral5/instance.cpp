@@ -1,3 +1,4 @@
+#include "models/vision/engine_options.h"
 #include "models/mistral5/instance.h"
 
 #include "artifact/formats.h"
@@ -42,9 +43,7 @@ void validate_options(const EngineOptions& options, const ExecutionContext& exec
                                     " requests at a time: pass --max-concurrency 1.." +
                                     std::to_string(kMaximumConcurrency));
     }
-    if (options.enable_vision) {
-        throw std::invalid_argument("Mistral 5 has no vision component: remove --vision");
-    }
+    vision::validate_engine_options(options, kDefaultMaxVisionTokens);
     if (options.speculative.backend != SpeculativeBackend::None &&
         (options.speculative.backend != SpeculativeBackend::Mtp ||
          options.speculative.proposal_head != ProposalHead::Full)) {
