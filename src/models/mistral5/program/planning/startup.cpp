@@ -1,3 +1,4 @@
+#include "models/mistral5/execution/vision.h"
 #include "models/mistral5/execution/forward.h"
 #include "models/mistral5/execution/forward/mtp.h"
 #include "models/mistral5/execution/tp.h"
@@ -452,6 +453,18 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     out.general_capacity = std::max(
         {out.text_prefill, out.ordinary_round, out.mtp_prefill, out.mtp_round, out.causal_score});
     out.capacity = out.general_capacity;
+    if (plan.inputs.features.vision) {
+        const auto& vision_config = plan.inputs.parameters->model.config().vision;
+        if (!vision_config) { throw std::logic_error("Mistral 5 Vision has no tower config"); }
+        const std::uint32_t items = std::min(plan.inputs.max_vision_item_tokens, plan.inputs.capacity);
+        out.vision = execution::plan_vision_workspace(*vision_config, items, out.general_capacity);
+        out.capacity = std::max(out.capacity, out.vision->capacity_bytes);
+        if (plan.inputs.tp == 2) {
+            out.vision_receiver   = vision::plan_receiver_workspace(*out.vision);
+            out.receiver_capacity = std::max(out.general_capacity,
+                                             out.vision_receiver->capacity_bytes);
+        }
+    }
     return out;
 }
 
@@ -784,6 +797,7 @@ make_sequence_planner_impl(const execution::ProgramParameters& parameters,
         .kv_ram_region_tokens   = options.kv_ram_region_tokens,
         .kv_ram_cache_blocks    = options.kv_ram_cache_blocks,
         .validation             = options.validation,
+        .max_vision_item_tokens = options.max_vision_tokens.value_or(kDefaultMaxVisionTokens),
     };
     const std::uint32_t logical_pages = page_count(inputs.capacity);
     const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);

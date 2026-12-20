@@ -1,4 +1,5 @@
 #pragma once
+#include "models/vision/prefill_session.h"
 #include "models/mistral5/program/internal.h"
 
 #include "core/arena.h"
@@ -147,6 +148,13 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
                                                     std::uint32_t nominal_length,
                                                     std::optional<std::uint32_t> split_frontier,
                                                     bool finalize_at_end);
+
+// A prefill chunk of a prompt with images: `session` cuts it before the next image's rows and
+// encodes its image; the image's merged embeddings replace its rows' token embeddings.
+[[nodiscard]] PrefillChunkResult
+prefill_multimodal_chunk(PrefillContext& state, std::span<const TokenId> ids,
+                         vision::PrefillSession& session, std::uint32_t nominal_length,
+                         std::optional<std::uint32_t> split_frontier, bool finalize_at_end);
 
 struct MtpBridgeInput {
     const Tensor* previous_hidden = nullptr;

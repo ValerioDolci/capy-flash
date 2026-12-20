@@ -48,7 +48,8 @@ const PersistentLayout& ProgramImpl::PeerRuntime::layout(const SequencePlanImpl&
 ProgramImpl::PeerRuntime::PeerRuntime(DeviceContext& peer_device, const SequencePlanImpl& plan,
                                       std::shared_ptr<mistral5::DsaHostKv> host_kv)
     : device(peer_device), persistent(layout(plan).bytes, ZeroFill::Yes),
-      workspace_storage(plan.workspace.capacity, ZeroFill::Yes),
+      workspace_storage(plan.workspace.rank_capacity(1, plan.inputs.features.vision_rank),
+                        ZeroFill::Yes),
       work(DeviceSpan{workspace_storage.base(), plan.workspace.general_capacity}),
       routed_lane(execution::make_routed_lane(peer_device.device, plan.workspace.routed_capacity)) {
     const PersistentLayout& own = layout(plan);

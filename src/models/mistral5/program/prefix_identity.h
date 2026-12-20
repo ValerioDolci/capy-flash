@@ -3,6 +3,7 @@
 // Compact host identity for the model inputs licensed by the resident KV/GDN state.
 
 #include "models/mistral5/program/prompt_types.h"
+#include "models/vision/prompt_media.h"
 
 #include <array>
 #include <cstddef>
@@ -13,8 +14,9 @@
 
 namespace ninfer::models::mistral5::detail {
 
-// The identity of a resident token sequence beyond its tokens: its length and the rewrite
-// execution frontiers (PromptIdentity::rewrite_execution_frontiers) its prefill split at.
+// The identity of a resident token sequence beyond its tokens: its length, the rewrite
+// execution frontiers (PromptIdentity::rewrite_execution_frontiers) its prefill split at, and its
+// images (their content, grid and rows: an image's rows are [IMG] tokens whatever it shows).
 class ResidentPrefixIdentity {
 public:
     void reserve(std::size_t tokens);
@@ -34,6 +36,8 @@ public:
 private:
     std::size_t tokens_ = 0;
     std::vector<std::uint32_t> rewrite_execution_frontiers_;
+    // The images whose rows start in the sequence (a partly covered one included).
+    std::vector<vision::Item> vision_items_;
 };
 
 // One rolling digest per token frontier. This is only a content shortlist: exact token and

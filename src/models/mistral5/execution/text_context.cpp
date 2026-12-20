@@ -534,7 +534,8 @@ void TextContext::logits_from_hidden(const Tensor& hidden, const Tensor* peer_hi
 // ---- Prefill ------------------------------------------------------------------------------------
 
 PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std::uint32_t begin,
-                                              std::uint32_t nominal_length, bool finalize_at_end) {
+                                              std::uint32_t nominal_length, bool finalize_at_end,
+                                              vision::PrefillSession* vision) {
     if (begin >= full_ids.size() || nominal_length == 0 ||
         nominal_length > full_ids.size() - begin || begin != text_kv_base_) {
         throw std::invalid_argument("Mistral 5 prefill chunk is outside the prompt");
@@ -564,6 +565,13 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
             ? experts_->prompt
             : nullptr;
     if (experts0 != nullptr) { len = std::min(len, experts0->prompt_chunk_columns()); }
+    // With images: the chunk ends before the next image's rows and its image is encoded (once)
+    // into each rank's handoff before the chunk runs.
+    std::optional<vision::Chunk> image;
+    if (vision != nullptr) {
+        image = vision->prepare_chunk(begin, static_cast<std::uint32_t>(len));
+        len   = image->length;
+    }
     const bool lends = lend_plan != nullptr && experts0 != nullptr &&
                        experts0->prompt_arena_columns() <= lend_plan->base_chunk;
     if (lend_plan != nullptr && !lends) { len = std::min(len, lend_plan->base_chunk); }
@@ -632,6 +640,33 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
                                     ? carried.slice(1, 0, len)
                                     : arena.alloc(DType::BF16, {H, len});
     }
+    // The chunk's image columns (chunk-relative) and their merged embeddings on each rank.
+    RankTensors image_rows, image_columns;
+    bool has_image = false;
+    if (image && image->item) {
+        const std::span<const std::int32_t> scatter = image->token_positions;
+        const auto first = std::lower_bound(scatter.begin(), scatter.end(), base_i);
+        const auto last  = std::lower_bound(first, scatter.end(), base_i + len);
+        if (first != last) {
+            has_image = true;
+            std::vector<std::int32_t> columns;
+            columns.reserve(static_cast<std::size_t>(last - first));
+            for (auto it = first; it != last; ++it) { columns.push_back(*it - base_i); }
+            const auto merged_begin = static_cast<std::int32_t>(first - scatter.begin());
+            const auto count        = static_cast<std::int32_t>(columns.size());
+            for (int rank = 0; rank < ranks; ++rank) {
+                const auto r = static_cast<std::size_t>(rank);
+                std::optional<ScopedCurrentDevice> current;
+                if (ranks == 2) { current.emplace(rank_device(rank)); }
+                image_columns[r] = rank_work(rank).alloc(DType::I32, {count});
+                CUDA_CHECK(cudaMemcpyAsync(image_columns[r].data, columns.data(),
+                                           image_columns[r].bytes(), cudaMemcpyHostToDevice,
+                                           rank_stream(rank)));
+                const Tensor& merged = rank == 0 ? image->embeddings : image->peer_embeddings;
+                image_rows[r]        = merged.slice(1, merged_begin, count);
+            }
+        }
+    }
     const auto visible = static_cast<std::uint32_t>(base_i + len);
     // The GDP state of a prefill chunk advances from the source slot into the destination slot
     // (the Program's StateImage slots); the convolution reads them as selectors.
@@ -662,6 +697,10 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
             columns.source_slots     = &source_slots[r];
             columns.destination_slots = &destination_slots[r];
             columns.first_position    = base_i;
+            if (has_image) {
+                columns.image_rows    = &image_rows[r];
+                columns.image_columns = &image_columns[r];
+            }
             rank_ops[r]               = forward_rank(rank, columns,
                                                      {.kv     = &rank_decoder(rank, "prefill"),
                                                       .linear = &rank_state(rank),

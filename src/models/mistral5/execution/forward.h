@@ -72,6 +72,10 @@ struct ForwardColumns {
     // Speculative verification (W columns per lane): GDP writes its records instead of its
     // state; the commit folds the accepted prefix (GdpReplayFoldPlan).
     const GdnReplayRecords* replay_records = nullptr;
+    // A prefill chunk with image rows: the merged embeddings BF16 [H, V] that replace the token
+    // embeddings of the chunk's columns `image_columns` (I32 [V]); null otherwise.
+    const Tensor* image_rows    = nullptr;
+    const Tensor* image_columns = nullptr;
 };
 
 // Teacher-forcing and diagnostic taps (execution/m5_tfdump.h): called with the rank-0 tensors

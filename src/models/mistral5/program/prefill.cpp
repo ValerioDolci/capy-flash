@@ -53,6 +53,28 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
     return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end);
 }
 
+PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, std::span<const TokenId> ids,
+                                            vision::PrefillSession& session,
+                                            std::uint32_t nominal_length,
+                                            std::optional<std::uint32_t> split_frontier,
+                                            bool finalize_at_end) {
+    TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
+                     state.text_kv, state.execution.linear_attention, state.execution.io,
+                     state.execution.prefill_hidden, state.execution.prefill_chunk,
+                     state.text_kv_base, state.mtp_kv, state.execution.decoder, state.execution.tp);
+    card.set_routed(state.execution.routed);
+    card.set_experts(state.execution.experts);
+    configure_text_card(card, state.execution, state.sampling, state.state_source_slot,
+                        state.state_destination_slot, state.mtp_proposal_extent);
+    card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden,
+                                              state.peer_rewrite_checkpoint_hidden);
+    card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
+                                                   : -1);
+    const std::span<const int> prompt(ids.data(), ids.size());
+    return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end,
+                              &session);
+}
+
 void sample_from_hidden(PrefillContext& state, const Tensor& hidden, std::int32_t absolute_position,
                         std::int32_t purpose, const Tensor* peer_hidden) {
     const TextConfig& config = state.execution.parameters.model.config().text;
@@ -1038,14 +1060,21 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 }
                 execution::PrefillChunkResult result;
                 timing.pause();
-                result = execution::prefill_text_chunk(
-                    schedule_state, std::span<const TokenId>(staged.prompt.token_ids), remaining,
-                    split_frontier, final_candidate);
+                if (staged.vision) {
+                    result = execution::prefill_multimodal_chunk(
+                        schedule_state, std::span<const TokenId>(staged.prompt.token_ids),
+                        *staged.vision, remaining, split_frontier, final_candidate);
+                } else {
+                    result = execution::prefill_text_chunk(
+                        schedule_state, std::span<const TokenId>(staged.prompt.token_ids),
+                        remaining, split_frontier, final_candidate);
+                }
                 timing.include(result.timing);
                 timing.resume_post();
                 if (result.processed_tokens == 0 || result.processed_tokens > remaining) {
                     throw std::logic_error("ordinary prefill chunk made invalid progress");
                 }
+                if (staged.vision) { staged.vision->release_encoded_payloads(); }
                 staged.cursor += result.processed_tokens;
                 processed_prompt_tokens += result.processed_tokens;
                 remaining -= result.processed_tokens;

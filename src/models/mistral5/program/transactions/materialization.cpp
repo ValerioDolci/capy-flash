@@ -296,6 +296,17 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
             .mtp_bridge         = request_plan.mtp_bridge,
         };
         request.prefill.emplace(std::move(prefill));
+        if (!request.prefill->prompt.vision_items.empty()) {
+            // The images past the reused prefix; the prefix's are already in its KV and state.
+            std::vector<vision::UseSpan> uses = vision::suffix_uses(
+                request.prefill->prompt.vision_items, request_plan.reuse_base, false);
+            if (uses.empty()) {
+                for (auto& payload : request.prefill->prompt.media_payloads) { payload.reset(); }
+            } else {
+                request.prefill->vision =
+                    start_vision_prefill(request.prefill->prompt, std::move(uses));
+            }
+        }
         request.prefill->elapsed_seconds =
             std::chrono::duration<double>(Clock::now() - host_started).count();
         static_assert(std::is_nothrow_move_constructible_v<MaterializationTransaction>);

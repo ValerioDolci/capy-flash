@@ -11,6 +11,7 @@
 // input and the MTP layer's h. The MTP layer's output x' (its final norm applied) has the same
 // shape and feeds the head and the next depth.
 
+#include "models/vision/prefill_session.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/gdn_replay_records.h"
@@ -259,7 +260,8 @@ public:
     [[nodiscard]] PrefillChunkResult prefill_chunk(std::span<const int> full_ids,
                                                    std::uint32_t begin,
                                                    std::uint32_t nominal_length,
-                                                   bool finalize_at_end);
+                                                   bool finalize_at_end,
+                                                 vision::PrefillSession* vision = nullptr);
 
     // One column per lane: ids/cache_positions/kv_table_rows/slots I32 [B]; hidden BF16 [H,B]
     // receives x_final; logits BF16 [V,B] on rank 0.

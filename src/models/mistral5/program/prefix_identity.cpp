@@ -1,5 +1,7 @@
 #include "models/mistral5/program/prefix_identity.h"
 
+#include "models/vision/prefill_plan.h"
+
 #include <algorithm>
 #include <bit>
 #include <iterator>
@@ -16,6 +18,8 @@ constexpr DigestPair kDigestOffset{1469598103934665603ULL, 7809847782465536322UL
 constexpr DigestPair kDigestPrime{1099511628211ULL, 14029467366897019727ULL};
 constexpr std::uint64_t kTokenDigestDomain   = 0x6e696e6665722d74ULL;
 constexpr std::uint64_t kRewriteDigestDomain = 0x6e696e6665722d72ULL;
+
+constexpr std::uint64_t kVisionItemWord = 0x766973696f6e0001ULL;
 
 void mix_digest(DigestPair& digest, std::uint64_t value) noexcept {
     for (std::size_t lane = 0; lane < digest.size(); ++lane) {
@@ -47,21 +51,49 @@ void append_digest(std::vector<DigestPair>& digests, TokenId token,
 
 } // namespace
 
+namespace {
+
+// The items (in prompt order) whose rows start before `tokens`.
+std::size_t items_started(const std::vector<vision::Item>& items, std::size_t tokens) {
+    std::size_t count = 0;
+    while (count < items.size() && !items[count].token_spans.empty() &&
+           items[count].token_spans.front().begin < tokens) {
+        ++count;
+    }
+    return count;
+}
+
+// The images that start in the first `tokens` tokens are the same in both.
+bool same_items(const std::vector<vision::Item>& left, const std::vector<vision::Item>& right,
+                std::size_t tokens) {
+    const std::size_t count = items_started(left, tokens);
+    if (count != items_started(right, tokens)) { return false; }
+    for (std::size_t index = 0; index < count; ++index) {
+        if (!vision::same_item(left[index], right[index])) { return false; }
+    }
+    return true;
+}
+
+} // namespace
+
 void ResidentPrefixIdentity::reserve(std::size_t tokens) { (void)tokens; }
 
 void ResidentPrefixIdentity::clear() noexcept {
     tokens_ = 0;
     rewrite_execution_frontiers_.clear();
+    vision_items_.clear();
 }
 
 void ResidentPrefixIdentity::assign(const PreparedPromptData& prompt) {
     tokens_                      = prompt.token_ids.size();
     rewrite_execution_frontiers_ = prompt.identity.rewrite_execution_frontiers;
+    vision_items_                = prompt.vision_items;
 }
 
 void ResidentPrefixIdentity::swap(ResidentPrefixIdentity& other) noexcept {
     std::swap(tokens_, other.tokens_);
     rewrite_execution_frontiers_.swap(other.rewrite_execution_frontiers_);
+    vision_items_.swap(other.vision_items_);
 }
 
 void ResidentPrefixIdentity::append_generated(std::size_t count,
@@ -97,6 +129,7 @@ void ResidentPrefixIdentity::truncate(std::size_t tokens) {
     rewrite_execution_frontiers_.erase(std::upper_bound(rewrite_execution_frontiers_.begin(),
                                                         rewrite_execution_frontiers_.end(), tokens),
                                        rewrite_execution_frontiers_.end());
+    vision_items_.resize(items_started(vision_items_, tokens));
 }
 
 bool ResidentPrefixIdentity::matches(const PreparedPromptData& prompt, std::size_t count) const {
@@ -109,7 +142,8 @@ bool ResidentPrefixIdentity::matches(const PreparedPromptData& prompt, std::size
     return std::distance(prompt.identity.rewrite_execution_frontiers.begin(), incoming_end) ==
                std::distance(rewrite_execution_frontiers_.begin(), resident_end) &&
            std::equal(prompt.identity.rewrite_execution_frontiers.begin(), incoming_end,
-                      rewrite_execution_frontiers_.begin());
+                      rewrite_execution_frontiers_.begin()) &&
+           same_items(prompt.vision_items, vision_items_, count);
 }
 
 bool ResidentPrefixIdentity::equals(const ResidentPrefixIdentity& other) const {
@@ -126,7 +160,8 @@ bool ResidentPrefixIdentity::prefix_equals(const ResidentPrefixIdentity& other,
     return std::distance(rewrite_execution_frontiers_.begin(), left_end) ==
                std::distance(other.rewrite_execution_frontiers_.begin(), right_end) &&
            std::equal(rewrite_execution_frontiers_.begin(), left_end,
-                      other.rewrite_execution_frontiers_.begin());
+                      other.rewrite_execution_frontiers_.begin()) &&
+           same_items(vision_items_, other.vision_items_, count);
 }
 
 void PrefixShortlistDigests::reserve(std::size_t tokens) {
@@ -152,9 +187,22 @@ void PrefixShortlistDigests::assign(const PreparedPromptData& prompt) {
     reserve(tokens);
     digests_.push_back(kDigestOffset);
     std::size_t next_rewrite = 0;
+    std::size_t next_item    = 0;
     for (std::size_t index = 0; index < tokens; ++index) {
         append_digest(digests_, prompt.token_ids[index],
                       prompt.identity.rewrite_execution_frontiers, next_rewrite);
+        // After an image's last row its identity joins the digest: images that tokenize alike
+        // differ from there on.
+        while (next_item < prompt.vision_items.size() &&
+               !prompt.vision_items[next_item].token_spans.empty() &&
+               prompt.vision_items[next_item].token_spans.back().begin +
+                       prompt.vision_items[next_item].token_spans.back().count ==
+                   index + 1) {
+            mix_digest(digests_.back(), kVisionItemWord);
+            vision::for_each_identity_word(prompt.vision_items[next_item],
+                                           [&](std::uint64_t word) { mix_digest(digests_.back(), word); });
+            ++next_item;
+        }
     }
     if (next_rewrite != prompt.identity.rewrite_execution_frontiers.size()) {
         throw std::invalid_argument("rewrite execution frontier exceeds the prompt");
