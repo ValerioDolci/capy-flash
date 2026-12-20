@@ -1210,6 +1210,10 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         const bool prompt_frontier_capture =
             staged.next_capture < staged.capture_groups.size() &&
             staged.capture_groups[staged.next_capture].frontier == prompt_tokens;
+        if (request.prefill->vision) {
+            request.prefill->vision->release_encoded_payloads();
+            request.prefill->vision->retire_handoff();
+        }
         if (!prompt_frontier_capture) { request.prefill.reset(); }
         request.pending   = PendingCandidate{.kind          = PendingKind::Begin,
                                              .base_E        = 0,

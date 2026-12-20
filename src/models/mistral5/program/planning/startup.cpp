@@ -377,6 +377,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     phase(out.text_prefill, [&](Layouts& text_prefill) {
         matrix(text_prefill, DType::I32, 1, chunk); // ids
         matrix(text_prefill, DType::I32, 1, chunk); // positions
+        if (plan.inputs.features.vision) {
+            matrix(text_prefill, DType::I32, 1, chunk); // image columns
+        }
         forward(text_prefill, true, chunk, 1, 1, chunk);
         if (plan.inputs.causal_scoring) { return; }
         scoped(text_prefill, [&] {

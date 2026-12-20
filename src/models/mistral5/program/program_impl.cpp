@@ -461,6 +461,9 @@ ProgramImpl::~ProgramImpl() noexcept {
 
 std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
                                              std::uint32_t first_target) {
+    if (!prompt.vision_items.empty()) {
+        throw std::invalid_argument("Mistral 5 scores text prompts only (no images)");
+    }
     if (!causal_scoring || !score_hidden || !score_logprobs_host ||
         workspace_plan.causal_score == 0) {
         throw std::logic_error("Program was not constructed for causal scoring");
@@ -718,17 +721,8 @@ ProgramImpl::start_vision_prefill(PreparedPromptData& prompt, std::vector<vision
     if (!config || !parameters.vision || !workspace_plan.vision) {
         throw std::invalid_argument("Mistral 5 prompt has images but the Engine runs without Vision");
     }
-    // Images the suffix does not read keep no payload.
-    std::vector<bool> used(prompt.media_payloads.size(), false);
-    for (const vision::UseSpan& use : uses) {
-        if (use.item >= used.size()) {
-            throw std::logic_error("Vision plan references a missing media payload");
-        }
-        used[use.item] = true;
-    }
-    for (std::size_t index = 0; index < used.size(); ++index) {
-        if (!used[index]) { prompt.media_payloads[index].reset(); }
-    }
+    // The payloads stay with the prompt (the session releases each after its encode): a prompt
+    // the admission hands back to the queue keeps all of them.
     const int vision_rank = tensor_parallel() ? parameters.model.options().vision_rank : 0;
     DeviceContext& encoder_device = vision_rank == 0 ? device : peer->device;
     if (vision_encoder == nullptr) {

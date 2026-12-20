@@ -314,99 +314,106 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
     // The copy stream starts after everything already on `stream` (the workspace's last user).
     CUDA_CHECK(cudaEventRecord(released_[0], stream));
     CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, released_[0], 0));
-    copy_stage(0);
-    copy_stage(1);
+    try {
+        copy_stage(0);
+        copy_stage(1);
 
-    Tensor x        = layout.x.bind(workspace);
-    Tensor branch   = layout.branch.bind(workspace);
-    Tensor position = layout.positions.bind(workspace);
-    const auto positions = vision_patch_positions(rows, columns);
-    CUDA_CHECK(cudaMemcpyAsync(position.data, positions.data(), position.bytes(),
-                               cudaMemcpyHostToDevice, stream));
-    {
-        nvtx::ScopedRange patch_range(nvtx::Name::VisionPatchEmbedding, nvtx::Category::Vision, P);
-        const std::byte* w = begin_stage(0);
-        Tensor input       = layout.patches.bind(workspace);
-        CUDA_CHECK(cudaMemcpyAsync(input.data, patches.data(), input.bytes(),
+        Tensor x        = layout.x.bind(workspace);
+        Tensor branch   = layout.branch.bind(workspace);
+        Tensor position = layout.positions.bind(workspace);
+        const auto positions = vision_patch_positions(rows, columns);
+        CUDA_CHECK(cudaMemcpyAsync(position.data, positions.data(), position.bytes(),
                                    cudaMemcpyHostToDevice, stream));
-        ops::linear(input, staged(w, slot.patch_conv, Hv, K), branch, stream);
-        captured("patch_embed", 0, branch);
-        ops::rmsnorm(branch, vector_of(w, slot.ln_pre, Hv), config.norm_eps, false, x, stream);
-        captured("ln_pre", 0, x);
-        end_stage(0);
-    }
-    const DeviceSpan wide    = layout.wide.bind(workspace);
-    const float scale        = static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
-    const std::size_t stride = static_cast<std::size_t>(Hv) * 2;
-    for (std::size_t index = 0; index < L; ++index) {
-        nvtx::ScopedRange layer_range(nvtx::Name::VisionLayer, nvtx::Category::Vision, index);
-        const std::size_t s = 1 + 3 * index;
         {
-            const std::byte* w = begin_stage(s);
-            nvtx::ScopedRange attention_range(nvtx::Name::VisionAttention,
-                                              nvtx::Category::Attention, index);
-            ops::rmsnorm(x, vector_of(w, slot.attention_norm, Hv), config.norm_eps, false, branch,
-                         stream);
-            Tensor qkv(wide.data, DType::BF16, {3 * Hv, T});
-            ops::linear(branch, staged(w, slot.qkv, 3 * Hv, Hv), qkv, stream);
-            auto* base = static_cast<unsigned char*>(qkv.data);
-            Tensor q(base, DType::BF16, {D, heads, T});
-            Tensor k(base + stride, DType::BF16, {D, heads, T});
-            Tensor v(base + 2 * stride, DType::BF16, {D, heads, T});
-            q.nb[2] = k.nb[2] = v.nb[2] = qkv.nb[1];
-            ops::rope_pixtral_2d(position, config.rope_theta, q, k, stream);
-            Tensor attended = branch.view({D, heads, T});
-            ops::packed_softmax_attention(q, k, v, {D, heads, heads}, scale, T, attended, stream);
-            Tensor projected(wide.data, DType::BF16, {Hv, T});
-            ops::linear(branch, staged(w, slot.output, Hv, Hv), projected, stream);
-            ops::residual_add(projected, x, stream);
-            end_stage(s);
+            nvtx::ScopedRange patch_range(nvtx::Name::VisionPatchEmbedding, nvtx::Category::Vision, P);
+            const std::byte* w = begin_stage(0);
+            Tensor input       = layout.patches.bind(workspace);
+            CUDA_CHECK(cudaMemcpyAsync(input.data, patches.data(), input.bytes(),
+                                       cudaMemcpyHostToDevice, stream));
+            ops::linear(input, staged(w, slot.patch_conv, Hv, K), branch, stream);
+            captured("patch_embed", 0, branch);
+            ops::rmsnorm(branch, vector_of(w, slot.ln_pre, Hv), config.norm_eps, false, x, stream);
+            captured("ln_pre", 0, x);
+            end_stage(0);
         }
-        {
-            const std::byte* w  = begin_stage(s + 1);
-            const std::byte* wd = begin_stage(s + 2);
-            nvtx::ScopedRange mlp_range(nvtx::Name::VisionMlp, nvtx::Category::PostMixer, index);
-            const Weight gate_up = staged(w, slot.gate_up, 2 * F, Hv);
-            const Weight down    = staged(wd, slot.down, Hv, F);
-            const Tensor norm    = vector_of(w, slot.ffn_norm, Hv);
-            for (std::int32_t c0 = 0; c0 < T; c0 += kMlpColumns) {
-                const std::int32_t n = std::min(kMlpColumns, T - c0);
-                Tensor xc            = x.slice(1, c0, n);
-                Tensor hc            = branch.slice(1, c0, n);
-                ops::rmsnorm(xc, norm, config.norm_eps, false, hc, stream);
-                Tensor gu(wide.data, DType::BF16, {2 * F, n});
-                ops::linear(hc, gate_up, gu, stream);
-                Tensor product(static_cast<unsigned char*>(wide.data) + gu.bytes(), DType::BF16,
-                               {F, n});
-                ops::silu_mul(gu.slice(0, 0, F), gu.slice(0, F, F), product, stream);
-                ops::linear(product, down, hc, stream);
-                ops::residual_add(hc, xc, stream);
+        const DeviceSpan wide    = layout.wide.bind(workspace);
+        const float scale        = static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
+        const std::size_t stride = static_cast<std::size_t>(Hv) * 2;
+        for (std::size_t index = 0; index < L; ++index) {
+            nvtx::ScopedRange layer_range(nvtx::Name::VisionLayer, nvtx::Category::Vision, index);
+            const std::size_t s = 1 + 3 * index;
+            {
+                const std::byte* w = begin_stage(s);
+                nvtx::ScopedRange attention_range(nvtx::Name::VisionAttention,
+                                                  nvtx::Category::Attention, index);
+                ops::rmsnorm(x, vector_of(w, slot.attention_norm, Hv), config.norm_eps, false, branch,
+                             stream);
+                Tensor qkv(wide.data, DType::BF16, {3 * Hv, T});
+                ops::linear(branch, staged(w, slot.qkv, 3 * Hv, Hv), qkv, stream);
+                auto* base = static_cast<unsigned char*>(qkv.data);
+                Tensor q(base, DType::BF16, {D, heads, T});
+                Tensor k(base + stride, DType::BF16, {D, heads, T});
+                Tensor v(base + 2 * stride, DType::BF16, {D, heads, T});
+                q.nb[2] = k.nb[2] = v.nb[2] = qkv.nb[1];
+                ops::rope_pixtral_2d(position, config.rope_theta, q, k, stream);
+                Tensor attended = branch.view({D, heads, T});
+                ops::packed_softmax_attention(q, k, v, {D, heads, heads}, scale, T, attended, stream);
+                Tensor projected(wide.data, DType::BF16, {Hv, T});
+                ops::linear(branch, staged(w, slot.output, Hv, Hv), projected, stream);
+                ops::residual_add(projected, x, stream);
+                end_stage(s);
             }
+            {
+                const std::byte* w  = begin_stage(s + 1);
+                const std::byte* wd = begin_stage(s + 2);
+                nvtx::ScopedRange mlp_range(nvtx::Name::VisionMlp, nvtx::Category::PostMixer, index);
+                const Weight gate_up = staged(w, slot.gate_up, 2 * F, Hv);
+                const Weight down    = staged(wd, slot.down, Hv, F);
+                const Tensor norm    = vector_of(w, slot.ffn_norm, Hv);
+                for (std::int32_t c0 = 0; c0 < T; c0 += kMlpColumns) {
+                    const std::int32_t n = std::min(kMlpColumns, T - c0);
+                    Tensor xc            = x.slice(1, c0, n);
+                    Tensor hc            = branch.slice(1, c0, n);
+                    ops::rmsnorm(xc, norm, config.norm_eps, false, hc, stream);
+                    Tensor gu(wide.data, DType::BF16, {2 * F, n});
+                    ops::linear(hc, gate_up, gu, stream);
+                    Tensor product(static_cast<unsigned char*>(wide.data) + gu.bytes(), DType::BF16,
+                                   {F, n});
+                    ops::silu_mul(gu.slice(0, 0, F), gu.slice(0, F, F), product, stream);
+                    ops::linear(product, down, hc, stream);
+                    ops::residual_add(hc, xc, stream);
+                }
+            }
+            captured("block", static_cast<std::int32_t>(index), x);
+            end_stage(s + 1);
+            end_stage(s + 2);
         }
-        captured("block", static_cast<std::int32_t>(index), x);
-        end_stage(s + 1);
-        end_stage(s + 2);
-    }
-    {
-        nvtx::ScopedRange merge_range(nvtx::Name::VisionMerge, nvtx::Category::Vision, merged);
-        const std::size_t s = merger;
-        const std::byte* w  = begin_stage(s);
-        ops::rmsnorm(x, vector_of(w, slot.pre_norm, Hv), config.norm_eps, false, branch, stream);
-        const Tensor input =
-            branch.view({dimension(config.merged_features(), "merger input"),
-                         static_cast<std::int32_t>(merged)});
-        Tensor m      = layout.merged.bind(workspace);
-        Tensor hidden = layout.hidden.bind(workspace);
-        ops::linear(input, staged(w, slot.merger, Hv, 4 * Hv), m, stream);
-        captured("merged", 0, m);
-        end_stage(s);
-        w = begin_stage(s + 1);
-        ops::linear(m, staged(w, slot.adapter_in, H, Hv), hidden, stream);
-        ops::gelu(hidden, config.projector_gelu_tanh ? ops::GeluMode::Tanh : ops::GeluMode::Exact,
-                  stream);
-        ops::linear(hidden, staged(w, slot.adapter_out, H, H), output, stream);
-        captured("output", 0, output);
-        end_stage(s + 1);
+        {
+            nvtx::ScopedRange merge_range(nvtx::Name::VisionMerge, nvtx::Category::Vision, merged);
+            const std::size_t s = merger;
+            const std::byte* w  = begin_stage(s);
+            ops::rmsnorm(x, vector_of(w, slot.pre_norm, Hv), config.norm_eps, false, branch, stream);
+            const Tensor input =
+                branch.view({dimension(config.merged_features(), "merger input"),
+                             static_cast<std::int32_t>(merged)});
+            Tensor m      = layout.merged.bind(workspace);
+            Tensor hidden = layout.hidden.bind(workspace);
+            ops::linear(input, staged(w, slot.merger, Hv, 4 * Hv), m, stream);
+            captured("merged", 0, m);
+            end_stage(s);
+            w = begin_stage(s + 1);
+            ops::linear(m, staged(w, slot.adapter_in, H, Hv), hidden, stream);
+            ops::gelu(hidden, config.projector_gelu_tanh ? ops::GeluMode::Tanh : ops::GeluMode::Exact,
+                      stream);
+            ops::linear(hidden, staged(w, slot.adapter_out, H, H), output, stream);
+            captured("output", 0, output);
+            end_stage(s + 1);
+        }
+    } catch (...) {
+        // Copies already queued would still write the slots; the workspace's next user must not
+        // run before them.
+        cudaStreamSynchronize(copy_stream_);
+        throw;
     }
 }
 

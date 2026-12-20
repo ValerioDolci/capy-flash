@@ -247,6 +247,9 @@ DiskCacheSave ProgramImpl::disk_cache_save_one(const std::function<bool()>& abor
     for (std::uint32_t index = 0; index < continuation_capacity; ++index) {
         if (continuation_slots[index].role != ContinuationSlotRole::Catalogued) { continue; }
         const SequenceState& sequence = continuation_states[index];
+        // The disk tier keys its blocks by token ids only, and an image's rows are [IMG] tokens
+        // whatever it shows: a sequence with images is never saved.
+        if (sequence.prefix_identity.has_images()) { continue; }
         const std::uint32_t frontier  = disk_checkpoints(*this, sequence, plans);
         if (frontier < kDiskMinimumTokens) { continue; }
         const DiskSaved& saved = disk_saved[index];
@@ -626,7 +629,9 @@ std::uint32_t ProgramImpl::disk_cache_resume(SequenceState& sequence, RequestCon
     staged.disk_attempted           = true;
     if (!disk_kv || staged.reuse != ReusePath::Root || staged.cursor != 0 || staged.base != 0 ||
         staged.prompt_tokens <= kDiskMinimumTokens || !sequence.kv ||
-        staged.prompt.token_ids.size() < staged.prompt_tokens) {
+        staged.prompt.token_ids.size() < staged.prompt_tokens ||
+        !staged.prompt.vision_items.empty()) {
+        // A prompt with images never resumes from the disk tier (see disk_cache_save_one).
         return 0;
     }
     const bool mtp = speculative_backend == SpeculativeBackend::Mtp;

@@ -300,9 +300,7 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
             // The images past the reused prefix; the prefix's are already in its KV and state.
             std::vector<vision::UseSpan> uses = vision::suffix_uses(
                 request.prefill->prompt.vision_items, request_plan.reuse_base, false);
-            if (uses.empty()) {
-                for (auto& payload : request.prefill->prompt.media_payloads) { payload.reset(); }
-            } else {
+            if (!uses.empty()) {
                 request.prefill->vision =
                     start_vision_prefill(request.prefill->prompt, std::move(uses));
             }
