@@ -46,6 +46,14 @@ constexpr std::array kShapes{
     ShapeEntry{3072, 768, select_bf16_mistral5<3072, 768>},
     ShapeEntry{768, 3072, select_bf16_mistral5<768, 3072>},
     ShapeEntry{132, 3072, select_bf16_mistral5<132, 3072>},
+    // Mistral 5 vision tower.
+    ShapeEntry{6144, 2048, select_bf16_mistral5_vision<6144, 2048>},
+    ShapeEntry{2048, 2048, select_bf16_mistral5_vision<2048, 2048>},
+    ShapeEntry{12288, 2048, select_bf16_mistral5_vision<12288, 2048>},
+    ShapeEntry{2048, 6144, select_bf16_mistral5_vision<2048, 6144>},
+    ShapeEntry{2048, 8192, select_bf16_mistral5_vision<2048, 8192>},
+    ShapeEntry{3072, 2048, select_bf16_mistral5_vision<3072, 2048>},
+    ShapeEntry{3072, 3072, select_bf16_mistral5_vision<3072, 3072>},
 };
 } // namespace
 

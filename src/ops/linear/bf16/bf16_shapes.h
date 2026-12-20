@@ -24,6 +24,10 @@ template <int Rows, int K>
 // every T, on tensor cores at prefill widths.
 template <int Rows, int K>
 [[nodiscard]] Bf16Launch select_bf16_mistral5(std::int32_t tokens);
+// Mistral 5's Pixtral vision tower (shapes/mistral5.cu): the same arithmetic, on tensor cores
+// at the widths of an image's patches.
+template <int Rows, int K>
+[[nodiscard]] Bf16Launch select_bf16_mistral5_vision(std::int32_t tokens);
 
 // Generic BF16 A16 linear (bf16_generic.cu) for every shape the registry does not name.
 void launch_bf16_generic(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
