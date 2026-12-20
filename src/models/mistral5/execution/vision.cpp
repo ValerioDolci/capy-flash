@@ -68,32 +68,42 @@ struct SlotLayout {
     std::size_t bytes = 0;
 };
 
+// The stages: 0 the patch embedding; per block 1 + 3l its attention (norm, q|k|v, output),
+// 2 + 3l its gate|up (with the FFN norm), 3 + 3l its down; then the merger (with the pre-projector
+// norm) and the adapter. Each stage's pieces start at the beginning of its slot.
 SlotLayout slot_layout(const VisionConfig& c) {
     const std::uint64_t Hv = c.hidden_size, F = c.intermediate_size, H = c.text_hidden_size;
     SlotLayout out;
     std::size_t cursor = 0;
-    const auto put     = [&](std::size_t bytes) {
+    std::size_t widest = 0;
+    const auto stage   = [&] {
+        widest = std::max(widest, cursor);
+        cursor = 0;
+    };
+    const auto put = [&](std::size_t bytes) {
         const Piece piece{cursor, bytes};
         cursor = aligned(cursor + bytes);
         return piece;
     };
     out.patch_conv = put(words(Hv, c.patch_features()));
     out.ln_pre     = put(words(Hv, 1));
-    std::size_t head = cursor;
-    cursor             = 0;
+    stage();
     out.attention_norm = put(words(Hv, 1));
     out.qkv            = put(words(3 * Hv, Hv));
     out.output         = put(words(Hv, Hv));
-    out.ffn_norm       = put(words(Hv, 1));
-    out.gate_up        = put(words(2 * F, Hv));
-    out.down           = put(words(Hv, F));
-    std::size_t block  = cursor;
-    cursor             = 0;
-    out.pre_norm       = put(words(Hv, 1));
-    out.merger         = put(words(Hv, 4 * Hv));
-    out.adapter_in     = put(words(H, Hv));
-    out.adapter_out    = put(words(H, H));
-    out.bytes          = std::max({head, block, cursor});
+    stage();
+    out.ffn_norm = put(words(Hv, 1));
+    out.gate_up  = put(words(2 * F, Hv));
+    stage();
+    out.down = put(words(Hv, F));
+    stage();
+    out.pre_norm = put(words(Hv, 1));
+    out.merger   = put(words(Hv, 4 * Hv));
+    stage();
+    out.adapter_in  = put(words(H, Hv));
+    out.adapter_out = put(words(H, H));
+    stage();
+    out.bytes = widest;
     return out;
 }
 
@@ -251,11 +261,12 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
     std::byte* slots[2] = {static_cast<std::byte*>(layout.slots[0].bind(workspace).data),
                            static_cast<std::byte*>(layout.slots[1].bind(workspace).data)};
 
-    // Stage s (0 the patch embedding, 1..L the blocks, L + 1 the merger and adapter) uses slot
-    // s % 2. Its copy waits until the stage two before released the slot; its compute waits for the
-    // copy.
+    // Stage s (slot_layout) uses slot s % 2. Its copy waits until the stage two before released
+    // the slot; its compute waits for the copy. A block's MLP holds its gate|up and down stages,
+    // the two slots, at once.
     const std::size_t L      = weights.layers.size();
-    const std::size_t stages = L + 2;
+    const std::size_t merger = 1 + 3 * L;
+    const std::size_t stages = merger + 2;
     const auto copy_stage    = [&](std::size_t s) {
         const int i     = static_cast<int>(s % 2);
         std::byte* base = slots[i];
@@ -267,17 +278,26 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
         if (s == 0) {
             put(slot.patch_conv, weights.patch_conv);
             put(slot.ln_pre, weights.ln_pre);
-        } else if (s <= L) {
-            const VisionHostLayer& layer = weights.layers[s - 1];
-            put(slot.attention_norm, layer.attention_norm);
-            put(slot.qkv, layer.qkv);
-            put(slot.output, layer.output);
-            put(slot.ffn_norm, layer.ffn_norm);
-            put(slot.gate_up, layer.gate_up);
-            put(slot.down, layer.down);
-        } else {
+        } else if (s < merger) {
+            const VisionHostLayer& layer = weights.layers[(s - 1) / 3];
+            switch ((s - 1) % 3) {
+            case 0:
+                put(slot.attention_norm, layer.attention_norm);
+                put(slot.qkv, layer.qkv);
+                put(slot.output, layer.output);
+                break;
+            case 1:
+                put(slot.ffn_norm, layer.ffn_norm);
+                put(slot.gate_up, layer.gate_up);
+                break;
+            default:
+                put(slot.down, layer.down);
+                break;
+            }
+        } else if (s == merger) {
             put(slot.pre_norm, weights.pre_norm);
             put(slot.merger, weights.merger);
+        } else {
             put(slot.adapter_in, weights.adapter_in);
             put(slot.adapter_out, weights.adapter_out);
         }
@@ -320,9 +340,9 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
     const std::size_t stride = static_cast<std::size_t>(Hv) * 2;
     for (std::size_t index = 0; index < L; ++index) {
         nvtx::ScopedRange layer_range(nvtx::Name::VisionLayer, nvtx::Category::Vision, index);
-        const std::size_t s = index + 1;
-        const std::byte* w  = begin_stage(s);
+        const std::size_t s = 1 + 3 * index;
         {
+            const std::byte* w = begin_stage(s);
             nvtx::ScopedRange attention_range(nvtx::Name::VisionAttention,
                                               nvtx::Category::Attention, index);
             ops::rmsnorm(x, vector_of(w, slot.attention_norm, Hv), config.norm_eps, false, branch,
@@ -340,11 +360,14 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
             Tensor projected(wide.data, DType::BF16, {Hv, T});
             ops::linear(branch, staged(w, slot.output, Hv, Hv), projected, stream);
             ops::residual_add(projected, x, stream);
+            end_stage(s);
         }
         {
+            const std::byte* w  = begin_stage(s + 1);
+            const std::byte* wd = begin_stage(s + 2);
             nvtx::ScopedRange mlp_range(nvtx::Name::VisionMlp, nvtx::Category::PostMixer, index);
             const Weight gate_up = staged(w, slot.gate_up, 2 * F, Hv);
-            const Weight down    = staged(w, slot.down, Hv, F);
+            const Weight down    = staged(wd, slot.down, Hv, F);
             const Tensor norm    = vector_of(w, slot.ffn_norm, Hv);
             for (std::int32_t c0 = 0; c0 < T; c0 += kMlpColumns) {
                 const std::int32_t n = std::min(kMlpColumns, T - c0);
@@ -361,11 +384,12 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
             }
         }
         captured("block", static_cast<std::int32_t>(index), x);
-        end_stage(s);
+        end_stage(s + 1);
+        end_stage(s + 2);
     }
     {
         nvtx::ScopedRange merge_range(nvtx::Name::VisionMerge, nvtx::Category::Vision, merged);
-        const std::size_t s = L + 1;
+        const std::size_t s = merger;
         const std::byte* w  = begin_stage(s);
         ops::rmsnorm(x, vector_of(w, slot.pre_norm, Hv), config.norm_eps, false, branch, stream);
         const Tensor input =
@@ -375,12 +399,14 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
         Tensor hidden = layout.hidden.bind(workspace);
         ops::linear(input, staged(w, slot.merger, Hv, 4 * Hv), m, stream);
         captured("merged", 0, m);
+        end_stage(s);
+        w = begin_stage(s + 1);
         ops::linear(m, staged(w, slot.adapter_in, H, Hv), hidden, stream);
         ops::gelu(hidden, config.projector_gelu_tanh ? ops::GeluMode::Tanh : ops::GeluMode::Exact,
                   stream);
         ops::linear(hidden, staged(w, slot.adapter_out, H, H), output, stream);
         captured("output", 0, output);
-        end_stage(s);
+        end_stage(s + 1);
     }
 }
 

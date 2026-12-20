@@ -2,8 +2,8 @@
 
 // Mistral 5's vision tower (Pixtral; component `vision`, VisionConfig): one image's patch rows to
 // its merged embeddings, on the rank that encodes. The weights stay in page-locked host memory and
-// stream through two slots of the encode workspace, one stage (the patch embedding, a block, the
-// merger and adapter) at a time: a copy stream fills the next stage's slot while the tower's stream
+// stream through two slots of the encode workspace, one stage (the patch embedding; per block its
+// attention, its gate|up and its down; the merger; the adapter) at a time: a copy stream fills the next stage's slot while the tower's stream
 // computes the current one, so the tower holds no VRAM between images.
 //
 // With P patches (rows r, columns c of the image's patch grid, in merge-block order: the 2x2 blocks

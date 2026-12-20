@@ -6,7 +6,8 @@
 //    section of the [4, C] matrix, the attention query by head (its key|value parent replicated).
 // 2. At tp 1 every parameter is whole except the routed experts (HostMapped at every tp); with
 //    embedding_host the token embedding is HostMapped too.
-// 3. Rejections: a parameter without a rule, tensor parallelism 3, the vision options.
+// 3. Rejections: a parameter without a rule, tensor parallelism 3, a vision rank outside the
+//    devices or without --vision; the vision tower is HostMapped.
 
 #include "artifact/fixture.h"
 #include "models/mistral5/config.h"
@@ -212,16 +213,24 @@ void rejections(const mistral5::Config& c) {
     rejects<std::invalid_argument>(
         [&] { (void)loading::logical_shard("text/layers/0/unknown", {3072}, c, options); },
         "unknown parameter");
-    rejects<std::invalid_argument>(
-        [&] { (void)loading::logical_shard("vision/patch", {3072}, c, options); },
-        "vision parameter");
+    // The vision tower streams from its one page-locked host copy at every width.
+    require(loading::logical_shard("vision/layers/0/attention/query", {2048, 2048}, c, options)
+                    .axis == ShardAxis::HostMapped,
+            "vision parameter is HostMapped");
     options.tp = 3;
     rejects<std::invalid_argument>(
         [&] { (void)loading::logical_shard("text/final_norm", {3072}, c, options); }, "tp 3");
-    options.tp     = 2;
-    options.vision = true;
+    options.tp          = 2;
+    options.vision      = true;
+    options.vision_rank = 2;
     rejects<std::invalid_argument>(
-        [&] { (void)loading::logical_shard("text/final_norm", {3072}, c, options); }, "--vision");
+        [&] { (void)loading::logical_shard("text/final_norm", {3072}, c, options); },
+        "vision rank outside the devices");
+    options.vision      = false;
+    options.vision_rank = 1;
+    rejects<std::invalid_argument>(
+        [&] { (void)loading::logical_shard("text/final_norm", {3072}, c, options); },
+        "vision rank without --vision");
 }
 
 } // namespace
