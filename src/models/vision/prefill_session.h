@@ -79,12 +79,13 @@ using EncodeItem = std::function<void(std::uint32_t item, std::span<const std::u
 // The Vision part of one prefill chunk.
 struct Chunk {
     std::int32_t length = 0;
-    // The item the chunk reads, if any.
+    // The item the chunk reads, if any (multi-item mode: the first of them).
     std::optional<std::uint32_t> item;
-    // The prompt positions of the item's rows, in the order of its merged embeddings.
+    // The prompt positions of the item's rows, in the order of its merged embeddings (multi-item
+    // mode: of every item the chunk reads, in prompt order; valid until the next prepare_chunk).
     std::span<const std::int32_t> token_positions;
-    // The item's merged embeddings [H, merged] in rank 0's handoff, and at tp 2 the same values in
-    // rank 1's handoff; empty otherwise.
+    // The merged embeddings [H, merged] of those rows in rank 0's handoff, and at tp 2 the same
+    // values in rank 1's handoff; empty otherwise.
     Tensor embeddings;
     Tensor peer_embeddings;
 };

@@ -125,6 +125,9 @@ void complete_encoder_workspace(WorkspacePlan& plan, std::size_t encode_peak_byt
 }
 
 void reserve_multi_item_handoff(WorkspacePlan& plan, std::uint32_t tokens) {
+    if (plan.encode_peak_bytes == 0) {
+        throw std::logic_error("Vision multi-item handoff needs a completed encoder plan");
+    }
     if (plan.general_capacity_bytes == 0 || tokens < plan.max_merged_tokens) {
         throw std::invalid_argument("Vision multi-item handoff is smaller than one item");
     }
@@ -323,18 +326,27 @@ void PrefillSession::encode_item(std::uint32_t item, Tensor& output, Tensor& pee
 
 void PrefillSession::move_rows(std::size_t from, std::size_t to, std::size_t tokens) {
     const int rank_count = tensor_parallel_ ? 2 : 1;
-    const std::size_t step = from - to; // pieces of this many tokens never overlap
     const ScopedCurrentDevice restore;
     for (int rank = 0; rank < rank_count; ++rank) {
         const Rank& binding = ranks_[static_cast<std::size_t>(rank)];
         ScopedCurrentDevice::select(binding.device->device);
-        for (std::size_t done = 0; done < tokens; done += step) {
-            const std::size_t n = std::min(step, tokens - done);
-            const Tensor source = bind_handoff(binding.workspace, *binding.plan, n, from + done);
-            const Tensor target = bind_handoff(binding.workspace, *binding.plan, n, to + done);
+        const Tensor source = bind_handoff(binding.workspace, *binding.plan, tokens, from);
+        const Tensor target = bind_handoff(binding.workspace, *binding.plan, tokens, to);
+        if (from - to >= tokens) {
             CUDA_CHECK(::ninfer::memcpy_device_async(target.data, source.data, source.bytes(),
                                                      binding.device->stream));
+            continue;
         }
+        // Overlapping ranges: through the start of the general prefix, which no forward or
+        // encode uses between two chunks (both run later on the same stream).
+        if (source.bytes() > binding.plan->general_capacity_bytes) {
+            throw std::logic_error("Vision handoff move exceeds the general workspace");
+        }
+        void* scratch = binding.workspace.data;
+        CUDA_CHECK(::ninfer::memcpy_device_async(scratch, source.data, source.bytes(),
+                                                 binding.device->stream));
+        CUDA_CHECK(::ninfer::memcpy_device_async(target.data, scratch, source.bytes(),
+                                                 binding.device->stream));
     }
 }
 
@@ -357,8 +369,11 @@ Chunk PrefillSession::prepare_multi(std::uint32_t begin, std::uint32_t end) {
     if (spans.empty()) {
         return Chunk{static_cast<std::int32_t>(end - begin), std::nullopt, {}, {}, {}};
     }
-    // Place them side by side from the handoff's start; only the first can be there already (the
-    // item the previous chunk ended in), and it moves first so that no encode overwrites it.
+    // Place them side by side from the handoff's start. Items the previous chunk placed may be
+    // there already: the one it ended in, and any its caller cut away after this session placed
+    // them (a lend cap, a rewrite frontier). They are a prefix of these spans in prompt order,
+    // each moves down (never up) before the next item moves or encodes, so no copy or encode
+    // overwrites an item still to move; their payloads are gone, so they move, not re-encode.
     std::vector<Placed> placed;
     chunk_positions_.clear();
     std::size_t offset = 0;

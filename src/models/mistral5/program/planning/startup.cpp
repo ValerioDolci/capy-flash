@@ -473,7 +473,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         // Several images per prefill chunk: a handoff of kM5ChunkImageTokens merged tokens (an
         // agent's screenshots, ~1,700 tokens each at 1920 x 1080), at least one item's.
         out.vision = execution::plan_vision_workspace(
-            *vision_config, items, out.general_capacity, std::max(items, kM5ChunkImageTokens));
+            *vision_config, items, out.general_capacity,
+            std::max(items, std::min(kM5ChunkImageTokens, plan.inputs.capacity)));
         out.capacity = std::max(out.capacity, out.vision->capacity_bytes);
         if (plan.inputs.tp == 2) {
             out.vision_receiver = vision::plan_receiver_workspace(*out.vision);
