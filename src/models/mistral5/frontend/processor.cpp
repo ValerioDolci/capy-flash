@@ -65,9 +65,7 @@ std::vector<std::vector<Tap>> area_taps(int in, int out) {
         s2                      = std::min(s2, in - 1);
         s1                      = std::min(s1, s2);
         auto& t                 = taps[static_cast<std::size_t>(d)];
-        if (s1 - f1 > 1e-3) {
-            t.push_back({s1 - 1, static_cast<float>((s1 - f1) / cell_width)});
-        }
+        if (s1 - f1 > 1e-3) { t.push_back({s1 - 1, static_cast<float>((s1 - f1) / cell_width)}); }
         for (int s = s1; s < s2; ++s) { t.push_back({s, static_cast<float>(1.0 / cell_width)}); }
         if (f2 - s2 > 1e-3) {
             t.push_back({s2, static_cast<float>(std::min(std::min(f2 - s2, 1.0), cell_width) /
@@ -139,15 +137,17 @@ void admit(const vision::MediaInput& input, std::uint64_t max_tokens,
 vision::PreparedMedia prepare(const vision::MediaInput& input, std::uint64_t max_tokens,
                               vision::MediaPreparation& preparation) {
     require_image(input);
-    media::decode::RgbaImage decoded = media::decode::decode_image_rgba(*input.bytes,
-                                                                        preparation.policy());
+    media::decode::RgbaImage decoded =
+        media::decode::decode_image_rgba(*input.bytes, preparation.policy());
     const int w = decoded.width, h = decoded.height;
     const ImageTokens tokens = fitted_tokens(w, h, max_tokens);
     vision::PreparedMedia out;
     out.item = image_item(tokens);
     preparation.claim(out.item);
-    const int ow = static_cast<int>(tokens.width * kCell), oh = static_cast<int>(tokens.height * kCell);
-    const std::size_t patches = static_cast<std::size_t>(out.item.grid.height) * out.item.grid.width;
+    const int ow = static_cast<int>(tokens.width * kCell),
+              oh = static_cast<int>(tokens.height * kCell);
+    const std::size_t patches =
+        static_cast<std::size_t>(out.item.grid.height) * out.item.grid.width;
     std::shared_ptr<vision::Payload> payload =
         preparation.allocate_payload(patches * kMediaGeometry.patch_features);
 
@@ -166,7 +166,7 @@ vision::PreparedMedia prepare(const vision::MediaInput& input, std::uint64_t max
     vision::check_preparation_control(preparation.control());
 
     // Patches in merge-block order, each c, y, x.
-    std::uint16_t* destination = payload->mutable_span().data();
+    std::uint16_t* destination     = payload->mutable_span().data();
     const std::uint32_t block_rows = tokens.height, block_columns = tokens.width;
     for (std::uint32_t br = 0; br < block_rows; ++br) {
         for (std::uint32_t bc = 0; bc < block_columns; ++bc) {

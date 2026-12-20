@@ -257,11 +257,9 @@ public:
     // One prompt chunk from `begin` (the sequence's KV base): at most prefill_chunk tokens, cut at
     // the split frontier. With `finalize_at_end` and the chunk reaching the end, the first token
     // is sampled into RoundState::token and, with MTP, the prompt's proposal is drafted.
-    [[nodiscard]] PrefillChunkResult prefill_chunk(std::span<const int> full_ids,
-                                                   std::uint32_t begin,
-                                                   std::uint32_t nominal_length,
-                                                   bool finalize_at_end,
-                                                 vision::PrefillSession* vision = nullptr);
+    [[nodiscard]] PrefillChunkResult
+    prefill_chunk(std::span<const int> full_ids, std::uint32_t begin, std::uint32_t nominal_length,
+                  bool finalize_at_end, vision::PrefillSession* vision = nullptr);
 
     // One column per lane: ids/cache_positions/kv_table_rows/slots I32 [B]; hidden BF16 [H,B]
     // receives x_final; logits BF16 [V,B] on rank 0.

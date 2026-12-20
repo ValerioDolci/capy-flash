@@ -49,8 +49,10 @@ def add_tower(text: Artifact, directory: Path | None, out_entry: Path) -> None:
         die(f"{directory}: several safetensors files and no consolidated.safetensors.index.json")
     tower_bytes = sum(2 * _count(shape) for shape in vision_tensors(config).values())
     require_space(text, out_entry.parent, 3 * tower_bytes)
-    print(f"vision tower: {len(vision_tensors(config))} tensors, {tower_bytes / 1e6:.1f} MB; "
-          f"text artifact: {text.payload_bytes / 1e9:.1f} GB")
+    print(
+        f"vision tower: {len(vision_tensors(config))} tensors, {tower_bytes / 1e6:.1f} MB; "
+        f"text artifact: {text.payload_bytes / 1e9:.1f} GB"
+    )
     with tempfile.TemporaryDirectory(dir=out_entry.parent, prefix=".vision-objects-") as scratch_name:
         scratch = Path(scratch_name)
         model = Model({})

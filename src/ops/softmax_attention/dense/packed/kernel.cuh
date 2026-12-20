@@ -15,7 +15,7 @@ inline constexpr int kPackedAttentionHeadDim = 72;
 inline constexpr int kPackedAttentionHeads   = 16;
 inline constexpr int kPackedAttentionPaddedD = 128;
 // Pixtral's tower (Mistral 5): D = 128 fills the padded row exactly.
-inline constexpr int kPackedAttentionD128    = 128;
+inline constexpr int kPackedAttentionD128 = 128;
 
 // One query tile: rows [q0, q0 + Br) of the segment [begin, end).
 struct PackedAttentionTile {
@@ -89,16 +89,16 @@ __launch_bounds__(Br * 2, 128 / Br) __global__
     static_assert(Br == 16 || Br == 32 || Br == 64);
     static_assert(Bc == 16 || Bc == 32 || Bc == 64);
     static_assert(D == kPackedAttentionHeadDim || D == kPackedAttentionD128);
-    constexpr int Dp            = kPackedAttentionPaddedD;
-    constexpr int Threads       = Br * 2;
-    constexpr int QKNt          = Bc / 8;
-    constexpr int QKKs          = (D + 15) / 16; // 5 for D=72, 8 for D=128
-    constexpr int PVNt          = D / 8;
-    constexpr int PVKs          = Bc / 16;
-    constexpr int RowBytes      = Dp * static_cast<int>(sizeof(__nv_bfloat16));
-    constexpr float ScaleLog2E  = (D == kPackedAttentionD128 ? 0.08838834764831844055f
-                                                            : 0.11785113019775792073f) *
-                                 1.4426950408889634074f;
+    constexpr int Dp       = kPackedAttentionPaddedD;
+    constexpr int Threads  = Br * 2;
+    constexpr int QKNt     = Bc / 8;
+    constexpr int QKKs     = (D + 15) / 16; // 5 for D=72, 8 for D=128
+    constexpr int PVNt     = D / 8;
+    constexpr int PVKs     = Bc / 16;
+    constexpr int RowBytes = Dp * static_cast<int>(sizeof(__nv_bfloat16));
+    constexpr float ScaleLog2E =
+        (D == kPackedAttentionD128 ? 0.08838834764831844055f : 0.11785113019775792073f) *
+        1.4426950408889634074f;
     constexpr unsigned FullMask = 0xffffffffu;
 
     const int tiles_per_segment    = (segment_length + Br - 1) / Br;
@@ -141,7 +141,7 @@ __launch_bounds__(Br * 2, 128 / Br) __global__
     const unsigned v_r  = static_cast<unsigned>(b_rin << 4);
 
     packed_attention_stage_q<D, Br, Threads>(q_s, q, tile.q0, tile.end, head, tid, q_stride_d,
-                                          q_stride_h, q_stride_t);
+                                             q_stride_h, q_stride_t);
 
     float acc[PVNt][4];
 #pragma unroll
@@ -156,7 +156,7 @@ __launch_bounds__(Br * 2, 128 / Br) __global__
 
     cp_commit();
     packed_attention_stage_kv<D, Bc, Threads>(k_s, k, tile.begin, tile.end, head, tid, k_stride_d,
-                                           k_stride_h, k_stride_t);
+                                              k_stride_h, k_stride_t);
     cp_commit();
 
     const int key_blocks = (tile.end - tile.begin + Bc - 1) / Bc;
@@ -166,7 +166,7 @@ __launch_bounds__(Br * 2, 128 / Br) __global__
         __syncthreads();
 
         packed_attention_stage_kv<D, Bc, Threads>(v_s, v, key0, tile.end, head, tid, v_stride_d,
-                                               v_stride_h, v_stride_t);
+                                                  v_stride_h, v_stride_t);
         cp_commit();
 
         float score[QKNt][4];
@@ -290,7 +290,7 @@ __launch_bounds__(Br * 2, 128 / Br) __global__
         __syncthreads();
         if (kb + 1 < key_blocks) {
             packed_attention_stage_kv<D, Bc, Threads>(k_s, k, key0 + Bc, tile.end, head, tid,
-                                                   k_stride_d, k_stride_h, k_stride_t);
+                                                      k_stride_d, k_stride_h, k_stride_t);
             cp_commit();
         }
 

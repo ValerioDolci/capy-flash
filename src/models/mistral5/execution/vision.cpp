@@ -42,7 +42,9 @@ public:
         CUDA_CHECK(cudaGetDevice(&saved_));
         CUDA_CHECK(cudaSetDevice(device));
     }
+
     ~CurrentDevice() { cudaSetDevice(saved_); }
+
     CurrentDevice(const CurrentDevice&)            = delete;
     CurrentDevice& operator=(const CurrentDevice&) = delete;
 
@@ -62,9 +64,9 @@ struct Piece {
 
 // The three kinds of stage and their pieces inside a slot.
 struct SlotLayout {
-    Piece patch_conv, ln_pre;                                       // head
-    Piece attention_norm, qkv, output, ffn_norm, gate_up, down;     // block
-    Piece pre_norm, merger, adapter_in, adapter_out;                // tail
+    Piece patch_conv, ln_pre;                                   // head
+    Piece attention_norm, qkv, output, ffn_norm, gate_up, down; // block
+    Piece pre_norm, merger, adapter_in, adapter_out;            // tail
     std::size_t bytes = 0;
 };
 
@@ -110,9 +112,9 @@ SlotLayout slot_layout(const VisionConfig& c) {
 struct TowerLayout {
     LayoutRegion slots[2];
     TensorRegion x, branch, positions;
-    TensorRegion patches;     // scope: the patch embedding
-    LayoutRegion wide;        // scope: q|k|v, then the projection, then MLP passes
-    TensorRegion merged, hidden;  // scope: the merger and adapter
+    TensorRegion patches;        // scope: the patch embedding
+    LayoutRegion wide;           // scope: q|k|v, then the projection, then MLP passes
+    TensorRegion merged, hidden; // scope: the merger and adapter
     std::size_t floor_bytes = 0;
     std::size_t bytes       = 0;
 };
@@ -128,7 +130,9 @@ TowerLayout tower_layout(const VisionConfig& c, std::uint64_t patches) {
     const SlotLayout slot     = slot_layout(c);
     LayoutBuilder builder;
     const auto add = [&](DType dtype, std::initializer_list<std::int32_t> shape,
-                         const char* label) { return builder.add_tensor(dtype, shape, kAlign, label); };
+                         const char* label) {
+        return builder.add_tensor(dtype, shape, kAlign, label);
+    };
     TowerLayout out;
     out.slots[0]  = builder.add(slot.bytes, kAlign, "vision weight slot 0");
     out.slots[1]  = builder.add(slot.bytes, kAlign, "vision weight slot 1");
@@ -137,8 +141,8 @@ TowerLayout tower_layout(const VisionConfig& c, std::uint64_t patches) {
     out.positions = add(DType::I32, {P, 2}, "vision RoPE positions");
     {
         const auto scope = builder.scope();
-        out.patches = add(DType::BF16, {dimension(c.patch_features(), "patch features"), P},
-                          "vision patches");
+        out.patches      = add(DType::BF16, {dimension(c.patch_features(), "patch features"), P},
+                               "vision patches");
     }
     {
         const auto scope         = builder.scope();
@@ -150,9 +154,9 @@ TowerLayout tower_layout(const VisionConfig& c, std::uint64_t patches) {
     {
         const auto scope = builder.scope();
         out.merged       = add(DType::BF16, {Hv, merged}, "vision merged");
-        out.hidden = add(DType::BF16, {dimension(c.text_hidden_size, "output width"), merged},
-                         "vision adapter hidden");
-        out.floor_bytes = out.hidden.region.offset + out.hidden.region.bytes;
+        out.hidden       = add(DType::BF16, {dimension(c.text_hidden_size, "output width"), merged},
+                               "vision adapter hidden");
+        out.floor_bytes  = out.hidden.region.offset + out.hidden.region.bytes;
     }
     out.bytes = builder.finish(1, "Mistral 5 vision encode");
     return out;
@@ -219,8 +223,9 @@ VisionEncoder::VisionEncoder(int device) : device_(device) {
 
 VisionEncoder::~VisionEncoder() {
     // Unchecked calls: a destructor must not throw.
-    int saved          = 0;
-    const bool restore = cudaGetDevice(&saved) == cudaSuccess && cudaSetDevice(device_) == cudaSuccess;
+    int saved = 0;
+    const bool restore =
+        cudaGetDevice(&saved) == cudaSuccess && cudaSetDevice(device_) == cudaSuccess;
     for (int i = 0; i < 2; ++i) {
         if (copied_[i] != nullptr) { cudaEventDestroy(copied_[i]); }
         if (released_[i] != nullptr) { cudaEventDestroy(released_[i]); }
@@ -246,7 +251,8 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
     const std::int32_t heads = dimension(config.num_heads, "head count");
     const std::int32_t K     = dimension(config.patch_features(), "patch features");
     const auto merged        = static_cast<std::size_t>(P / config.merge_area());
-    if (weights.layers.size() != config.num_layers || patches.size() != P * config.patch_features()) {
+    if (weights.layers.size() != config.num_layers ||
+        patches.size() != P * config.patch_features()) {
         throw std::invalid_argument("Mistral 5 vision: the image's patches or the tower's blocks "
                                     "do not match its grid and config");
     }
@@ -276,7 +282,7 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
         if (s >= 2) { CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, released_[i], 0)); }
         const auto put = [&](const Piece& piece, const void* source) {
             CUDA_CHECK(cudaMemcpyAsync(base + piece.offset, source, piece.bytes,
-                                       cudaMemcpyHostToDevice, copy_stream_));
+                                          cudaMemcpyHostToDevice, copy_stream_));
         };
         if (s == 0) {
             put(slot.patch_conv, weights.patch_conv);
@@ -321,14 +327,15 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
         copy_stage(0);
         copy_stage(1);
 
-        Tensor x        = layout.x.bind(workspace);
-        Tensor branch   = layout.branch.bind(workspace);
-        Tensor position = layout.positions.bind(workspace);
+        Tensor x             = layout.x.bind(workspace);
+        Tensor branch        = layout.branch.bind(workspace);
+        Tensor position      = layout.positions.bind(workspace);
         const auto positions = vision_patch_positions(rows, columns);
         CUDA_CHECK(cudaMemcpyAsync(position.data, positions.data(), position.bytes(),
                                    cudaMemcpyHostToDevice, stream));
         {
-            nvtx::ScopedRange patch_range(nvtx::Name::VisionPatchEmbedding, nvtx::Category::Vision, P);
+            nvtx::ScopedRange patch_range(nvtx::Name::VisionPatchEmbedding, nvtx::Category::Vision,
+                                          P);
             const std::byte* w = begin_stage(0);
             Tensor input       = layout.patches.bind(workspace);
             CUDA_CHECK(cudaMemcpyAsync(input.data, patches.data(), input.bytes(),
@@ -349,8 +356,8 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
                 const std::byte* w = begin_stage(s);
                 nvtx::ScopedRange attention_range(nvtx::Name::VisionAttention,
                                                   nvtx::Category::Attention, index);
-                ops::rmsnorm(x, vector_of(w, slot.attention_norm, Hv), config.norm_eps, false, branch,
-                             stream);
+                ops::rmsnorm(x, vector_of(w, slot.attention_norm, Hv), config.norm_eps, false,
+                             branch, stream);
                 Tensor qkv(wide.data, DType::BF16, {3 * Hv, T});
                 ops::linear(branch, staged(w, slot.qkv, 3 * Hv, Hv), qkv, stream);
                 auto* base = static_cast<unsigned char*>(qkv.data);
@@ -360,7 +367,8 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
                 q.nb[2] = k.nb[2] = v.nb[2] = qkv.nb[1];
                 ops::rope_pixtral_2d(position, config.rope_theta, q, k, stream);
                 Tensor attended = branch.view({D, heads, T});
-                ops::packed_softmax_attention(q, k, v, {D, heads, heads}, scale, T, attended, stream);
+                ops::packed_softmax_attention(q, k, v, {D, heads, heads}, scale, T, attended,
+                                              stream);
                 Tensor projected(wide.data, DType::BF16, {Hv, T});
                 ops::linear(branch, staged(w, slot.output, Hv, Hv), projected, stream);
                 ops::residual_add(projected, x, stream);
@@ -369,7 +377,8 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
             {
                 const std::byte* w  = begin_stage(s + 1);
                 const std::byte* wd = begin_stage(s + 2);
-                nvtx::ScopedRange mlp_range(nvtx::Name::VisionMlp, nvtx::Category::PostMixer, index);
+                nvtx::ScopedRange mlp_range(nvtx::Name::VisionMlp, nvtx::Category::PostMixer,
+                                            index);
                 const Weight gate_up = staged(w, slot.gate_up, 2 * F, Hv);
                 const Weight down    = staged(wd, slot.down, Hv, F);
                 const Tensor norm    = vector_of(w, slot.ffn_norm, Hv);
@@ -395,18 +404,19 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
             nvtx::ScopedRange merge_range(nvtx::Name::VisionMerge, nvtx::Category::Vision, merged);
             const std::size_t s = merger;
             const std::byte* w  = begin_stage(s);
-            ops::rmsnorm(x, vector_of(w, slot.pre_norm, Hv), config.norm_eps, false, branch, stream);
-            const Tensor input =
-                branch.view({dimension(config.merged_features(), "merger input"),
-                             static_cast<std::int32_t>(merged)});
-            Tensor m      = layout.merged.bind(workspace);
-            Tensor hidden = layout.hidden.bind(workspace);
+            ops::rmsnorm(x, vector_of(w, slot.pre_norm, Hv), config.norm_eps, false, branch,
+                         stream);
+            const Tensor input = branch.view({dimension(config.merged_features(), "merger input"),
+                                              static_cast<std::int32_t>(merged)});
+            Tensor m           = layout.merged.bind(workspace);
+            Tensor hidden      = layout.hidden.bind(workspace);
             ops::linear(input, staged(w, slot.merger, Hv, 4 * Hv), m, stream);
             captured("merged", 0, m);
             end_stage(s);
             w = begin_stage(s + 1);
             ops::linear(m, staged(w, slot.adapter_in, H, Hv), hidden, stream);
-            ops::gelu(hidden, config.projector_gelu_tanh ? ops::GeluMode::Tanh : ops::GeluMode::Exact,
+            ops::gelu(hidden,
+                      config.projector_gelu_tanh ? ops::GeluMode::Tanh : ops::GeluMode::Exact,
                       stream);
             ops::linear(hidden, staged(w, slot.adapter_out, H, H), output, stream);
             captured("output", 0, output);

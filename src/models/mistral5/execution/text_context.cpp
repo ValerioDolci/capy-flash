@@ -712,10 +712,10 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
                 columns.image_rows    = &image_rows[r];
                 columns.image_columns = &image_columns[r];
             }
-            rank_ops[r]               = forward_rank(rank, columns,
-                                                     {.kv     = &rank_decoder(rank, "prefill"),
-                                                      .linear = &rank_state(rank),
-                                                      .taps   = rank == 0 ? taps_ : nullptr});
+            rank_ops[r] = forward_rank(rank, columns,
+                                       {.kv     = &rank_decoder(rank, "prefill"),
+                                        .linear = &rank_state(rank),
+                                        .taps   = rank == 0 ? taps_ : nullptr});
         }
         Forward<WorkspaceArena> forward(config_, rank_ops, ranks, collectives(), len, len);
         forward.run(ids, xf);
@@ -738,8 +738,7 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
         sample_logits(logits, f32, first);
     }
     if (prepare_mtp_prompt) {
-        mtp_prompt_chunk(full_ids, begin, len, is_last, xf, positions,
-                         image ? &*image : nullptr);
+        mtp_prompt_chunk(full_ids, begin, len, is_last, xf, positions, image ? &*image : nullptr);
     }
     // The chunk's last column: the split checkpoint and the Program's carried hidden.
     if (split_rel > 0 && len == split_rel && rewrite_checkpoint_hidden_output_ != nullptr) {
@@ -931,10 +930,10 @@ void TextContext::mtp_columns(const RankTensors& ids, const RankTensors& hidden,
         o.columns.cache_positions = rank_columns[r] + 0;
         o.columns.valid_columns =
             rank_columns[r][1].data != nullptr ? rank_columns[r] + 1 : nullptr;
-        o.columns.table_rows = rank_columns[r] + 2;
+        o.columns.table_rows    = rank_columns[r] + 2;
         o.columns.image_rows    = image_rows[r];
         o.columns.image_columns = image_columns[r];
-        o.kv                 = rank_decoder(rank, "MTP layer").mtp_cache();
+        o.kv                    = rank_decoder(rank, "MTP layer").mtp_cache();
         if (const RankExperts* experts = rank == 0 ? experts_ : tp_->experts) {
             o.experts      = experts->backend;
             o.expert_banks = experts->banks;
@@ -1125,9 +1124,9 @@ void TextContext::mtp_prompt_chunk(std::span<const int> prompt, std::uint32_t ba
                                    RankTensors& columns) {
         if (image == nullptr || !image->item) { return false; }
         const std::span<const std::int32_t> scatter = image->token_positions;
-        const std::int32_t lo = static_cast<std::int32_t>(base) + first + 1;
-        const auto begin_it   = std::lower_bound(scatter.begin(), scatter.end(), lo);
-        const auto end_it     = std::lower_bound(begin_it, scatter.end(), lo + n);
+        const std::int32_t lo                       = static_cast<std::int32_t>(base) + first + 1;
+        const auto begin_it = std::lower_bound(scatter.begin(), scatter.end(), lo);
+        const auto end_it   = std::lower_bound(begin_it, scatter.end(), lo + n);
         if (begin_it == end_it) { return false; }
         std::vector<std::int32_t> host;
         host.reserve(static_cast<std::size_t>(end_it - begin_it));

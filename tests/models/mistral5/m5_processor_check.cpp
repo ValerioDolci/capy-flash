@@ -20,8 +20,8 @@
 #include <vector>
 
 using namespace ninfer;
-namespace fs = std::filesystem;
-namespace fi = ninfer::models::mistral5::frontend;
+namespace fs     = std::filesystem;
+namespace fi     = ninfer::models::mistral5::frontend;
 namespace vision = ninfer::models::vision;
 
 namespace {
@@ -29,6 +29,7 @@ std::vector<char> read(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
     return std::vector<char>(std::istreambuf_iterator<char>(in), {});
 }
+
 float from_bf16(std::uint16_t bits) {
     const std::uint32_t word = std::uint32_t(bits) << 16;
     float value;
@@ -43,30 +44,33 @@ int main(int argc, char** argv) {
         return 2;
     }
     const fs::path dir = argv[1];
-    vision::MediaPreprocessCache cache(1ULL << 30, 2ULL << 30, 0,
-                                       vision::require_live_capacity(fi::kMediaGeometry, 32768, 2ULL << 30));
-    const vision::MediaLimits limits{.decode = {.max_bytes = 256ULL << 20}, .item_tokens = 3025,
-                                     .prompt_tokens = 32768};
+    vision::MediaPreprocessCache cache(
+        1ULL << 30, 2ULL << 30, 0,
+        vision::require_live_capacity(fi::kMediaGeometry, 32768, 2ULL << 30));
+    const vision::MediaLimits limits{
+        .decode = {.max_bytes = 256ULL << 20}, .item_tokens = 3025, .prompt_tokens = 32768};
     const vision::MediaFamily family = fi::media_family(3025);
-    int failures = 0;
+    int failures                     = 0;
     for (int a = 2; a < argc; ++a) {
         const fs::path image = argv[a];
         const auto raw       = read(image);
         std::vector<std::uint8_t> bytes(raw.begin(), raw.end());
-        std::vector<vision::MediaInput> inputs{{.modality = vision::Modality::Image, .bytes = &bytes}};
+        std::vector<vision::MediaInput> inputs{
+            {.modality = vision::Modality::Image, .bytes = &bytes}};
         const PreparationControl control{};
-        const auto set = vision::prepare_media(inputs, fi::kMediaGeometry, limits, family, cache, control);
-        const auto& item  = set.items.front();
-        const auto values = set.payloads.front()->span();
+        const auto set =
+            vision::prepare_media(inputs, fi::kMediaGeometry, limits, family, cache, control);
+        const auto& item       = set.items.front();
+        const auto values      = set.payloads.front()->span();
         const std::string name = image.stem().string();
-        const auto meta = nlohmann::json::parse(std::ifstream(dir / (name + ".json")));
+        const auto meta        = nlohmann::json::parse(std::ifstream(dir / (name + ".json")));
         const int H = meta["height"], W = meta["width"];
         const auto ref_raw = read(dir / (name + ".f32"));
         const auto* ref    = reinterpret_cast<const float*>(ref_raw.data());
         const int rows = item.grid.height, cols = item.grid.width;
         if (rows * 14 != H || cols * 14 != W) {
-            std::cout << name << ": grid " << cols << "x" << rows << " patches, reference " << W / 14
-                      << "x" << H / 14 << " FAIL\n";
+            std::cout << name << ": grid " << cols << "x" << rows << " patches, reference "
+                      << W / 14 << "x" << H / 14 << " FAIL\n";
             ++failures;
             continue;
         }
@@ -79,17 +83,20 @@ int main(int argc, char** argv) {
                     for (int ch = 0; ch < 3; ++ch)
                         for (int y = 0; y < 14; ++y)
                             for (int x = 0; x < 14; ++x) {
-                                const double got  = from_bf16(values[e++]);
-                                const double want = ref[(static_cast<std::size_t>(ch) * H + r * 14 + y) * W + c * 14 + x];
-                                const double d    = std::abs(got - want);
-                                worst = std::max(worst, d);
+                                const double got = from_bf16(values[e++]);
+                                const double want =
+                                    ref[(static_cast<std::size_t>(ch) * H + r * 14 + y) * W +
+                                        c * 14 + x];
+                                const double d = std::abs(got - want);
+                                worst          = std::max(worst, d);
                                 sum += d;
                                 over += d > 0.05;
                                 ++n;
                             }
                 }
-        std::cout << name << ": grid " << cols / 2 << "x" << rows / 2 << " tokens, mean |d| " << sum / n
-                  << ", max |d| " << worst << ", values over 0.05: " << over << " of " << n << "\n";
+        std::cout << name << ": grid " << cols / 2 << "x" << rows / 2 << " tokens, mean |d| "
+                  << sum / n << ", max |d| " << worst << ", values over 0.05: " << over << " of "
+                  << n << "\n";
         // BF16 spacing is at most 0.0156 below 2.2 (the normalized range); measured max 0.0078.
         failures += worst > 0.02;
     }

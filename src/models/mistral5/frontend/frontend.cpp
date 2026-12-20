@@ -433,21 +433,21 @@ public:
         defaults.token_ids = tokenizer->default_stop_token_ids();
         if (options.vision_enabled) {
             media_limits = {
-                .decode        = {.max_bytes = kMaximumPromptMediaBytes},
-                .item_tokens   = options.max_item_vision_tokens,
-                .prompt_tokens = std::min<std::uint64_t>(options.max_prompt_vision_tokens,
-                                                         options.max_context),
+                .decode      = {.max_bytes = kMaximumPromptMediaBytes},
+                .item_tokens = options.max_item_vision_tokens,
+                .prompt_tokens =
+                    std::min<std::uint64_t>(options.max_prompt_vision_tokens, options.max_context),
             };
             media_family = fi::media_family(media_limits.item_tokens);
             media_cache  = std::make_shared<vision::MediaPreprocessCache>(
                 options.media_cache_bytes, options.media_live_bytes,
                 options.media_preprocess_threads,
                 vision::require_live_capacity(fi::kMediaGeometry, media_limits.prompt_tokens,
-                                              options.media_live_bytes));
+                                               options.media_live_bytes));
         }
-        think_open         = {tokenizer->require_special_token("[THINK]")};
-        think_close        = {tokenizer->require_special_token("[/THINK]")};
-        thinking_control   = std::make_shared<const std::vector<TokenId>>(think_close);
+        think_open       = {tokenizer->require_special_token("[THINK]")};
+        think_close      = {tokenizer->require_special_token("[/THINK]")};
+        thinking_control = std::make_shared<const std::vector<TokenId>>(think_close);
     }
 
     std::shared_ptr<const fi::Tokenizer> tokenizer;
@@ -495,7 +495,8 @@ public:
 
 namespace {
 
-std::vector<std::pair<std::uint32_t, std::uint32_t>> image_grids(std::span<const vision::Item> items) {
+std::vector<std::pair<std::uint32_t, std::uint32_t>>
+image_grids(std::span<const vision::Item> items) {
     std::vector<std::pair<std::uint32_t, std::uint32_t>> out;
     for (const vision::Item& item : items) {
         out.emplace_back(static_cast<std::uint32_t>(item.grid.width / 2),
@@ -678,9 +679,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         });
     }
 
-    auto prepared              = std::make_unique<PreparedPromptData>();
-    PreparedPromptData& result = *prepared;
-    result.has_active_tools    = !options.tool_jsons.empty();
+    auto prepared                         = std::make_unique<PreparedPromptData>();
+    PreparedPromptData& result            = *prepared;
+    result.has_active_tools               = !options.tool_jsons.empty();
     std::vector<vision::MediaInput> media = impl_->media_inputs(input.messages);
     std::vector<std::pair<std::uint32_t, std::uint32_t>> grids;
     if (!media.empty()) {
@@ -751,7 +752,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
     check_preparation_control(control);
-    const PromptOptions& options = input.options;
+    const PromptOptions& options          = input.options;
     std::vector<vision::MediaInput> media = impl_->media_inputs(input.messages);
     std::vector<std::pair<std::uint32_t, std::uint32_t>> grids;
     if (!media.empty()) {

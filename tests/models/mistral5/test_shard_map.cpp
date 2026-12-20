@@ -214,9 +214,10 @@ void rejections(const mistral5::Config& c) {
         [&] { (void)loading::logical_shard("text/layers/0/unknown", {3072}, c, options); },
         "unknown parameter");
     // The vision tower streams from its one page-locked host copy at every width.
-    require(loading::logical_shard("vision/layers/0/attention/query", {2048, 2048}, c, options)
-                    .axis == ShardAxis::HostMapped,
-            "vision parameter is HostMapped");
+    require(
+        loading::logical_shard("vision/layers/0/attention/query", {2048, 2048}, c, options).axis ==
+            ShardAxis::HostMapped,
+        "vision parameter is HostMapped");
     options.tp = 3;
     rejects<std::invalid_argument>(
         [&] { (void)loading::logical_shard("text/final_norm", {3072}, c, options); }, "tp 3");

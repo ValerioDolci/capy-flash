@@ -6,6 +6,7 @@
 
 The engine keeps patches in merge-block order; the reference's raster-order intermediates are
 permuted before comparing. Reports relative L2, worst per-token cosine and max abs error."""
+
 import json
 import os
 import sys
@@ -36,8 +37,10 @@ def stats(label, got, ref):
     got, ref = got.double(), ref.double()
     rel = (got - ref).norm() / ref.norm()
     cos = torch.nn.functional.cosine_similarity(got, ref, dim=1)
-    print(f"  {label:12s} rel_l2 {rel:.2e}  min_cos {cos.min():.6f}  mean_cos {cos.mean():.6f}  "
-          f"max_abs {(got - ref).abs().max():.3e}  ref_rms {ref.pow(2).mean().sqrt():.3e}")
+    print(
+        f"  {label:12s} rel_l2 {rel:.2e}  min_cos {cos.min():.6f}  mean_cos {cos.mean():.6f}  "
+        f"max_abs {(got - ref).abs().max():.3e}  ref_rms {ref.pow(2).mean().sqrt():.3e}"
+    )
     return float(rel)
 
 
@@ -49,8 +52,9 @@ def main():
         for r in res:
             px = r["pixels"].float().contiguous()
             px.numpy().astype(np.float32).tofile(os.path.join(d, name_of(r["path"]) + ".f32"))
-            json.dump({"height": px.shape[1], "width": px.shape[2]},
-                      open(os.path.join(d, name_of(r["path"]) + ".json"), "w"))
+            json.dump(
+                {"height": px.shape[1], "width": px.shape[2]}, open(os.path.join(d, name_of(r["path"]) + ".json"), "w")
+            )
         print("exported", len(res))
         return
     report = json.load(open(os.path.join(d, "report.json")))
@@ -65,7 +69,8 @@ def main():
         if r["dump"]:
             order = block_order(rows, cols)
             stages = ["patch_embed", "ln_pre"] + sorted(
-                [k for k in taps if k.startswith("block")], key=lambda k: int(k[5:]))
+                [k for k in taps if k.startswith("block")], key=lambda k: int(k[5:])
+            )
             for stage in stages:
                 if stage in r["dump"]:
                     stats(stage, get(stage), r["dump"][stage][order])

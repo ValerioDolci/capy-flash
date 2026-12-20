@@ -28,15 +28,20 @@ struct VisionConfig {
     std::int32_t image_end_id       = 13;
 
     [[nodiscard]] std::uint32_t head_dim() const noexcept { return hidden_size / num_heads; }
+
     [[nodiscard]] std::uint32_t patch_features() const noexcept {
         return num_channels * patch_size * patch_size;
     }
+
     [[nodiscard]] std::uint32_t merge_area() const noexcept { return merge_size * merge_size; }
+
     [[nodiscard]] std::uint32_t merged_features() const noexcept {
         return hidden_size * merge_area();
     }
+
     // Pixels per merged token along each side.
     [[nodiscard]] std::uint32_t cell() const noexcept { return patch_size * merge_size; }
+
     [[nodiscard]] std::uint32_t max_cells_per_side() const noexcept {
         return (max_image_size + cell() - 1) / cell();
     }

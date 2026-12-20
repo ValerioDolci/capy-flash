@@ -199,8 +199,9 @@ void PrefixShortlistDigests::assign(const PreparedPromptData& prompt) {
                        prompt.vision_items[next_item].token_spans.back().count ==
                    index + 1) {
             mix_digest(digests_.back(), kVisionItemWord);
-            vision::for_each_identity_word(prompt.vision_items[next_item],
-                                           [&](std::uint64_t word) { mix_digest(digests_.back(), word); });
+            vision::for_each_identity_word(prompt.vision_items[next_item], [&](std::uint64_t word) {
+                mix_digest(digests_.back(), word);
+            });
             ++next_item;
         }
     }

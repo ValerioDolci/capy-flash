@@ -719,11 +719,12 @@ std::unique_ptr<vision::PrefillSession>
 ProgramImpl::start_vision_prefill(PreparedPromptData& prompt, std::vector<vision::UseSpan> uses) {
     const auto& config = parameters.model.config().vision;
     if (!config || !parameters.vision || !workspace_plan.vision) {
-        throw std::invalid_argument("Mistral 5 prompt has images but the Engine runs without Vision");
+        throw std::invalid_argument(
+            "Mistral 5 prompt has images but the Engine runs without Vision");
     }
     // The payloads stay with the prompt (the session releases each after its encode): a prompt
     // the admission hands back to the queue keeps all of them.
-    const int vision_rank = tensor_parallel() ? parameters.model.options().vision_rank : 0;
+    const int vision_rank         = tensor_parallel() ? parameters.model.options().vision_rank : 0;
     DeviceContext& encoder_device = vision_rank == 0 ? device : peer->device;
     if (vision_encoder == nullptr) {
         vision_encoder = std::make_unique<execution::VisionEncoder>(encoder_device.device);
@@ -743,16 +744,16 @@ ProgramImpl::start_vision_prefill(PreparedPromptData& prompt, std::vector<vision
     if (tensor_parallel()) {
         const std::array<vision::Rank, 2> ranks{
             vision::Rank{&device, workspace, workspace_plan.rank_vision(0, vision_rank)},
-            vision::Rank{&peer->device,
-                         DeviceSpan{peer->workspace_storage.base(),
-                                    peer->workspace_storage.capacity()},
-                         workspace_plan.rank_vision(1, vision_rank)}};
+            vision::Rank{
+                &peer->device,
+                DeviceSpan{peer->workspace_storage.base(), peer->workspace_storage.capacity()},
+                workspace_plan.rank_vision(1, vision_rank)}};
         return std::make_unique<vision::PrefillSession>(
-            ranks, vision_rank, prompt.vision_items, prompt.media_payloads,
-            prompt.token_ids.size(), std::move(uses), tower->patch_features(), std::move(encode),
-            vision_handoff_peak_bytes);
+            ranks, vision_rank, prompt.vision_items, prompt.media_payloads, prompt.token_ids.size(),
+            std::move(uses), tower->patch_features(), std::move(encode), vision_handoff_peak_bytes);
     }
-    const std::array<vision::Rank, 1> ranks{vision::Rank{&device, workspace, &*workspace_plan.vision}};
+    const std::array<vision::Rank, 1> ranks{
+        vision::Rank{&device, workspace, &*workspace_plan.vision}};
     return std::make_unique<vision::PrefillSession>(
         ranks, 0, prompt.vision_items, prompt.media_payloads, prompt.token_ids.size(),
         std::move(uses), tower->patch_features(), std::move(encode), vision_handoff_peak_bytes);

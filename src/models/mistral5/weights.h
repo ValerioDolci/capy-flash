@@ -152,7 +152,7 @@ struct VisionWeights {
 
 struct ModelWeights {
     TextWeights text;
-    std::optional<MtpWeights> mtp; // with the mtp component and --spec mtp
+    std::optional<MtpWeights> mtp;       // with the mtp component and --spec mtp
     std::optional<VisionWeights> vision; // with the vision component and --vision
 };
 

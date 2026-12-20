@@ -149,24 +149,23 @@ VisionWeights bind_vision(Bindings& b, const VisionConfig& c) {
         const std::vector<std::string> mlp{p + "mlp_input"};
         VisionLayerWeights w;
         w.attention_norm = b.direct(p + "attention_norm", {hv});
-        w.query  = b.parameter(p + "attention/query", {hv, hv}, attention, QType::BF16);
-        w.key    = b.parameter(p + "attention/key", {hv, hv}, attention, QType::BF16);
-        w.value  = b.parameter(p + "attention/value", {hv, hv}, attention, QType::BF16);
-        w.output = b.parameter(p + "attention/output", {hv, hv}, {p + "attention_output"},
-                               QType::BF16);
+        w.query          = b.parameter(p + "attention/query", {hv, hv}, attention, QType::BF16);
+        w.key            = b.parameter(p + "attention/key", {hv, hv}, attention, QType::BF16);
+        w.value          = b.parameter(p + "attention/value", {hv, hv}, attention, QType::BF16);
+        w.output =
+            b.parameter(p + "attention/output", {hv, hv}, {p + "attention_output"}, QType::BF16);
         w.ffn_norm = b.direct(p + "ffn_norm", {hv});
         w.gate     = b.parameter(p + "mlp/gate", {f, hv}, mlp, QType::BF16);
         w.up       = b.parameter(p + "mlp/up", {f, hv}, mlp, QType::BF16);
         w.down     = b.parameter(p + "mlp/down", {hv, f}, {p + "mlp_activation"}, QType::BF16);
         out.layers.push_back(w);
     }
-    out.pre_norm    = b.direct("vision/pre_norm", {hv});
-    out.merger      = b.parameter("vision/merger", {hv, 4 * hv}, {"vision/merger/input"},
-                                  QType::BF16);
-    out.adapter_in  = b.parameter("vision/adapter_in", {h, hv}, {"vision/adapter/input"},
-                                  QType::BF16);
-    out.adapter_out = b.parameter("vision/adapter_out", {h, h}, {"vision/adapter/activation"},
-                                  QType::BF16);
+    out.pre_norm = b.direct("vision/pre_norm", {hv});
+    out.merger   = b.parameter("vision/merger", {hv, 4 * hv}, {"vision/merger/input"}, QType::BF16);
+    out.adapter_in =
+        b.parameter("vision/adapter_in", {h, hv}, {"vision/adapter/input"}, QType::BF16);
+    out.adapter_out =
+        b.parameter("vision/adapter_out", {h, h}, {"vision/adapter/activation"}, QType::BF16);
     return out;
 }
 

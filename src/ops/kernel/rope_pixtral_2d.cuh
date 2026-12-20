@@ -35,12 +35,13 @@ __global__ void __launch_bounds__(kRopePixtral2dThreads)
     sincosf(angle, &sine, &cosine);
     constexpr int kGroups = kRopePixtral2dThreads / 64;
     for (int head = group; head < 2 * kRopePixtral2dHeads; head += kGroups) {
-        const bool is_q    = head < kRopePixtral2dHeads;
-        __nv_bfloat16* row = is_q ? q + static_cast<std::int64_t>(token) * q_token_stride + head * 128
-                                  : k + static_cast<std::int64_t>(token) * k_token_stride +
-                                        (head - kRopePixtral2dHeads) * 128;
-        auto* data         = reinterpret_cast<__nv_bfloat162*>(row) + pair;
-        const float2 x     = __bfloat1622float2(*data);
+        const bool is_q = head < kRopePixtral2dHeads;
+        __nv_bfloat16* row =
+            is_q ? q + static_cast<std::int64_t>(token) * q_token_stride + head * 128
+                 : k + static_cast<std::int64_t>(token) * k_token_stride +
+                       (head - kRopePixtral2dHeads) * 128;
+        auto* data     = reinterpret_cast<__nv_bfloat162*>(row) + pair;
+        const float2 x = __bfloat1622float2(*data);
         *data = __floats2bfloat162_rn(x.x * cosine - x.y * sine, x.y * cosine + x.x * sine);
     }
 }

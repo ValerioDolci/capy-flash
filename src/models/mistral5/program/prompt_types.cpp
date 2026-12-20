@@ -14,7 +14,7 @@ Frontend make_model_frontend(const FrontendResources& resources, const EngineOpt
          .media_cache_bytes                   = options.media_cache_bytes,
          .media_live_bytes                    = options.media_live_bytes,
          .media_preprocess_threads            = options.media_preprocess_threads,
-         .max_item_vision_tokens   = options.max_vision_tokens.value_or(kDefaultMaxVisionTokens),
+         .max_item_vision_tokens = options.max_vision_tokens.value_or(kDefaultMaxVisionTokens),
          .max_prompt_vision_tokens =
              options.max_prompt_vision_tokens.value_or(kDefaultMaxPromptVisionTokens)});
 }

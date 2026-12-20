@@ -36,6 +36,7 @@ struct ImageTokens {
     std::uint32_t width  = 0;
     std::uint32_t height = 0;
 };
+
 [[nodiscard]] ImageTokens image_tokens(int width, int height, std::uint64_t max_tokens);
 
 // Resizes interleaved float RGB `in` (w x h) to `out` (ow x oh) as OpenCV's INTER_AREA does.

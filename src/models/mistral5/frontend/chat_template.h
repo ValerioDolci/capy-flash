@@ -74,9 +74,10 @@ struct EncodedChat {
 // Tools are json.dumps of [{"type": "function", "function": {"name", "description" (default ""),
 // "parameters" (default {})}}]; call arguments are json.dumps of their JSON value ("{}" when
 // empty, a JSON string when they do not parse). ContinueFinalAssistant leaves the final assistant
-// message open (no </s>). Rejected (std::invalid_argument): media outside user messages, an assistant message
-// with no text, reasoning or calls, a final assistant message of a new turn, a continuation whose
-// final message is not the assistant's, and tool definitions that are not function objects.
+// message open (no </s>). Rejected (std::invalid_argument): media outside user messages, an
+// assistant message with no text, reasoning or calls, a final assistant message of a new turn, a
+// continuation whose final message is not the assistant's, and tool definitions that are not
+// function objects.
 [[nodiscard]] EncodedChat encode_chat(const Tokenizer& tokenizer,
                                       std::span<const ChatMessage> messages,
                                       const ChatEncodeOptions& options);

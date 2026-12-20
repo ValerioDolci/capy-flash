@@ -3,8 +3,9 @@
 // Mistral 5's vision tower (Pixtral; component `vision`, VisionConfig): one image's patch rows to
 // its merged embeddings, on the rank that encodes. The weights stay in page-locked host memory and
 // stream through two slots of the encode workspace, one stage (the patch embedding; per block its
-// attention, its gate|up and its down; the merger; the adapter) at a time: a copy stream fills the next stage's slot while the tower's stream
-// computes the current one, so the tower holds no VRAM between images.
+// attention, its gate|up and its down; the merger; the adapter) at a time: a copy stream fills the
+// next stage's slot while the tower's stream computes the current one, so the tower holds no VRAM
+// between images.
 //
 // With P patches (rows r, columns c of the image's patch grid, in merge-block order: the 2x2 blocks
 // in raster order, inside a block (0,0),(0,1),(1,0),(1,1)), Hv the tower width, BF16 rounding at
@@ -93,8 +94,9 @@ public:
     VisionEncoder& operator=(const VisionEncoder&) = delete;
 
     // Encodes one image of `rows` x `columns` patches: `patches` its BF16 rows [P, 3 p²] in
-    // merge-block order (host memory the caller keeps until the stream passes the encode), `output` the item's
-    // handoff BF16 [H, P / 4] in `workspace` planned by `plan`; on `stream`, the device current.
+    // merge-block order (host memory the caller keeps until the stream passes the encode), `output`
+    // the item's handoff BF16 [H, P / 4] in `workspace` planned by `plan`; on `stream`, the device
+    // current.
     void encode_image(const VisionConfig& config, const VisionHostWeights& weights,
                       std::int32_t rows, std::int32_t columns,
                       std::span<const std::uint16_t> patches, Tensor& output, DeviceSpan workspace,
@@ -102,10 +104,10 @@ public:
                       VisionTap* tap = nullptr);
 
 private:
-    int device_                = 0;
-    cudaStream_t copy_stream_  = nullptr;
-    cudaEvent_t copied_[2]     = {nullptr, nullptr};
-    cudaEvent_t released_[2]   = {nullptr, nullptr};
+    int device_               = 0;
+    cudaStream_t copy_stream_ = nullptr;
+    cudaEvent_t copied_[2]    = {nullptr, nullptr};
+    cudaEvent_t released_[2]  = {nullptr, nullptr};
 };
 
 } // namespace ninfer::models::mistral5::execution

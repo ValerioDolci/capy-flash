@@ -78,7 +78,8 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x, cudaS
 void rope_axial_2d(const Tensor& positions, float theta, Tensor& q, Tensor& k, cudaStream_t stream);
 
 /**
- * Op: Pixtral's axial 2-D RoPE (Mistral 5's vision tower) over adjacent interleaved pairs, in place.
+ * Op: Pixtral's axial 2-D RoPE (Mistral 5's vision tower) over adjacent interleaved pairs, in
+ * place.
  *
  * Math / indexing: with b_i = theta^(-2i/128), i in [0,64), for every Q/K head, token t and feature
  * pair j in [0,64),

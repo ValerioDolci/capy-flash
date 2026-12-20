@@ -250,7 +250,7 @@ DiskCacheSave ProgramImpl::disk_cache_save_one(const std::function<bool()>& abor
         // The disk tier keys its blocks by token ids only, and an image's rows are [IMG] tokens
         // whatever it shows: a sequence with images is never saved.
         if (sequence.prefix_identity.has_images()) { continue; }
-        const std::uint32_t frontier  = disk_checkpoints(*this, sequence, plans);
+        const std::uint32_t frontier = disk_checkpoints(*this, sequence, plans);
         if (frontier < kDiskMinimumTokens) { continue; }
         const DiskSaved& saved = disk_saved[index];
         if (saved.generation == continuation_slots[index].generation &&

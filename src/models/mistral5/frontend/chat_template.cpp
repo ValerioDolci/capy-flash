@@ -172,8 +172,8 @@ std::vector<Message> normalize(std::span<const ChatMessage> input) {
             }
             if (has_run) { message.user_chunks.push_back(UserChunk{.text = std::move(run)}); }
             if (!has_image) {
-                message.text = message.user_chunks.empty() ? std::string()
-                                                            : message.user_chunks.front().text;
+                message.text =
+                    message.user_chunks.empty() ? std::string() : message.user_chunks.front().text;
                 message.user_chunks.clear();
             } else if (message.user_chunks.size() >= 2 && message.user_chunks.back().image &&
                        std::all_of(message.user_chunks.begin(), message.user_chunks.end() - 1,
@@ -446,13 +446,13 @@ EncodedChat encode_chat(const Tokenizer& tokenizer, std::span<const ChatMessage>
                         out.text(chunk.text);
                         continue;
                     }
-                    if (*chunk.image >= options.images.size() || c.image < 0 ||
-                        c.image_break < 0 || c.image_end < 0) {
+                    if (*chunk.image >= options.images.size() || c.image < 0 || c.image_break < 0 ||
+                        c.image_end < 0) {
                         throw std::invalid_argument("Mistral 5 images need their token grid and "
                                                     "the tokenizer's [IMG] tokens");
                     }
                     const auto [columns, rows] = options.images[*chunk.image];
-                    auto& spans = result.image_spans[*chunk.image];
+                    auto& spans                = result.image_spans[*chunk.image];
                     for (std::uint32_t row = 0; row < rows; ++row) {
                         spans.push_back({.begin = out.frontier(), .count = columns});
                         for (std::uint32_t column = 0; column < columns; ++column) {

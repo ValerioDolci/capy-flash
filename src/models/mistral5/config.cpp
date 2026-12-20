@@ -308,7 +308,8 @@ VisionConfig parse_vision_config(const artifact::Json& value) {
     const auto integer = [&](const char* key, std::uint32_t want) {
         const auto it = value.find(key);
         if (it == value.end() || !it->is_number_integer() || it->get<std::int64_t>() != want) {
-            throw ArtifactError(std::string("vision.") + key + ": expected " + std::to_string(want));
+            throw ArtifactError(std::string("vision.") + key + ": expected " +
+                                std::to_string(want));
         }
     };
     const auto boolean = [&](const char* key, bool want) {
@@ -334,7 +335,8 @@ VisionConfig parse_vision_config(const artifact::Json& value) {
     boolean("adapter_bias", false);
     boolean("projector_gelu_tanh_approximate", true);
     const auto theta = value.find("rope_theta");
-    if (theta == value.end() || !theta->is_number() || theta->get<double>() != expected.rope_theta) {
+    if (theta == value.end() || !theta->is_number() ||
+        theta->get<double>() != expected.rope_theta) {
         throw ArtifactError("vision.rope_theta: expected 10000");
     }
     const auto projector = value.find("mm_projector_id");
@@ -345,12 +347,24 @@ VisionConfig parse_vision_config(const artifact::Json& value) {
     if (text == value.end() || !text->is_number_integer() || text->get<std::int64_t>() <= 0) {
         throw ArtifactError("vision.text_hidden_size: expected a positive integer");
     }
-    static constexpr const char* kKnown[] = {
-        "hidden_size", "num_hidden_layers", "num_attention_heads", "intermediate_size",
-        "num_channels", "patch_size", "image_size", "max_image_size", "spatial_merge_size",
-        "image_token_id", "image_break_token_id", "image_end_token_id",
-        "add_pre_mm_projector_layer_norm", "adapter_bias", "projector_gelu_tanh_approximate",
-        "rope_theta", "mm_projector_id", "text_hidden_size"};
+    static constexpr const char* kKnown[] = {"hidden_size",
+                                             "num_hidden_layers",
+                                             "num_attention_heads",
+                                             "intermediate_size",
+                                             "num_channels",
+                                             "patch_size",
+                                             "image_size",
+                                             "max_image_size",
+                                             "spatial_merge_size",
+                                             "image_token_id",
+                                             "image_break_token_id",
+                                             "image_end_token_id",
+                                             "add_pre_mm_projector_layer_norm",
+                                             "adapter_bias",
+                                             "projector_gelu_tanh_approximate",
+                                             "rope_theta",
+                                             "mm_projector_id",
+                                             "text_hidden_size"};
     for (auto it = value.begin(); it != value.end(); ++it) {
         if (std::none_of(std::begin(kKnown), std::end(kKnown),
                          [&](const char* key) { return it.key() == key; })) {

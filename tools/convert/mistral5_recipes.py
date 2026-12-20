@@ -109,7 +109,12 @@ def mistral5_nano(model, recipe, sources):
             recipe.group([prefix + "/attention/key", prefix + "/attention/value"])
             recipe.group([prefix + "/indexer/key", prefix + "/indexer/head_weights"])
     # The vision tower (tools/convert/mistral5_vision.py): BF16, one q|k|v and one gate|up parent per block.
-    for prefix in sorted({name.rsplit("/attention/", 1)[0] for name in model.parameters
-                          if name.startswith("vision/layers/") and "/attention/" in name}):
+    for prefix in sorted(
+        {
+            name.rsplit("/attention/", 1)[0]
+            for name in model.parameters
+            if name.startswith("vision/layers/") and "/attention/" in name
+        }
+    ):
         recipe.group([prefix + "/attention/" + role for role in ("query", "key", "value")])
         recipe.group([prefix + "/mlp/gate", prefix + "/mlp/up"])

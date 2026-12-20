@@ -15,8 +15,7 @@ constexpr std::int32_t kHeads = 16;
 void require_profile(AttentionHeadGeometry geometry, float scale, const char* op) {
     if (!valid_attention_head_geometry(geometry) ||
         (geometry.head_dim != 72 && geometry.head_dim != 64 && geometry.head_dim != 128) ||
-        geometry.query_heads != kHeads ||
-        geometry.kv_heads != kHeads) {
+        geometry.query_heads != kHeads || geometry.kv_heads != kHeads) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
     const float expected = geometry.head_dim == 64    ? 0.125f

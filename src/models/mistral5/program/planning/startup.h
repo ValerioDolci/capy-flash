@@ -69,6 +69,7 @@ struct WorkspacePlan {
         if (vision_receiver && rank != vision_rank) { return &*vision_receiver; }
         return vision ? &*vision : nullptr;
     }
+
     [[nodiscard]] std::size_t rank_capacity(int rank, int vision_rank) const noexcept {
         return vision_receiver && rank != vision_rank ? receiver_capacity : capacity;
     }

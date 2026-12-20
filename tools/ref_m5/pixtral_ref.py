@@ -16,9 +16,9 @@ params.json and a vision.safetensors holding the tower's tensors. OUT.pt stores 
 the token grid (w_tok, h_tok), the image's token ids, and the embeddings (n_img_tokens, 3072); with --dump also
 intermediates of the first image (patch embeddings, after ln_pre, after block 0, after the last block, merged).
 """
+
 import argparse
 import json
-import math
 import os
 
 import cv2
@@ -56,8 +56,9 @@ def preprocess(path, patch, merge, max_size):
     h_tok = (h - 1) // cell + 1
     tokens = ([IMG] * w_tok + [IMG_BREAK]) * h_tok
     tokens[-1] = IMG_END
-    arr = cv2.resize(np.array(to_rgb(image), dtype=np.float32), (w_tok * cell, h_tok * cell),
-                     interpolation=cv2.INTER_AREA)
+    arr = cv2.resize(
+        np.array(to_rgb(image), dtype=np.float32), (w_tok * cell, h_tok * cell), interpolation=cv2.INTER_AREA
+    )
     arr = arr / np.float32(255.0)
     arr = (arr - np.asarray(MEAN, np.float32)) / np.asarray(STD, np.float32)
     return torch.from_numpy(arr.transpose(2, 0, 1).copy()), (w_tok, h_tok), tokens
@@ -138,7 +139,8 @@ class Tower:
             v = (hN @ W[pre + "attention.wv.weight"].t()).reshape(n, H, hd)
             q, k = rope(q, ang), rope(k, ang)
             att = torch.nn.functional.scaled_dot_product_attention(
-                q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1))  # (H, n, hd), not causal
+                q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1)
+            )  # (H, n, hd), not causal
             att = att.transpose(0, 1).reshape(n, D)
             x = x + att @ W[pre + "attention.wo.weight"].t()
             hN = rms(x, W[pre + "ffn_norm.weight"])
@@ -156,8 +158,9 @@ class Tower:
         if dump is not None:
             dump["merged"] = merged.clone()
         approx = "tanh" if cfg.get("projector_gelu_tanh_approximate") else "none"
-        y = torch.nn.functional.gelu((merged @ W["vision_language_adapter.w_in.weight"].t()).float(),
-                                     approximate=approx).to(self.dt)
+        y = torch.nn.functional.gelu(
+            (merged @ W["vision_language_adapter.w_in.weight"].t()).float(), approximate=approx
+        ).to(self.dt)
         return (y @ W["vision_language_adapter.w_out.weight"].t()).float()
 
 
@@ -181,10 +184,14 @@ def main():
         assert emb.shape[0] == grid[0] * grid[1], (emb.shape, grid)
         if dump is not None:
             dump = {k: v.float() for k, v in dump.items()}
-        res.append({"path": path, "pixels": pixels, "grid": grid, "tokens": tokens, "embeddings": emb.float(),
-                    "dump": dump})
-        print(f"{path}: grid {grid} -> {emb.shape[0]} image tokens ({len(tokens)} with breaks), "
-              f"emb rms {emb.pow(2).mean().sqrt():.4f}", flush=True)
+        res.append(
+            {"path": path, "pixels": pixels, "grid": grid, "tokens": tokens, "embeddings": emb.float(), "dump": dump}
+        )
+        print(
+            f"{path}: grid {grid} -> {emb.shape[0]} image tokens ({len(tokens)} with breaks), "
+            f"emb rms {emb.pow(2).mean().sqrt():.4f}",
+            flush=True,
+        )
     torch.save(res, a.out)
 
 

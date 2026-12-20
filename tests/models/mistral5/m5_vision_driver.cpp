@@ -1,9 +1,9 @@
 // Mistral 5 vision tower below the Engine: reads the checkpoint's vision tensors from a safetensors
-// file (the release's shard that holds them), stacks and reorders them as the artifact stores them (q|k|v and gate|up
-// rows, the merger's columns in block-row order), pins them, and encodes preprocessed images
-// (float32 CHW from the reference) with the streaming encoder. Writes BF16 dumps of the taps for
-// the reference comparison (tools/ref_m5/compare_tower.py compare) and the encode time. Not run by
-// ctest.
+// file (the release's shard that holds them), stacks and reorders them as the artifact stores them
+// (q|k|v and gate|up rows, the merger's columns in block-row order), pins them, and encodes
+// preprocessed images (float32 CHW from the reference) with the streaming encoder. Writes BF16
+// dumps of the taps for the reference comparison (tools/ref_m5/compare_tower.py compare) and the
+// encode time. Not run by ctest.
 //
 //   ninfer_mistral5_vision_driver --weights vision.safetensors --images DIR --out DIR [--device N]
 //
@@ -64,6 +64,7 @@ struct SafeTensors {
                                it.value()["shape"].get<std::vector<std::int64_t>>()};
         }
     }
+
     const std::uint16_t* get(const std::string& name, std::size_t elements) const {
         const auto it = index.find(name);
         if (it == index.end()) throw std::runtime_error("missing " + name);
@@ -82,15 +83,19 @@ struct PinnedTower {
     execution::VisionHostWeights weights;
 
     explicit PinnedTower(std::size_t elements) : capacity(elements) {
-        CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&host), elements * 2, cudaHostAllocDefault));
+        CUDA_CHECK(
+            cudaHostAlloc(reinterpret_cast<void**>(&host), elements * 2, cudaHostAllocDefault));
     }
+
     ~PinnedTower() { cudaFreeHost(host); }
+
     std::uint16_t* take(std::size_t elements) {
         if (used + elements > capacity) throw std::runtime_error("pinned tower overflow");
         std::uint16_t* out = host + used;
         used += (elements + 127) / 128 * 128;
         return out;
     }
+
     const void* copy(const std::uint16_t* source, std::size_t elements) {
         std::uint16_t* out = take(elements);
         std::memcpy(out, source, elements * 2);
@@ -101,6 +106,7 @@ struct PinnedTower {
 class DumpTap final : public execution::VisionTap {
 public:
     DumpTap(fs::path dir, std::string name) : dir_(std::move(dir)), name_(std::move(name)) {}
+
     void capture(std::string_view stage, std::int32_t block, const Tensor& value,
                  cudaStream_t stream) override {
         if (stage == "block" && block % 5 != 0 && block != 29) return;
@@ -114,6 +120,7 @@ public:
                    static_cast<std::streamsize>(host.size() * 2));
         meta_[label] = {value.ne[0], value.ne[1]};
     }
+
     nlohmann::json meta_;
 
 private:
@@ -128,10 +135,14 @@ int main(int argc, char** argv) {
     int device = 0;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i];
-        if (a == "--weights") weights_path = argv[i + 1];
-        else if (a == "--images") images_dir = argv[i + 1];
-        else if (a == "--out") out_dir = argv[i + 1];
-        else if (a == "--device") device = std::stoi(argv[i + 1]);
+        if (a == "--weights")
+            weights_path = argv[i + 1];
+        else if (a == "--images")
+            images_dir = argv[i + 1];
+        else if (a == "--out")
+            out_dir = argv[i + 1];
+        else if (a == "--device")
+            device = std::stoi(argv[i + 1]);
     }
     if (weights_path.empty() || images_dir.empty() || out_dir.empty()) {
         std::cerr << "usage: --weights F --images DIR --out DIR [--device N]\n";
@@ -144,8 +155,8 @@ int main(int argc, char** argv) {
     const SafeTensors st(weights_path);
 
     const std::size_t total = Hv * cfg.patch_features() + 3 * Hv +
-                              cfg.num_layers * (2 * Hv + 4 * Hv * Hv + 3 * F * Hv) +
-                              Hv * 4 * Hv + H * Hv + H * H + 128 * 200;
+                              cfg.num_layers * (2 * Hv + 4 * Hv * Hv + 3 * F * Hv) + Hv * 4 * Hv +
+                              H * Hv + H * H + 128 * 200;
     PinnedTower tower(total);
     auto& w      = tower.weights;
     w.patch_conv = tower.copy(st.get("vision_encoder.patch_conv.weight", Hv * cfg.patch_features()),
@@ -159,9 +170,9 @@ int main(int argc, char** argv) {
         std::memcpy(qkv, st.get(p + "attention.wq.weight", Hv * Hv), Hv * Hv * 2);
         std::memcpy(qkv + Hv * Hv, st.get(p + "attention.wk.weight", Hv * Hv), Hv * Hv * 2);
         std::memcpy(qkv + 2 * Hv * Hv, st.get(p + "attention.wv.weight", Hv * Hv), Hv * Hv * 2);
-        layer.qkv      = qkv;
-        layer.output   = tower.copy(st.get(p + "attention.wo.weight", Hv * Hv), Hv * Hv);
-        layer.ffn_norm = tower.copy(st.get(p + "ffn_norm.weight", Hv), Hv);
+        layer.qkv              = qkv;
+        layer.output           = tower.copy(st.get(p + "attention.wo.weight", Hv * Hv), Hv * Hv);
+        layer.ffn_norm         = tower.copy(st.get(p + "ffn_norm.weight", Hv), Hv);
         std::uint16_t* gate_up = tower.take(2 * F * Hv);
         std::memcpy(gate_up, st.get(p + "feed_forward.w1.weight", F * Hv), F * Hv * 2);
         std::memcpy(gate_up + F * Hv, st.get(p + "feed_forward.w3.weight", F * Hv), F * Hv * 2);
@@ -196,23 +207,23 @@ int main(int argc, char** argv) {
         const std::string name = entry.path().stem().string();
         const auto meta        = nlohmann::json::parse(std::ifstream(entry.path()));
         const int height = meta["height"], width = meta["width"];
-        const int rows = height / static_cast<int>(cfg.patch_size);
-        const int cols = width / static_cast<int>(cfg.patch_size);
-        const auto raw = read_file(images_dir / (name + ".f32"));
-        const auto* pixels = reinterpret_cast<const float*>(raw.data());
+        const int rows      = height / static_cast<int>(cfg.patch_size);
+        const int cols      = width / static_cast<int>(cfg.patch_size);
+        const auto raw      = read_file(images_dir / (name + ".f32"));
+        const auto* pixels  = reinterpret_cast<const float*>(raw.data());
         const std::size_t P = static_cast<std::size_t>(rows) * cols;
         const std::size_t K = cfg.patch_features(), ps = cfg.patch_size;
-        const auto pos      = execution::vision_patch_positions(rows, cols);
+        const auto pos = execution::vision_patch_positions(rows, cols);
         std::vector<std::uint16_t> patches(P * K);
         for (std::size_t t = 0; t < P; ++t) {
             const std::size_t r = static_cast<std::size_t>(pos[t]);
             const std::size_t c = static_cast<std::size_t>(pos[P + t]);
-            std::size_t e = 0;
+            std::size_t e       = 0;
             for (std::size_t ch = 0; ch < 3; ++ch)
                 for (std::size_t y = 0; y < ps; ++y)
                     for (std::size_t x = 0; x < ps; ++x)
-                        patches[t * K + e++] = to_bf16(
-                            pixels[(ch * height + r * ps + y) * width + c * ps + x]);
+                        patches[t * K + e++] =
+                            to_bf16(pixels[(ch * height + r * ps + y) * width + c * ps + x]);
         }
         const auto merged = static_cast<std::uint32_t>(P / 4);
         const auto plan   = execution::plan_vision_workspace(cfg, merged, 256);
@@ -226,14 +237,19 @@ int main(int argc, char** argv) {
         encoder.encode_image(cfg, w, rows, cols, patches, output, span, plan, stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         const double ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
         DumpTap tap(out_dir, name);
         encoder.encode_image(cfg, w, rows, cols, patches, output, span, plan, stream, &tap);
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        report[name] = {{"rows", rows}, {"cols", cols}, {"patches", P}, {"encode_ms", ms},
-                        {"workspace_mib", plan.capacity_bytes / 1048576.0}, {"taps", tap.meta_}};
-        std::cout << name << ": " << rows << "x" << cols << " patches, encode " << ms << " ms, workspace "
-                  << plan.capacity_bytes / 1048576.0 << " MiB\n";
+        report[name] = {{"rows", rows},
+                        {"cols", cols},
+                        {"patches", P},
+                        {"encode_ms", ms},
+                        {"workspace_mib", plan.capacity_bytes / 1048576.0},
+                        {"taps", tap.meta_}};
+        std::cout << name << ": " << rows << "x" << cols << " patches, encode " << ms
+                  << " ms, workspace " << plan.capacity_bytes / 1048576.0 << " MiB\n";
     }
     std::ofstream(out_dir / "report.json") << report.dump(1);
     return 0;

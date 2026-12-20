@@ -28,6 +28,7 @@ public:
     void truncate(std::size_t tokens);
 
     [[nodiscard]] std::size_t size() const noexcept { return tokens_; }
+
     [[nodiscard]] bool has_images() const noexcept { return !vision_items_.empty(); }
 
     [[nodiscard]] bool matches(const PreparedPromptData& prompt, std::size_t count) const;
