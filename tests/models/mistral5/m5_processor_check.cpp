@@ -1,4 +1,5 @@
-// Mistral 5 image processor against mistral_common + OpenCV (ref_pixtral.py's preprocessing):
+// Mistral 5 image processor against mistral_common + OpenCV (tools/ref_m5/pixtral_ref.py, exported
+// with tools/ref_m5/compare_tower.py export):
 // prepares each IMAGE through vision::prepare_media and compares its patch payload (merge-block
 // order) with the reference's float32 CHW pixels DIR/NAME.f32 (+ NAME.json height/width).
 //
@@ -89,7 +90,8 @@ int main(int argc, char** argv) {
                 }
         std::cout << name << ": grid " << cols / 2 << "x" << rows / 2 << " tokens, mean |d| " << sum / n
                   << ", max |d| " << worst << ", values over 0.05: " << over << " of " << n << "\n";
-        failures += worst > 0.1;
+        // BF16 spacing is at most 0.0156 below 2.2 (the normalized range); measured max 0.0078.
+        failures += worst > 0.02;
     }
     return failures == 0 ? 0 : 1;
 }

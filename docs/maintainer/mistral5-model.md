@@ -662,10 +662,11 @@ frozen expert residency), needs only that proof.
 | `execution/kv_staging.{h,cpp}`, `state/` | KV in RAM staging; decoder state, StateImage, shared host arena |
 | `program/` | the Program (`planning/`, `transactions/`, `storage/`, `speculative/`, `tp2/`, validation hooks, expert runtime) |
 | `instance.{h,cpp}`, `engine_family.{h,cpp}` | model instance, startup checks, KV capacity, Engine family |
-| `frontend/` | tokenizer, chat format, output parser and session, prepared prompt |
-| `include/ninfer/ops/{wide_residual,gated_delta_product,dsa,dsa_staging,linear_relu2,moe_relu2,moe_relu2_stream,m5_head}.h` | the Op contracts this family added; implementations in `src/ops/<family>/`, the CPU executor in `src/ops/host_relu2/` |
+| `frontend/` | tokenizer, chat format, output parser and session, prepared prompt, image processor (`processor.{h,cpp}`) |
+| `vision_config.h`, `execution/vision.{h,cpp}` | the vision component's geometry; the streaming Pixtral encoder |
+| `include/ninfer/ops/{wide_residual,gated_delta_product,dsa,dsa_staging,linear_relu2,moe_relu2,moe_relu2_stream,m5_head}.h`, `rope_pixtral_2d` in `include/ninfer/ops/rope.h` | the Op contracts this family added; implementations in `src/ops/<family>/`, the CPU executor in `src/ops/host_relu2/` |
 | `src/ops/linear/bf16/shapes/mistral5.cu`, `src/ops/linear/mxfp8/mxfp8_dispatch.cpp` | the family's BF16 shapes and MXFP8 problems |
-| `tools/convert/mistral5.py`, `mistral5_recipes.py`; `tools/ref_m5/`; `tools/m5_draft_shortlist.py`, `tools/m5_slot_curves.py` | checkpoint adapter and recipe; conversion check, tokenizer fixtures; draft shortlist; per-layer slot curves |
+| `tools/convert/mistral5.py`, `mistral5_recipes.py`, `mistral5_vision.py`; `tools/capy_flash/mistral5_vision.py`; `tools/ref_m5/`; `tools/m5_draft_shortlist.py`, `tools/m5_slot_curves.py` | checkpoint adapter and recipe, the vision component; `add_vision.py`'s Mistral 5 path; conversion check, tokenizer fixtures, the Pixtral reference; draft shortlist; per-layer slot curves |
 | `tests/models/mistral5/` | config, shard map, decoder state, loading, frontend, experts, forward and Engine drivers, MTP and prefix-reuse tests |
 
 ## Vision
@@ -695,6 +696,10 @@ to the text width (2048 to 3072, tanh GELU, 3072 to 3072). `tools/convert/mistra
   that column runs in the image's chunk). The resident prefix identity mixes each image's identity after its last
   row, so two images of one size never share a cached prefix; sequences with images stay off the disk tier, whose
   blocks are keyed by token ids.
-- **Validation:** the tower against vLLM's Pixtral in BF16 (`tests/models/mistral5/m5_vision_driver.cpp`, not in
-  ctest): the output is within the BF16 reference's own distance from FP32 (0.139 vs 0.140 relative L2); the
-  preprocessing against mistral_common (`m5_processor_check.cpp`): the same grids, values within BF16 rounding.
+- **Validation:** `tools/ref_m5/pixtral_ref.py` is the reference (vLLM's Pixtral and mistral_common's
+  preprocessing, PyTorch on the CPU) and `tools/ref_m5/compare_tower.py` exports its pixels and compares the
+  engine's taps. The tower (`tests/models/mistral5/m5_vision_driver.cpp`, not in ctest): the output is within the
+  BF16 reference's own distance from FP32 (0.139 vs 0.140 relative L2). The preprocessing
+  (`m5_processor_check.cpp`, not in ctest): the same grids, max |d| 0.0078 on five images (the check allows
+  0.02). `ninfer_mistral5_vision_processor_test` (ctest, CPU) checks the token grid, `resize_area` against
+  OpenCV's INTER_AREA and the image rows of the chat.

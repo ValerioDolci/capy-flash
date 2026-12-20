@@ -93,7 +93,7 @@ public:
     VisionEncoder& operator=(const VisionEncoder&) = delete;
 
     // Encodes one image of `rows` x `columns` patches: `patches` its BF16 rows [P, 3 p²] in
-    // merge-block order (pageable host memory, copied when this returns), `output` the item's
+    // merge-block order (host memory the caller keeps until the stream passes the encode), `output` the item's
     // handoff BF16 [H, P / 4] in `workspace` planned by `plan`; on `stream`, the device current.
     void encode_image(const VisionConfig& config, const VisionHostWeights& weights,
                       std::int32_t rows, std::int32_t columns,

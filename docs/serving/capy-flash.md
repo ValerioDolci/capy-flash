@@ -114,8 +114,8 @@ at 1024). `--prefill-chunk N` after the profile fixes the chunk.
   ([On Inkling 2 Mini](#on-inkling-2-mini)).
 - The NemoChonk Nano artifact is text only; with the release's tower added (`tools/capy_flash/add_vision.py
   --checkpoint <release dir>`) `--vision --vision-device N` serves images. The tower's weights stay in page-locked
-  RAM and stream to the GPU while an image encodes: 118 MiB of workspace on that GPU and none on the other
-  ([On NemoChonk Nano](#on-nemochonk-nano)).
+  RAM (3.3 GiB) and stream to the GPU while an image encodes; with the launcher's flags the workspace grows 118 MiB
+  on that GPU and 18 MiB on the other ([On NemoChonk Nano](#on-nemochonk-nano)).
 - The Flash-Next artifacts that `install.sh` downloads are text only, and the Flash-Next profiles leave Vision off.
 - The Qwen4-35B-A3B artifact carries its tower (Q8); `--profile 35b-a3b` leaves Vision off. Add `--vision --vision-device 1
   --max-vision-tokens 4096` after the artifact: the tower and its encoder workspace go on the second board.
@@ -402,8 +402,10 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
 - Images: `tools/capy_flash/add_vision.py --text <artifact> --checkpoint <dir with params.json and the
   tower's safetensors> --out <dir>` writes a copy of the artifact with the release's Pixtral tower (component
   `vision`, BF16, 3.3 GB); serve it with `--vision --vision-device N`. The tower stays in page-locked RAM and streams
-  through two 48 MiB slots of the encoding GPU while an image encodes (about 0.15-0.6 s per image), so it takes no
-  expert cache beyond 118 MiB of workspace (decode about 1 % slower). Images in user messages, up to 1540 px a side
+  through two 48 MiB slots of the encoding GPU while an image encodes (about 0.15-0.6 s per image). With the
+  launcher's flags the encoding GPU's workspace grows 118 MiB and the other GPU's 18 MiB (the tower's work reuses
+  the prefill workspace, so the growth depends on the prefill chunk); decode about 1 % slower. The tower adds
+  3.3 GiB of page-locked RAM. Images in user messages, up to 1540 px a side
   (55 x 55 merged tokens), preprocessed as mistral_common does (OpenCV INTER_AREA, CLIP normalization); prompts with
   images stay off the disk tier. Checked at `--tp 1` and `--tp 2`.
 - One GPU (`--tp 1`, one id in the launcher's `NINFER_DEVICES`): the GPU holds every weight but the routed experts

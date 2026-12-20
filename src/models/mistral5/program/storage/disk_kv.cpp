@@ -615,8 +615,9 @@ DiskCacheSave ProgramImpl::disk_cache_save(std::uint32_t slot, const std::functi
 // in-memory match.
 std::uint32_t ProgramImpl::disk_resume_tokens(const PreparedPromptData& prompt) {
     const std::size_t tokens = prompt.token_ids.size();
+    // A prompt with images never resumes from the disk tier (disk_cache_resume).
     if (!disk_kv || tokens <= kDiskMinimumTokens ||
-        tokens > std::numeric_limits<std::uint32_t>::max()) {
+        tokens > std::numeric_limits<std::uint32_t>::max() || !prompt.vision_items.empty()) {
         return 0;
     }
     return disk_kv->longest_indexed_frontier(

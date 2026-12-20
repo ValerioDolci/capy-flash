@@ -39,6 +39,14 @@ def add_tower(text: Artifact, directory: Path | None, out_entry: Path) -> None:
     files = sorted(directory.glob("*.safetensors"))
     if not files:
         die(f"{directory}: no safetensors files")
+    # The release: consolidated-*.safetensors with their index; or one file holding the tower.
+    index = directory / "consolidated.safetensors.index.json"
+    if index.is_file():
+        source = index
+    elif len(files) == 1:
+        source = files[0]
+    else:
+        die(f"{directory}: several safetensors files and no consolidated.safetensors.index.json")
     tower_bytes = sum(2 * _count(shape) for shape in vision_tensors(config).values())
     require_space(text, out_entry.parent, 3 * tower_bytes)
     print(f"vision tower: {len(vision_tensors(config))} tensors, {tower_bytes / 1e6:.1f} MB; "
@@ -46,7 +54,7 @@ def add_tower(text: Artifact, directory: Path | None, out_entry: Path) -> None:
     with tempfile.TemporaryDirectory(dir=out_entry.parent, prefix=".vision-objects-") as scratch_name:
         scratch = Path(scratch_name)
         model = Model({})
-        with SafetensorsSource(files[0] if len(files) == 1 else directory) as store:
+        with SafetensorsSource(source) as store:
             try:
                 add_vision(model, store, config)
             except ValueError as error:

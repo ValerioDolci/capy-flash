@@ -23,3 +23,12 @@ endif()
 if(mistral5_frontend_env)
   set_tests_properties(ninfer_mistral5_frontend_test PROPERTIES ENVIRONMENT "${mistral5_frontend_env}")
 endif()
+
+# The image processor (token grid, OpenCV INTER_AREA) and the image rows of the chat; CPU only.
+# The chat part needs NINFER_TEST_MISTRAL5_TOKENIZER_DIR and is left out without it.
+ninfer_add_test(ninfer_mistral5_vision_processor_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_processor.cpp"
+  LIBRARIES ninfer_mistral5_frontend)
+if(mistral5_frontend_env)
+  set_tests_properties(ninfer_mistral5_vision_processor_test PROPERTIES ENVIRONMENT "${mistral5_frontend_env}")
+endif()

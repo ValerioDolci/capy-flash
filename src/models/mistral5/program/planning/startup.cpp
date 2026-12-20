@@ -392,10 +392,16 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         // autoregressive drafts.
         matrix(text_prefill, DType::I32, 1, chunk); // shifted ids
         scoped(text_prefill, [&] {
+            if (plan.inputs.features.vision) {
+                matrix(text_prefill, DType::I32, 1, chunk); // MTP image columns
+            }
             matrix(text_prefill, DType::BF16, H, chunk);
             mtp(text_prefill, true, chunk, 1, true, 1);
         });
         scoped(text_prefill, [&] {
+            if (plan.inputs.features.vision) {
+                matrix(text_prefill, DType::I32, 1, 1); // MTP image column
+            }
             mtp(text_prefill, true, 1, 1, false);
             head(text_prefill, 1);
             matrix(text_prefill, DType::BF16, H, 1);

@@ -218,12 +218,15 @@ VisionEncoder::VisionEncoder(int device) : device_(device) {
 }
 
 VisionEncoder::~VisionEncoder() {
-    const CurrentDevice guard(device_);
+    // Unchecked calls: a destructor must not throw.
+    int saved          = 0;
+    const bool restore = cudaGetDevice(&saved) == cudaSuccess && cudaSetDevice(device_) == cudaSuccess;
     for (int i = 0; i < 2; ++i) {
         if (copied_[i] != nullptr) { cudaEventDestroy(copied_[i]); }
         if (released_[i] != nullptr) { cudaEventDestroy(released_[i]); }
     }
     if (copy_stream_ != nullptr) { cudaStreamDestroy(copy_stream_); }
+    if (restore) { cudaSetDevice(saved); }
 }
 
 void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWeights& weights,

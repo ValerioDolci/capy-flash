@@ -992,6 +992,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 .peer_previous_hidden = peer_retains_hidden() ? &peer_previous_hidden : nullptr,
                 .position             = checked_i32(bridge_base - 1, "MTP bridge position"),
             };
+            // At a frontier on an image row the bridge embeds the [IMG] token, not the row
+            // (drafts only).
             Tensor bridge_token = io.mtp->target_input_ids.slice(0, 0, 1);
             const TokenId token = staged.prompt.token_ids[bridge_base];
             CUDA_CHECK(cudaMemcpyAsync(bridge_token.data, &token, sizeof(token),

@@ -569,14 +569,16 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
     // into each rank's handoff before the chunk runs.
     std::optional<vision::Chunk> image;
     if (vision != nullptr) {
-        image = vision->prepare_chunk(begin, static_cast<std::uint32_t>(len));
-        len   = image->length;
+        const int requested = len;
+        image               = vision->prepare_chunk(begin, static_cast<std::uint32_t>(len));
+        len                 = image->length;
         // The MTP layer's column before an image reads the image's first row (shifted
         // embeddings): a chunk cut before an item's span ends one column earlier, so that column
-        // runs in the item's own chunk. A one-column chunk (an item's span right after another's)
+        // runs in the item's own chunk. Only a chunk the session cut (not one that ends there for
+        // a split or the step's end); a one-column chunk (an item's span right after another's)
         // keeps the token embedding there.
         const bool mtp_prompt = mtp_enabled() && io_.mtp.has_value() && mtp_kv_.valid();
-        if (mtp_prompt && len > 1 &&
+        if (mtp_prompt && len > 1 && len < requested &&
             vision->use_begins_at(begin + static_cast<std::uint32_t>(len))) {
             --len;
         }

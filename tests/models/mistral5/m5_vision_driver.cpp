@@ -1,8 +1,9 @@
 // Mistral 5 vision tower below the Engine: reads the checkpoint's vision tensors from a safetensors
-// file (fetch_vision.py), stacks and reorders them as the artifact stores them (q|k|v and gate|up
+// file (the release's shard that holds them), stacks and reorders them as the artifact stores them (q|k|v and gate|up
 // rows, the merger's columns in block-row order), pins them, and encodes preprocessed images
 // (float32 CHW from the reference) with the streaming encoder. Writes BF16 dumps of the taps for
-// the reference comparison and the encode time. Not run by ctest.
+// the reference comparison (tools/ref_m5/compare_tower.py compare) and the encode time. Not run by
+// ctest.
 //
 //   ninfer_mistral5_vision_driver --weights vision.safetensors --images DIR --out DIR [--device N]
 //

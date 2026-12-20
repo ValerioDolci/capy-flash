@@ -73,8 +73,8 @@ ninfer_add_test(ninfer_mistral5_vision_driver
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_mistral5_vision_driver PROPERTIES DISABLED TRUE)
 
-# The image processor against the reference preprocessing (bench/nemochonk-vision ref_pixtral.py
-# exports): patch payloads vs float32 CHW pixels; not run by ctest.
+# The image processor against the reference preprocessing (tools/ref_m5/pixtral_ref.py, exported
+# by tools/ref_m5/compare_tower.py): patch payloads vs float32 CHW pixels; not run by ctest.
 ninfer_add_test(ninfer_mistral5_processor_check
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/m5_processor_check.cpp"
   LIBRARIES ninfer_model_runtime)
