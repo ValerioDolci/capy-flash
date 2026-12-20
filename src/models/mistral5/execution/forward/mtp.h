@@ -40,6 +40,7 @@
 #include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/rmsnorm_f32.h"
+#include "ninfer/ops/scatter.h"
 #include "ops/launcher/concat_rows.h"
 
 #include <cuda_runtime.h>
@@ -287,6 +288,11 @@ private:
                 const MtpParameters& m = mtp(r);
                 ops::embedding(ids[at(r)], r_[at(r)].parameters->text.token_embedding, e[at(r)],
                                s(r));
+                // Image prompts: the merged image rows at their (shifted) columns.
+                const ForwardColumns& c = r_[at(r)].columns;
+                if (c.image_rows != nullptr) {
+                    ops::scatter(*c.image_rows, *c.image_columns, e[at(r)], s(r));
+                }
                 ops::rmsnorm(e[at(r)], m.embedding_norm, config_.rms_norm_eps, false, en[at(r)],
                              s(r));
                 ops::rmsnorm(hidden[at(r)], m.hidden_norm, config_.rms_norm_eps, false, hn[at(r)],

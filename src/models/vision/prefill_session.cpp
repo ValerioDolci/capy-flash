@@ -323,6 +323,11 @@ Chunk PrefillSession::prepare_chunk(std::uint32_t begin, std::uint32_t nominal_l
                  peer_output};
 }
 
+bool PrefillSession::use_begins_at(std::uint32_t position) const noexcept {
+    return std::any_of(uses_.begin(), uses_.end(),
+                       [&](const UseSpan& use) { return use.begin == position; });
+}
+
 void PrefillSession::release_encoded_payloads() noexcept {
     for (const std::uint32_t item : encoded_payloads_pending_release_) {
         if (item >= payloads_.size()) { std::terminate(); }

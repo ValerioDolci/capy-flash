@@ -372,9 +372,13 @@ private:
     // only (prompt columns that propose nothing).
     void mtp_columns(const RankTensors& ids, const RankTensors& hidden, RankTensors& out,
                      const ForwardColumns& columns, std::array<const Tensor*, 2> rank_columns,
-                     bool append_only);
+                     bool append_only, std::array<const Tensor*, 2> image_rows = {},
+                     std::array<const Tensor*, 2> image_columns = {});
+    // The MTP layer over a prompt chunk: column c reads the embedding of prompt position
+    // base + c + 1, the merged image row there when `image`'s item has one.
     void mtp_prompt_chunk(std::span<const int> prompt, std::uint32_t base, int len, bool is_last,
-                          const RankTensors& xf, const RankTensors& positions);
+                          const RankTensors& xf, const RankTensors& positions,
+                          const vision::Chunk* image);
     void mtp_drafts(RankTensors& ar_hidden, std::uint32_t max_visible);
 
     DeviceContext& ctx_;

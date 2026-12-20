@@ -105,6 +105,9 @@ public:
     // The chunk from `begin`, at most `nominal_length` tokens, cut before the next item's use
     // span; encodes the chunk's item when it is not the one in the handoff.
     [[nodiscard]] Chunk prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length);
+    // Whether one of the prefill's use spans begins at prompt position `position` (a chunk that
+    // ends there was cut before that span's item).
+    [[nodiscard]] bool use_begins_at(std::uint32_t position) const noexcept;
     void release_encoded_payloads() noexcept;
     void retire_handoff() noexcept;
     [[nodiscard]] double elapsed_seconds() const;

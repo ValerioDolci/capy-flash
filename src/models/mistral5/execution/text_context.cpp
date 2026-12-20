@@ -571,6 +571,15 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
     if (vision != nullptr) {
         image = vision->prepare_chunk(begin, static_cast<std::uint32_t>(len));
         len   = image->length;
+        // The MTP layer's column before an image reads the image's first row (shifted
+        // embeddings): a chunk cut before an item's span ends one column earlier, so that column
+        // runs in the item's own chunk. A one-column chunk (an item's span right after another's)
+        // keeps the token embedding there.
+        const bool mtp_prompt = mtp_enabled() && io_.mtp.has_value() && mtp_kv_.valid();
+        if (mtp_prompt && len > 1 &&
+            vision->use_begins_at(begin + static_cast<std::uint32_t>(len))) {
+            --len;
+        }
     }
     const bool lends = lend_plan != nullptr && experts0 != nullptr &&
                        experts0->prompt_arena_columns() <= lend_plan->base_chunk;
@@ -726,7 +735,10 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
                                   .out       = &io_.token};
         sample_logits(logits, f32, first);
     }
-    if (prepare_mtp_prompt) { mtp_prompt_chunk(full_ids, begin, len, is_last, xf, positions); }
+    if (prepare_mtp_prompt) {
+        mtp_prompt_chunk(full_ids, begin, len, is_last, xf, positions,
+                         image ? &*image : nullptr);
+    }
     // The chunk's last column: the split checkpoint and the Program's carried hidden.
     if (split_rel > 0 && len == split_rel && rewrite_checkpoint_hidden_output_ != nullptr) {
         const Tensor checkpoint = xf[0].slice(1, len - 1, 1);
@@ -898,7 +910,9 @@ void TextContext::target_verify_batch(const RankTensors& ids, const RankTensors&
 
 void TextContext::mtp_columns(const RankTensors& ids, const RankTensors& hidden, RankTensors& out,
                               const ForwardColumns& columns,
-                              std::array<const Tensor*, 2> rank_columns, bool append_only) {
+                              std::array<const Tensor*, 2> rank_columns, bool append_only,
+                              std::array<const Tensor*, 2> image_rows,
+                              std::array<const Tensor*, 2> image_columns) {
     const int ranks = width();
     std::array<MtpForward<WorkspaceArena>::Rank, 2> rank_ops;
     for (int rank = 0; rank < ranks; ++rank) {
@@ -916,6 +930,8 @@ void TextContext::mtp_columns(const RankTensors& ids, const RankTensors& hidden,
         o.columns.valid_columns =
             rank_columns[r][1].data != nullptr ? rank_columns[r] + 1 : nullptr;
         o.columns.table_rows = rank_columns[r] + 2;
+        o.columns.image_rows    = image_rows[r];
+        o.columns.image_columns = image_columns[r];
         o.kv                 = rank_decoder(rank, "MTP layer").mtp_cache();
         if (const RankExperts* experts = rank == 0 ? experts_ : tp_->experts) {
             o.experts      = experts->backend;
@@ -1067,7 +1083,7 @@ void TextContext::mtp_forward_ar_step(const Tensor& token, const RankTensors& pr
 // of the last chunk runs the layer and drafts mtp_proposal_extent tokens.
 void TextContext::mtp_prompt_chunk(std::span<const int> prompt, std::uint32_t base, int len,
                                    bool is_last, const RankTensors& xf,
-                                   const RankTensors& positions) {
+                                   const RankTensors& positions, const vision::Chunk* image) {
     const int ranks             = width();
     cudaStream_t s              = ctx_.stream;
     const auto alignment_tokens = static_cast<std::uint32_t>(prompt.size());
@@ -1101,7 +1117,44 @@ void TextContext::mtp_prompt_chunk(std::span<const int> prompt, std::uint32_t ba
         }
         return out;
     };
+    // Columns [first, first + n) read positions (base + first, base + first + n]: the item's rows
+    // there (sorted, so one run of its merged embeddings) go to columns q - base - first - 1.
+    const auto image_columns = [&](std::int32_t first, std::int32_t n, RankTensors& rows,
+                                   RankTensors& columns) {
+        if (image == nullptr || !image->item) { return false; }
+        const std::span<const std::int32_t> scatter = image->token_positions;
+        const std::int32_t lo = static_cast<std::int32_t>(base) + first + 1;
+        const auto begin_it   = std::lower_bound(scatter.begin(), scatter.end(), lo);
+        const auto end_it     = std::lower_bound(begin_it, scatter.end(), lo + n);
+        if (begin_it == end_it) { return false; }
+        std::vector<std::int32_t> host;
+        host.reserve(static_cast<std::size_t>(end_it - begin_it));
+        for (auto it = begin_it; it != end_it; ++it) { host.push_back(*it - lo); }
+        const auto merged_begin = static_cast<std::int32_t>(begin_it - scatter.begin());
+        const auto count        = static_cast<std::int32_t>(host.size());
+        for (int rank = 0; rank < ranks; ++rank) {
+            const auto r = static_cast<std::size_t>(rank);
+            std::optional<ScopedCurrentDevice> current;
+            if (ranks == 2) { current.emplace(rank_device(rank)); }
+            columns[r] = rank_work(rank).alloc(DType::I32, {count});
+            CUDA_CHECK(cudaMemcpyAsync(columns[r].data, host.data(), columns[r].bytes(),
+                                       cudaMemcpyHostToDevice, rank_stream(rank)));
+            const Tensor& merged = rank == 0 ? image->embeddings : image->peer_embeddings;
+            rows[r]              = merged.slice(1, merged_begin, count);
+        }
+        return true;
+    };
     const auto run = [&](std::int32_t first, std::int32_t n, RankTensors& out, bool append_only) {
+        RankTensors image_rows, image_cols;
+        const bool has_image = image_columns(first, n, image_rows, image_cols);
+        std::array<const Tensor*, 2> rows_by_rank{}, cols_by_rank{};
+        if (has_image) {
+            for (int rank = 0; rank < ranks; ++rank) {
+                const auto r    = static_cast<std::size_t>(rank);
+                rows_by_rank[r] = &image_rows[r];
+                cols_by_rank[r] = &image_cols[r];
+            }
+        }
         std::array<std::array<Tensor, 3>, 2> operands;
         const RankTensors pos = cols(positions, 0, first, n);
         for (int rank = 0; rank < ranks; ++rank) {
@@ -1115,7 +1168,8 @@ void TextContext::mtp_prompt_chunk(std::span<const int> prompt, std::uint32_t ba
         columns.max_visible = max_visible;
         columns.prefill     = true;
         mtp_columns(cols(ids, 0, first, n), cols(xf, 1, first, n), out, columns,
-                    {operands[0].data(), operands[1].data()}, append_only);
+                    {operands[0].data(), operands[1].data()}, append_only, rows_by_rank,
+                    cols_by_rank);
     };
     if (append > 0) {
         RankTensors none;
