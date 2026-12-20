@@ -7,7 +7,7 @@ implements it. The family reuses the Engine cores, the Ops and the artifact laye
 helper of `src/models/qwen3_5/` (the draft shortlist split). Its Program and storage follow the
 Qwen Program's contract, its routed-expert backends the Qwen4Exp ones
 ([Qwen4Exp reference](qwen4-exp-model.md)), and its frontend publishes the Qwen 3.5
-prepared-prompt shape without the vision fields.
+prepared-prompt shape. Images go through the release's Pixtral tower ([Vision](#vision)).
 
 [Engine architecture](engine-architecture.md) defines ownership and execution;
 [artifact container](artifact-container.md) the stored objects and bindings;
@@ -23,7 +23,7 @@ The upstream authority is Mistral's vLLM implementation of the checkpoint
 
 | Supported | Not supported |
 |---|---|
-| Text generation and CausalScoring through the public Engine (`ninfer-serve`, `ninfer-perplexity`) | Images and video (no vision component) |
+| Text generation and CausalScoring through the public Engine (`ninfer-serve`, `ninfer-perplexity`); images in user messages with the `vision` component and `--vision` ([Vision](#vision)) | Video; images outside user messages; CausalScoring of prompts with images |
 | `--tp 1` and `--tp 2` on compute capability 12.0; the released model's routed-expert banks take about 50 GB of host memory | `--kv-dtype` other than `bf16` (the KV formats are the config's), `--elastic`, lossy prefill modes, `--rope-yarn-factor` |
 | `--max-concurrency 1` to `8` with prefix reuse at any width ([Several requests](#several-requests)) | More than 8 requests at a time |
 | Speculative decoding with the checkpoint's MTP layer (artifact component `mtp`): `--spec mtp --draft-tokens K`, with `--prompt-lookup`, `--adaptive-draft N` and `--round-columns N` | `--spec dflash2`, `--spec auto`, `--lm-head-draft` |
@@ -667,3 +667,34 @@ frozen expert residency), needs only that proof.
 | `src/ops/linear/bf16/shapes/mistral5.cu`, `src/ops/linear/mxfp8/mxfp8_dispatch.cpp` | the family's BF16 shapes and MXFP8 problems |
 | `tools/convert/mistral5.py`, `mistral5_recipes.py`; `tools/ref_m5/`; `tools/m5_draft_shortlist.py`, `tools/m5_slot_curves.py` | checkpoint adapter and recipe; conversion check, tokenizer fixtures; draft shortlist; per-layer slot curves |
 | `tests/models/mistral5/` | config, shard map, decoder state, loading, frontend, experts, forward and Engine drivers, MTP and prefix-reuse tests |
+
+## Vision
+
+The release's vision encoder is a Pixtral tower (`params.json`'s `vision_encoder`): patches of 14 pixels, 30 blocks of
+width 2048 (16 heads of 128, RMSNorm, SwiGLU 6144) with Pixtral's 2-D RoPE (pairs 0..31 rotate by the patch row,
+32..63 by its column, `rope_pixtral_2d`), `pre_mm_projector_norm`, a 2 x 2 patch merger (8192 to 2048) and an adapter
+to the text width (2048 to 3072, tanh GELU, 3072 to 3072). `tools/convert/mistral5_vision.py` writes it as the
+`vision` component in BF16, q|k|v and gate|up stacked, the merger's columns reordered from the checkpoint's
+`d * 4 + k` to `k * Hv + d` so that the merge is a reshape of four consecutive patch columns
+([`vision_config.h`](../../src/models/mistral5/vision_config.h) holds the geometry the loader checks).
+
+- **Preprocessing** ([`frontend/processor.cpp`](../../src/models/mistral5/frontend/processor.cpp)) is
+  mistral_common's `ImageEncoder`: alpha over white, the longer side capped at 1540 with Python's half-to-even
+  rounding, a grid of `ceil(w / 28) x ceil(h / 28)` merged tokens, OpenCV INTER_AREA with OpenCV's own scale
+  (`1 / (out / in)`), CLIP normalization, the patch rows in merge-block order.
+- **Tokens:** each row of merged tokens is `[IMG]` (id 10) per token and `[IMG_BREAK]` (12), the last break replaced
+  by `[IMG_END]` (13); every row of `[IMG]` is one token span of the item. Chat format v15 joins the text parts of a
+  message with nothing and messages with `\n\n`; an image ends a text run, and `_maybe_put_image_first` moves a
+  single trailing image before the text.
+- **Encoder** ([`execution/vision.cpp`](../../src/models/mistral5/execution/vision.cpp)): the weights are
+  HostMapped and stream stage by stage (the patch embedding; per block the attention, gate|up, down; the merger; the
+  adapter) through two 48 MiB slots of the encoding rank's workspace on a copy stream, so the tower holds no VRAM
+  between images. At `--tp 2` the other rank receives the merged embeddings (vision::PrefillSession).
+- **Prefill:** `Forward::embed` scatters the item's rows into the token embeddings before the wide residual; the MTP
+  layer's shifted input reads the same rows one column earlier (a chunk cut before an image ends one column early so
+  that column runs in the image's chunk). The resident prefix identity mixes each image's identity after its last
+  row, so two images of one size never share a cached prefix; sequences with images stay off the disk tier, whose
+  blocks are keyed by token ids.
+- **Validation:** the tower against vLLM's Pixtral in BF16 (`tests/models/mistral5/m5_vision_driver.cpp`, not in
+  ctest): the output is within the BF16 reference's own distance from FP32 (0.139 vs 0.140 relative L2); the
+  preprocessing against mistral_common (`m5_processor_check.cpp`): the same grids, values within BF16 rounding.

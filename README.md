@@ -505,6 +505,13 @@ experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to M
     --recipe mistral5_nano --components text,mtp --device cpu --name nemochonk_nano_95b_a7b_mxfp4_a16 \
     --out models/nemochonk_nano_95b_a7b_mxfp4_a16.ninfer
   ```
+- **Images:** the artifact is text only. `python3 tools/capy_flash/add_vision.py --text <artifact> --checkpoint <dir with params.json and the
+  tower's safetensors> --out <dir>` writes a copy of the artifact with the release's Pixtral tower (component
+  `vision`, BF16, 3.3 GB); serve it with `--vision --vision-device N`. The tower stays in page-locked RAM and streams
+  through two 48 MiB slots of the encoding GPU while an image encodes (about 0.15-0.6 s per image), so it takes no
+  expert cache beyond 118 MiB of workspace (decode about 1 % slower). Images in user messages, up to 1540 px a side
+  (55 x 55 merged tokens), preprocessed as mistral_common does (OpenCV INTER_AREA, CLIP normalization); prompts with
+  images stay off the disk tier. Checked at `--tp 1` and `--tp 2`.
 - **Launch:**
   ```bash
   curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/install.sh | bash -s -- --model nemochonk-nano
@@ -901,7 +908,8 @@ Claude Opus 5): [agentic coding bench](docs/reports/agentic-bench.md).
   accepted; `--spec auto`, the launcher's default, stays a few per cent below the better of the two drafters on
   answers about long documents (at worst 11 %); with LoopCD both drafters fit 229,376 tokens of context, not 253,952;
   the full list is in [its section](#inkling-2-mini).
-- NemoChonk Nano: text only (the release's vision tower is not served), two 16 GB GPUs and about 60 GiB of free RAM
+- NemoChonk Nano: images only with the release's tower added to the artifact (`add_vision.py`), two 16 GB GPUs and
+  about 60 GiB of free RAM
   (one GPU: a 64 GB machine, half the decode speed),
   no structured output, accuracy measured on the first 330 GSM8K and 252 MMLU-Pro questions only; at temperature 0 the
   text with MTP can part from the text without drafts at near-ties; past about 350,000 tokens a single instruction at
