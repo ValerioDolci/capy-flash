@@ -508,8 +508,8 @@ experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to M
 - **Images:** the artifact is text only. `python3 tools/capy_flash/add_vision.py --text <artifact> --checkpoint <dir with params.json and the
   tower's safetensors> --out <dir>` writes a copy of the artifact with the release's Pixtral tower (component
   `vision`, BF16, 3.3 GB); serve it with `--vision --vision-device N`. The tower stays in page-locked RAM and streams
-  through two 48 MiB slots of the encoding GPU while an image encodes (about 0.15-0.6 s per image). With the
-  launcher's flags the encoding GPU's workspace grows 118 MiB and the other GPU's 18 MiB (the tower's work reuses
+  through two 48 MiB slots of the encoding GPU while an image encodes (about 0.1-0.4 s per image). With the
+  launcher's flags the encoding GPU's workspace grows about 170 MiB and the other GPU's about 50 MiB (the tower's work reuses
   the prefill workspace, so the growth depends on the prefill chunk); decode about 1 % slower. The tower adds
   3.3 GiB of page-locked RAM. Images in user messages, up to 1540 px a side
   (55 x 55 merged tokens), preprocessed as mistral_common does (OpenCV INTER_AREA, CLIP normalization); prompts with

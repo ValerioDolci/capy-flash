@@ -691,7 +691,9 @@ to the text width (2048 to 3072, tanh GELU, 3072 to 3072). `tools/convert/mistra
   HostMapped and stream stage by stage (the patch embedding; per block the attention, gate|up, down; the merger; the
   adapter) through two 48 MiB slots of the encoding rank's workspace on a copy stream, so the tower holds no VRAM
   between images. At `--tp 2` the other rank receives the merged embeddings (vision::PrefillSession).
-- **Prefill:** `Forward::embed` scatters the item's rows into the token embeddings before the wide residual; the MTP
+- **Prefill:** a chunk reads every image whose rows start in it while they fit a handoff of 8192 merged
+  tokens, side by side (`vision::PrefillSession::enable_multi_item`); `Forward::embed` scatters their rows
+  into the token embeddings before the wide residual; the MTP
   layer's shifted input reads the same rows one column earlier (a chunk cut before an image ends one column early so
   that column runs in the image's chunk). The resident prefix identity mixes each image's identity after its last
   row, so two images of one size never share a cached prefix; sequences with images stay off the disk tier, whose
