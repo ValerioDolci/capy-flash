@@ -23,6 +23,10 @@
 #include <vector>
 
 namespace ninfer::models::mistral5::detail {
+
+// The merged image tokens one prefill chunk holds (WorkspacePlan::handoff_tokens).
+constexpr std::uint32_t kM5ChunkImageTokens = 8192;
+
 namespace {
 
 using execution::dimension;
@@ -465,9 +469,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     if (plan.inputs.features.vision) {
         const auto& vision_config = plan.inputs.parameters->model.config().vision;
         if (!vision_config) { throw std::logic_error("Mistral 5 Vision has no tower config"); }
-        const std::uint32_t items =
-            std::min(plan.inputs.max_vision_item_tokens, plan.inputs.capacity);
-        out.vision = execution::plan_vision_workspace(*vision_config, items, out.general_capacity);
+        const std::uint32_t items = std::min(plan.inputs.max_vision_item_tokens, plan.inputs.capacity);
+        // Several images per prefill chunk: a handoff of kM5ChunkImageTokens merged tokens (an
+        // agent's screenshots, ~1,700 tokens each at 1920 x 1080), at least one item's.
+        out.vision = execution::plan_vision_workspace(
+            *vision_config, items, out.general_capacity, std::max(items, kM5ChunkImageTokens));
         out.capacity = std::max(out.capacity, out.vision->capacity_bytes);
         if (plan.inputs.tp == 2) {
             out.vision_receiver = vision::plan_receiver_workspace(*out.vision);

@@ -202,13 +202,15 @@ std::vector<std::int32_t> vision_patch_positions(std::int32_t rows, std::int32_t
 
 vision::WorkspacePlan plan_vision_workspace(const VisionConfig& config,
                                             std::uint32_t max_merged_tokens,
-                                            std::size_t general_capacity_bytes) {
+                                            std::size_t general_capacity_bytes,
+                                            std::uint32_t handoff_tokens) {
     const TowerLayout layout =
         tower_layout(config, static_cast<std::uint64_t>(max_merged_tokens) * config.merge_area());
     vision::WorkspacePlan out = vision::plan_encoder_workspace(
         dimension(config.text_hidden_size, "output width"), max_merged_tokens,
         general_capacity_bytes, layout.floor_bytes);
     vision::complete_encoder_workspace(out, layout.bytes);
+    if (handoff_tokens != 0) { vision::reserve_multi_item_handoff(out, handoff_tokens); }
     return out;
 }
 
@@ -256,10 +258,19 @@ void VisionEncoder::encode_image(const VisionConfig& config, const VisionHostWei
         throw std::invalid_argument("Mistral 5 vision: the image's patches or the tower's blocks "
                                     "do not match its grid and config");
     }
-    const Tensor planned = vision::bind_handoff(workspace, plan, merged);
-    if (output.dtype != DType::BF16 || output.data != planned.data ||
-        output.ne[0] != planned.ne[0] || output.ne[1] != planned.ne[1] || output.ne[2] != 1 ||
-        output.ne[3] != 1 || !output.is_contiguous() || layout.bytes > plan.encode_peak_bytes ||
+    // The output is one item's place in the handoff: its start (the encode may overlay the rest of
+    // a one-item handoff), or any place of a multi-item handoff past the encode region.
+    const Tensor planned      = vision::bind_handoff(workspace, plan, merged);
+    const auto* handoff_begin = static_cast<const std::byte*>(planned.data);
+    const auto* out_begin     = static_cast<const std::byte*>(output.data);
+    const bool placed =
+        out_begin == handoff_begin ||
+        (plan.handoff_tokens != 0 && out_begin > handoff_begin &&
+         out_begin + output.bytes() <= handoff_begin + plan.handoff_capacity_bytes &&
+         layout.bytes <= plan.handoff_offset_bytes);
+    if (output.dtype != DType::BF16 || !placed || output.ne[0] != planned.ne[0] ||
+        output.ne[1] != planned.ne[1] || output.ne[2] != 1 || output.ne[3] != 1 ||
+        !output.is_contiguous() || layout.bytes > plan.encode_peak_bytes ||
         layout.floor_bytes > plan.handoff_offset_bytes) {
         throw std::invalid_argument("Mistral 5 vision: the output is not the item's planned "
                                     "handoff, or the image exceeds the workspace plan");

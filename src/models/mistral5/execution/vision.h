@@ -80,9 +80,12 @@ public:
 
 // The encoding rank's regions for images of up to `max_merged_tokens` merged tokens in a workspace
 // whose first `general_capacity_bytes` the forward uses (see Inkling 2's plan_vision_workspace).
+// `handoff_tokens` > 0: a multi-item handoff of that many merged tokens past the encode region
+// (vision::reserve_multi_item_handoff), for several images per prefill chunk.
 [[nodiscard]] vision::WorkspacePlan plan_vision_workspace(const VisionConfig& config,
                                                           std::uint32_t max_merged_tokens,
-                                                          std::size_t general_capacity_bytes);
+                                                          std::size_t general_capacity_bytes,
+                                                          std::uint32_t handoff_tokens = 0);
 
 // The encoder of one device: its copy stream and the slots' events. Not thread-safe; one image at
 // a time.

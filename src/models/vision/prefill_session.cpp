@@ -124,6 +124,18 @@ void complete_encoder_workspace(WorkspacePlan& plan, std::size_t encode_peak_byt
                                                 plan.handoff_capacity_bytes, "workspace capacity"));
 }
 
+void reserve_multi_item_handoff(WorkspacePlan& plan, std::uint32_t tokens) {
+    if (plan.general_capacity_bytes == 0 || tokens < plan.max_merged_tokens) {
+        throw std::invalid_argument("Vision multi-item handoff is smaller than one item");
+    }
+    plan.handoff_tokens       = tokens;
+    plan.handoff_offset_bytes = align_up(std::max(plan.handoff_offset_bytes, plan.encode_peak_bytes),
+                                         kWorkspaceAlignment, "multi-item handoff offset");
+    plan.handoff_capacity_bytes = output_handoff_bytes(plan.output_hidden, tokens);
+    plan.capacity_bytes = checked_add(plan.handoff_offset_bytes, plan.handoff_capacity_bytes,
+                                      "workspace capacity");
+}
+
 WorkspacePlan plan_receiver_workspace(const WorkspacePlan& encoder) {
     if (encoder.general_capacity_bytes == 0 || encoder.handoff_capacity_bytes == 0) {
         throw std::invalid_argument("Vision receiver needs a complete encode workspace plan");
@@ -137,17 +149,21 @@ WorkspacePlan plan_receiver_workspace(const WorkspacePlan& encoder) {
     return out;
 }
 
-Tensor bind_handoff(DeviceSpan workspace, const WorkspacePlan& plan, std::size_t merged_tokens) {
+Tensor bind_handoff(DeviceSpan workspace, const WorkspacePlan& plan, std::size_t merged_tokens,
+                    std::size_t token_offset) {
+    const std::size_t limit = plan.handoff_tokens != 0 ? plan.handoff_tokens : plan.max_merged_tokens;
     if (workspace.data == nullptr || workspace.bytes < plan.capacity_bytes || merged_tokens == 0 ||
-        merged_tokens > plan.max_merged_tokens) {
+        token_offset > limit || merged_tokens > limit - token_offset) {
         throw std::invalid_argument("Vision output binding exceeds its workspace plan");
     }
-    const std::size_t bytes = output_handoff_bytes(plan.output_hidden, merged_tokens);
-    if (bytes > plan.handoff_capacity_bytes) {
+    const std::size_t token_bytes = static_cast<std::size_t>(plan.output_hidden) * 2U;
+    const std::size_t offset      = checked_mul(token_offset, token_bytes, "handoff offset");
+    const std::size_t bytes = checked_mul(merged_tokens, token_bytes, "handoff binding");
+    if (offset + bytes > plan.handoff_capacity_bytes) {
         throw std::logic_error("Vision output binding exceeds its handoff region");
     }
     TensorRegion region;
-    region.region = LayoutRegion{plan.handoff_offset_bytes, bytes, kWorkspaceAlignment};
+    region.region = LayoutRegion{plan.handoff_offset_bytes + offset, bytes, 2};
     region.dtype  = DType::BF16;
     region.shape  = {plan.output_hidden, static_cast<std::int32_t>(merged_tokens), 1, 1};
     return region.bind(workspace);
@@ -280,6 +296,106 @@ void PrefillSession::encode_on_ranks(std::uint32_t item, std::span<const std::ui
     copied_->wait(encoder.device->stream);
 }
 
+void PrefillSession::enable_multi_item(std::uint32_t tokens) {
+    const int rank_count = tensor_parallel_ ? 2 : 1;
+    for (int rank = 0; rank < rank_count; ++rank) {
+        const WorkspacePlan& plan = *ranks_[static_cast<std::size_t>(rank)].plan;
+        if (tokens == 0 || plan.handoff_tokens < tokens) {
+            throw std::invalid_argument("Vision multi-item chunks exceed a rank's handoff");
+        }
+    }
+    multi_tokens_ = tokens;
+}
+
+void PrefillSession::encode_item(std::uint32_t item, Tensor& output, Tensor& peer_output) {
+    const std::span<const std::uint16_t> patches = payloads_[item]->span();
+    if (tensor_parallel_) {
+        encode_on_ranks(item, patches, output, peer_output);
+    } else {
+        timers_.emplace_back(*ranks_[0].device);
+        timers_.back().start();
+        encode_(item, patches, output, ranks_[0]);
+        timers_.back().record_stop();
+        dump_encoded_item(items_[item], patches, output, *ranks_[0].device);
+    }
+    encoded_payloads_pending_release_.push_back(item);
+}
+
+void PrefillSession::move_rows(std::size_t from, std::size_t to, std::size_t tokens) {
+    const int rank_count = tensor_parallel_ ? 2 : 1;
+    const std::size_t step = from - to; // pieces of this many tokens never overlap
+    const ScopedCurrentDevice restore;
+    for (int rank = 0; rank < rank_count; ++rank) {
+        const Rank& binding = ranks_[static_cast<std::size_t>(rank)];
+        ScopedCurrentDevice::select(binding.device->device);
+        for (std::size_t done = 0; done < tokens; done += step) {
+            const std::size_t n = std::min(step, tokens - done);
+            const Tensor source = bind_handoff(binding.workspace, *binding.plan, n, from + done);
+            const Tensor target = bind_handoff(binding.workspace, *binding.plan, n, to + done);
+            CUDA_CHECK(::ninfer::memcpy_device_async(target.data, source.data, source.bytes(),
+                                                     binding.device->stream));
+        }
+    }
+}
+
+Chunk PrefillSession::prepare_multi(std::uint32_t begin, std::uint32_t end) {
+    while (next_use_ < uses_.size() && uses_[next_use_].end <= begin) { ++next_use_; }
+    // The items whose spans start before the chunk's end, while their tokens fit the handoff.
+    std::vector<std::size_t> spans;
+    std::size_t tokens = 0;
+    for (std::size_t i = next_use_; i < uses_.size() && uses_[i].begin < end; ++i) {
+        const std::size_t count = positions_[i].size();
+        if (tokens + count > multi_tokens_) {
+            if (spans.empty()) { throw std::logic_error("Vision item exceeds the handoff"); }
+            end = std::min(end, uses_[i].begin);
+            break;
+        }
+        spans.push_back(i);
+        tokens += count;
+    }
+    if (end <= begin) { throw std::logic_error("Vision chunk cap made no forward progress"); }
+    if (spans.empty()) {
+        return Chunk{static_cast<std::int32_t>(end - begin), std::nullopt, {}, {}, {}};
+    }
+    // Place them side by side from the handoff's start; only the first can be there already (the
+    // item the previous chunk ended in), and it moves first so that no encode overwrites it.
+    std::vector<Placed> placed;
+    chunk_positions_.clear();
+    std::size_t offset = 0;
+    for (const std::size_t i : spans) {
+        const std::size_t count = positions_[i].size();
+        const auto found = std::find_if(placed_.begin(), placed_.end(),
+                                        [&](const Placed& p) { return p.use == i; });
+        if (found != placed_.end()) {
+            if (found->offset != offset) {
+                if (found->offset < offset) {
+                    throw std::logic_error("Vision handoff placement moves an item forward");
+                }
+                move_rows(found->offset, offset, count);
+            }
+        } else {
+            Tensor output      = bind_handoff(ranks_[0].workspace, *ranks_[0].plan, count, offset);
+            Tensor peer_output = tensor_parallel_
+                                     ? bind_handoff(ranks_[1].workspace, *ranks_[1].plan, count, offset)
+                                     : Tensor{};
+            encode_item(uses_[i].item, output, peer_output);
+        }
+        placed.push_back(Placed{i, offset, count});
+        chunk_positions_.insert(chunk_positions_.end(), positions_[i].begin(), positions_[i].end());
+        offset += count;
+    }
+    placed_ = std::move(placed);
+    const std::size_t token_bytes = static_cast<std::size_t>(ranks_[0].plan->output_hidden) * 2U;
+    active_item_          = uses_[spans.back()].item;
+    active_handoff_bytes_ = offset * token_bytes;
+    handoff_peak_bytes_   = std::max(handoff_peak_bytes_, active_handoff_bytes_);
+    Tensor all  = bind_handoff(ranks_[0].workspace, *ranks_[0].plan, offset, 0);
+    Tensor peer = tensor_parallel_ ? bind_handoff(ranks_[1].workspace, *ranks_[1].plan, offset, 0)
+                                   : Tensor{};
+    return Chunk{static_cast<std::int32_t>(end - begin), uses_[spans.front()].item,
+                 chunk_positions_, all, peer};
+}
+
 Chunk PrefillSession::prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length) {
     if (nominal_length == 0 || begin >= prompt_tokens_) {
         throw std::invalid_argument("Vision chunk range is empty or outside the prompt");
@@ -288,6 +404,7 @@ Chunk PrefillSession::prepare_chunk(std::uint32_t begin, std::uint32_t nominal_l
         static_cast<std::uint64_t>(begin) + static_cast<std::uint64_t>(nominal_length);
     std::uint32_t end =
         static_cast<std::uint32_t>(std::min<std::uint64_t>(nominal_end64, prompt_tokens_));
+    if (multi_tokens_ != 0) { return prepare_multi(begin, end); }
 
     while (next_use_ < uses_.size() && uses_[next_use_].end <= begin) { ++next_use_; }
     const UseSpan* active = nullptr;
@@ -338,6 +455,7 @@ void PrefillSession::release_encoded_payloads() noexcept {
 
 void PrefillSession::retire_handoff() noexcept {
     active_item_.reset();
+    placed_.clear();
     active_handoff_bytes_ = 0;
 }
 

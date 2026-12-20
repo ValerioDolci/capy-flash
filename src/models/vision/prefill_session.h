@@ -36,6 +36,9 @@ struct WorkspacePlan {
     std::size_t handoff_offset_bytes   = 0;
     std::size_t handoff_capacity_bytes = 0;
     std::size_t capacity_bytes         = 0;
+    // A multi-item handoff (reserve_multi_item_handoff): the merged tokens it holds for the
+    // items of one chunk, side by side; 0 for one item of up to max_merged_tokens.
+    std::uint32_t handoff_tokens = 0;
 };
 
 // The encoding rank's plan for items of up to `max_merged_tokens` merged tokens of width
@@ -48,6 +51,9 @@ struct WorkspacePlan {
                                                    std::size_t general_capacity_bytes,
                                                    std::size_t encoder_floor_bytes);
 void complete_encoder_workspace(WorkspacePlan& plan, std::size_t encode_peak_bytes);
+// A completed encoder plan whose handoff holds `tokens` merged tokens of several items: the
+// handoff moves past the encode region (an item encodes while the chunk's earlier items stay).
+void reserve_multi_item_handoff(WorkspacePlan& plan, std::uint32_t tokens);
 // The workspace of a tensor-parallel rank that receives the encoder's item output without
 // encoding: the same general prefix and handoff extent, with the handoff right after the prefix
 // and no encode region.
@@ -55,7 +61,7 @@ void complete_encoder_workspace(WorkspacePlan& plan, std::size_t encode_peak_byt
 // The handoff of `merged_tokens` merged embeddings, BF16 [output_hidden, merged_tokens], in
 // `workspace` planned by `plan`.
 [[nodiscard]] Tensor bind_handoff(DeviceSpan workspace, const WorkspacePlan& plan,
-                                  std::size_t merged_tokens);
+                                  std::size_t merged_tokens, std::size_t token_offset = 0);
 
 // One tensor-parallel rank's part in a Vision prefill: its device, its workspace and that
 // workspace's Vision plan.
@@ -105,6 +111,11 @@ public:
     // The chunk from `begin`, at most `nominal_length` tokens, cut before the next item's use
     // span; encodes the chunk's item when it is not the one in the handoff.
     [[nodiscard]] Chunk prepare_chunk(std::uint32_t begin, std::uint32_t nominal_length);
+    // Several items per chunk (the plans' handoff_tokens on every rank): a chunk reads every item
+    // whose span starts in it while their merged tokens fit `tokens`, side by side in the
+    // handoff in prompt order, and Chunk::token_positions / embeddings cover all of them. An item
+    // a chunk reads on from the previous one moves to the handoff's start.
+    void enable_multi_item(std::uint32_t tokens);
     // Whether one of the prefill's use spans begins at prompt position `position` (a chunk that
     // ends there was cut before that span's item).
     [[nodiscard]] bool use_begins_at(std::uint32_t position) const noexcept;
@@ -120,6 +131,11 @@ private:
     [[nodiscard]] Tensor bind_rank_output(int rank, std::size_t merged_tokens) const;
     void encode_on_ranks(std::uint32_t item, std::span<const std::uint16_t> patches,
                          Tensor& rank0_output, Tensor& peer_output);
+    void encode_item(std::uint32_t item, Tensor& output, Tensor& peer_output);
+    [[nodiscard]] Chunk prepare_multi(std::uint32_t begin, std::uint32_t end);
+    // Moves `tokens` merged tokens of the handoff from token `from` to token `to` (< from) on
+    // every rank's stream, in pieces that do not overlap.
+    void move_rows(std::size_t from, std::size_t to, std::size_t tokens);
 
     // ranks_[0] is rank 0 (the only rank at tp 1); ranks_[1] is rank 1 at tp 2.
     std::array<Rank, 2> ranks_;
@@ -142,6 +158,16 @@ private:
     std::size_t active_handoff_bytes_ = 0;
     std::vector<std::uint32_t> encoded_payloads_pending_release_;
     std::vector<CudaEventTimer> timers_;
+    // Multi-item mode: the handoff's token capacity (0: one item per chunk), the items in the
+    // handoff (use span index, token offset, merged tokens) and the chunk's positions.
+    struct Placed {
+        std::size_t use     = 0;
+        std::size_t offset  = 0;
+        std::size_t tokens  = 0;
+    };
+    std::uint32_t multi_tokens_ = 0;
+    std::vector<Placed> placed_;
+    std::vector<std::int32_t> chunk_positions_;
 };
 
 } // namespace ninfer::models::vision
