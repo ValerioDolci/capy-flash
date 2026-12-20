@@ -1207,7 +1207,10 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                         sequence.mtp_drafts.begin());
         }
         sequence.tail_hidden_valid      = true;
-        request.timings.prefill_seconds = staged.elapsed_seconds;
+        // The tower's encodes (their device timers), apart from the forward of the prompt.
+        const double vision_seconds     = staged.vision ? staged.vision->elapsed_seconds() : 0.0;
+        request.timings.vision_seconds  = vision_seconds;
+        request.timings.prefill_seconds = std::max(0.0, staged.elapsed_seconds - vision_seconds);
 
         const bool prompt_frontier_capture =
             staged.next_capture < staged.capture_groups.size() &&
