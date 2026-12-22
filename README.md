@@ -504,9 +504,10 @@ experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to M
     --recipe mistral5_nano --components text,mtp --device cpu --name nemochonk_nano_95b_a7b_mxfp4_a16 \
     --out models/nemochonk_nano_95b_a7b_mxfp4_a16.ninfer
   ```
-- **Images:** the artifact is text only. `python3 tools/capy_flash/add_vision.py --text <artifact> --checkpoint <dir
-  with params.json and the tower's safetensors> --out <dir>` writes a copy of the artifact with the release's Pixtral
-  tower (component `vision`, BF16, 3.3 GB); serve it with `--vision --vision-device N`. The tower stays in page-locked
+- **Images:** the artifact is text only; [the one with images](https://huggingface.co/Feyd89/NemoChonk-Nano-95B-A7B-Preview-Vision-capy-flash)
+  (62 GB, `hf download`; `install.sh` does not fetch it) adds the release's Pixtral tower (component `vision`, BF16,
+  3.3 GB). If you have the text one, `python3 tools/capy_flash/add_vision.py --text <artifact> --checkpoint <dir with
+  params.json and the tower's safetensors> --out <dir>` writes it. Serve it with `--vision --vision-device N`. The tower stays in page-locked
   RAM and streams through two 48 MiB slots of the encoding GPU while an image encodes (about 0.1-0.4 s per image).
   With the launcher's flags the encoding GPU's workspace grows about 170 MiB and the other GPU's about 50 MiB (the
   tower's work reuses the prefill workspace, so the growth depends on the prefill chunk); decode about 1 % slower. The
@@ -580,7 +581,7 @@ experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to M
   requests at once, temperature 0, effort `high`, 5-shot chat with lm-eval, up to 32,768 tokens per answer): GSM8K,
   the first 330 questions, 97.6 % (95 % interval 95.3-98.8); MMLU-Pro, the first 18 questions of each of its 14
   subjects (252), 82.5 % (77.4-86.7). Mistral's model card reports neither benchmark.
-- **Limits:** images only with the tower added to the artifact (**Images** above), no video; one or two GPUs; at
+- **Limits:** images only with the artifact that has the tower (**Images** above), no video; one or two GPUs; at
   temperature 0 the text can depend on the drafts per round (none, one, one to three) where two tokens are near a tie;
   no structured output, `tool_choice` automatic only; a preview; accuracy measured on the parts of GSM8K
   and MMLU-Pro above and on our [agentic bench](docs/reports/agentic-bench.md). With a single instruction at the start of a prompt longer than about
@@ -820,6 +821,11 @@ Ready to serve on Hugging Face, all in the [capy-flash collection](https://huggi
   [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Apache-2.0 with Meta's
   usage policy) and its NVFP4 drafter repackaged without requantizing; the recipe `muse_glimmer_nvfp4` with
   `--components text,dflash2` builds the same file ([below](#muse-glimmer-15)).
+- [`Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash`](https://huggingface.co/Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash)
+  (58.7 GB, text) and
+  [`Feyd89/NemoChonk-Nano-95B-A7B-Preview-Vision-capy-flash`](https://huggingface.co/Feyd89/NemoChonk-Nano-95B-A7B-Preview-Vision-capy-flash)
+  (62 GB, the same plus the release's BF16 vision tower; download by hand, serve with `--vision`): Mistral's release
+  repackaged without requantizing ([above](#nemochonk-nano)).
 
 How the engine runs these models, every server flag, the RAM tiers, the chat template and the CPU threads:
 [docs/serving/capy-flash.md](docs/serving/capy-flash.md). Environment variables and diagnostics:
@@ -924,7 +930,7 @@ Claude Opus 5): [agentic coding bench](docs/reports/agentic-bench.md).
   accepted; `--spec auto`, the launcher's default, stays a few per cent below the better of the two drafters on
   answers about long documents (at worst 11 %); with LoopCD both drafters fit 229,376 tokens of context, not 253,952;
   the full list is in [its section](#inkling-2-mini).
-- NemoChonk Nano: images only with the release's tower added to the artifact (`add_vision.py`), two 16 GB GPUs and
+- NemoChonk Nano: images only with [the artifact that has the tower](https://huggingface.co/Feyd89/NemoChonk-Nano-95B-A7B-Preview-Vision-capy-flash), two 16 GB GPUs and
   about 60 GiB of free RAM (one GPU: a 64 GB machine, half the decode speed), no structured output, accuracy measured
   on the first 330 GSM8K and 252 MMLU-Pro questions and on our agentic bench only; at temperature 0 the
   text can depend on the drafts per round at near-ties; past about 350,000 tokens a single instruction at
@@ -973,10 +979,10 @@ several conversations and requests, NemoChonk Nano with images
   With sampling, 2.1 % more tokens per round on recorded agent sessions.
 - Muse Glimmer 1.5 decodes at 174.5 tok/s with one request on short prompts, in every start of the server; it was 166 to
   170, depending on the start.
-- NemoChonk Nano reads images, with the release's tower added to the artifact (`tools/capy_flash/add_vision.py`), by
-  [@Mici81](https://github.com/Mici81) (#163).
+- NemoChonk Nano reads images, with [a new artifact](https://huggingface.co/Feyd89/NemoChonk-Nano-95B-A7B-Preview-Vision-capy-flash)
+  or the release's tower added to the one you have (`tools/capy_flash/add_vision.py`), by [@Mici81](https://github.com/Mici81) (#162).
 - NemoChonk Nano on two GPUs: decode 144.3 → 151.5 tok/s, prefill 4-6 % faster, a 60-turn tool conversation read from
-  nothing in 6.5 s instead of 25.1, by @Mici81 (#159, #161, #162); its launcher drafts one to three tokens per round, +3.5 %
+  nothing in 6.5 s instead of 25.1, by @Mici81 (#159, #161, #163); its launcher drafts one to three tokens per round, +3.5 %
   on recorded agent sessions.
 - Qwen3.8-27B and Flash-Next: the VRAM set aside for CUDA graphs follows its measured use, so configurations that fit are
   no longer refused ([#166](https://github.com/ValerioDolci/capy-flash/issues/166)).

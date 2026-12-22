@@ -112,8 +112,9 @@ at 1024). `--prefill-chunk N` after the profile fixes the chunk.
   `--max-prompt-vision-tokens`, 32,768, at least the item ceiling in force). The tower takes about 0.6 GiB of its card
   and 18 MiB of the other, so `capy-serve-inkling2-mini.sh` given `--vision` reserves a smaller context
   ([On Inkling 2 Mini](#on-inkling-2-mini)).
-- The NemoChonk Nano artifact is text only; with the release's tower added (`tools/capy_flash/add_vision.py
-  --checkpoint <release dir>`) `--vision --vision-device N` serves images. The tower's weights stay in page-locked
+- The NemoChonk Nano artifact is text only; with the separate artifact
+  `Feyd89/NemoChonk-Nano-95B-A7B-Preview-Vision-capy-flash` (download it by hand), or with the release's tower added to
+  the text one (`tools/capy_flash/add_vision.py --checkpoint <release dir>`), `--vision --vision-device N` serves images. The tower's weights stay in page-locked
   RAM (3.3 GiB) and stream to the GPU while an image encodes; with the launcher's flags the workspace grows about
   170 MiB on that GPU and about 50 MiB on the other ([On NemoChonk Nano](#on-nemochonk-nano)).
 - The Flash-Next artifacts that `install.sh` downloads are text only, and the Flash-Next profiles leave Vision off.
