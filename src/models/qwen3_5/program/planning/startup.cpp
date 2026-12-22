@@ -1591,6 +1591,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         impl->workspace = build_workspace_plan(*impl);
     }
     if (impl->inputs.use_cuda_graph) {
+        const bool qwen4 = impl->inputs.parameters->model.config().text.qwen4();
         // Definitions remain per execution profile, but only one executable is instantiated for
         // each reachable node-topology class. These bounds cover the largest profile installed in
         // each class and the driver/module state materialized while qualifying all definitions.
@@ -1618,6 +1619,12 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                             return tp2::device_tuning(impl->inputs.device)
                                 .tp2_mtp_graph_class_allowance_bytes;
                         }
+                        // One device. A dense model's executable takes the same memory at every
+                        // visible length: on an RTX 5070 Ti the whole startup of Qwen3.8-27B took
+                        // 15.5 MiB beyond its arenas with one executable, 40 MiB with eleven.
+                        // Qwen4Exp keeps the larger value past 4096 keys, which its expert slots
+                        // are sized beside.
+                        if (!qwen4) { return 12ULL * kMiB; }
                         const std::uint64_t final_visible = std::min<std::uint64_t>(
                             impl->inputs.capacity,
                             static_cast<std::uint64_t>(profile.max) + (width - 1ULL) + k);
@@ -1695,6 +1702,15 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                     "DFlash adaptive window graph allowance");
                 }
             }
+        }
+        // At tp 2 a dense model's startup, and any with DFlash2, takes more outside its graphs than
+        // the startup margin. Without DFlash2, Qwen4Exp stays within the margin at one request.
+        if (impl->inputs.tp != 1 &&
+            (!qwen4 || impl->inputs.speculative_backend == SpeculativeBackend::DFlash2)) {
+            impl->graph_allowance_bytes =
+                checked_add(impl->graph_allowance_bytes,
+                            tp2::device_tuning(impl->inputs.device).tp2_graph_base_allowance_bytes,
+                            "base graph allowance");
         }
     }
 

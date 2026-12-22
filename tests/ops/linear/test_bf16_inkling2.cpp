@@ -6,6 +6,7 @@
 // float64 oracle. The stacked projections written block by block (inkling2_projection_blocks)
 // give every block the bits of the same rows of ops::linear at T = 2..16, and decline other
 // operands.
+#include "core/settled_copy.h"
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ninfer/ops/inkling2_projection.h"
@@ -107,8 +108,8 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
         std::printf("FAIL: allocation\n");
         return 1;
     }
-    CHECK_CUDA(cudaMemcpy(w.p, wh.data(), wh.size() * 2, cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(x.p, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(ninfer::try_copy_to_device(w.p, wh.data(), wh.size() * 2));
+    CHECK_CUDA(ninfer::try_copy_to_device(x.p, xh.data(), xh.size() * 2));
     const Weight weight     = bf16_weight(w.p, n, k);
     const std::string shape = "[" + std::to_string(n) + "," + std::to_string(k) + "]";
 

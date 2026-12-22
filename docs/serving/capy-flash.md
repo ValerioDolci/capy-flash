@@ -24,7 +24,7 @@ the profile:
 | `27b` | `Feyd89/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer` | `serve-tp2.sh` | `27b` | 2 |
 | `27b-16gb` | `Feyd89/Qwen3.8-27B-GSQ-3bit-capy-flash` | `serve-27b-16gb.sh` | `27b-16gb` | 1 |
 | `qwen4-35b` | `Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash` | `serve-qwen4-35b.sh` (the artifact's chat template; `NINFER_CHAT_TEMPLATE` names another file) | `35b-a3b` | 2 |
-| `nemochonk-nano` | `Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash` | `serve-nemochonk-nano.sh` (one request at a time, 131,072-token context, MTP with one draft token over the draft shortlist beside the artifact; [KV in RAM up to 1,048,576 tokens](#on-nemochonk-nano)) | none (flags in the launcher) | 2 (1 with `NINFER_DEVICES=0`) |
+| `nemochonk-nano` | `Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash` | `serve-nemochonk-nano.sh` (one request at a time, 131,072-token context, MTP with one to three drafts per round over the draft shortlist beside the artifact, one on one GPU; [KV in RAM up to 1,048,576 tokens](#on-nemochonk-nano)) | none (flags in the launcher) | 2 (1 with `NINFER_DEVICES=0`) |
 | `muse-glimmer` | `Feyd89/Muse-Glimmer-1.5-30B-NVFP4-capy-flash` | `serve-muse-glimmer.sh` (one request at a time, BF16 KV, the artifact's DFlash2 drafter: a round of 7 drafts or an ordinary step, chosen for every step; `--spec off` after the artifact decodes without it, `--spec dflash2` drafts at every step; two ids in `NINFER_DEVICES`) | `muse-glimmer` | 2 |
 | `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` | `capy-serve-inkling2-mini.sh` (one request at a time; [images](#vision) need an artifact with its tower and `--vision --vision-device 1`, with which the launcher reserves a smaller context; both drafters (`--spec auto`), `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none; `NINFER_LOOPCD=1` turns LoopCD on; `NINFER_DEVICES=0` = one 32 GB GPU, not verified) | none (flags in the launcher) | 2 |
 
@@ -112,6 +112,10 @@ at 1024). `--prefill-chunk N` after the profile fixes the chunk.
   `--max-prompt-vision-tokens`, 32,768, at least the item ceiling in force). The tower takes about 0.6 GiB of its card
   and 18 MiB of the other, so `capy-serve-inkling2-mini.sh` given `--vision` reserves a smaller context
   ([On Inkling 2 Mini](#on-inkling-2-mini)).
+- The NemoChonk Nano artifact is text only; with the release's tower added (`tools/capy_flash/add_vision.py
+  --checkpoint <release dir>`) `--vision --vision-device N` serves images. The tower's weights stay in page-locked
+  RAM (3.3 GiB) and stream to the GPU while an image encodes; with the launcher's flags the workspace grows about
+  170 MiB on that GPU and about 50 MiB on the other ([On NemoChonk Nano](#on-nemochonk-nano)).
 - The Flash-Next artifacts that `install.sh` downloads are text only, and the Flash-Next profiles leave Vision off.
 - The Qwen4-35B-A3B artifact carries its tower (Q8); `--profile 35b-a3b` leaves Vision off. Add `--vision --vision-device 1
   --max-vision-tokens 4096` after the artifact: the tower and its encoder workspace go on the second board.
@@ -394,8 +398,16 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
 
 - NemoChonk Nano is Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`), served from its released weights:
   MXFP4 routed experts as released, the other weights BF16 or the MXFP8 words Mistral's own implementation computes
-  from them ([weight conversion](../weight-conversion.md)). Text only: the checkpoint's vision tower is not converted
-  and `--vision` stops the start.
+  from them ([weight conversion](../weight-conversion.md)). The published artifact is text only.
+- Images: `tools/capy_flash/add_vision.py --text <artifact> --checkpoint <dir with params.json and the tower's
+  safetensors> --out <dir>` writes a copy of the artifact with the release's Pixtral tower (component `vision`, BF16,
+  3.3 GB); serve it with `--vision --vision-device N`. The tower stays in page-locked RAM and streams through two 48
+  MiB slots of the encoding GPU while an image encodes (about 0.1-0.4 s per image). With the launcher's flags the
+  encoding GPU's workspace grows about 170 MiB and the other GPU's about 50 MiB (the tower's work reuses the prefill
+  workspace, so the growth depends on the prefill chunk); decode about 1 % slower. The tower adds 3.3 GiB of
+  page-locked RAM. Images in user messages, up to 1540 px a side (55 x 55 merged tokens), preprocessed as
+  mistral_common does (OpenCV INTER_AREA, CLIP normalization); prompts with images stay off the disk tier. Checked at
+  `--tp 1` and `--tp 2`.
 - One GPU (`--tp 1`, one id in the launcher's `NINFER_DEVICES`): the GPU holds every weight but the routed experts
   and a cache of them; the CPU computes the rest, so the decode is about half the two-GPU one. The launcher then
   passes `--host-kv-mib 1024 --host-state-slots 2`, and the server fits a 64 GiB memory limit (53.7 GiB in use at
@@ -406,7 +418,10 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   misses the cache is computed by the CPU (AVX-512 BF16, or AVX2 without it) with `--expert-cpu-threads`
   ([CPU expert threads](#cpu-expert-threads)), never skipped. Long prompts copy only the experts their tokens select.
 - Speculative decoding: `--spec mtp --draft-tokens K` with the checkpoint's MTP layer (one module applied up to three
-  times, so K is 1 to 3; the launcher passes 1, which decoded fastest). With
+  times, so K is 1 to 3). On two GPUs the launcher passes `--draft-tokens 1 --adaptive-draft 3`: a round verifies one
+  to three drafts, as many as their stated probabilities and the measured round times favour. Two RTX 5070 Ti, against
+  one draft per round: agent turns 150.6 -> 155.9 tok/s, prose the same; two drafts in every round lost 5 % on prose.
+  On one GPU more drafts do not pay (77.2 and 77.1 tok/s) and the launcher keeps one. With
   `<stem>.draft_shortlist.txt` beside the artifact (the published repository ships it) the MTP layer proposes only
   tokens of that list; every draft is still verified over the whole vocabulary, so the list changes which tokens can
   be drafted, not which are accepted (greedy texts with and without it part only at near-ties). A greedy text with
@@ -431,7 +446,8 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   (`--host-kv-mib 4096 --host-state-slots 8`); at `--tp 2` a parked K/V page is kept once in RAM, since both GPUs
   hold the same K/V. With `--disk-cache-dir` the conversations of more than 4,096 tokens also go to disk, after
   `--disk-cache-idle-ms` of inactivity and at a clean shutdown, and a later server resumes them from there.
-- Stops the start: `--vision`, `--lm-head-draft`, `--spec` other than `mtp` or `off`, `--draft-tokens` above 3,
+- Stops the start: `--vision` on an artifact without its `vision` component, `--lm-head-draft`, `--spec` other than
+  `mtp` or `off`, `--draft-tokens` above 3,
   `--max-concurrency` above 8, `--spec mtp` on an artifact without its `mtp` component, a `--max-context` above the
   model's 1,048,576 positions. Refused per request: structured output and grammars, `tool_choice` other than
   automatic.
@@ -440,6 +456,9 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   `low`, `high` (the default) and `max`; the server maps `none`, `minimal` and `off` to `low`, `medium` to `high` and
   `xhigh` to `max`, and `enable_thinking=false` selects `low`. Requests that set no sampling get Mistral's
   recommended temperature 1.0, top_p 1.0 and min_p 0.005. The reasoning EOS guard is off for this model.
+- A conversation that ends with an assistant message without tool calls is continued from that message, whether or
+  not the client asks for the continuation: some agentic clients end a request that way, and the format has no
+  turn to open after it.
 - Architecture, validation and limits: [Mistral 5 model reference](../maintainer/mistral5-model.md).
 
 ### On Muse Glimmer 1.5
@@ -455,16 +474,14 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
 - Attention: of the 52 layers, 39 attend over a sliding window of 2,048 tokens with RoPE, and 13 (every fourth) over
   the whole context without RoPE. The windowed layers keep a fixed ring of K/V per layer, so only the 13 global layers
   grow with the context: BF16 K/V pages of 6,656 bytes per token on each GPU. `--kv-dtype` must be `bf16`.
-- Context: `--max-context` up to the model's 1,048,576 positions. The profile's 786,432 leave 1.89 GiB free on
-  each 16 GB GPU after startup (the startup line `capacity | KV … | free …`). The whole 1,048,576 fits two GPUs that
-  run nothing else, with about 0.25 GiB free on each (1.62 GiB more of K/V pages per GPU):
+- Context: `--max-context` up to the model's 1,048,576 positions. The profile's 786,432 leave about 1.5 GiB free on
+  each 16 GB GPU after startup (the startup line `capacity | KV … | free …`), with 430 MiB in the further state images
+  of the context cache (below). The whole 1,048,576 fits two GPUs that run nothing else, with about 0.2 GiB free on
+  each (1.62 GiB more of K/V pages per GPU):
 
   ```bash
   NINFER_MAX_CONTEXT=1048576 ./serve-muse-glimmer.sh /path/to/muse-glimmer-1.5-nvfp4.ninfer
   ```
-
-  At such contexts a round of drafts costs much more than an ordinary step (below), so `--spec auto` takes ordinary
-  steps unless the answer gets many drafts accepted.
 - Precision: the feed-forward projections run W4A4 with the checkpoint's static activation scales on prompt chunks of
   more than 16 tokens, and with BF16 activations (W4A16) when decoding and verifying drafts; the attention
   projections, the token embedding and the output head are W4A16. The output head applies the checkpoint's output
@@ -475,30 +492,44 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   head. A verified position computes the same bits as a decode step, so the greedy text is the same with and without
   the drafter; with sampling, every token is drawn on the host from the target's FP32 logits and a draft is kept only
   where it equals that draw. `--spec mtp` and `--lm-head-draft` stop the start.
-  A round verifies K + 1 positions over the whole context, so its cost grows with the context much faster than an
-  ordinary step's: `--spec auto --draft-tokens K` (K from 1 to 7) chooses for every step a round or an ordinary step,
-  weighing how many drafts the answer gets accepted against what a round and a step cost at its context (the engine
-  times both at startup and while it runs; [Muse Glimmer model reference](../maintainer/glimmer-model.md#choosing-the-step---spec-auto)).
-  `--profile muse-glimmer` adds `--spec auto --draft-tokens 7` when the artifact has the drafter; `--spec dflash2`
-  drafts at every step, `--spec off` decodes without drafts. Measured on two RTX 5070 Ti (one request, 256 tokens,
-  T 0): about 2.7 times `--spec off` on short prompts and 2.2 times at 67k tokens, as `--spec dflash2`; at 523k
-  tokens 0.98 to 1.29 times `--spec off` by text, where `--spec dflash2` would be 0.88 to 1.30 (from its
-  measured round cost); from about 1M tokens as `--spec off`.
-- Several requests: `--max-concurrency` up to 16 with `--no-prefix-reuse`; the requests share a pool of K/V pages of
-  `--kv-capacity` tokens (default `--max-context`) and decode together in one forward per step. The drafter follows one
-  of them and stops following it once it decodes together with others. The context cache serves one request at a
-  time: a `--max-concurrency` above 1 without `--no-prefix-reuse` stops the start with `Glimmer with
-  --max-concurrency above 1 has no context cache: pass --no-prefix-reuse`. With the launcher:
+  `--spec auto --draft-tokens K` (K from 1 to 7) chooses for every step a round or an ordinary step, weighing how many
+  drafts the answer gets accepted against what a round and a step cost at its context (the engine times both at
+  startup and while it runs; [Muse Glimmer model
+  reference](../maintainer/glimmer-model.md#choosing-the-step---spec-auto)). `--profile muse-glimmer` adds `--spec
+  auto --draft-tokens 7` when the artifact has the drafter; `--spec dflash2` drafts at every step, `--spec off`
+  decodes without drafts. A round of 7 drafts costs 1.5 to 1.6 ordinary steps at every context up to 786k tokens on
+  two RTX 5070 Ti, so it pays from about 0.6 accepted drafts; our texts got 1.5 to 4 accepted. About 2.7 times `--spec
+  off` on short prompts (one request, 256 tokens, T 0).
+- Several requests: `--max-concurrency` up to 16 (the profile runs one at a time); the requests share a pool of K/V
+  pages of `--kv-capacity` tokens (default `--max-context`) and decode together in one forward per step. Up to four
+  requests also draft together, within 16 verified positions per round: 7 drafts each for two, 4 for three, 3 for
+  four; five or more take ordinary steps. The text of a greedy request stays the one it gets alone. Each request the
+  server can run takes 24 MiB more per GPU for the drafter. With the launcher:
 
   ```bash
-  ./serve-muse-glimmer.sh /path/to/muse-glimmer-1.5-nvfp4.ninfer --max-concurrency 3 --no-prefix-reuse
+  ./serve-muse-glimmer.sh /path/to/muse-glimmer-1.5-nvfp4.ninfer --max-concurrency 3
   ```
-- The context cache (one request at a time, the profile's setting) keeps the last conversation on the GPUs, so a
-  follow-up that extends it reuses its prefix. It has no Host or disk tier: `--disk-cache-dir` stops the start.
+- The context cache keeps several conversations on the GPUs, so agents or chats that take turns or run together each
+  reuse their own prefix: a follow-up reads only what is new, also when other requests ran in between or are writing.
+  One request at a time continues a conversation: a second one that arrives while the first runs reads its whole
+  prompt after the shared part. Conversations that start with the same system message and tools share them from 1,024
+  tokens on (agents and sub-agents of one program): the first one reads them, the others start from their end, also
+  when they arrive together: they wait while the first reads its prompt. When every state image is taken, a new system
+  message is kept only once a second conversation brings it: that one reads it again, the third starts from it. The
+  conversations and the running requests share the K/V pool; when it is full, the conversations that cost least to
+  read again and that nobody has returned to for longest go first. Requests wait in the queue while the running ones
+  need the room; when these alone fill the pool, an answer ends where its pages do (`finish_reason`
+  `kv_cache_capacity` in the request log): raise `--kv-capacity`. Each conversation also takes one or two state images
+  of 61 MiB per GPU, for the end of its last answer and of its last prompt, and each shared system message one, out of
+  those beyond `--max-concurrency`: `--device-state-slots` (default 8 with two GPUs, or twice `--max-concurrency` when
+  that is more) says how many there are at most (the startup line `context cache` how many there are), fewer where a
+  long `--max-context` leaves no room for them (one or two at 1,048,576, enough for one conversation, or for two from
+  the end of their prompts). To keep more or longer conversations raise `--max-context`, or `--kv-capacity` with
+  several requests. `--no-prefix-reuse` turns the cache off. No Host or disk tier: `--disk-cache-dir` stops the start.
 - Stops the start: `--vision`, `--loopcd`, `--mask-scripts`, a `--kv-dtype` other than `bf16`, `--spec` other than
-  `dflash2`, `auto` or `off`, `--draft-tokens` above 15 (above 7 with `--spec auto`), `--lm-head-draft`, `--max-concurrency` above 16 or above 1 without
-  `--no-prefix-reuse`, `--disk-cache-dir`, a `--max-context` above the model's 1,048,576 positions. Refused per
-  request: structured output and grammars, `tool_choice` other than automatic.
+  `dflash2`, `auto` or `off`, `--draft-tokens` above 15 (above 7 with `--spec auto`), `--lm-head-draft`,
+  `--max-concurrency` above 16, `--disk-cache-dir`, a `--max-context` above the model's 1,048,576 positions. Refused
+  per request: structured output and grammars, `tool_choice` other than automatic.
 - Chat format: the checkpoint's own Jinja template and tokenizer, carried in the artifact. The model addresses each
   message (`to=self` for its reasoning, `to=user` for the answer, the tool's name for a call); the server returns the
   reasoning as reasoning content, the answer as content and the calls as tool calls (one call per message, several

@@ -1,10 +1,12 @@
 // ninfer::ops - moe_sigmoid_route: validate the public contract, launch.
 #include "ninfer/ops/moe_sigmoid_route.h"
 
+#include "ops/common/validate.h"
 #include "ops/moe_sigmoid_route/launch.h"
 
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
@@ -30,7 +32,7 @@ bool matrix(const Tensor& t, std::int32_t rows, std::int32_t columns) {
 
 void moe_sigmoid_route(const Tensor& x, const Tensor& router, const Tensor& bias,
                        std::int32_t top_k, float route_scale, Tensor& ids, Tensor& weights,
-                       cudaStream_t stream, const Tensor* valid_columns) {
+                       cudaStream_t stream, const Tensor* valid_columns, const Tensor* workspace) {
     require_dense(x, DType::BF16, "x");
     require_dense(router, DType::FP32, "router");
     require_dense(bias, DType::FP32, "bias");
@@ -52,8 +54,19 @@ void moe_sigmoid_route(const Tensor& x, const Tensor& router, const Tensor& bias
                     columns % valid_columns->ne[0] == 0,
                 "valid columns must be [B] with B dividing T");
     }
+    if (workspace != nullptr) {
+        require(workspace->dtype == DType::FP32 && workspace->data != nullptr &&
+                    workspace->is_contiguous() &&
+                    workspace->numel() >= moe_sigmoid_route_workspace_elements(experts, columns),
+                "workspace must be contiguous FP32 with at least 2*E*T elements");
+        const std::initializer_list<const Tensor*> operands{&x, &router, &bias, &ids, &weights};
+        for (const Tensor* operand : operands) {
+            require(!detail::overlaps(*workspace, *operand),
+                    "workspace must not overlap the operands");
+        }
+    }
     detail::moe_sigmoid_route_launch(x, router, bias, top_k, route_scale, ids, weights,
-                                     valid_columns, stream);
+                                     valid_columns, workspace, stream);
 }
 
 } // namespace ninfer::ops

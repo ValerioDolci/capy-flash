@@ -1,5 +1,8 @@
 #pragma once
 #include "models/mistral5/execution/draft_shortlist.h"
+#include "models/mistral5/execution/vision.h"
+#include "models/vision/prefill_plan.h"
+#include "models/vision/prefill_session.h"
 #include "models/mistral5/execution/program_parameters.h"
 #include "models/mistral5/program/m5_routed_expert_runtime.h"
 #include "ninfer/ops/gated_delta_product.h"
@@ -462,6 +465,8 @@ struct RequestControl {
         // bridge then runs at this frontier instead of `base` (which stays the admitted reuse).
         bool disk_attempted     = false;
         std::uint32_t disk_base = 0;
+        // The images of the suffix: encoded once each, before the first chunk that reads them.
+        std::unique_ptr<vision::PrefillSession> vision;
     };
 
     std::optional<Prefill> prefill;
@@ -747,6 +752,13 @@ public:
     ExecutionContext* execution_context                 = nullptr;
     const execution::ProgramParameters* peer_parameters = nullptr;
     std::unique_ptr<PeerRuntime> peer;
+    // Vision: the streaming tower's encoder (on the vision rank's device, made at the first image)
+    // and the largest handoff an item took.
+    std::unique_ptr<execution::VisionEncoder> vision_encoder;
+    std::size_t vision_handoff_peak_bytes = 0;
+    // A PrefillSession for the suffix images `uses` of `prompt` (its items and payloads).
+    [[nodiscard]] std::unique_ptr<vision::PrefillSession>
+    start_vision_prefill(PreparedPromptData& prompt, std::vector<vision::UseSpan> uses);
     // Host tier at tp 2: rank 1's half of every context transfer runs on its transfer stream.
     // peer_transfer_order_ orders each one after rank 1's compute stream (the mirrored pools
     // record and wait it); peer_context_completion_ is context_completion_'s rank 1 twin.

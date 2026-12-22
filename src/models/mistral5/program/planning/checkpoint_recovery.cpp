@@ -32,12 +32,13 @@ runtime::PrefillWork interval_rebuild_work(std::uint32_t begin_frontier,
                                            std::uint32_t end_frontier,
                                            runtime::PrefillWork end_work,
                                            std::uint32_t prefill_chunk) {
-    (void)begin_work;
-    (void)end_work;
-    if (end_frontier < begin_frontier) {
+    if (end_frontier < begin_frontier || end_work.vision_items < begin_work.vision_items ||
+        end_work.vision_patches < begin_work.vision_patches) {
         throw std::logic_error("checkpoint rebuild interval is not monotonic");
     }
-    return runtime::make_prefill_work(begin_frontier, end_frontier - begin_frontier, 0, 0,
+    return runtime::make_prefill_work(begin_frontier, end_frontier - begin_frontier,
+                                      end_work.vision_items - begin_work.vision_items,
+                                      end_work.vision_patches - begin_work.vision_patches,
                                       prefill_chunk);
 }
 

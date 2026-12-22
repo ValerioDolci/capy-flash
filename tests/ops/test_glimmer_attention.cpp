@@ -1,6 +1,7 @@
 // Qualification of include/ninfer/ops/glimmer_attention.h against independent FP64 oracles:
 // glimmer_qk_prep, glimmer_local_attention (cyclic ring) and glimmer_global_attention (pages).
-// Usage: ninfer_glimmer_attention_test [qk_prep|local|global|batch|graph]... (default: all).
+// Usage: ninfer_glimmer_attention_test [qk_prep|local|global|batch|columns|graph]... (default:
+// all).
 
 #include "ninfer/ops/glimmer_attention.h"
 #include "ninfer/ops/sigmoid_mul.h"
@@ -896,11 +897,13 @@ int qualify_global(AttentionTotals& totals) {
 // call against the oracle. Rows use lanes / table rows in another order than the batch.
 int run_batch(Mode mode, int Hq, int Hkv, int B, int T, std::uint32_t seed,
               AttentionTotals& totals) {
-    const int lanes                = 8;
-    const std::vector<int> lengths = mode == Mode::Ring
-                                         ? std::vector<int>{1500, 37, 900, 2047, 130, 2063, 5, 4000}
-                                         : std::vector<int>{1, 62, 63, 64, 200, 1000, 4090, 9000};
-    const int max_length           = 9100;
+    const int lanes = 16;
+    const std::vector<int> lengths =
+        mode == Mode::Ring ? std::vector<int>{1500, 37,   900, 2047, 130, 2063, 5,    4000,
+                                              1,    2048, 64,  3001, 511, 2049, 1023, 256}
+                           : std::vector<int>{1,   62, 63,   64,  200,  1000, 4090, 9000,
+                                              128, 65, 2048, 511, 7001, 3,    1023, 640};
+    const int max_length = 9100;
     Store store(mode, Hkv, lanes, max_length, seed);
     std::vector<int> row_lane(B), positions(static_cast<std::size_t>(T) * B);
     for (int b = 0; b < B; ++b) row_lane[b] = (3 * b + 5) % lanes;
@@ -1017,6 +1020,103 @@ int qualify_batch(AttentionTotals& totals) {
         failures += run_batch(mode, 16, 1, 8, 1, 31, totals);
         failures += run_batch(mode, 16, 1, 8, 16, 32, totals);
         failures += run_batch(mode, 32, 2, 3, 4, 33, totals);
+        failures += run_batch(mode, 32, 2, 16, 1, 34, totals);
+    }
+    return failures;
+}
+
+// T columns of B rows in one global call against one column per call, bit for bit (outputs and
+// stores). Every call has the envelope of a long store, as the model's decode and verification
+// graphs do, whatever its positions; the pages of a row are scattered over the store.
+class ColumnsCase {
+public:
+    ColumnsCase(int Hq, int Hkv, int max_length, std::uint32_t seed)
+        : Hq_(Hq), Hkv_(Hkv), max_length_(max_length), seed_(seed),
+          store_(Mode::Paged, Hkv, 2, max_length, seed) {
+        const auto k = random_bf16(store_.elems_, seed + 1, -1.73f, 1.73f);
+        const auto v = random_bf16(store_.elems_, seed + 2, -2.0f, 2.0f);
+        store_.k_->copy_from_host(k.data(), k.size() * 2);
+        store_.v_->copy_from_host(v.data(), v.size() * 2);
+    }
+
+    // `lengths` holds the committed length of each row; row b uses table row 1 - b.
+    int run(const std::vector<int>& lengths, int T) {
+        const int B = static_cast<int>(lengths.size()), C = T * B;
+        const std::int64_t columns = static_cast<std::int64_t>(2 * Hq_ + 2 * Hkv_) * D;
+        const std::size_t outs     = static_cast<std::size_t>(C) * Hq_ * D;
+        const std::uint32_t seed   = seed_ + 100U * static_cast<std::uint32_t>(++calls_);
+        auto d_q                   = to_device(random_bf16(outs, seed + 3, -6.7f, 6.7f));
+        auto d_parent =
+            to_device(random_bf16(static_cast<std::size_t>(C) * columns, seed + 4, -2.0f, 2.0f));
+        std::vector<int> positions(C), rows(B);
+        std::string id = "global " + std::to_string(Hq_) + "/" + std::to_string(Hkv_) +
+                         " columns T=" + std::to_string(T) + " L=";
+        for (int b = 0; b < B; ++b) {
+            rows[b] = 1 - b;
+            std::iota(positions.begin() + b * T, positions.begin() + (b + 1) * T, lengths[b]);
+            id += (b != 0 ? "," : "") + std::to_string(lengths[b]);
+        }
+        auto d_pos = to_device(positions), d_rows = to_device(rows);
+        const ops::GlimmerAttentionEnvelope wide{1, static_cast<std::uint32_t>(max_length_)};
+        const std::size_t bytes = workspace_bytes(Mode::Paged, Hq_, Hkv_, B, T, wide);
+        DeviceBuffer scratch(bytes), together(outs * 2), single(outs * 2);
+        auto k1 = store_.copy(*store_.k_), v1 = store_.copy(*store_.v_);
+        auto k2 = store_.copy(*store_.k_), v2 = store_.copy(*store_.v_);
+        DeviceContext device;
+        const auto call = [&](int first, int t, int b, GuardedDeviceBuffer& k,
+                              GuardedDeviceBuffer& v, DeviceBuffer& out) {
+            auto* parent         = static_cast<std::uint16_t*>(d_parent.p) + first * columns;
+            const std::size_t at = static_cast<std::size_t>(first) * Hq_ * D;
+            attention_call(
+                Mode::Paged, store_, Hq_, Hkv_, t, b, static_cast<std::uint16_t*>(d_q.p) + at,
+                parent, columns, parent + (Hq_ + 2 * Hkv_) * D, static_cast<int*>(d_pos.p) + first,
+                static_cast<int*>(d_rows.p) + first / T, k.data(), v.data(), wide, scratch.p, bytes,
+                static_cast<std::uint16_t*>(out.p) + at, device.stream);
+        };
+        call(0, T, B, *k1, *v1, together);
+        for (int c = 0; c < C; ++c) call(c, 1, 1, *k2, *v2, single);
+        cuda_synchronize(device.stream);
+        int bad = verify_exact((id + " out").c_str(), from_device<std::uint16_t>(together, outs),
+                               from_device<std::uint16_t>(single, outs));
+        bad += verify_exact((id + " store K").c_str(),
+                            from_device<std::uint16_t>(k1->data(), store_.elems_),
+                            from_device<std::uint16_t>(k2->data(), store_.elems_));
+        bad += verify_exact((id + " store V").c_str(),
+                            from_device<std::uint16_t>(v1->data(), store_.elems_),
+                            from_device<std::uint16_t>(v2->data(), store_.elems_));
+        bad += store_.arrivals_clear(id);
+        std::cout << id << (bad ? " FAIL" : " OK") << '\n';
+        return bad;
+    }
+
+private:
+    int Hq_, Hkv_, max_length_;
+    std::uint32_t seed_;
+    Store store_;
+    int calls_ = 0;
+};
+
+int qualify_columns() {
+    int failures = 0;
+    {
+        // A round of 8 from an empty store, inside a page, across a page edge, and across the
+        // steps of the chunk size (every 4096 visible keys) up to 128k.
+        ColumnsCase c(16, 1, 131200, 61);
+        for (const int L :
+             {0,    3,    57,   60,   63,    64,    100,   2040,   4088,   4090,   4091,  4092,
+              4095, 4096, 8187, 8188, 65531, 65532, 65536, 100000, 131067, 131068, 131072})
+            failures += c.run({L}, 8);
+        // Widths that leave the last group of columns short, and the widest call.
+        for (const int T : {2, 3, 5, 7, 16})
+            for (const int L : {60, 4090, 65530}) failures += c.run({L}, T);
+        // Two rows of different lengths, each over its own pages.
+        failures += c.run({4092, 100}, 8);
+        failures += c.run({57, 131060}, 7);
+    }
+    {
+        ColumnsCase c(32, 2, 66000, 62);
+        for (const int L : {60, 4092, 65532}) failures += c.run({L}, 8);
+        failures += c.run({65531, 4090}, 5);
     }
     return failures;
 }
@@ -1131,6 +1231,7 @@ int main(int argc, char** argv) {
         part("local", [&] { return qualify_local(totals); });
         part("global", [&] { return qualify_global(totals); });
         part("batch", [&] { return qualify_batch(totals); });
+        part("columns", [&] { return qualify_columns(); });
         part("graph", [&] { return qualify_graph(); });
         std::cout << "attention cases=" << totals.cases << " max_rel_l2=" << totals.max_rel_l2
                   << " max_abs=" << totals.max_abs << " max_abs/limit=" << totals.max_ratio << '\n';

@@ -192,6 +192,7 @@ int main() {
                    .handoff_active_bytes    = 0,
                    .handoff_peak_bytes      = 150,
     };
+    memory.device_state_slots                = 1;
     memory.minimum_runtime_reservation_bytes = 1300;
     memory.kv_capacity_increment_bytes       = 100;
     memory.runtime_reservation_bytes         = 1600;
@@ -311,8 +312,8 @@ int main() {
         "resolved context-cost layers missing");
     failures += check(server.at("engine").at("prefix_reuse") == true, "prefix-reuse state missing");
     failures += check(
-        server.at("engine").at("context_cache").at("device_state_slots") == 2 &&
-            server.at("engine").at("context_cache").at("total_device_state_slots") == 4 &&
+        server.at("engine").at("context_cache").at("device_state_slots") == 1 &&
+            server.at("engine").at("context_cache").at("total_device_state_slots") == 3 &&
             server.at("engine").at("context_cache").at("host_state_slots") == 3 &&
             server.at("engine").at("context_cache").at("host_kv_capacity_bytes") == (64ULL << 20) &&
             server.at("engine").at("context_cache").at("max_private_continuations") == 4 &&

@@ -15,6 +15,7 @@
 //     trim_host_backing() returns it down to the allocated extent.
 // Exit 77 when no GPU is usable.
 
+#include "core/settled_copy.h"
 #include "core/device.h"
 #include "core/elastic_arena.h"
 #include "core/paged_kv_cache.h"
@@ -449,7 +450,7 @@ void test_cross_device_copy() {
         void* src = to_d0 ? static_cast<void*>(vmm) : d0;
         void* dst = to_d0 ? d0 : static_cast<void*>(vmm);
         CUDA_CHECK(cudaSetDevice(to_d0 ? 1 : 0));
-        CUDA_CHECK(cudaMemcpy(src, ref.data(), n, cudaMemcpyHostToDevice));
+        CUDA_CHECK(ninfer::try_copy_to_device(src, ref.data(), n));
         CUDA_CHECK(cudaSetDevice(to_d0 ? 0 : 1));
         CUDA_CHECK(cudaMemset(dst, 0, n));
         // Both devices: a cudaMemcpy from pageable memory may return before its DMA lands, and

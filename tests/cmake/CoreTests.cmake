@@ -70,6 +70,16 @@ ninfer_add_test(ninfer_draft_policy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_draft_policy.cpp"
   LIBRARIES ninfer_core)
 
+# The Host sampler's distribution and its noise (CPU), and the noise on the device against the
+# Host's.
+ninfer_add_test(ninfer_host_sampler_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_sampler.cpp"
+  LIBRARIES ninfer_core)
+ninfer_add_test(ninfer_gumbel_noise_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_gumbel_noise.cu"
+  LIBRARIES ninfer_core)
+set_tests_properties(ninfer_gumbel_noise_test PROPERTIES SKIP_RETURN_CODE 77)
+
 ninfer_add_test(ninfer_expert_cache_policy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_cache_policy.cpp"
   LIBRARIES ninfer_core)

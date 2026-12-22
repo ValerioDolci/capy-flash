@@ -393,6 +393,16 @@ std::vector<std::string> expand_profiles(int argc, char** argv) {
                 }
                 head.emplace_back(flags[f]);
             }
+            // `--spec dflash2` or `--spec auto` alone on a profile without a drafter of its own:
+            // the drafts of its DFlash2 configuration.
+            if (spec && (*spec == "dflash2" || *spec == "auto") &&
+                std::find(flags.begin(), flags.end(), "--draft-tokens") == flags.end()) {
+                const auto drafts =
+                    std::find(profile.dflash2.begin(), profile.dflash2.end(), "--draft-tokens");
+                if (drafts != profile.dflash2.end()) {
+                    head.insert(head.end(), drafts, drafts + 2);
+                }
+            }
         } else {
             rest.push_back(arg);
         }

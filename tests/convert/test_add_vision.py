@@ -170,6 +170,22 @@ def add_inkling(monkeypatch, text: Path, checkpoint: Path, out: Path, *, tower_s
     return out / (text.stem + "_vision.ninfer")
 
 
+def test_mistral5_takes_the_draft_shortlist_along(tmp_path, monkeypatch):
+    from tools.capy_flash import add_vision, mistral5_vision
+
+    components = {"text": {"config": {"architectures": ["Mistral5ForCausalLM"]}}}
+    objects = {"weight/000000": ((2, 4), bytes(range(16)))}
+    text = write_artifact(
+        tmp_path / "text/nemo.ninfer", components, objects, {"text/output_head": {"object": "weight/000000"}}
+    )
+    (tmp_path / "text/nemo.draft_shortlist.txt").write_text("1 2 3\n")
+    calls = []
+    monkeypatch.setattr(mistral5_vision, "add_tower", lambda *a: calls.append(a[1:]))
+    add_vision.main(["--text", str(text), "--checkpoint", str(tmp_path / "ck"), "--out", str(tmp_path / "out")])
+    assert calls == [(tmp_path / "ck", tmp_path / "out/nemo_vision.ninfer")]
+    assert (tmp_path / "out/nemo_vision.draft_shortlist.txt").read_text() == "1 2 3\n"
+
+
 def test_inkling2_adds_the_tower_of_the_checkpoint(tmp_path, monkeypatch):
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()

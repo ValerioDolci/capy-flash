@@ -174,7 +174,9 @@ constexpr int kDecodeLane = 72;
 // Up to this many columns: past it the clusters (one SM each, the whole register file) no longer
 // fit beside the kernel before them, and the cluster kernel is faster (measured at 8).
 constexpr int kDecodeMaxColumns = 4;
-constexpr int kPlaceSplit       = 4;
+static_assert(kDecodeMaxColumns == kMoeSigmoidRouteWorkspaceMaxColumns,
+              "the public workspace width must name the spread routes' columns");
+constexpr int kPlaceSplit = 4;
 
 __device__ __forceinline__ void cluster_arrive_relaxed() {
     asm volatile("barrier.cluster.arrive.relaxed;" ::: "memory");
@@ -286,6 +288,147 @@ __global__ void __cluster_dims__(kCluster, 1, 1) __launch_bounds__(kWarps * 32)
     __syncthreads();
 
     if (threadIdx.x == 0) {
+        float total = 0.0F;
+        for (int j = 0; j < top_k; ++j) { total += score[chosen[j]]; }
+        const float denominator = total + 1e-20F;
+        for (int j = 0; j < top_k; ++j) {
+            out_ids[j]     = chosen[j];
+            out_weights[j] = score[chosen[j]] / denominator * route_scale;
+        }
+    }
+}
+
+// Decode route for many experts with a workspace (columns <= kDecodeMaxColumns,
+// kDecodeCluster * kDecodeWarps < E <= 32 * kSpreadSelect, H <= 32 * kSpreadLane, e.g. Mistral 5
+// Nano's 512 x 3072, whose FP32 router a cluster's SMs cannot read fast enough): two kernels.
+// moe_sigmoid_route_spread_kernel: warp w of block b evaluates expert b * kSpreadWarps + w over
+// every column, its router row in registers loaded before the wait for the previous kernel (lane
+// l holds h = l + 32 i, the order of its chain), the columns staged in shared memory, and stores
+// score and key in the workspace. moe_sigmoid_route_select_kernel: one warp per column selects the
+// k by k warp-wide arg-max rounds over the (key, id) order. Same chains, butterfly, keys, selection
+// and weights as moe_sigmoid_route_kernel: the same bits.
+constexpr int kSpreadLane   = 96;
+constexpr int kSpreadWarps  = 8;
+constexpr int kSpreadSelect = 16; // experts per lane of the selecting warp: E <= 512
+
+__global__ void __launch_bounds__(kSpreadWarps * 32)
+    moe_sigmoid_route_spread_kernel(const __nv_bfloat16* __restrict__ x,
+                                    const float* __restrict__ router,
+                                    const float* __restrict__ bias, std::int32_t hidden,
+                                    std::int32_t experts, std::int32_t columns,
+                                    float* __restrict__ workspace) {
+    extern __shared__ __align__(16) unsigned char spread_shared[];
+    auto* s_u      = reinterpret_cast<__nv_bfloat16*>(spread_shared); // [T][H]
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int e    = static_cast<int>(blockIdx.x) * kSpreadWarps + warp;
+    float w[kSpreadLane];
+    const float* row = router + static_cast<std::int64_t>(min(e, experts - 1)) * hidden;
+#pragma unroll
+    for (int i = 0; i < kSpreadLane; ++i) {
+        const int h = lane + 32 * i;
+        w[i]        = h < hidden ? __ldg(row + h) : 0.0F;
+    }
+
+    pdl_enter();
+    const int staged = columns * hidden;
+    if (hidden % 8 == 0) {
+        // 16-byte copies (x is 16-byte aligned and every column starts on a multiple of 8).
+        const auto* src = reinterpret_cast<const uint4*>(x);
+        auto* dst       = reinterpret_cast<uint4*>(s_u);
+        for (int i = static_cast<int>(threadIdx.x); i < staged / 8; i += kSpreadWarps * 32) {
+            dst[i] = src[i];
+        }
+    } else {
+        for (int i = static_cast<int>(threadIdx.x); i < staged; i += kSpreadWarps * 32) {
+            s_u[i] = x[i];
+        }
+    }
+    __syncthreads();
+    if (e >= experts) { return; }
+    for (int c = 0; c < columns; ++c) {
+        const __nv_bfloat16* u = s_u + c * hidden;
+        float sum              = 0.0F;
+#pragma unroll
+        for (int i = 0; i < kSpreadLane; ++i) {
+            const int h = lane + 32 * i;
+            if (h < hidden) { sum = fmaf(w[i], __bfloat162float(u[h]), sum); }
+        }
+        sum = warp_sum(sum);
+        if (lane == 0) {
+            const float sc   = 1.0F / (1.0F + expf(-sum));
+            float* out       = workspace + static_cast<std::int64_t>(c) * 2 * experts;
+            out[e]           = sc;
+            out[experts + e] = sc + bias[e];
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32)
+    moe_sigmoid_route_select_kernel(const float* __restrict__ workspace, std::int32_t experts,
+                                    std::int32_t top_k, float route_scale,
+                                    std::int32_t* __restrict__ ids, float* __restrict__ weights,
+                                    const std::int32_t* __restrict__ valid_columns,
+                                    std::int32_t lane_width) {
+    __shared__ int chosen[kMoeSigmoidRouteMaxTopK];
+    pdl_enter();
+    const int lane        = static_cast<int>(threadIdx.x);
+    const int column      = static_cast<int>(blockIdx.x);
+    std::int32_t* out_ids = ids + static_cast<std::int64_t>(column) * top_k;
+    float* out_weights    = weights + static_cast<std::int64_t>(column) * top_k;
+    if (valid_columns != nullptr && column % lane_width >= valid_columns[column / lane_width]) {
+        for (int j = lane; j < top_k; j += 32) {
+            out_ids[j]     = -1;
+            out_weights[j] = 0.0F;
+        }
+        return;
+    }
+    const float* score = workspace + static_cast<std::int64_t>(column) * 2 * experts;
+    const float* key   = score + experts;
+    // k rounds: each lane keeps the best of its untaken experts (lane + 32 i); the butterfly gives
+    // every lane the round's best (the order is total over distinct ids), whose lane drops it.
+    float mine[kSpreadSelect];
+#pragma unroll
+    for (int i = 0; i < kSpreadSelect; ++i) {
+        const int f = lane + 32 * i;
+        mine[i]     = f < experts ? key[f] : 0.0F;
+    }
+    unsigned taken   = 0U;
+    const auto local = [&](float& best_key, int& best_id) {
+        best_key = 0.0F;
+        best_id  = -1;
+#pragma unroll
+        for (int i = 0; i < kSpreadSelect; ++i) {
+            const int f = lane + 32 * i;
+            if (f < experts && ((taken >> i) & 1U) == 0U && better(mine[i], f, best_key, best_id)) {
+                best_key = mine[i];
+                best_id  = f;
+            }
+        }
+    };
+    float lane_key = 0.0F;
+    int lane_id    = -1;
+    local(lane_key, lane_id);
+    for (int j = 0; j < top_k; ++j) {
+        float best_key = lane_key;
+        int best_id    = lane_id;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other_key = __shfl_xor_sync(kFullWarpMask, best_key, offset);
+            const int other_id    = __shfl_xor_sync(kFullWarpMask, best_id, offset);
+            if (better(other_key, other_id, best_key, best_id)) {
+                best_key = other_key;
+                best_id  = other_id;
+            }
+        }
+        if (lane == 0) { chosen[j] = best_id; }
+        if (best_id == lane_id) {
+            taken |= 1U << ((best_id - lane) / 32);
+            local(lane_key, lane_id);
+        }
+    }
+    __syncwarp();
+    if (lane == 0) {
         float total = 0.0F;
         for (int j = 0; j < top_k; ++j) { total += score[chosen[j]]; }
         const float denominator = total + 1e-20F;
@@ -447,7 +590,8 @@ __global__ void __launch_bounds__(kTileThreads) moe_sigmoid_route_tile_kernel(
 
 void moe_sigmoid_route_launch(const Tensor& x, const Tensor& router, const Tensor& bias,
                               std::int32_t top_k, float route_scale, Tensor& ids, Tensor& weights,
-                              const Tensor* valid_columns, cudaStream_t stream) {
+                              const Tensor* valid_columns, const Tensor* workspace,
+                              cudaStream_t stream) {
     const std::int32_t hidden  = x.ne[0];
     const std::int32_t columns = x.ne[1];
     const std::int32_t experts = router.ne[1];
@@ -479,6 +623,20 @@ void moe_sigmoid_route_launch(const Tensor& x, const Tensor& router, const Tenso
             static_cast<const float*>(bias.data), hidden, experts, top_k, route_scale,
             static_cast<std::int32_t*>(ids.data), static_cast<float*>(weights.data), valid,
             lane_width, static_cast<std::uint32_t>(offset));
+    } else if (workspace != nullptr && columns <= kDecodeMaxColumns &&
+               experts <= 32 * kSpreadSelect && hidden <= 32 * kSpreadLane &&
+               static_cast<std::int64_t>(columns) * hidden * 2 <= 48 * 1024) {
+        auto* ws = static_cast<float*>(workspace->data);
+        launch_maybe_dependent(
+            true, dim3(static_cast<unsigned>((experts + kSpreadWarps - 1) / kSpreadWarps)),
+            dim3(kSpreadWarps * 32), static_cast<std::size_t>(columns) * hidden * 2, stream,
+            moe_sigmoid_route_spread_kernel, static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const float*>(router.data), static_cast<const float*>(bias.data), hidden,
+            experts, columns, ws);
+        launch_maybe_dependent(true, dim3(static_cast<unsigned>(columns)), dim3(32), 0, stream,
+                               moe_sigmoid_route_select_kernel, static_cast<const float*>(ws),
+                               experts, top_k, route_scale, static_cast<std::int32_t*>(ids.data),
+                               static_cast<float*>(weights.data), valid, lane_width);
     } else if (columns < kClusterMaxColumns) {
         launch(moe_sigmoid_route_kernel<8, 16>, 8, 16);
     } else if (columns >= kTileMinColumns && experts <= kTileThreads &&

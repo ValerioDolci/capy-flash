@@ -14,7 +14,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--max-context N` | logical context ceiling of each sequence | `8192` |
 | `--kv-capacity N\|auto` | explicit Main Text KV capacity shared by every request (from `--max-context` up to `--max-concurrency` × `--max-context`), or maximize it from remaining GPU memory; omitted means `--max-context` | `8192` |
 | `--vram-headroom-mib N` | VRAM in MiB that `--kv-capacity auto` leaves free after sizing the KV pool, at least the startup margin (24 MiB on the Qwen models); requires `auto` | `1024` |
-| `--max-concurrency N` | maximum admitted requests: `1..8` on the Qwen models, `1..16` on Inkling 2 Mini (above 1 with `--no-prefix-reuse`); a larger value stops the start before the weights load. The requests share one KV pool (`--kv-capacity`) | `1` |
+| `--max-concurrency N` | maximum admitted requests: `1..8` on the Qwen models and NemoChonk Nano, `1..16` on Muse Glimmer 1.5 and on Inkling 2 Mini (there above 1 with `--no-prefix-reuse`); a larger value stops the start before the weights load. The requests share one KV pool (`--kv-capacity`) | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `600000` (10 minutes) |
 | `--decode-share F` | while a request's prompt runs, the requests already decoding get `F` times the time of each prompt unit (at least one decode round per unit). `0` keeps one round per unit: with Flash-Next a prompt unit of 16k tokens takes several seconds, during which the others produce almost nothing; `1` gives both equal time. Measured (Flash-Next, 2 GPUs, one request decoding while a 48k prompt arrives): the decoding request gets 1.7 / 41.8 / 71.0 tokens/s during that prompt with `0` / `0.5` / `1`, and the prompt's first token comes after 10.2 / 14.7 / 19.5 s. A prompt unit is not split: with 16k-token units the decoding requests still wait about 3.3 s per unit | `0` |
@@ -77,7 +77,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--embedding-host` | keep the token embedding table in one copy in pinned host memory that every GPU reads in place over PCIe, instead of one copy per GPU: frees its VRAM (1.18 GiB per GPU for Qwen3.8-27B, 0.86 GiB for Inkling 2 Mini, and 0.19 GiB more for the codebooks of Inkling's DFlash2 drafter, which go there too) for the KV pool, identical results; see [Two GPUs](#two-gpus) | off |
 | `--host-pinned-max-gib G` | keep at most `G` GiB of the host-mapped weights (Flash-Next expert banks) page-locked; the banks of the least used layers beyond it stay in pageable RAM (CPU reads them in place, GPU copies go through a pinned staging ring, no prefill streaming for them); slower where pageable, and on long prompts the tokens can differ from a fully pinned run (the CPU computes those layers' experts instead of streaming them). Unset: the whole page-locked allocation is tried first and the fallback starts only if the driver refuses it (Windows WDDM / WSL2). With `--kv-ram-active` its Host KV planes count in the limit (the weights keep the rest page-locked). `NINFER_HOST_PINNED_MAX_GIB` also sets it | no limit |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
-| `--device-state-slots N` | extra Device checkpoint StateImages beyond the active-lane guarantee | `max-concurrency`; `max(2 * max-concurrency, 8)` at `--tp 2` |
+| `--device-state-slots N` | extra Device checkpoint StateImages beyond the active-lane guarantee; on Muse Glimmer 1.5 at most as many as the VRAM left at startup holds, 192 MiB kept free (61 MiB per image and GPU; a kept conversation uses one or two) | `max-concurrency`; `max(2 * max-concurrency, 8)` at `--tp 2` |
 | `--host-state-slots N` | pinned Host StateImage capacity | `8`; at `--tp 2` `0` unless set (`--profile 27b`, `--profile flash-next`: `8`) |
 | `--host-kv-mib N` | shared pinned Host Main/Backend KV byte capacity in MiB | `8192`; at `--tp 2` `0` unless set (`--profile 27b`: `8192`, `--profile flash-next`: `4096`) |
 | `--disk-cache-dir DIR` | disk tier of the context cache (with `--disk-cache-gib`): retained conversations are written to `DIR` and survive a restart; see [Disk tier](#disk-tier-of-the-context-cache) | off |
@@ -373,10 +373,10 @@ has, so grow it on the hypervisor with the VM off (for example
 BAR enabled in the BIOS) and `p2p on` follows. With CUDA Graphs one `cuda graphs` line per rank compares the device
 memory graph preparation took with the planned per-device allowance, and a warning follows if a
 rank took more; startup still succeeds, the excess coming out of the memory KV sizing left free.
-The tp 2 allowance is three times what two RTX 5070 Ti measured at 32K context and
-`--max-concurrency 1`, at least 8 MiB: 8 MiB for ordinary decoding and for MTP, 11 MiB per graph
-class for DFlash2 (55 MiB for its five classes up to 32K), each multiplied by
-`--max-concurrency`.
+The tp 2 allowance is 8 MiB per graph for ordinary decoding and for MTP, plus 16 MiB on the dense
+models; for DFlash2 it is 16 MiB plus 6 MiB per graph, at least 1.25 times what was measured with 5 to 66 graphs. DFlash2 has one
+graph per class (five up to 32K tokens of context, six above) and concurrent request: 46 MiB at 32K
+and `--max-concurrency 1`, 304 MiB above 32K at `--max-concurrency 8`.
 
 MTP speculative decoding works at `--tp 2` with the same options as on one GPU:
 

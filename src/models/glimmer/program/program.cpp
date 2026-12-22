@@ -13,8 +13,8 @@ namespace {
 
 [[noreturn]] void unsupported(const char* what) {
     throw std::logic_error(std::string("Glimmer Program: ") + what +
-                           " is not supported (one request at a time; the context cache keeps "
-                           "one resident sequence with its prompt anchor on the device)");
+                           " is not supported (the context cache keeps finished conversations and "
+                           "shared leading blocks on the device, without a Host tier)");
 }
 
 } // namespace
@@ -64,13 +64,25 @@ std::size_t SequencePlanner::kv_pool_bytes(std::uint32_t main_page_groups) const
     return impl_ != nullptr ? impl_->layout.page_group_bytes * main_page_groups : 0;
 }
 
-SequencePlan SequencePlanner::finalize(std::uint32_t main_page_groups) && {
+std::size_t SequencePlanner::state_image_bytes() const noexcept {
+    return impl_ != nullptr ? impl_->layout.image_bytes : 0;
+}
+
+SequencePlan SequencePlanner::finalize(std::uint32_t main_page_groups,
+                                       std::uint32_t state_images) && {
     if (impl_ == nullptr) { throw std::logic_error("sequence planner is empty"); }
-    auto plan                      = std::make_unique<detail::SequencePlanImpl>();
-    plan->layout                   = impl_->layout;
+    if (state_images != 0 && !impl_->layout.context_cache) {
+        throw std::logic_error("state images need the context cache");
+    }
+    const std::size_t image_bytes = impl_->layout.image_bytes * state_images;
+    auto plan                     = std::make_unique<detail::SequencePlanImpl>();
+    plan->layout                  = impl_->layout;
+    plan->layout.image_slots      = state_images;
+    if (state_images <= plan->layout.max_concurrency) { plan->layout.shared_prefix_tokens = 0; }
+    plan->layout.fixed_bytes += image_bytes;
     plan->main_page_groups         = main_page_groups;
     plan->kv_capacity              = impl_->curve.resolved_tokens(main_page_groups);
-    plan->device_reservation_bytes = impl_->curve.reservation_bytes(main_page_groups);
+    plan->device_reservation_bytes = impl_->curve.reservation_bytes(main_page_groups) + image_bytes;
     impl_.reset();
     return SequencePlan(std::move(plan));
 }
@@ -103,8 +115,9 @@ RequestBasePlan::prefix_shortlist_key(std::uint32_t frontier) const noexcept {
 }
 
 std::optional<runtime::PrefillWork>
-RequestBasePlan::shared_candidate_rebuild_work(std::uint32_t) const noexcept {
-    return std::nullopt;
+RequestBasePlan::shared_candidate_rebuild_work(std::uint32_t frontier) const noexcept {
+    if (impl_ == nullptr || frontier == 0 || frontier != impl_->cut) { return std::nullopt; }
+    return impl_->cut_work;
 }
 
 AdmissionCandidate::AdmissionCandidate(
@@ -144,101 +157,92 @@ PressurePlanningSession&
 PressurePlanningSession::operator=(PressurePlanningSession&&) noexcept = default;
 PressurePlanningSession::~PressurePlanningSession()                    = default;
 
-PressureTargetHandle PressurePlanningSession::identity_target(runtime::PlanningCandidateId) const {
-    unsupported("admission pressure");
+PressureTargetHandle
+PressurePlanningSession::identity_target(runtime::PlanningCandidateId candidate) const {
+    return impl_->identity_target(candidate);
 }
 
-// The one pressure target: the root with every catalogued owner evicted.
 PressureTargetHandle
 PressurePlanningSession::root_maximal_target(runtime::PlanningCandidateId root_candidate) {
-    if (impl_ == nullptr || !impl_->root || impl_->root_id != root_candidate) {
-        throw std::logic_error("Glimmer pressure: the root candidate is unknown");
-    }
-    PressureTargetHandle target;
-    target.session_    = impl_.get();
-    target.generation_ = 1;
-    target.index_      = 0;
-    return target;
+    return impl_->root_maximal_target(root_candidate);
 }
 
-PressureTargetHandle PressurePlanningSession::maximal_target(runtime::PlanningCandidateId) {
-    unsupported("admission pressure");
+PressureTargetHandle
+PressurePlanningSession::maximal_target(runtime::PlanningCandidateId candidate) {
+    return impl_->maximal_target(candidate);
 }
 
-PressureConstructionCursor PressurePlanningSession::begin_construction(PressureTargetHandle, bool) {
-    unsupported("admission pressure");
+PressureConstructionCursor PressurePlanningSession::begin_construction(PressureTargetHandle target,
+                                                                       bool restore) {
+    return impl_->begin_construction(target, restore);
 }
 
 runtime::PressureConstructionStep
-PressurePlanningSession::next_construction_option(PressureConstructionCursor&) {
-    unsupported("admission pressure");
+PressurePlanningSession::next_construction_option(PressureConstructionCursor& cursor) {
+    return impl_->next_construction_option(cursor);
 }
 
-void PressurePlanningSession::choose_construction(PressureConstructionCursor&,
-                                                  runtime::PressureConstructionOptionId) {
-    unsupported("admission pressure");
+void PressurePlanningSession::choose_construction(PressureConstructionCursor& cursor,
+                                                  runtime::PressureConstructionOptionId option) {
+    impl_->choose_construction(cursor, option);
 }
 
 std::optional<PressureTargetHandle>
-PressurePlanningSession::construction_target(const PressureConstructionCursor&) {
-    unsupported("admission pressure");
+PressurePlanningSession::construction_target(const PressureConstructionCursor& cursor) {
+    return impl_->construction_target(cursor);
 }
 
-runtime::PressureTargetGuidance PressurePlanningSession::guidance(PressureTargetHandle) {
-    unsupported("admission pressure");
+runtime::PressureTargetGuidance PressurePlanningSession::guidance(PressureTargetHandle target) {
+    return impl_->guidance(target);
 }
 
 AssessedPressureTarget PressurePlanningSession::assess(PressureTargetHandle target) {
-    if (impl_ == nullptr || !impl_->root || target.session_ != impl_.get() ||
-        target.generation_ != 1) {
-        throw std::logic_error("Glimmer pressure: unknown target");
-    }
-    const detail::AdmissionCandidateImpl& root = *impl_->root;
-    runtime::PressureTargetAssessment assessment;
-    assessment.physical_status     = root.identity.physical_status;
-    assessment.source_mode         = runtime::PrivateSourceMode::ConsumeToActive;
-    assessment.machine_work        = root.identity.machine_work;
-    assessment.owner_outcomes      = impl_->outcomes;
-    assessment.checkpoint_impacts  = impl_->impacts;
-    assessment.dropped_checkpoints = static_cast<std::uint32_t>(impl_->impacts.size());
-    assessment.candidate           = impl_->root_id;
-    assessment.root_maximal        = true;
-    return AssessedPressureTarget(
-        impl_.get(), 1, 0, assessment, 0, 0, nullptr,
-        AdmissionCandidate(std::make_unique<detail::AdmissionCandidateImpl>(root)), std::nullopt);
+    return impl_->assess(target);
 }
 
-PreparedPressureExpansion PressurePlanningSession::prepare_expansion(PressureTargetHandle,
+// A child acts on one more conversation: there are few, so an expansion is always complete.
+PreparedPressureExpansion PressurePlanningSession::prepare_expansion(PressureTargetHandle parent,
                                                                      std::uint32_t) {
-    unsupported("admission pressure");
+    return impl_->prepare_expansion(parent);
 }
 
-PressureExpansionView PressurePlanningSession::commit_expansion(PreparedPressureExpansion&&) {
-    unsupported("admission pressure");
+PressureExpansionView
+PressurePlanningSession::commit_expansion(PreparedPressureExpansion&& prepared) {
+    return impl_->commit_expansion(std::move(prepared));
 }
 
 void PressurePlanningSession::discard_expansion(PreparedPressureExpansion&&) noexcept {}
 
-runtime::PrefillWork PressurePlanningSession::shared_capture_split_prefill_work(
-    const AssessedPressureTarget&, const PreparedPrompt&, std::span<const std::uint32_t>) const {
-    unsupported("admission pressure");
+// The prefill stops at the end of the leading block whether it is captured or not.
+runtime::PrefillWork
+PressurePlanningSession::shared_capture_split_prefill_work(const AssessedPressureTarget& assessed,
+                                                           const PreparedPrompt&,
+                                                           std::span<const std::uint32_t>) const {
+    return assessed.assessment_.machine_work.remaining_prefill_work;
 }
 
 std::optional<ResourcePlan> PressurePlanningSession::seal(AssessedPressureTarget&& assessed,
                                                           const PreparedPrompt&,
                                                           runtime::FinalScheduleIntent intent) {
-    if (impl_ == nullptr || assessed.session_ != impl_.get() || !assessed.executable_ ||
-        !intent.shared_capture_frontiers.empty()) {
+    if (impl_ == nullptr || assessed.session_ != impl_.get() || !assessed.executable_) {
         throw std::logic_error("Glimmer pressure: the target cannot be sealed");
     }
     if (assessed.assessment_.physical_status != runtime::MaterializationPhysicalStatus::Feasible) {
         return std::nullopt;
     }
-    return ResourcePlan(std::move(*assessed.executable_), impl_->revision, false);
+    detail::schedule_captures(*assessed.executable_->impl_, intent.shared_capture_frontiers);
+    return ResourcePlan(std::move(*assessed.executable_), impl_->revision(), false);
 }
 
-std::optional<CapturePressurePlan> PressurePlanningSession::seal_capture(AssessedPressureTarget&&) {
-    unsupported("capture pressure");
+std::optional<CapturePressurePlan>
+PressurePlanningSession::seal_capture(AssessedPressureTarget&& assessed) {
+    if (impl_ == nullptr || assessed.session_ != impl_.get() || !assessed.capture_executable_) {
+        throw std::logic_error("Glimmer pressure: the capture target cannot be sealed");
+    }
+    if (assessed.assessment_.physical_status != runtime::MaterializationPhysicalStatus::Feasible) {
+        return std::nullopt;
+    }
+    return CapturePressurePlan(std::move(*assessed.capture_executable_), impl_->revision());
 }
 
 CapturePressurePlanningSession::CapturePressurePlanningSession(
@@ -248,30 +252,36 @@ CapturePressurePlanningSession::operator=(CapturePressurePlanningSession&&) noex
 CapturePressurePlanningSession::~CapturePressurePlanningSession()                    = default;
 
 PressureTargetHandle CapturePressurePlanningSession::identity_target() const {
-    unsupported("capture pressure");
+    return session_.identity_target(candidate_id());
 }
 
-runtime::PressureTargetGuidance CapturePressurePlanningSession::guidance(PressureTargetHandle) {
-    unsupported("capture pressure");
+runtime::PressureTargetGuidance
+CapturePressurePlanningSession::guidance(PressureTargetHandle target) {
+    return session_.guidance(target);
 }
 
-AssessedPressureTarget CapturePressurePlanningSession::assess(PressureTargetHandle) {
-    unsupported("capture pressure");
+AssessedPressureTarget CapturePressurePlanningSession::assess(PressureTargetHandle target) {
+    return session_.assess(target);
 }
 
-PreparedPressureExpansion CapturePressurePlanningSession::prepare_expansion(PressureTargetHandle) {
-    unsupported("capture pressure");
+PreparedPressureExpansion
+CapturePressurePlanningSession::prepare_expansion(PressureTargetHandle parent) {
+    return session_.prepare_expansion(parent);
 }
 
 PressureExpansionView
-CapturePressurePlanningSession::commit_expansion(PreparedPressureExpansion&&) {
-    unsupported("capture pressure");
+CapturePressurePlanningSession::commit_expansion(PreparedPressureExpansion&& prepared) {
+    return session_.commit_expansion(std::move(prepared));
 }
 
-void CapturePressurePlanningSession::discard_expansion(PreparedPressureExpansion&&) noexcept {}
+void CapturePressurePlanningSession::discard_expansion(
+    PreparedPressureExpansion&& prepared) noexcept {
+    session_.discard_expansion(std::move(prepared));
+}
 
-std::optional<CapturePressurePlan> CapturePressurePlanningSession::seal(AssessedPressureTarget&&) {
-    unsupported("capture pressure");
+std::optional<CapturePressurePlan>
+CapturePressurePlanningSession::seal(AssessedPressureTarget&& assessed) {
+    return session_.seal_capture(std::move(assessed));
 }
 
 Program::Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept : impl_(std::move(impl)) {}
@@ -289,12 +299,16 @@ std::vector<float> Program::causal_score(PreparedPrompt&& prompt, std::uint32_t 
 
 std::uint32_t Program::disk_resume_tokens(const PreparedPrompt&) { return 0; }
 
+runtime::LaneId Program::admission_lane(const ContinuationHandle* source) const {
+    return impl_->admission_lane(source);
+}
+
 std::optional<AdmissionCandidate> Program::inspect_admission(
     const PreparedPrompt& prompt, const RequestBasePlan& base, runtime::LaneId destination,
     const ContinuationHandle* source, const SharedPrefixHandle* shared_source,
     std::optional<runtime::CheckpointRef> checkpoint, bool must_retain_private_source) {
-    return impl_->inspect_admission(prompt, base, destination, source, checkpoint,
-                                    shared_source != nullptr, must_retain_private_source);
+    return impl_->inspect_admission(prompt, base, destination, source, shared_source, checkpoint,
+                                    must_retain_private_source);
 }
 
 std::optional<ResourcePlan> Program::seal_identity(const AdmissionCandidate& candidate,
@@ -311,16 +325,15 @@ Program::begin_pressure_planning(std::span<const AdmissionCandidate* const> cand
                                  std::span<const ContinuationHandle* const> private_owners,
                                  std::span<const runtime::PlanningOwnerId> private_owner_ids,
                                  std::span<const SharedPrefixHandle* const> shared_owners,
-                                 std::span<const runtime::PlanningOwnerId>) {
-    return PressurePlanningSession(impl_->begin_pressure_planning(
-        candidates, candidate_ids, private_owners, private_owner_ids, shared_owners));
+                                 std::span<const runtime::PlanningOwnerId> shared_owner_ids) {
+    return PressurePlanningSession(impl_->begin_pressure_planning(candidates, candidate_ids,
+                                                                  private_owners, private_owner_ids,
+                                                                  shared_owners, shared_owner_ids));
 }
 
-runtime::PrefillWork
-Program::shared_capture_split_prefill_work(const AdmissionCandidate& candidate,
-                                           const PreparedPrompt&,
-                                           std::span<const std::uint32_t> frontiers) {
-    if (!frontiers.empty()) { unsupported("shared prefix capture"); }
+runtime::PrefillWork Program::shared_capture_split_prefill_work(const AdmissionCandidate& candidate,
+                                                                const PreparedPrompt&,
+                                                                std::span<const std::uint32_t>) {
     return candidate.identity_assessment().machine_work.remaining_prefill_work;
 }
 
@@ -355,10 +368,14 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence,
     return impl_->advance_prefill(sequence, failed_timing, masks);
 }
 
-CaptureAssessment Program::inspect_capture(const CaptureOffer&, const SharedPrefixHandle*,
-                                           const SharedPrefixHandle*,
-                                           std::optional<runtime::CheckpointRef>, bool) const {
-    unsupported("prefix capture");
+// Nothing private is captured: a conversation's checkpoints are its endpoint and its prompt anchor.
+CaptureAssessment
+Program::inspect_capture(const CaptureOffer& offer, const SharedPrefixHandle* exact_shared,
+                         const SharedPrefixHandle* replacement,
+                         std::optional<runtime::CheckpointRef> private_replacement,
+                         bool permit_shared_publication) const {
+    if (private_replacement) { unsupported("a private capture"); }
+    return impl_->inspect_capture(offer, exact_shared, replacement, permit_shared_publication);
 }
 
 std::vector<runtime::CheckpointRecoveryAlternativeWork>
@@ -368,35 +385,48 @@ Program::checkpoint_recovery_work(const ContinuationHandle& owner,
 }
 
 std::vector<runtime::CheckpointRecoveryAlternativeWork>
-Program::checkpoint_recovery_work(const SharedPrefixHandle&, runtime::CheckpointRef) const {
-    unsupported("checkpoint recovery");
+Program::checkpoint_recovery_work(const SharedPrefixHandle& owner, runtime::CheckpointRef) const {
+    return impl_->checkpoint_recovery_work(owner);
 }
 
 CapturePressurePlanningSession Program::begin_capture_pressure_planning(
-    const CaptureAssessment&, std::span<const ContinuationHandle* const>,
-    std::span<const runtime::PlanningOwnerId>, std::span<const SharedPrefixHandle* const>,
-    std::span<const runtime::PlanningOwnerId>) {
-    unsupported("capture pressure");
+    const CaptureAssessment& assessment, std::span<const ContinuationHandle* const> private_owners,
+    std::span<const runtime::PlanningOwnerId> private_owner_ids,
+    std::span<const SharedPrefixHandle* const> shared_owners,
+    std::span<const runtime::PlanningOwnerId> shared_owner_ids) {
+    auto session = impl_->begin_capture_pressure_planning(
+        assessment, private_owners, private_owner_ids, shared_owners, shared_owner_ids);
+    return CapturePressurePlanningSession(
+        CapturePressureCandidate(std::make_unique<detail::CapturePressureCandidateImpl>(
+            assessment.implementation->candidate)),
+        PressurePlanningSession(std::move(session)));
 }
 
-bool Program::shared_capture_matches(const CaptureOffer&, const SharedPrefixHandle&) const {
-    return false;
+bool Program::shared_capture_matches(const CaptureOffer& offer,
+                                     const SharedPrefixHandle& shared) const {
+    return impl_->shared_capture_matches(offer, shared);
 }
 
-void Program::skip_capture(CaptureOffer&&) { unsupported("prefix capture"); }
+void Program::skip_capture(CaptureOffer&& offer) { impl_->skip_capture(std::move(offer)); }
 
 runtime::ContextTransactionReserveStatus
 Program::reserve_active_capture(CaptureOffer&&, const SharedPrefixHandle*,
                                 const SharedPrefixHandle*, std::optional<runtime::CheckpointRef>,
                                 bool, runtime::CancellationFlagView) {
-    unsupported("prefix capture");
+    unsupported("a private capture");
 }
 
 runtime::ContextTransactionReserveStatus Program::reserve_active_capture_with_pressure(
-    CaptureOffer&&, const SharedPrefixHandle*, const SharedPrefixHandle*,
-    std::optional<runtime::CheckpointRef>, bool, CapturePressurePlan&&,
-    runtime::CancellationFlagView) {
-    unsupported("prefix capture");
+    CaptureOffer&& offer, const SharedPrefixHandle* exact_shared,
+    const SharedPrefixHandle* replacement,
+    std::optional<runtime::CheckpointRef> private_replacement, bool permit_shared_publication,
+    CapturePressurePlan&& plan, runtime::CancellationFlagView cancellation) {
+    if (exact_shared != nullptr || private_replacement || !permit_shared_publication ||
+        plan.pressure_.impl_ == nullptr) {
+        unsupported("a private capture");
+    }
+    return impl_->reserve_active_capture(std::move(offer), replacement, *plan.pressure_.impl_,
+                                         plan.resource_revision(), cancellation);
 }
 
 PendingBatch Program::decode(std::span<const SequenceHandle> sequences,
@@ -436,38 +466,38 @@ FinishResult Program::finish_cancelled(SequenceHandle sequence) noexcept {
 AbortResult Program::abort(SequenceHandle sequence) noexcept { return impl_->abort(sequence); }
 
 std::optional<std::uint32_t>
-Program::device_kv_lease_settlement_tokens(SequenceHandle sequence, std::uint32_t) const noexcept {
-    return impl_->device_kv_lease_settlement_tokens(sequence);
+Program::device_kv_lease_settlement_tokens(SequenceHandle sequence,
+                                           std::uint32_t forced_span_tokens) const noexcept {
+    return impl_->device_kv_lease_settlement_tokens(sequence, forced_span_tokens);
 }
 
 std::optional<DeviceKVLeaseShortfall>
-Program::device_kv_lease_shortfall(SequenceHandle) const noexcept {
-    return std::nullopt;
+Program::device_kv_lease_shortfall(SequenceHandle sequence) const noexcept {
+    return impl_->device_kv_lease_shortfall(sequence);
 }
 
-bool Program::resume_device_kv_lease(SequenceHandle) noexcept { return true; }
-
-DeviceKVPages Program::retained_device_kv_pages(const ContinuationHandle&) const noexcept {
-    return {};
+bool Program::resume_device_kv_lease(SequenceHandle sequence) noexcept {
+    return impl_->resume_device_kv_lease(sequence);
 }
 
-DeviceKVPages Program::retained_device_kv_pages(const SharedPrefixHandle&) const noexcept {
-    return {};
+DeviceKVPages
+Program::retained_device_kv_pages(const ContinuationHandle& continuation) const noexcept {
+    return impl_->retained_device_kv_pages(continuation);
 }
 
-DeviceKVPages Program::idle_device_kv_pages(const ContinuationHandle&) const {
-    unsupported("retained context");
+DeviceKVPages Program::retained_device_kv_pages(const SharedPrefixHandle& shared) const noexcept {
+    return impl_->retained_device_kv_pages(shared);
 }
 
-DeviceKVPages Program::idle_device_kv_pages(const SharedPrefixHandle&) const {
-    unsupported("retained context");
-}
+// What moving an idle owner to the Host could free: nothing, without a Host tier.
+DeviceKVPages Program::idle_device_kv_pages(const ContinuationHandle&) const { return {}; }
+
+DeviceKVPages Program::idle_device_kv_pages(const SharedPrefixHandle&) const { return {}; }
 
 std::vector<DeviceKVPages>
 Program::releasable_device_kv_pages(std::span<const ContinuationHandle* const> continuations,
                                     std::span<const SharedPrefixHandle* const> shared) const {
-    if (!continuations.empty() || !shared.empty()) { unsupported("retained context"); }
-    return {};
+    return impl_->releasable_device_kv_pages(continuations, shared);
 }
 
 DeviceKVPages Program::device_kv_available_pages() const noexcept {
@@ -518,7 +548,9 @@ Program::drop_continuation_anchor(const ContinuationHandle&, runtime::Checkpoint
     return std::nullopt;
 }
 
-ReleaseResult Program::release_shared_prefix(SharedPrefixHandle&&) noexcept { return {}; }
+ReleaseResult Program::release_shared_prefix(SharedPrefixHandle&& shared) noexcept {
+    return impl_->release_shared_prefix(std::move(shared));
+}
 
 void Program::fail_all_cleanup() noexcept { impl_->fail_all_cleanup(); }
 
@@ -546,6 +578,11 @@ bool Program::peer_exchange_timed_out() const noexcept { return false; }
 
 std::string Program::recover_peer_transport() { unsupported("peer transport recovery"); }
 
+std::unique_ptr<Program>
+detail::RuntimeContractAccess::make_program(std::unique_ptr<ProgramImpl> impl) {
+    return std::unique_ptr<Program>(new Program(std::move(impl)));
+}
+
 SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                       const execution::Parameters* peer_parameters,
                                       ExecutionContext& execution, const EngineOptions& options) {
@@ -555,7 +592,8 @@ SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
     auto planner    = std::make_unique<detail::SequencePlannerImpl>();
     planner->layout = detail::plan_sequence_layout(parameters, peer_parameters, options);
     const detail::SequenceLayout& layout = planner->layout;
-    // Every lane addresses max_context positions of global KV; the pool is that and no more.
+    // Every lane addresses max_context positions of global KV; the pool is that and no more. With
+    // the context cache the kept conversations share it with the running requests.
     const std::uint32_t lane_pages =
         (layout.capacity + layout.page_tokens - 1U) / layout.page_tokens;
     runtime::SequenceCapacityCurve& curve = planner->curve;
@@ -575,10 +613,12 @@ std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
     if (plan.impl_ == nullptr) { throw std::logic_error("Glimmer sequence plan is empty"); }
     detail::SequencePlanImpl finalized = *plan.impl_;
     plan.impl_.reset();
-    // More than one lane: the plan's page groups are one pool the lanes share, each request
-    // holding the pages of its positions (at least one request at max_context fits by the curve).
+    // The plan's page groups are one pool for several lanes and for the conversations the context
+    // cache keeps (at least one request at max_context fits by the curve).
     detail::SequenceLayout& layout = finalized.layout;
-    if (layout.max_concurrency > 1) { layout.pool_pages = finalized.main_page_groups; }
+    if (layout.max_concurrency > 1 || layout.context_cache) {
+        layout.pool_pages = finalized.main_page_groups;
+    }
     auto runtime =
         detail::make_program_execution(parameters, peer_parameters, finalized.layout, execution);
     return std::unique_ptr<Program>(

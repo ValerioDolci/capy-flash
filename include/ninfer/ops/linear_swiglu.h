@@ -83,7 +83,7 @@ linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
  *   Caller-owned transient storage reported by linear_swiglu_workspace_capacity_bytes(),
  *   scoped to the call. Q8, NVFP4 A16, and row-scaled FP8 A16 require zero bytes; A4/A8 routes use
  *   caller-owned activation storage and may use private projection storage. NVFP4 [19968,6656]
- *   requires zero bytes up to T = 16 and projection storage beyond under every policy. There is no
+ *   requires zero bytes at T = 1 and projection storage beyond under every policy. There is no
  *   persistent state side effect.
  */
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,

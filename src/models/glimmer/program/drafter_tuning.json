@@ -1,6 +1,6 @@
 {
  "about": "What the constants and the cost table of drafter_tuning.h were set from (docs/maintainer/glimmer-model.md, Choosing the step: --spec auto). The table is the shape between its knots: the startup timing scales every knot the capacity holds, and the measured steps follow.",
- "status": "tuned on the build with the choice (gl/auto 2f1e0d5d5, then 2b5215011, on gl/int 84c164698); checked on 2b5215011",
+ "status": "constants tuned on the build with the choice (gl/auto 2f1e0d5d5, then 2b5215011, on gl/int 84c164698) and checked there; costs timed again on b9b75b77f, whose verification reads the global K/V once for four columns",
  "board": "2x RTX 5070 Ti 16 GB (sm_120, PCIe 5.0 x8 without P2P), tp 2, perf-max clocks, driver 595.99.02, CUDA 13.1",
  "artifact": "glimmer-1.5-nvfp4.ninfer (Muse Glimmer 1.5 NVFP4 with the dflash2 component)",
  "serving": "--profile muse-glimmer (786 432 tokens, prefill chunk 2048, --embedding-host), one request at a time, 256 tokens, T 0",
@@ -14,24 +14,7 @@
   "kProbeShare": 0.01
  },
  "measured": {
-  "how": "round = decode time / rounds of --spec dflash2 (and of --spec auto where it took only rounds), step = decode time / (tokens - 1) of --spec off",
-  "costs_ms": [
-   {
-    "context": "168-477",
-    "round": 14.83,
-    "step": 10.56
-   },
-   {
-    "context": "67121-68000",
-    "round": 18.05,
-    "step": 11.18
-   },
-   {
-    "context": "523227-524100",
-    "round": 48.54,
-    "step": 14.85
-   }
-  ],
+  "how": "round and step: the startup timing (five calls per kind, median of the last three), --max-context 786432; decode_tok_s: --spec auto, five questions of 256 tokens from the cache (three at T 0, two at T 1), two sessions",
   "accepted_per_round": {
    "short corto (prose, Italian)": 2.04,
    "short codice": 3.4,
@@ -46,93 +29,135 @@
    "all, per round": 2.65
   },
   "startup_ms": {
-   "how": "the startup timing of 2b5215011 (five calls per kind, median of the last three), --max-context 786432 and 1048576",
    "round_step": [
     {
      "position": 2049,
-     "round": 15.34,
-     "step": 10.62
+     "round": 15.86,
+     "step": 10.46
     },
     {
      "position": 16384,
-     "round": 16.03,
-     "step": 10.74
+     "round": 16.29,
+     "step": 10.57
     },
     {
      "position": 65536,
-     "round": 17.78,
-     "step": 11.16
+     "round": 17.01,
+     "step": 10.99
     },
     {
      "position": 262144,
-     "round": 31.69,
-     "step": 12.76
+     "round": 19.8,
+     "step": 12.58
     },
     {
      "position": 524288,
-     "round": 48.93,
-     "step": 14.9
+     "round": 23.52,
+     "step": 14.71
     },
     {
      "position": 786424,
-     "round": 65.86,
-     "step": 17.02
-    },
-    {
-     "position": 1048568,
-     "round": 82.92,
-     "step": 19.08
+     "round": 27.19,
+     "step": 16.83
     }
    ],
-   "against the table": "within 4 % at every knot (the shortest knot's round 3.6 % above the table, taken at 0.2-0.5k)"
-  }
+   "one read per column (9cf3b649d), same session": [
+    {
+     "position": 2049,
+     "round": 15.61,
+     "step": 10.43
+    },
+    {
+     "position": 16384,
+     "round": 16.16,
+     "step": 10.56
+    },
+    {
+     "position": 65536,
+     "round": 17.99,
+     "step": 10.97
+    },
+    {
+     "position": 262144,
+     "round": 31.91,
+     "step": 12.57
+    },
+    {
+     "position": 524288,
+     "round": 49.15,
+     "step": 14.69
+    },
+    {
+     "position": 786424,
+     "round": 66.11,
+     "step": 16.79
+    }
+   ]
+  },
+  "decode_tok_s": [
+   {
+    "context": 171,
+    "one read per column": 211.5,
+    "one read for four": 208.9
+   },
+   {
+    "context": 64191,
+    "one read per column": 165.9,
+    "one read for four": 179.4
+   },
+   {
+    "context": 126962,
+    "one read per column": 150.8,
+    "one read for four": 192.3
+   }
+  ]
  },
  "table_ms": [
   {
    "context": 2048,
-   "round": 14.8,
-   "step": 10.6,
-   "from": "measured at 0.2-0.5k"
+   "round": 15.9,
+   "step": 10.5,
+   "from": "startup timing"
   },
   {
    "context": 16384,
-   "round": 15.6,
-   "step": 10.7,
-   "from": "linear between 0.3k and 67k"
+   "round": 16.3,
+   "step": 10.6,
+   "from": "startup timing"
   },
   {
    "context": 65536,
-   "round": 18.0,
-   "step": 11.2,
-   "from": "measured at 67k"
+   "round": 17.0,
+   "step": 11.0,
+   "from": "startup timing"
   },
   {
    "context": 262144,
-   "round": 31.1,
-   "step": 12.8,
-   "from": "linear between 67k and 523k"
+   "round": 19.8,
+   "step": 12.6,
+   "from": "startup timing"
   },
   {
    "context": 524288,
-   "round": 48.5,
-   "step": 14.9,
-   "from": "measured at 523k"
+   "round": 23.5,
+   "step": 14.7,
+   "from": "startup timing"
   },
   {
    "context": 1048576,
-   "round": 83.5,
-   "step": 19.1,
-   "from": "linear beyond 523k (the step agrees with 52.4 tok/s measured at 1 047k on an earlier build)"
+   "round": 30.9,
+   "step": 19.0,
+   "from": "linear beyond 786k"
   }
  ],
  "choices": {
-  "kPriorMean": "about the mean over all texts (2.65), rounded down: a request at 523k starts with rounds (pays from 2.27) and at 1M with ordinary steps",
-  "kProbeRounds": "the first session restarted nothing and gave a probe the weight 0.5: at 523k prose (1.86 accepted, rounds pay from 2.27) lucky probes brought 28 rounds back among 175 ordinary steps, 0.955 times --spec off; a probe that restarts the running mean from the mean held as 3 rounds limits that to the few rounds the next acceptances take to pull the mean down",
+  "kPriorMean": "about the mean over all texts (2.65), rounded down: a request starts with rounds at every context of the table (they pay from 0.5 to 0.6 drafts)",
+  "kProbeRounds": "measured with one K/V read per column: the first session restarted nothing and gave a probe the weight 0.5: at 523k prose (1.86 accepted, rounds pay from 2.27) lucky probes brought 28 rounds back among 175 ordinary steps, 0.955 times --spec off; a probe that restarts the running mean from the mean held as 3 rounds limits that to the few rounds the next acceptances take to pull the mean down",
   "kMargin": "0: the costs are measured, ties cost nothing",
   "kProbeShare": "a probe's expected loss at most 1 % of the ordinary steps' time"
  },
  "check": {
-  "how": "--spec auto of 2b5215011 against --spec off and dflash2 K 7 (off at 523k in the same session, the rest one session before with the same code paths), 256 tokens, T 0",
+  "how": "--spec auto of 2b5215011 against --spec off and dflash2 K 7 (off at 523k in the same session, the rest one session before with the same code paths), 256 tokens, T 0; before the shared K/V read, which moved only the costs of rounds",
   "decode_tok_s": {
    "short (8 requests)": {
     "off": 94.61,

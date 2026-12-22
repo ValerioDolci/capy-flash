@@ -10,6 +10,8 @@
 namespace ninfer::ops::detail::nvfp4_gate_up_6656 {
 inline constexpr std::int32_t kColumnStableTokens = 16;
 
+using OneColumn = nvfp4_column_stable::Generic<8, 8, 2>;
+
 template <int Tokens, int MinBlocksPerSm, int RowTiles>
 using Sliced = nvfp4_column_stable::Schedule<8, Tokens, MinBlocksPerSm, RowTiles>;
 
@@ -17,7 +19,7 @@ using Sliced = nvfp4_column_stable::Schedule<8, Tokens, MinBlocksPerSm, RowTiles
 // 16-row CTAs, 2..16 columns 32-row CTAs.
 template <class Launch>
 decltype(auto) with_schedule(std::int32_t tokens, Launch&& launch) {
-    if (tokens == 1) return launch.template operator()<nvfp4_column_stable::Generic<8, 8, 2>>();
+    if (tokens == 1) return launch.template operator()<OneColumn>();
     if (tokens <= 8) return launch.template operator()<Sliced<8, 2, 2>>();
     return launch.template operator()<Sliced<16, 1, 2>>();
 }

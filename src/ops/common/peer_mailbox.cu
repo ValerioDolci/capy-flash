@@ -70,6 +70,9 @@ void throw_on_error(cudaError_t status, const char* what) {
     }
 }
 
+// The largest slab left on the driver's 4 KiB pages (PAGES in the header).
+constexpr std::size_t kSmallSlabBytes = std::size_t{384} << 10;
+
 } // namespace
 
 PeerMailbox::PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int slots,
@@ -106,11 +109,12 @@ PeerMailbox::PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int
                 sizeof(std::uint32_t);
             const std::size_t device_words_bytes =
                 static_cast<std::size_t>(slots_) * set.lanes * sizeof(std::uint32_t);
-            throw_on_error(cudaHostAlloc(&set.slab, payload_bytes + words_bytes,
-                                         cudaHostAllocMapped | cudaHostAllocPortable),
-                           "cudaHostAlloc");
-            std::memset(set.slab, 0, payload_bytes + words_bytes);
-            auto* base     = static_cast<std::uint8_t*>(set.slab);
+            const std::size_t slab_bytes = payload_bytes + words_bytes;
+            set.slab.emplace(slab_bytes, HostMapping::Yes,
+                             slab_bytes <= kSmallSlabBytes ? PinnedHostPages::Default
+                                                           : PinnedHostPages::HugeConfirmed);
+            std::memset(set.slab->data(), 0, slab_bytes);
+            auto* base     = static_cast<std::uint8_t*>(set.slab->data());
             set.payload[0] = base;
             set.payload[1] = base + static_cast<std::size_t>(slots_) * set.slot_bytes;
             auto* flags    = reinterpret_cast<std::uint32_t*>(base + payload_bytes);
@@ -169,8 +173,7 @@ void PeerMailbox::release() noexcept {
             (void)cudaFree(set.device_words[rank]);
             set.device_words[rank] = nullptr;
         }
-        if (set.slab != nullptr) { (void)cudaFreeHost(set.slab); }
-        set.slab = nullptr;
+        set.slab.reset();
     }
 }
 

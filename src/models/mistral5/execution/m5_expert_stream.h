@@ -2,6 +2,10 @@
 
 // Prefill expert streaming of the Mistral 5 offload backend (M5OffloadExperts).
 //
+// A layer of a wide chunk (m5_experts.h, kM5StreamAheadColumns) is planned ahead of its routing
+// instead, after the previous layer's expert kernels (plan_ahead: every non-resident expert of
+// the partition), so its copies overlap the next block's mixer.
+//
 // A prefill chunk of a few thousand tokens routes to most experts of every layer, very unevenly
 // (8192 tokens of text: ~90 of the 512 experts get no token, half of them fewer than ~34). Per
 // layer, right after the router, the layer is planned on the device from its own routing
@@ -85,6 +89,13 @@ public:
     // (host_table(layer)).
     void plan(std::int32_t layer, const Tensor& ids, const std::int32_t* resident,
               const ops::Relu2StreamCost* host_share, bool host_table, cudaStream_t compute);
+    // Plans `layer` before its routing is known: every expert of this device's partition the
+    // `resident` table does not hold (ops::Relu2StreamPlan::every_expert), on `compute`, and
+    // starts its copies; the layer's plan() then keeps this plan (its routing goes to the
+    // tables only through the expert kernel's ids). The ring must be free of the previous
+    // layer's experts when `compute` reaches the plan: issue it after that layer's expert
+    // kernels. No host share.
+    void plan_ahead(std::int32_t layer, const std::int32_t* resident, cudaStream_t compute);
     // The compute stream waits for the copies of `group` of `layer` (after plan()).
     void acquire(std::int32_t layer, std::int32_t group, cudaStream_t compute);
     // Waits for every copy issued (window end or failure).
@@ -129,6 +140,11 @@ private:
     std::int32_t ring_slots_ = 0;
     bool open_               = false;
     std::vector<std::uint8_t> planned_layers_; // [layers] planned in this window
+    std::vector<std::uint8_t> ahead_;          // [layers] planned ahead, plan() not yet called
+
+    void issue(std::int32_t layer, const Tensor& ids, const std::int32_t* resident,
+               const ops::Relu2StreamCost* host_share, bool host_table, bool every,
+               cudaStream_t compute);
 };
 
 } // namespace ninfer::models::mistral5::execution

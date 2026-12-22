@@ -101,7 +101,8 @@ ProgramImpl::ProgramImpl(const execution::ProgramParameters& parameters_in,
       kv_payload_bytes(plan.persistent.kv_payload_bytes),
       graph_allowance_bytes(plan.graph_allowance_bytes), workspace_plan(plan.workspace),
       persistent(plan.persistent.bytes, tensor_parallel_zero_fill(plan)),
-      workspace_storage(plan.workspace.capacity, tensor_parallel_zero_fill(plan)),
+      workspace_storage(plan.workspace.rank_capacity(0, plan.inputs.features.vision_rank),
+                        tensor_parallel_zero_fill(plan)),
       work(DeviceSpan{workspace_storage.base(), plan.workspace.general_capacity}),
       routed_lane(execution::make_routed_lane(device_in.device, plan.workspace.routed_capacity)),
       continuation_states(continuation_capacity), continuation_slots(continuation_capacity),
@@ -460,6 +461,9 @@ ProgramImpl::~ProgramImpl() noexcept {
 
 std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
                                              std::uint32_t first_target) {
+    if (!prompt.vision_items.empty()) {
+        throw std::invalid_argument("Mistral 5 scores text prompts only (no images)");
+    }
     if (!causal_scoring || !score_hidden || !score_logprobs_host ||
         workspace_plan.causal_score == 0) {
         throw std::logic_error("Program was not constructed for causal scoring");
@@ -706,5 +710,57 @@ void ProgramImpl::reset_memory_peaks() noexcept {
     workspace_logical_peak_bytes = work.used();
 }
 
+
+} // namespace ninfer::models::mistral5::detail
+
+namespace ninfer::models::mistral5::detail {
+
+std::unique_ptr<vision::PrefillSession>
+ProgramImpl::start_vision_prefill(PreparedPromptData& prompt, std::vector<vision::UseSpan> uses) {
+    const auto& config = parameters.model.config().vision;
+    if (!config || !parameters.vision || !workspace_plan.vision) {
+        throw std::invalid_argument(
+            "Mistral 5 prompt has images but the Engine runs without Vision");
+    }
+    // The payloads stay with the prompt (the session releases each after its encode): a prompt
+    // the admission hands back to the queue keeps all of them.
+    const int vision_rank         = tensor_parallel() ? parameters.model.options().vision_rank : 0;
+    DeviceContext& encoder_device = vision_rank == 0 ? device : peer->device;
+    if (vision_encoder == nullptr) {
+        vision_encoder = std::make_unique<execution::VisionEncoder>(encoder_device.device);
+    }
+    execution::VisionEncoder* encoder           = vision_encoder.get();
+    const execution::VisionHostWeights* weights = &*parameters.vision;
+    const VisionConfig* tower                   = &*config;
+    const std::vector<vision::Item>* items      = &prompt.vision_items;
+    auto encode = [encoder, weights, tower, items](std::uint32_t item,
+                                                   std::span<const std::uint16_t> patches,
+                                                   Tensor& output, const vision::Rank& rank) {
+        const vision::Item& source = (*items)[item];
+        encoder->encode_image(*tower, *weights, source.grid.height, source.grid.width, patches,
+                              output, rank.workspace, *rank.plan, rank.device->stream);
+    };
+    const DeviceSpan workspace{workspace_storage.base(), workspace_storage.capacity()};
+    if (tensor_parallel()) {
+        const std::array<vision::Rank, 2> ranks{
+            vision::Rank{&device, workspace, workspace_plan.rank_vision(0, vision_rank)},
+            vision::Rank{
+                &peer->device,
+                DeviceSpan{peer->workspace_storage.base(), peer->workspace_storage.capacity()},
+                workspace_plan.rank_vision(1, vision_rank)}};
+        auto session = std::make_unique<vision::PrefillSession>(
+            ranks, vision_rank, prompt.vision_items, prompt.media_payloads, prompt.token_ids.size(),
+            std::move(uses), tower->patch_features(), std::move(encode), vision_handoff_peak_bytes);
+        session->enable_multi_item(workspace_plan.vision->handoff_tokens);
+        return session;
+    }
+    const std::array<vision::Rank, 1> ranks{
+        vision::Rank{&device, workspace, &*workspace_plan.vision}};
+    auto session = std::make_unique<vision::PrefillSession>(
+        ranks, 0, prompt.vision_items, prompt.media_payloads, prompt.token_ids.size(),
+        std::move(uses), tower->patch_features(), std::move(encode), vision_handoff_peak_bytes);
+    session->enable_multi_item(workspace_plan.vision->handoff_tokens);
+    return session;
+}
 
 } // namespace ninfer::models::mistral5::detail

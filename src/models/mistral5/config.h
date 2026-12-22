@@ -2,8 +2,10 @@
 
 #include "artifact/schema.h"
 #include "models/load_options.h"
+#include "models/mistral5/vision_config.h"
 
 #include <cstdint>
+#include <optional>
 #include <limits>
 #include <string_view>
 #include <vector>
@@ -142,7 +144,13 @@ struct TextConfig {
 struct Config {
     TextConfig text;
     bool mtp = false; // the `mtp` component is loaded (options.mtp() and present)
+    // The `vision` component (Pixtral tower), parsed with options.vision.
+    std::optional<VisionConfig> vision;
 };
+
+// The `vision` component config (tools/convert/mistral5_vision.py: params.json's vision_encoder
+// plus text_hidden_size): every member must be the released tower's.
+[[nodiscard]] VisionConfig parse_vision_config(const artifact::Json& value);
 
 // The Text component config: params.json without vision_encoder plus `architectures`
 // (kTextArchitecture) and `model_type` (kTextModelType). Every member is read or checked against

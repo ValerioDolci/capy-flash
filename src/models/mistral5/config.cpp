@@ -302,13 +302,86 @@ TextConfig parse_text_config(const Json& value) {
     return out;
 }
 
+VisionConfig parse_vision_config(const artifact::Json& value) {
+    if (!value.is_object()) { throw ArtifactError("vision config must be an object"); }
+    const VisionConfig expected;
+    const auto integer = [&](const char* key, std::uint32_t want) {
+        const auto it = value.find(key);
+        if (it == value.end() || !it->is_number_integer() || it->get<std::int64_t>() != want) {
+            throw ArtifactError(std::string("vision.") + key + ": expected " +
+                                std::to_string(want));
+        }
+    };
+    const auto boolean = [&](const char* key, bool want) {
+        const auto it = value.find(key);
+        if (it == value.end() || !it->is_boolean() || it->get<bool>() != want) {
+            throw ArtifactError(std::string("vision.") + key + ": expected " +
+                                (want ? "true" : "false"));
+        }
+    };
+    integer("hidden_size", expected.hidden_size);
+    integer("num_hidden_layers", expected.num_layers);
+    integer("num_attention_heads", expected.num_heads);
+    integer("intermediate_size", expected.intermediate_size);
+    integer("num_channels", expected.num_channels);
+    integer("patch_size", expected.patch_size);
+    integer("image_size", expected.max_image_size);
+    integer("max_image_size", expected.max_image_size);
+    integer("spatial_merge_size", expected.merge_size);
+    integer("image_token_id", static_cast<std::uint32_t>(expected.image_token_id));
+    integer("image_break_token_id", static_cast<std::uint32_t>(expected.image_break_id));
+    integer("image_end_token_id", static_cast<std::uint32_t>(expected.image_end_id));
+    boolean("add_pre_mm_projector_layer_norm", true);
+    boolean("adapter_bias", false);
+    boolean("projector_gelu_tanh_approximate", true);
+    const auto theta = value.find("rope_theta");
+    if (theta == value.end() || !theta->is_number() ||
+        theta->get<double>() != expected.rope_theta) {
+        throw ArtifactError("vision.rope_theta: expected 10000");
+    }
+    const auto projector = value.find("mm_projector_id");
+    if (projector == value.end() || !projector->is_string() || *projector != "patch_merge") {
+        throw ArtifactError("vision.mm_projector_id: expected patch_merge");
+    }
+    const auto text = value.find("text_hidden_size");
+    if (text == value.end() || !text->is_number_integer() || text->get<std::int64_t>() <= 0) {
+        throw ArtifactError("vision.text_hidden_size: expected a positive integer");
+    }
+    static constexpr const char* kKnown[] = {"hidden_size",
+                                             "num_hidden_layers",
+                                             "num_attention_heads",
+                                             "intermediate_size",
+                                             "num_channels",
+                                             "patch_size",
+                                             "image_size",
+                                             "max_image_size",
+                                             "spatial_merge_size",
+                                             "image_token_id",
+                                             "image_break_token_id",
+                                             "image_end_token_id",
+                                             "add_pre_mm_projector_layer_norm",
+                                             "adapter_bias",
+                                             "projector_gelu_tanh_approximate",
+                                             "rope_theta",
+                                             "mm_projector_id",
+                                             "text_hidden_size"};
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        if (std::none_of(std::begin(kKnown), std::end(kKnown),
+                         [&](const char* key) { return it.key() == key; })) {
+            throw ArtifactError("vision." + it.key() + ": unsupported member");
+        }
+    }
+    VisionConfig out;
+    out.text_hidden_size = static_cast<std::uint32_t>(text->get<std::int64_t>());
+    return out;
+}
+
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
     try {
         if (options.purpose != EnginePurpose::Generation &&
             options.purpose != EnginePurpose::CausalScoring) {
             throw ArtifactError("unknown loading purpose");
         }
-        if (options.vision) { throw ArtifactError("Mistral 5 has no vision component"); }
         if (options.speculative != SpeculativeBackend::None && !options.mtp()) {
             throw ArtifactError("Mistral 5 speculates with its MTP layer only");
         }
@@ -325,6 +398,20 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
                 throw ArtifactError("the mtp component needs the text config's mtp member");
             }
             out.mtp = true;
+        }
+        if (options.vision) {
+            if (!directory.components.contains("vision")) {
+                throw ArtifactError("--vision needs an artifact with the vision component "
+                                    "(tools/capy_flash/add_vision.py)");
+            }
+            const auto& vision = directory.component("vision");
+            if (vision.target != "text") {
+                throw ArtifactError("the vision component must target the text component");
+            }
+            out.vision = parse_vision_config(vision.config);
+            if (out.vision->text_hidden_size != out.text.hidden_size) {
+                throw ArtifactError("vision text_hidden_size differs from the text hidden size");
+            }
         }
         return out;
     } catch (const std::exception& error) {

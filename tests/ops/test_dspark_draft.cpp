@@ -2,6 +2,7 @@
 // rank shapes of Inkling 2 Mini's drafter (H 2304, 12/4 and 24/8 heads of 128, window 1024, rank
 // 256, vocabulary halves of 100029 rows). The oracles evaluate each contract's formula in FP64 from
 // the represented inputs, rounding to BF16 exactly where the contract names a BF16 value.
+#include "core/settled_copy.h"
 #include "ninfer/ops/dspark_draft.h"
 #include "ops/op_tester.h"
 
@@ -371,9 +372,8 @@ int test_recurrent(int H, int rows, int first, int ranks, std::uint32_t seed) {
         if (ranks == 2) {
             // The peer's slot as the all-reduce would bring it: a lower value, so this rank wins.
             const float peer[2] = {float(ch[0]) - 100.0F, 0.0F};
-            cuda_check(
-                cudaMemcpy(static_cast<float*>(choice.p) + 2, peer, 8, cudaMemcpyHostToDevice),
-                "copy");
+            cuda_check(ninfer::try_copy_to_device(static_cast<float*>(choice.p) + 2, peer, 8),
+                       "copy");
         }
     }
     ops::recurrent_head_select(tch, td, nullptr);

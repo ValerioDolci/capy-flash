@@ -19,8 +19,9 @@ struct Nvfp4Geometry {
 // A geometry whose launchers (nvfp4_launch.cuh) key every kernel instance by its output rows as
 // well as by K (Nvfp4ShapeKeyed). The device code of a translation unit is optimized as one module,
 // so one template instance compiled in the units of two shapes of the same K can come out as two
-// different codes under one name, of which the device link keeps one. The hidden-6656 shapes use
-// it; the shapes registered before them keep the instances keyed by K alone.
+// different codes under one name, of which the device link keeps one. The hidden-6656 shapes and
+// the fused attention inputs at K 5120 (whose schedule the MLP gate|up shapes share) use it; the
+// other shapes keep the instances keyed by K alone.
 template <std::int32_t OutputRows, std::int32_t InputRows>
 struct Nvfp4ShapeGeometry : Nvfp4Geometry<OutputRows, InputRows> {
     static constexpr bool kShapeKeyedInstances = true;
@@ -40,7 +41,7 @@ struct Nvfp4ActivationGeometry {
     static constexpr std::int32_t kCodeBytesPerRow = InputRows / 2;
 };
 
-using Nvfp4N14336K5120 = Nvfp4Geometry<14336, 5120>;
+using Nvfp4N14336K5120 = Nvfp4ShapeGeometry<14336, 5120>;
 using Nvfp4N16384K5120 = Nvfp4Geometry<16384, 5120>;
 using Nvfp4N34816K5120 = Nvfp4Geometry<34816, 5120>;
 using Nvfp4N5120K6144  = Nvfp4Geometry<5120, 6144>;
@@ -50,7 +51,7 @@ using Nvfp4N5120K8704  = Nvfp4Geometry<5120, 8704>;
 using Nvfp4N5120K3072  = Nvfp4Geometry<5120, 3072>;
 // Two-device head-local shards of the fused attention [14336,5120] and GDN [16384,5120] input
 // parents: problems of those projections' fused kernels and Linear registrations.
-using Nvfp4N7168K5120 = Nvfp4Geometry<7168, 5120>;
+using Nvfp4N7168K5120 = Nvfp4ShapeGeometry<7168, 5120>;
 using Nvfp4N8192K5120 = Nvfp4Geometry<8192, 5120>;
 // The gate|up parent of a dense FFN of intermediate width 14336 (one device; its two-device half
 // is [14336,5120], Nvfp4N14336K5120).

@@ -2,6 +2,7 @@
 // gated_delta_product_replay_record over W columns, folded for every committed prefix, must give
 // the recurrent state that gated_delta_product_batch_update publishes after the same columns and
 // the convolution history tail_3(old || x[0:N]), bit for bit; nothing else is written.
+#include "core/settled_copy.h"
 #include "ninfer/ops/gated_delta_product.h"
 #include "ops/op_tester.h"
 
@@ -131,12 +132,11 @@ int run_case(const Case& c, cudaStream_t stream) {
         fill_uniform(recurrent0[l], c.seed + 100 + l, -0.3F, 0.3F);
         conv0[l] = bf16_bits(conv_elements, c.seed + 200 + l, -3.0F, 3.0F);
         const LinearAttentionStateLayerView view = pool.layer_view(static_cast<std::uint32_t>(l));
-        cuda_check(cudaMemcpy(view.recurrent.data, recurrent0[l].data(), recurrent_elements * 4,
-                              cudaMemcpyHostToDevice),
+        cuda_check(ninfer::try_copy_to_device(view.recurrent.data, recurrent0[l].data(),
+                                              recurrent_elements * 4),
                    "upload recurrent");
-        cuda_check(
-            cudaMemcpy(view.conv.data, conv0[l].data(), conv_elements * 2, cudaMemcpyHostToDevice),
-            "upload conv");
+        cuda_check(ninfer::try_copy_to_device(view.conv.data, conv0[l].data(), conv_elements * 2),
+                   "upload conv");
     }
     cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
     copy_device(initial_storage.p, state_storage.p, state_bytes);

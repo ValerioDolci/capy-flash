@@ -30,12 +30,16 @@ template <class Arena>
 void Forward<Arena>::run(const RankTensors& ids, const ForwardColumns& columns,
                          const ForwardLogits& out, ForwardTap* taps) {
     if constexpr (kExecute) {
-        const std::int32_t widest = columns.rows > 1 ? bounds_.max_rows : bounds_.max_tokens;
+        const bool many           = columns.rows > 1;
+        const bool blocks         = many && columns.width > columns.rows;
+        const std::int32_t widest = blocks ? bounds_.max_row_columns
+                                    : many ? bounds_.max_rows
+                                           : bounds_.max_tokens;
         if (columns.width <= 0 || columns.width > widest || columns.first_position < 0 ||
             columns.logit_columns < 0 || columns.logit_columns > columns.width ||
             columns.logit_columns > bounds_.max_logit_columns || columns.rows < 1 ||
-            (columns.rows > 1 && (columns.width != columns.rows || taps != nullptr)) ||
-            (columns.rows > 1 && columns.max_visible_keys == 0) ||
+            (many && (columns.rows > bounds_.max_rows || columns.width % columns.rows != 0 ||
+                      taps != nullptr || columns.max_visible_keys == 0)) ||
             columns.min_visible_keys > columns.max_visible_keys ||
             columns.max_visible_keys > bounds_.max_context) {
             throw std::invalid_argument("Glimmer forward columns are out of the planned bounds");

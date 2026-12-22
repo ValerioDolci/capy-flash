@@ -6,6 +6,7 @@
 
 #include "core/device.h"
 #include "core/device_scope.h"
+#include "core/settled_copy.h"
 #include "ninfer/ops/moe_bank.h"
 #include "ninfer/ops/moe_grouped.h"
 #include "ninfer/ops/moe_slots.h"
@@ -570,11 +571,10 @@ void Qwen4ResidentExperts::run(std::int32_t layer, const Qwen4ExpertBank& bank, 
             for (std::int32_t begin = 0; begin < T; begin += G) {
                 const std::int32_t count = std::min(G, T - begin);
                 Tensor out               = partial.slice(1, begin, count);
-                ops::moe_bank_capped_swiglu(
-                    x.slice(1, begin, count), ids.slice(1, begin, count),
-                    weights.slice(1, begin, count), bank,
-                    ops::CappedSwiglu{kQwen4SwigluCap, kQwen4SwigluCap},
-                    ops::MoeBankOutput::Store, out, scratch, stream);
+                ops::moe_bank_capped_swiglu(x.slice(1, begin, count), ids.slice(1, begin, count),
+                                            weights.slice(1, begin, count), bank,
+                                            ops::CappedSwiglu{kQwen4SwigluCap, kQwen4SwigluCap},
+                                            ops::MoeBankOutput::Store, out, scratch, stream);
                 const std::int32_t end = begin + count;
                 if (end < T) {
                     groups->ready(groups->done, end - groups->done);
@@ -583,9 +583,9 @@ void Qwen4ResidentExperts::run(std::int32_t layer, const Qwen4ExpertBank& bank, 
             }
             return;
         }
-        ops::moe_bank_capped_swiglu(
-            x, ids, weights, bank, ops::CappedSwiglu{kQwen4SwigluCap, kQwen4SwigluCap},
-            ops::MoeBankOutput::Store, partial, scratch, stream);
+        ops::moe_bank_capped_swiglu(x, ids, weights, bank,
+                                    ops::CappedSwiglu{kQwen4SwigluCap, kQwen4SwigluCap},
+                                    ops::MoeBankOutput::Store, partial, scratch, stream);
         return;
     }
     const std::array<std::int64_t, 4> bytes = plane_bytes(g);
@@ -1552,8 +1552,7 @@ void Qwen4OffloadExperts::setup_split_calibration() {
         for (std::int32_t k = 0; k < kMissSplitSlots; ++k) { host_picks[k] = (k * 37) % kExperts; }
         const auto time_copy = [&](std::int32_t n) {
             host_picks[kMissSplitSlots] = n;
-            CUDA_CHECK(
-                cudaMemcpy(picks, host_picks.data(), sizeof host_picks, cudaMemcpyHostToDevice));
+            copy_to_device(picks, host_picks.data(), sizeof host_picks);
             float best = std::numeric_limits<float>::max();
             for (int rep = 0; rep < 14; ++rep) {
                 CUDA_CHECK(cudaEventRecord(e0, s));
@@ -1576,7 +1575,7 @@ void Qwen4OffloadExperts::setup_split_calibration() {
         share_copy_us_       = std::max((t16 - t4) / static_cast<float>(kMissSplitSlots - 4), 0.0F);
         share_copy_fixed_us_ = std::max(t4 - 4.0F * share_copy_us_, 0.0F);
         host_picks[kMissSplitSlots] = 0;
-        CUDA_CHECK(cudaMemcpy(picks, host_picks.data(), sizeof host_picks, cudaMemcpyHostToDevice));
+        copy_to_device(picks, host_picks.data(), sizeof host_picks);
         CUDA_CHECK(cudaEventDestroy(e0));
         CUDA_CHECK(cudaEventDestroy(e1));
         CUDA_CHECK(cudaStreamDestroy(s));
@@ -1587,8 +1586,7 @@ void Qwen4OffloadExperts::setup_split_calibration() {
     for (int r = 0; r < (split_on_peer_ ? 2 : 1); ++r) {
         const ScopedCurrentDevice on(device_ids_[static_cast<std::size_t>(r)]);
         CUDA_CHECK(cudaMalloc(&split_live_[static_cast<std::size_t>(r)], sizeof measuring));
-        CUDA_CHECK(cudaMemcpy(split_live_[static_cast<std::size_t>(r)], &measuring,
-                              sizeof measuring, cudaMemcpyHostToDevice));
+        copy_to_device(split_live_[static_cast<std::size_t>(r)], &measuring, sizeof measuring);
     }
     mailbox_->collect_cost_samples(kSplitCalibrationCalls);
     const double bytes = static_cast<double>(unit[0] + unit[1] + unit[2] + unit[3]);

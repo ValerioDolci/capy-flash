@@ -4,6 +4,7 @@
 // (ops::wide_residual_step) and the readout. Member definitions of Forward (execution/forward.h),
 // included only by forward.cpp.
 
+#include "ninfer/ops/scatter.h"
 #include "models/mistral5/execution/forward.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/wide_residual.h"
@@ -21,6 +22,11 @@ void Forward<Arena>::embed(const RankTensors& ids, Residual& residual) {
     if constexpr (kExecute) {
         each([&](int r) {
             ops::embedding(ids[at(r)], parameters(r).text.token_embedding, e[at(r)], s(r));
+            const ForwardColumns& c = r_[at(r)].columns;
+            if (c.image_rows != nullptr) {
+                // The image's merged embeddings take its columns (each rank its own copy).
+                ops::scatter(*c.image_rows, *c.image_columns, e[at(r)], s(r));
+            }
             ops::wide_residual_init(e[at(r)], residual.streams[at(r)], s(r));
         });
     } else {

@@ -5,6 +5,7 @@
 // last whole block. Rows below and above the split threshold in one call, envelopes below and
 // above it (a long envelope with short rows takes the one-CTA kernel per column), 1-16 columns, one
 // or two lanes, valid-column masks, heavy ties and continuous scores.
+#include "core/settled_copy.h"
 #include "ops/sparse_attention/launch.h"
 
 #include <cuda_runtime.h>
@@ -106,9 +107,9 @@ void run_case(std::uint32_t envelope, std::int32_t width, std::int32_t lanes,
         !ok(cudaMalloc(&d_cnt, static_cast<std::size_t>(columns) * 4), "counts")) {
         return;
     }
-    ok(cudaMemcpy(d_scratch, scores.data(), scores.size() * 4, cudaMemcpyHostToDevice), "scores");
-    ok(cudaMemcpy(d_cache, cache.data(), cache.size() * 4, cudaMemcpyHostToDevice), "cache");
-    ok(cudaMemcpy(d_valid, valid.data(), valid.size() * 4, cudaMemcpyHostToDevice), "valid");
+    ok(ninfer::try_copy_to_device(d_scratch, scores.data(), scores.size() * 4), "scores");
+    ok(ninfer::try_copy_to_device(d_cache, cache.data(), cache.size() * 4), "cache");
+    ok(ninfer::try_copy_to_device(d_valid, valid.data(), valid.size() * 4), "valid");
     ok(cudaMemset(d_sel, 0xFF, sel_count * 4), "selected");
     ok(cudaMemset(d_cnt, 0x7F, static_cast<std::size_t>(columns) * 4), "counts");
     qsa_topk_launch(plan, kRatio, kBudget, d_cache, live >= 0 ? d_valid : nullptr, width, lanes,

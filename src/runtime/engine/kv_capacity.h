@@ -24,6 +24,14 @@ namespace ninfer::runtime {
 resolve_kv_capacity_symmetric(const KvCapacityPolicy& policy, const SequenceCapacityCurve& curve,
                               std::span<const std::size_t> available_runtime_bytes_per_rank);
 
+// For an explicit KV capacity that does not fit beside the startup margin: the largest one that
+// does, in whole pages of `curve` and on every rank, as a clause naming the serving flag
+// ("; at most --kv-capacity ... fits"). Empty when the capacity fits, is outside the curve, or not
+// even the curve's minimum fits.
+[[nodiscard]] std::string
+smaller_capacity_hint(const KvCapacityPolicy& policy, const SequenceCapacityCurve& curve,
+                      std::span<const std::size_t> available_runtime_bytes_per_rank);
+
 // For a request whose automatic KV capacity does not fit: the largest max_concurrency below
 // `max_concurrency` that fits at `max_context`, and the largest max_context below it, in whole
 // `page_tokens` pages, at which `max_concurrency` fits, as a clause naming the serving flags

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/vision/media_preparation.h"
+#include "models/vision/prompt_media.h"
 #include "runtime/contract/prepared_context.h"
 
 #include "models/mistral5/frontend/frontend.h"
@@ -39,9 +41,10 @@ using runtime::PreparedSessionKey;
 struct PrepareStats {
     double seconds          = 0.0;
     double tokenize_seconds = 0.0;
+    vision::MediaStats media;
 };
 
-// The prepared prompt in the shape the Program reads (Qwen 3.5's without the Vision fields), with
+// The prepared prompt in the shape the Program reads (Qwen 3.5's), with
 // what the output session of this family needs after it.
 struct PreparedPromptData {
     std::vector<TokenId> token_ids;
@@ -58,6 +61,9 @@ struct PreparedPromptData {
     // prepare_continuation: the tokens appended after the chat prompt, replayed into the output
     // session so decoding resumes in the state they leave.
     std::vector<TokenId> resume_tokens;
+    // The images (frontend/processor.h): their rows in the prompt and their patch payloads.
+    std::vector<vision::Item> vision_items;
+    std::vector<std::shared_ptr<const vision::Payload>> media_payloads;
 };
 
 class PreparedPromptAccess {

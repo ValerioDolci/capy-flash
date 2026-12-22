@@ -358,9 +358,9 @@ rings); its Text and MTP KV pages, execution tables and StateImages are mirrors 
 row), so prompt prefill, forced tokens, ordinary decode, MTP and DFlash2 rounds (eager and
 captured as one two-device graph) run on both ranks. The per-device CUDA Graph allowance at tp 2
 (`tp2_*_graph_*allowance_bytes` in [`core/tp2/device_tuning.h`](../../src/core/tp2/device_tuning.h))
-is max(3 x observed, 8 MiB) per topology class and batch size, from the memory `prepare_graphs()`
-consumed per rank on two RTX 5070 Ti at 32K context and concurrency 1: 2 MiB ordinary and MTP3
-(one class each, 8 MiB), 18/12 MiB on rank 0/1 for DFlash2 K=4 (five classes, 11 MiB each). The
+comes from the memory `prepare_graphs()` consumed per rank on two RTX 5070 Ti: 8 MiB per batch size
+for ordinary and MTP rounds (one class each), 6 MiB per topology class and batch size for DFlash2,
+and 16 MiB once for the dense models and for DFlash2 ([tensor parallelism](tensor-parallel.md), "Graph allowance"). The
 server logs observed against allowance per rank and warns on an overrun.
 
 The collectives have two transports ([`allreduce.h`](../../include/ninfer/ops/allreduce.h)). The
@@ -376,7 +376,8 @@ kernel per device that publishes its partial to pinned host memory, releases a p
 flag, waits for the peer's and combines with the staged path's arithmetic, so both transports are
 bit-identical. Epoch flags need no host reset between launches, and two alternating slots cover
 any capture (see [`peer_exchange.cuh`](../../src/ops/kernel/peer_exchange.cuh)), so the pinned
-slab is `2 x 2 x slot` bytes (160 KiB for MTP3 at hidden 5120). The mailbox is declared before
+slab is `2 x 2 x slot` bytes (160 KiB for MTP3 at hidden 5120), on 2 MiB host pages
+above 384 KiB ([why](tensor-parallel.md#42-the-pinned-host-mailbox)). The mailbox is declared before
 `peer_events` and the graph families and so outlives the kernels that address it. A poller that
 waits about 0.8 s sets a sticky hang word; `synchronize_devices()` checks it after every retired
 round and throws, since the ranks' results diverged.

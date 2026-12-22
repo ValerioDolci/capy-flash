@@ -154,6 +154,31 @@ resolve_kv_capacity_symmetric(const KvCapacityPolicy& policy, const SequenceCapa
                                                  available_runtime_bytes_per_rank.end()));
 }
 
+std::string smaller_capacity_hint(const KvCapacityPolicy& policy,
+                                  const SequenceCapacityCurve& curve,
+                                  std::span<const std::size_t> available_runtime_bytes_per_rank) {
+    if (policy.mode != KvCapacityMode::Explicit || available_runtime_bytes_per_rank.empty()) {
+        return {};
+    }
+    validate_curve(curve);
+    const std::uint32_t pages = explicit_page_groups(policy, curve);
+    if (pages <= curve.minimum_main_page_groups || pages > curve.maximum_main_page_groups) {
+        return {};
+    }
+    const std::size_t available = *std::min_element(available_runtime_bytes_per_rank.begin(),
+                                                    available_runtime_bytes_per_rank.end());
+    const std::size_t minimum =
+        checked_add(curve.minimum_device_reservation_bytes, curve.startup_margin_bytes,
+                    "sequence capacity minimum overflows size_t");
+    if (available < minimum) { return {}; }
+    const std::size_t additional =
+        (available - minimum) / curve.bytes_per_additional_main_page_group;
+    if (additional >= pages - curve.minimum_main_page_groups) { return {}; }
+    const std::uint32_t fitting =
+        curve.minimum_main_page_groups + static_cast<std::uint32_t>(additional);
+    return "; at most --kv-capacity " + std::to_string(curve.resolved_tokens(fitting)) + " fits";
+}
+
 std::string smaller_request_hint(std::uint32_t max_concurrency, std::uint32_t max_context,
                                  std::uint32_t page_tokens,
                                  const std::function<bool(std::uint32_t, std::uint32_t)>& fits) {

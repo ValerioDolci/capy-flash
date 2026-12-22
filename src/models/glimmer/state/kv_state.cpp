@@ -1,6 +1,7 @@
 #include "models/glimmer/state/kv_state.h"
 
 #include "core/device.h"
+#include "core/settled_copy.h"
 
 #include <algorithm>
 #include <limits>
@@ -25,8 +26,7 @@ std::int32_t extent(std::uint64_t value, const char* what) {
 KvStateLayout plan_kv_state(LayoutBuilder& builder, const TextConfig& config,
                             std::uint32_t max_context, std::uint32_t lanes,
                             std::uint32_t pool_pages) {
-    if (max_context == 0 || config.layer_types.empty() || lanes == 0 ||
-        (pool_pages != 0 && lanes == 1)) {
+    if (max_context == 0 || config.layer_types.empty() || lanes == 0) {
         throw std::invalid_argument("Glimmer KV state needs layers, a context and a lane");
     }
     const std::size_t layers = config.layer_types.size();
@@ -50,8 +50,6 @@ KvStateLayout plan_kv_state(LayoutBuilder& builder, const TextConfig& config,
         extent(pool_pages != 0 ? pool_pages : std::uint64_t(out.pages) * lanes, "page count");
     if (locals > 0) {
         out.ring = plan_ring_kv(builder, locals, ring_capacity(config.sliding_window), Hkv, D, L);
-        out.ring_begin = out.ring.k.front().region.offset;
-        out.ring_end   = out.ring.v.back().region.offset + out.ring.v.back().region.bytes;
     }
     for (std::uint32_t g = 0; g < globals; ++g) {
         const std::string label = "Glimmer global layer " + std::to_string(g);
@@ -70,6 +68,41 @@ KvStateLayout plan_kv_state(LayoutBuilder& builder, const TextConfig& config,
     return out;
 }
 
+std::vector<ByteRange> lane_rings(const KvStateLayout& layout, std::uint32_t lane) {
+    if (lane >= layout.lanes) { throw std::logic_error("Glimmer KV state has no such lane"); }
+    std::vector<ByteRange> out;
+    const auto add = [&](const TensorRegion& plane) {
+        const std::size_t bytes  = plane.region.bytes / layout.lanes;
+        const std::size_t offset = plane.region.offset + lane * bytes;
+        if (!out.empty() && out.back().offset + out.back().bytes == offset) {
+            out.back().bytes += bytes;
+        } else {
+            out.push_back({.offset = offset, .bytes = bytes});
+        }
+    };
+    for (std::size_t layer = 0; layer < layout.ring.k.size(); ++layer) {
+        add(layout.ring.k[layer]);
+        add(layout.ring.v[layer]);
+    }
+    return out;
+}
+
+std::vector<ByteRange> page_ranges(const KvStateLayout& layout, std::uint32_t page) {
+    std::vector<ByteRange> out;
+    out.reserve(2U * layout.global_k.size());
+    const auto add = [&](const TensorRegion& plane) {
+        const auto pages = std::uint32_t(plane.shape[3]);
+        if (page >= pages) { throw std::logic_error("Glimmer KV state has no such page"); }
+        const std::size_t bytes = plane.region.bytes / pages;
+        out.push_back({.offset = plane.region.offset + page * bytes, .bytes = bytes});
+    };
+    for (std::size_t layer = 0; layer < layout.global_k.size(); ++layer) {
+        add(layout.global_k[layer]);
+        add(layout.global_v[layer]);
+    }
+    return out;
+}
+
 KvState::KvState(DeviceSpan backing, const KvStateLayout& layout)
     : layout_(layout), backing_(backing) {
     if (backing.data == nullptr || backing.bytes < layout.bytes) {
@@ -85,8 +118,7 @@ KvState::KvState(DeviceSpan backing, const KvStateLayout& layout)
     // pool page 0 until map_pages.
     std::vector<std::int32_t> identity(std::size_t(layout_.pages) * layout_.lanes, 0);
     if (layout_.pool_pages == 0) { std::iota(identity.begin(), identity.end(), 0); }
-    CUDA_CHECK(cudaMemcpy(table_.data, identity.data(), identity.size() * sizeof(std::int32_t),
-                          cudaMemcpyHostToDevice));
+    copy_to_device(table_.data, identity.data(), identity.size() * sizeof(std::int32_t));
     CUDA_CHECK(cudaDeviceSynchronize());
 }
 
@@ -99,17 +131,19 @@ void KvState::reset(cudaStream_t stream) const {
     CUDA_CHECK(cudaMemsetAsync(rows_.data, 0, layout_.row.region.bytes, stream));
 }
 
-void KvState::map_pages(std::uint32_t lane, std::span<const std::int32_t> pages) const {
-    if (layout_.pool_pages == 0 || lane >= layout_.lanes || pages.size() > layout_.pages ||
+void KvState::map_pages(std::uint32_t lane, std::uint32_t first,
+                        std::span<const std::int32_t> pages) const {
+    if (layout_.pool_pages == 0 || lane >= layout_.lanes || first > layout_.pages ||
+        pages.size() > layout_.pages - first ||
         std::any_of(pages.begin(), pages.end(), [&](std::int32_t page) {
             return page < 0 || std::uint32_t(page) >= layout_.pool_pages;
         })) {
         throw std::logic_error("Glimmer KV state: pages outside the pool or the lane");
     }
     if (pages.empty()) { return; }
-    CUDA_CHECK(
-        cudaMemcpy(static_cast<std::int32_t*>(table_.data) + std::size_t(lane) * layout_.pages,
-                   pages.data(), pages.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice));
+    copy_to_device(static_cast<std::int32_t*>(table_.data) + std::size_t(lane) * layout_.pages +
+                       first,
+                   pages.data(), pages.size() * sizeof(std::int32_t));
 }
 
 Tensor KvState::rows(std::int32_t count) const {

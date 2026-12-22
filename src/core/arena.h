@@ -108,8 +108,12 @@ enum class HostMapping : std::uint8_t { No, Yes };
 // prefaulted, then registered with cudaHostRegister): a GPU translates host addresses through its
 // own TLB, and scattered SM reads over 4 KiB pages lose much of the link to translation misses.
 // Advisory: without THP, or when the device cannot use registered host pointers, the buffer is
-// the Default allocation and only slower to read.
-enum class PinnedHostPages : std::uint8_t { Default, Huge };
+// the Default allocation and only slower to read. With no free 2 MiB page at hand (a page cache
+// that fills the RAM is enough) the kernel hands out 4 KiB pages without a word: HugeConfirmed has
+// it make the 2 MiB pages (MADV_COLLAPSE) before the memory is registered, and where it cannot, or
+// the memory cannot be registered, the buffer is the Default allocation. For small buffers whose
+// speed depends on it, not for the weights.
+enum class PinnedHostPages : std::uint8_t { Default, Huge, HugeConfirmed };
 
 class PinnedHostBuffer {
 public:

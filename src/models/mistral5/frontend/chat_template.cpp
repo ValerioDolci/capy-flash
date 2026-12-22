@@ -2,6 +2,7 @@
 
 #include "models/mistral5/frontend/python_json.h"
 
+#include <optional>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -61,7 +62,7 @@ std::string message_text(const ChatMessage& message) {
     std::string text;
     for (const MessagePart& part : message.parts) {
         if (part.kind != MessagePartKind::Text) {
-            throw std::invalid_argument("Mistral 5 takes text messages only (no media parts)");
+            throw std::invalid_argument("Mistral 5 takes images in user messages only");
         }
         text += part.text;
     }
@@ -74,6 +75,12 @@ ChatRole lowered_role(ChatRole role) {
 
 struct Chunk {
     bool think = false;
+    std::string text;
+};
+
+// A user content chunk: text, or the media part `image` (in message and part order).
+struct UserChunk {
+    std::optional<std::size_t> image;
     std::string text;
 };
 
@@ -92,6 +99,8 @@ struct Message {
     std::size_t last_input  = 0;
     // A tool result whose group kept its input order: its end is a message boundary.
     bool ordered = true;
+    // User: the content as chunks when it has images (text otherwise).
+    std::vector<UserChunk> user_chunks;
 };
 
 // mistral_common's _aggregate_content_chunks_impl over one role's consecutive messages: text runs
@@ -124,6 +133,7 @@ void aggregate_assistant(Message& out, std::span<const ChatMessage> group) {
 
 std::vector<Message> normalize(std::span<const ChatMessage> input) {
     std::vector<Message> out;
+    std::size_t images = 0;
     std::vector<std::string> latest_call_ids;
     std::size_t begin = 0;
     while (begin < input.size()) {
@@ -134,11 +144,42 @@ std::vector<Message> normalize(std::span<const ChatMessage> input) {
         switch (role) {
         case ChatRole::User: {
             Message message{.role = role, .first_input = begin, .last_input = end - 1};
+            // mistral_common's _aggregate_content_chunks_impl (v15: parts join with nothing,
+            // messages with "\n\n"; an image ends the text run).
+            std::string run;
+            bool has_run   = false;
+            bool has_image = false;
             for (const ChatMessage& item : group) {
-                const std::string text = message_text(item);
-                if (text.empty()) { continue; }
-                if (!message.text.empty()) { message.text += kMessageSeparator; }
-                message.text += text;
+                bool new_message = has_run;
+                for (const MessagePart& part : item.parts) {
+                    if (part.kind == MessagePartKind::Media) {
+                        if (has_run) {
+                            message.user_chunks.push_back(UserChunk{.text = std::move(run)});
+                            run.clear();
+                            has_run = false;
+                        }
+                        message.user_chunks.push_back(UserChunk{.image = images++});
+                        has_image   = true;
+                        new_message = false;
+                        continue;
+                    }
+                    if (part.text.empty()) { continue; }
+                    if (has_run && new_message) { run += kMessageSeparator; }
+                    run += part.text;
+                    has_run     = true;
+                    new_message = false;
+                }
+            }
+            if (has_run) { message.user_chunks.push_back(UserChunk{.text = std::move(run)}); }
+            if (!has_image) {
+                message.text =
+                    message.user_chunks.empty() ? std::string() : message.user_chunks.front().text;
+                message.user_chunks.clear();
+            } else if (message.user_chunks.size() >= 2 && message.user_chunks.back().image &&
+                       std::all_of(message.user_chunks.begin(), message.user_chunks.end() - 1,
+                                   [](const UserChunk& chunk) { return !chunk.image; })) {
+                std::rotate(message.user_chunks.begin(), message.user_chunks.end() - 1,
+                            message.user_chunks.end());
             }
             out.push_back(std::move(message));
             break;
@@ -306,10 +347,13 @@ struct ControlIds {
           system_end(t.require_special_token("[/SYSTEM_PROMPT]")),
           think(t.require_special_token("[THINK]")), think_end(t.require_special_token("[/THINK]")),
           settings(t.require_special_token("[MODEL_SETTINGS]")),
-          settings_end(t.require_special_token("[/MODEL_SETTINGS]")) {}
+          settings_end(t.require_special_token("[/MODEL_SETTINGS]")),
+          image(t.special_token_id("[IMG]").value_or(-1)),
+          image_break(t.special_token_id("[IMG_BREAK]").value_or(-1)),
+          image_end(t.special_token_id("[IMG_END]").value_or(-1)) {}
 
     int bos, eos, inst, inst_end, tools, tools_end, results, results_end, calls, args, system,
-        system_end, think, think_end, settings, settings_end;
+        system_end, think, think_end, settings, settings_end, image, image_break, image_end;
 };
 
 } // namespace
@@ -339,6 +383,14 @@ std::optional<std::string> resolve_reasoning_effort(const ReasoningEffortSetting
     return settings.default_value;
 }
 
+PromptContinuationMode resolve_continuation(std::span<const ChatMessage> messages,
+                                            PromptContinuationMode requested) {
+    return !messages.empty() && messages.back().role == ChatRole::Assistant &&
+                   messages.back().tool_calls.empty()
+               ? PromptContinuationMode::ContinueFinalAssistant
+               : requested;
+}
+
 EncodedChat encode_chat(const Tokenizer& tokenizer, std::span<const ChatMessage> messages,
                         const ChatEncodeOptions& options) {
     const ControlIds c(tokenizer);
@@ -364,6 +416,7 @@ EncodedChat encode_chat(const Tokenizer& tokenizer, std::span<const ChatMessage>
 
     EncodedChat result;
     result.message_boundaries.assign(messages.size() + 1, std::nullopt);
+    result.image_spans.resize(options.images.size());
     IdWriter out(tokenizer, options.max_tokens);
     out.special(c.bos);
     result.message_boundaries[0] = out.frontier();
@@ -393,7 +446,30 @@ EncodedChat encode_chat(const Tokenizer& tokenizer, std::span<const ChatMessage>
                 }
             }
             out.special(c.inst);
-            out.text(message.text);
+            if (message.user_chunks.empty()) {
+                out.text(message.text);
+            } else {
+                for (const UserChunk& chunk : message.user_chunks) {
+                    if (!chunk.image) {
+                        out.text(chunk.text);
+                        continue;
+                    }
+                    if (*chunk.image >= options.images.size() || c.image < 0 || c.image_break < 0 ||
+                        c.image_end < 0) {
+                        throw std::invalid_argument("Mistral 5 images need their token grid and "
+                                                    "the tokenizer's [IMG] tokens");
+                    }
+                    const auto [columns, rows] = options.images[*chunk.image];
+                    auto& spans                = result.image_spans[*chunk.image];
+                    for (std::uint32_t row = 0; row < rows; ++row) {
+                        spans.push_back({.begin = out.frontier(), .count = columns});
+                        for (std::uint32_t column = 0; column < columns; ++column) {
+                            out.special(c.image);
+                        }
+                        out.special(row + 1 == rows ? c.image_end : c.image_break);
+                    }
+                }
+            }
             out.special(c.inst_end);
             break;
         case ChatRole::Assistant: {

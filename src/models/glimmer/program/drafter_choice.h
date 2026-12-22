@@ -19,11 +19,17 @@
 // once the ordinary steps since the last round have taken enough time that the probe's expected
 // loss against them, round - (1 + mean) step, is at most kProbeShare of it. A request whose context
 // makes rounds too dear for its expected acceptance starts with ordinary steps.
+//
+// Rows that step together take one choice: a round yields the sum over the rows of
+// 1 + min(mean, extent) tokens, extent the drafts the round verifies of the row, against one token
+// per row of an ordinary step, at the costs of that many rows; a probe waits until every row's
+// ordinary steps cover its expected loss.
 
 #include "models/glimmer/program/drafter_costs.h"
 #include "models/glimmer/program/drafter_tuning.h"
 
 #include <cstdint>
+#include <span>
 
 namespace ninfer::models::glimmer::detail {
 
@@ -40,8 +46,22 @@ public:
     // an ordinary step (false).
     [[nodiscard]] bool choose(std::uint32_t frontier, const StepCosts& costs);
 
+    // One row of a step of several: its lane's choice and the drafts a round would verify of it.
+    struct Row {
+        DrafterChoice* choice = nullptr;
+        std::uint32_t extent  = 0;
+    };
+
+    // Whether the next step of `rows` together, at mean position `frontier`, is a round; `costs`
+    // are those of that many rows.
+    [[nodiscard]] static bool choose(std::span<const Row> rows, std::uint32_t frontier,
+                                     const StepCosts& costs);
+
     // After a round that accepted `accepted` drafts.
     void observe(std::uint32_t accepted);
+    // After a round that may have verified fewer drafts than a round of this lane alone, `extent`:
+    // when it accepted them all, more would have been accepted or none, so the mean never falls.
+    void observe(std::uint32_t accepted, std::uint32_t extent);
 
     // The mean of accepted drafts per round, and the rounds and ordinary steps chosen so far.
     [[nodiscard]] double mean() const noexcept { return mean_; }
@@ -51,6 +71,9 @@ public:
     [[nodiscard]] std::uint32_t steps() const noexcept { return steps_; }
 
 private:
+    void take(bool round, double step_ms);
+    void average(double accepted);
+
     double mean_          = kPriorMean;
     std::uint32_t seen_   = kPriorRounds; // rounds the mean holds, the prior's included
     std::uint32_t rounds_ = 0;

@@ -5,6 +5,7 @@
 #include "core/startup.h"
 #include "models/glimmer/load.h"
 #include "models/glimmer/program/program.h"
+#include "models/glimmer/program/state_images.h"
 
 #include <algorithm>
 #include <chrono>
@@ -21,7 +22,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 // What this Program implements: up to kMaximumEngineConcurrency requests at a time, a device-only
-// context cache at one request, BF16 KV, text only.
+// context cache of several conversations, BF16 KV, text only.
 void validate_options(const EngineOptions& options, const ExecutionContext& execution) {
     if (options.tp != 1 && options.tp != 2) {
         throw std::invalid_argument("Glimmer runs on one or two GPUs: pass --tp 1 or --tp 2");
@@ -32,21 +33,16 @@ void validate_options(const EngineOptions& options, const ExecutionContext& exec
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
-    // More than one request: the lanes share one pool of KV pages (--kv-capacity) and decode
-    // together in one forward per step; the context cache keeps one lane's sequence and needs one
-    // lane.
+    // More than one request: the lanes share one pool of KV pages (--kv-capacity), with the kept
+    // conversations of the context cache, and decode together in one forward per step.
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumEngineConcurrency) {
         throw std::invalid_argument("Glimmer serves 1.." +
                                     std::to_string(kMaximumEngineConcurrency) +
                                     " requests at a time: pass --max-concurrency 1.." +
                                     std::to_string(kMaximumEngineConcurrency));
     }
-    if (options.max_concurrency > 1 && options.context_cache.enabled) {
-        throw std::invalid_argument("Glimmer with --max-concurrency above 1 has no context "
-                                    "cache: pass --no-prefix-reuse");
-    }
-    // The context cache keeps the last sequence of the one lane on the device (endpoint and prompt
-    // anchor); it has no Host or disk tier.
+    // The context cache keeps finished conversations on the device (endpoint and prompt anchor of
+    // each); it has no Host or disk tier.
     if (!options.context_cache.disk_directory.empty()) {
         throw std::invalid_argument("Glimmer context cache has no disk tier: remove "
                                     "--disk-cache-dir");
@@ -169,10 +165,10 @@ ConstructedModel construct_model(const EngineOptions& options, ExecutionContext&
     instance->prefill_chunk_automatic = options.prefill_chunk == 0;
     auto planner = make_sequence_planner(instance->parameters, instance->peer_parameters.get(),
                                          execution, planned);
-    const auto budgets = rank_free_bytes(execution);
-    auto resolution    = runtime::resolve_kv_capacity_symmetric(options.kv_capacity,
-                                                                planner.capacity_curve(), budgets);
-    auto sequence      = std::move(planner).finalize(resolution.main_page_groups);
+    const auto [resolution, images] = detail::resolve_context_memory(
+        options.kv_capacity, planner.capacity_curve(), rank_free_bytes(execution),
+        planner.state_image_bytes(), options.context_cache.device_state_slots.value_or(0U));
+    auto sequence = std::move(planner).finalize(resolution.main_page_groups, images);
     if (sequence.device_reservation_bytes() != resolution.runtime_reservation_bytes ||
         sequence.kv_capacity() != resolution.resolved_tokens) {
         throw std::logic_error("resolved KV capacity does not match the finalized Program plan");

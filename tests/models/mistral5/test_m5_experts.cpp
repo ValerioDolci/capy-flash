@@ -27,6 +27,7 @@
 //   - the resident backend gives the oracle's bits (decode and prompt widths, TP2 partitions).
 // Exit 77 without a CUDA device or AVX2.
 
+#include "core/settled_copy.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "models/mistral5/execution/m5_experts.h"
@@ -173,7 +174,7 @@ struct Memory {
         auto* table = static_cast<std::int32_t*>(alloc(sizeof(std::int32_t) * kExperts));
         std::vector<std::int32_t> ids(kExperts);
         for (std::int32_t e = 0; e < kExperts; ++e) { ids[e] = e; }
-        CUDA_CHECK(cudaMemcpy(table, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(ninfer::try_copy_to_device(table, ids.data(), ids.size() * 4));
         identity = Tensor(table, DType::I32, {kExperts});
     }
 

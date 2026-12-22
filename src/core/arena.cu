@@ -4,6 +4,10 @@
 
 #include <sys/mman.h>
 
+#ifndef MADV_COLLAPSE
+#    define MADV_COLLAPSE 25 // Linux 6.1; an older kernel refuses it
+#endif
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -295,7 +299,7 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes, HostMapping mapping,
                                    PinnedHostPages pages) {
     if (size_bytes == 0) { throw std::invalid_argument("PinnedHostBuffer size must be nonzero"); }
 
-    if (pages == PinnedHostPages::Huge && registered_pointers_are_device_pointers()) {
+    if (pages != PinnedHostPages::Default && registered_pointers_are_device_pointers()) {
         if (size_bytes > std::numeric_limits<std::size_t>::max() - kPinnedHugePageBytes) {
             throw std::overflow_error("PinnedHostBuffer size overflow");
         }
@@ -307,18 +311,25 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes, HostMapping mapping,
         // final (huge) pages rather than faulted in piecewise by the registration itself.
         (void)madvise(ptr, reserved, MADV_HUGEPAGE);
         if (madvise(ptr, reserved, MADV_POPULATE_WRITE) != 0) { std::memset(ptr, 0, reserved); }
-        const unsigned flags =
-            cudaHostRegisterPortable | (mapping == HostMapping::Yes ? cudaHostRegisterMapped : 0U);
-        const cudaError_t err = cudaHostRegister(ptr, reserved, flags);
-        if (err != cudaSuccess) {
-            std::free(ptr);
-            throw std::runtime_error(cuda_error_message("cudaHostRegister failed", err));
+        const bool confirm = pages == PinnedHostPages::HugeConfirmed;
+        if (!confirm || madvise(ptr, reserved, MADV_COLLAPSE) == 0) {
+            const unsigned flags = cudaHostRegisterPortable |
+                                   (mapping == HostMapping::Yes ? cudaHostRegisterMapped : 0U);
+            const cudaError_t err = cudaHostRegister(ptr, reserved, flags);
+            if (err == cudaSuccess) {
+                data_       = ptr;
+                size_       = size_bytes;
+                mapped_     = mapping == HostMapping::Yes;
+                registered_ = true;
+                return;
+            }
+            if (!confirm) {
+                std::free(ptr);
+                throw std::runtime_error(cuda_error_message("cudaHostRegister failed", err));
+            }
+            (void)cudaGetLastError();
         }
-        data_       = ptr;
-        size_       = size_bytes;
-        mapped_     = mapping == HostMapping::Yes;
-        registered_ = true;
-        return;
+        std::free(ptr); // HugeConfirmed without its pages: the Default allocation below
     }
 
     void* ptr = nullptr;

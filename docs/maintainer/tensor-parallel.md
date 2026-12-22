@@ -239,6 +239,24 @@ before. The pinned memory is 4 × each slot per set plus one 64-byte flag line p
 (1.25 MiB of wide slots for DFlash2 K=7 at C=4, 640 KiB for MTP3). The startup log names the
 widest slot (`captured all-reduces: mailbox | slot 320 KiB`).
 
+An exchange goes through address translations that the hardware keeps for about a hundred pages, so
+the size of a slab decides the pages it needs. Median round times on two RTX 5070 Ti, by server start:
+
+| Slab | Pages | Round |
+|---|---|---|
+| 27B DFlash2 K=7, slots of 80 to 96 KiB (348 to 414 KB) | driver's 4 KiB | 13.96-13.99 ms in all 15 starts |
+| the same with slots of 104 KiB (447 KB) | driver's 4 KiB | 13.96, 14.48 and 14.51 ms |
+| the same with slots of 128 KiB (545 KB) | driver's 4 KiB | 14.58 and 14.61 ms |
+| Muse Glimmer DFlash2 K=7 (905 KB) | driver's 4 KiB | 15.07-15.09 ms in 4 starts, 15.76-15.84 ms in 16 |
+| the same | 4 KiB, scattered on purpose | 15.73 and 15.74 ms |
+| the same | 2 MiB | 15.05-15.09 ms in all 16 starts |
+| 27B DFlash2 K=7 (348 KB) | 2 MiB | 13.95-13.99 ms in 21 starts, 14.52 ms in one (cause not found) |
+
+So a slab above 384 KiB sits on 2 MiB pages and a smaller one on the driver's. The 2 MiB pages are
+asked for with `PinnedHostPages::HugeConfirmed`: an ordinary request gets 4 KiB pages without notice
+when the page cache leaves no free 2 MiB page, so `MADV_COLLAPSE` makes them before the memory is
+registered, and where that fails the slab is the driver's allocation, with the same results.
+
 A poller gives up after `kPeerSpinLimit` probes, about 0.8 s (the header records 4M probes measured
 at 3.25 s on two RTX 5070 Ti; `run_mailbox_hang_case` in
 [`test_allreduce.cpp`](../../tests/ops/test_allreduce.cpp) keeps it under a 2 s display watchdog),
@@ -418,15 +436,33 @@ and each column picks the split or the one-CTA kernel by its own length. A swap 
 boundary re-instantiates the executable once (the update is rejected and `decode_graph.cpp` rebuilds it) instead of keeping a second
 topology class, whose graph allowance would take an expert slot per layer on one GPU.
 
-**Graph allowance.** At tp 1 the planner budgets graph classes from fixed constants. At tp 2 it
+**Graph allowance.** At tp 1 the planner budgets graph classes from fixed constants: 12 MiB per
+executable for ordinary rounds and for the MTP rounds of the dense models, whose whole startup took
+15.5 MiB beyond the arenas with one executable, 22.5 MiB with four, 33 MiB with nine and 40 MiB with
+eleven (Qwen3.8-27B at 3 bits, one RTX 5070 Ti, final use after startup). MTP on Qwen4Exp keeps
+82 MiB past 4,096 visible keys (the allowance enters its count of expert slots) and DFlash2 keeps 64
+or 96 MiB per class, not measured at tp 1. At tp 2 it
 uses the measured per-GPU values of [`core/tp2/device_tuning.h`](../../src/core/tp2/device_tuning.h):
 `tp2_ordinary_graph_allowance_bytes` (8 MiB per batch size), `tp2_mtp_graph_class_allowance_bytes`
-(8 MiB per topology class and batch size) and `tp2_dflash2_graph_class_allowance_bytes` (11 MiB per
-class). Each is max(3 × observed, 8 MiB) per device,
-observed being the free memory `prepare_graphs()` consumed per rank on two RTX 5070 Ti at 32K
-context, concurrency 1 and INT8 KV: 2.0/2.0 MiB for ordinary and for MTP3 (one class each), and
-18.0/12.0 MiB on rank 0/1 for DFlash2 K=4 over five classes. Concurrency above 1 was not measured;
-the allowances scale linearly with it. The per-rank observation
+(8 MiB per topology class and batch size) and `tp2_dflash2_graph_class_allowance_bytes` (6 MiB per
+topology class and batch size), plus `tp2_graph_base_allowance_bytes` (16 MiB once) for the dense
+models and for DFlash2: without it Qwen3.8-27B with MTP at the largest accepted capacity started with
+3.7 MiB free and ran out of memory at its first kernel launch.
+The observed value is the free memory `prepare_graphs()` consumed per rank on two RTX 5070 Ti.
+The DFlash2 graphs of Qwen3.8-27B take at most 4.9 MiB per executable, the larger rank:
+
+| Requests, context | Executables | Observed | Allowance | Startup beyond the arenas |
+|---|---:|---:|---:|---:|
+| 1, 32K | 5 | 24 MiB | 46 MiB | 54 MiB |
+| 1, 196,608 | 6 | 26 MiB | 52 MiB | 54 MiB |
+| 2, 262,144 | 12 | 58 MiB | 88 MiB | 67 MiB |
+| 4, 262,144 | 24 | 118 MiB | 160 MiB | 166 MiB |
+| 4, 262,144, adaptive window | 42 | 202 MiB | 268 MiB | 227 MiB |
+| 8, 131,072 | 48 | 230 MiB | 304 MiB | 238 MiB |
+
+The last column is all the device memory the startup took outside the arenas; the allowance and the
+24 MiB startup margin ([Paged KV cache §3.3](paged-kv-cache.md#33-automatic-capacity)) cover it
+together, by 16 MiB at the tightest point. The per-rank observation
 (`MemorySummary::cuda_graph_observed_bytes`) is logged against the allowance, and an overrun is
 warned about, not enforced.
 
@@ -686,9 +722,8 @@ short DFlash2 run. It is the gate of every change to the tp2 layer
 - **Default state slots.** `max(2C, 8)` does not adapt to the memory left; at long contexts with
   Vision it must be checked by hand (with the official NVFP4 artifact at 196,608 tokens and Vision, 8
   fit: 13.1 GiB peak per board on the agentic replay plus an image request).
-- **`--kv-capacity auto` headroom.** Fixed at 1 GiB on the bottleneck rank. The tp 2 graph
-  allowances come from one measurement (32K, C=1, INT8 KV); an overrun is absorbed by that headroom,
-  and an explicit capacity has none.
+- **`--kv-capacity auto` headroom.** 1 GiB by default on the bottleneck rank. An overrun of the graph
+  allowances is absorbed by that headroom; an explicit capacity only has the 24 MiB startup margin.
 - **Unused rank 1 memory.** Rank 1's round state keeps the full-vocabulary logits frames of rank 0's
   layout, which it never writes (`persistent_layout` in `startup.cpp`).
 - **Transport after startup.** A mailbox hang after `prepare_graphs` fails the running requests and

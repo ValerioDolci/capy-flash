@@ -19,6 +19,7 @@
 //     both GPUs and the CPU path, rank 1 its slots) against mapped at tp 2 and FP64.
 // Exit 77 without arguments, a CUDA device or AVX2; the tp 2 checks are skipped with one device.
 
+#include "core/settled_copy.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/device_scope.h"
@@ -351,7 +352,7 @@ void tp2_checks(const Bank& bank, const fx::Routing& routing, const std::vector<
                 dev[static_cast<std::size_t>(r)]->alloc(sizeof(std::int32_t) * kExperts));
             const auto table = parity_table(r);
             const ScopedCurrentDevice current(r);
-            CUDA_CHECK(cudaMemcpy(t, table.data(), table.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(ninfer::try_copy_to_device(t, table.data(), table.size() * 4));
             mapped[static_cast<std::size_t>(r)] =
                 std::make_unique<M5MappedExperts>(Tensor(t, DType::I32, {kExperts}));
         }
@@ -580,7 +581,7 @@ int main(int argc, char** argv) {
         {
             std::vector<std::int32_t> e(kExperts);
             for (std::int32_t i = 0; i < kExperts; ++i) { e[static_cast<std::size_t>(i)] = i; }
-            CUDA_CHECK(cudaMemcpy(identity, e.data(), e.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(ninfer::try_copy_to_device(identity, e.data(), e.size() * 4));
         }
         M5MappedExperts mapped(Tensor(identity, DType::I32, {kExperts}));
         const auto p_map = call(mapped, bank.view, work, x, ids, w, 0, T, s);

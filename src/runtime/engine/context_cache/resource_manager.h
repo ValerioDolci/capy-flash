@@ -291,14 +291,14 @@ public:
         if (!program.isolated_request_feasible(base)) {
             return {.readiness = Readiness::PermanentlyInfeasible};
         }
-        std::optional<LaneId> destination;
+        std::optional<LaneId> free_lane;
         for (std::uint32_t lane = 0; lane < lane_count_; ++lane) {
             if (lanes_[lane] == LogicalLaneState::Free) {
-                destination = LaneId{lane};
+                free_lane = LaneId{lane};
                 break;
             }
         }
-        if (!destination) { return {.readiness = Readiness::TemporarilyBlocked}; }
+        if (!free_lane) { return {.readiness = Readiness::TemporarilyBlocked}; }
 
         const typename Planner::Clock::time_point planning_started = Planner::Clock::now();
         rebuild_prefix_index();
@@ -322,10 +322,11 @@ public:
         }
         std::vector<Candidate> candidates;
         candidates.reserve(1U + prefix_index_.size());
+        const LaneId root_lane                 = admission_lane(program, nullptr, *free_lane);
         std::optional<AdmissionCandidate> root = program.inspect_admission(
-            prompt, base, *destination, nullptr, nullptr, std::nullopt, false);
+            prompt, base, root_lane, nullptr, nullptr, std::nullopt, false);
         if (!root) { throw std::logic_error("Program rejected isolated root planning"); }
-        candidates.push_back(Candidate{.plan = std::move(*root)});
+        candidates.push_back(Candidate{.plan = std::move(*root), .destination = root_lane});
 
         if (cache_enabled_) {
             for (const PrefixIndexEntry& index : prefix_index_) {
@@ -344,9 +345,9 @@ public:
                         entry.session && (!base.context_cache().session_key ||
                                           *entry.session != *base.context_cache().session_key ||
                                           !base.context_cache().update_session_index);
-                    std::optional<AdmissionCandidate> plan =
-                        program.inspect_admission(prompt, base, *destination, &*entry.handle,
-                                                  nullptr, index.checkpoint, retain);
+                    const LaneId lane = admission_lane(program, &*entry.handle, *free_lane);
+                    std::optional<AdmissionCandidate> plan = program.inspect_admission(
+                        prompt, base, lane, &*entry.handle, nullptr, index.checkpoint, retain);
                     if (!plan) { continue; }
                     if (plan->summary().reusable_prompt_tokens == 0 ||
                         (retain &&
@@ -361,6 +362,7 @@ public:
                     append_unique(provisional_demand.exact_resident_keys, index.key);
                     candidates.push_back(Candidate{
                         .plan                    = std::move(*plan),
+                        .destination             = lane,
                         .current_session_binding = current_session_binding,
                         .private_source          = private_capability(index.slot),
                         .selected_observation =
@@ -379,7 +381,7 @@ public:
                 const SharedCatalogEntry& entry = shared_catalog_[index.slot];
                 if (entry.state != SharedCatalogState::Catalogued || !entry.handle) { continue; }
                 std::optional<AdmissionCandidate> plan = program.inspect_admission(
-                    prompt, base, *destination, nullptr, &*entry.handle, index.checkpoint, false);
+                    prompt, base, root_lane, nullptr, &*entry.handle, index.checkpoint, false);
                 if (!plan) { continue; }
                 if (plan->summary().reusable_prompt_tokens == 0 ||
                     plan->identity_assessment().source_mode != PrivateSourceMode::Retain) {
@@ -388,6 +390,7 @@ public:
                 append_unique(provisional_demand.exact_resident_keys, index.key);
                 candidates.push_back(Candidate{
                     .plan          = std::move(*plan),
+                    .destination   = root_lane,
                     .shared_source = shared_capability(index.slot),
                     .selected_observation =
                         PolicyObservationKey{
@@ -422,7 +425,7 @@ public:
             }
         }
         std::optional<Choice> selected =
-            plan_materialization(program, prompt, base, *destination, candidates, publication_order,
+            plan_materialization(program, prompt, base, candidates, publication_order,
                                  planning_started, provisional_demand, allowance);
         if (!selected) { return {.readiness = Readiness::TemporarilyBlocked}; }
         return {
@@ -1536,6 +1539,7 @@ public:
 private:
     struct Candidate {
         std::optional<AdmissionCandidate> plan;
+        LaneId destination;
         bool current_session_binding = false;
         std::optional<CatalogCapability> private_source;
         std::optional<CatalogCapability> shared_source;
@@ -1633,6 +1637,22 @@ private:
         std::vector<OwnerClaim> private_claims;
         std::vector<OwnerClaim> shared_claims;
     };
+
+    // The free lane a request takes to continue `source` (null: none): the Program's choice where
+    // its lanes differ, since one may still hold what a kept owner resumes from; otherwise the
+    // first one.
+    [[nodiscard]] LaneId admission_lane(const Program& program, const ContinuationHandle* source,
+                                        LaneId first) const {
+        if constexpr (requires { program.admission_lane(source); }) {
+            const LaneId lane = program.admission_lane(source);
+            if (lane.value >= lane_count_ || lanes_[lane.value] != LogicalLaneState::Free) {
+                throw std::logic_error("Program chose an admission lane that is not free");
+            }
+            return lane;
+        } else {
+            return first;
+        }
+    }
 
     [[nodiscard]] CatalogCapability private_capability(std::uint32_t slot) const {
         const CatalogEntry& entry = catalog_.at(slot);
@@ -2443,8 +2463,8 @@ private:
 
     [[nodiscard]] std::optional<Choice>
     plan_materialization(Program& program, const PreparedPrompt& prompt,
-                         const RequestBasePlan& base, LaneId destination,
-                         std::vector<Candidate>& candidates, std::uint64_t publication_order,
+                         const RequestBasePlan& base, std::vector<Candidate>& candidates,
+                         std::uint64_t publication_order,
                          typename Planner::Clock::time_point planning_started,
                          PrefixDemandRecord& provisional_demand, PlanningAllowance allowance) {
         std::vector<typename Planner::CandidateInput> candidate_inputs;
@@ -2720,7 +2740,7 @@ private:
         Candidate& candidate =
             candidates[static_cast<std::size_t>(selected_candidate - candidate_inputs.begin())];
 
-        Choice choice(destination, std::move(*planned->plan), catalog_count_,
+        Choice choice(candidate.destination, std::move(*planned->plan), catalog_count_,
                       base.context_cache().session_key, base.context_cache().retention,
                       base.context_cache().update_session_index, publication_order);
         choice.private_source_                 = candidate.private_source;

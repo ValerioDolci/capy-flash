@@ -190,7 +190,7 @@ void log_tensor_parallel(spdlog::logger& logger, const GenerationService& servic
                 "runtime reserved per rank | {} Device checkpoint StateImages | {}",
                 engine.devices.at(0), engine.devices.at(1),
                 service.load_summary().peer_access ? "on" : "off (host-staged copies)",
-                cache.enabled ? *cache.device_state_slots : 0U,
+                cache.enabled ? memory.device_state_slots.value_or(*cache.device_state_slots) : 0U,
                 host ? "Host cache backed on both ranks: " +
                            std::to_string(cache.host_state_slots) + " Host StateImages, " +
                            std::to_string(cache.host_kv_capacity_bytes >> 20U) + " MiB Host KV"
@@ -600,8 +600,8 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
         logger_->info(
             "context cache | {} active + {} cached device states | host {} states, {} KV | "
             "private {} | shared {} | anchors {} | turn anchors {}",
-            engine.max_concurrency, *cache.device_state_slots, cache.host_state_slots,
-            product::format_pretty_bytes(cache.host_kv_capacity_bytes),
+            engine.max_concurrency, memory.device_state_slots.value_or(*cache.device_state_slots),
+            cache.host_state_slots, product::format_pretty_bytes(cache.host_kv_capacity_bytes),
             *cache.max_private_continuations, *cache.max_shared_prefixes,
             *cache.max_long_anchors_per_continuation, service.turn_anchors());
     } else {

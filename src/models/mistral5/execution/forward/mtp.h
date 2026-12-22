@@ -40,6 +40,7 @@
 #include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/rmsnorm_f32.h"
+#include "ninfer/ops/scatter.h"
 #include "ops/launcher/concat_rows.h"
 
 #include <cuda_runtime.h>
@@ -287,6 +288,11 @@ private:
                 const MtpParameters& m = mtp(r);
                 ops::embedding(ids[at(r)], r_[at(r)].parameters->text.token_embedding, e[at(r)],
                                s(r));
+                // Image prompts: the merged image rows at their (shifted) columns.
+                const ForwardColumns& c = r_[at(r)].columns;
+                if (c.image_rows != nullptr) {
+                    ops::scatter(*c.image_rows, *c.image_columns, e[at(r)], s(r));
+                }
                 ops::rmsnorm(e[at(r)], m.embedding_norm, config_.rms_norm_eps, false, en[at(r)],
                              s(r));
                 ops::rmsnorm(hidden[at(r)], m.hidden_norm, config_.rms_norm_eps, false, hn[at(r)],
@@ -402,6 +408,12 @@ private:
         auto scopes          = scope_all();
         RankTensors ids      = alloc(DType::I32, {k, T});
         RankTensors weights  = alloc(DType::FP32, {k, T});
+        // The router's workspace serves decode and verification widths only.
+        const bool route_workspace = T <= ops::kMoeSigmoidRouteWorkspaceMaxColumns;
+        RankTensors rwork;
+        if (route_workspace) {
+            rwork = alloc(DType::FP32, {2 * dimension(config_.num_experts), T});
+        }
         RankTensors latent   = alloc(DType::BF16, {L, T});
         RankTensors partial  = alloc(DType::FP32, {L, T});
         RankTensors pstaging = alloc(DType::FP32, {L, T});
@@ -410,7 +422,8 @@ private:
             each([&](int r) {
                 const MoeParameters& m = mtp(r).moe;
                 ops::moe_sigmoid_route(sc[at(r)], m.router, m.router_bias, k, config_.route_scale,
-                                       ids[at(r)], weights[at(r)], s(r), c(r).valid_columns);
+                                       ids[at(r)], weights[at(r)], s(r), c(r).valid_columns,
+                                       route_workspace ? &rwork[at(r)] : nullptr);
             });
         }
         each([&](int r) { linear(r, sc[at(r)], mtp(r).moe.down, latent[at(r)]); });

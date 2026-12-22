@@ -14,6 +14,7 @@
 // --bench: per-exchange cost, inside a graph of 96 exchanges, of the BF16 payload [2560,T] (the
 // attention/GDN output all-reduce) and the FP32 payload [2560,T] (the MoE partials) at T = 1, 2,
 // 4, 8 on a mailbox whose slot fits the FP32 payload (the Program's sizing). Informative.
+#include "core/settled_copy.h"
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/peer_mailbox.h"
 #include "ninfer/ops/residual_add.h"
@@ -1002,7 +1003,7 @@ int run_host_copy_case(const ExecutionContext& ec, ops::HostExchange& exchange,
             void* dst = nullptr;
             cuda_check(cudaSetDevice(ec.dev[from]->device), "cudaSetDevice");
             cuda_check(cudaMalloc(&src, bytes), "cudaMalloc source");
-            cuda_check(cudaMemcpy(src, host.data(), bytes, cudaMemcpyHostToDevice), "upload");
+            cuda_check(ninfer::try_copy_to_device(src, host.data(), bytes), "upload");
             cuda_check(cudaSetDevice(ec.dev[to]->device), "cudaSetDevice");
             cuda_check(cudaMalloc(&dst, bytes), "cudaMalloc destination");
             cuda_check(cudaMemset(dst, 0, bytes), "cudaMemset");

@@ -49,8 +49,32 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
                                               state.peer_rewrite_checkpoint_hidden);
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
                                                    : -1);
+    card.set_prefill_rewrite_frontiers(state.rewrite_frontiers);
     const std::span<const int> prompt(ids.data(), ids.size());
     return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end);
+}
+
+PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, std::span<const TokenId> ids,
+                                            vision::PrefillSession& session,
+                                            std::uint32_t nominal_length,
+                                            std::optional<std::uint32_t> split_frontier,
+                                            bool finalize_at_end) {
+    TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
+                     state.text_kv, state.execution.linear_attention, state.execution.io,
+                     state.execution.prefill_hidden, state.execution.prefill_chunk,
+                     state.text_kv_base, state.mtp_kv, state.execution.decoder, state.execution.tp);
+    card.set_routed(state.execution.routed);
+    card.set_experts(state.execution.experts);
+    configure_text_card(card, state.execution, state.sampling, state.state_source_slot,
+                        state.state_destination_slot, state.mtp_proposal_extent);
+    card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden,
+                                              state.peer_rewrite_checkpoint_hidden);
+    card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
+                                                   : -1);
+    card.set_prefill_rewrite_frontiers(state.rewrite_frontiers);
+    const std::span<const int> prompt(ids.data(), ids.size());
+    return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end,
+                              &session);
 }
 
 void sample_from_hidden(PrefillContext& state, const Tensor& hidden, std::int32_t absolute_position,
@@ -970,6 +994,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 .peer_previous_hidden = peer_retains_hidden() ? &peer_previous_hidden : nullptr,
                 .position             = checked_i32(bridge_base - 1, "MTP bridge position"),
             };
+            // At a frontier on an image row the bridge embeds the [IMG] token, not the row
+            // (drafts only).
             Tensor bridge_token = io.mtp->target_input_ids.slice(0, 0, 1);
             const TokenId token = staged.prompt.token_ids[bridge_base];
             CUDA_CHECK(cudaMemcpyAsync(bridge_token.data, &token, sizeof(token),
@@ -1024,28 +1050,29 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                         ? std::optional<std::uint32_t>(
                               staged.capture_groups[staged.next_capture].frontier)
                         : std::nullopt;
-                std::optional<std::uint32_t> split_frontier = capture_frontier;
-                bool content_frontier                       = false;
-                const auto rewrite_split                    = std::upper_bound(
-                    staged.prompt.identity.rewrite_execution_frontiers.begin(),
-                    staged.prompt.identity.rewrite_execution_frontiers.end(), staged.cursor);
+                const std::optional<std::uint32_t> split_frontier = capture_frontier;
                 // Rewrite frontiers only keep resumed and root GDP decompositions bit-identical
-                // (they are not captures).
-                if (rewrite_split != staged.prompt.identity.rewrite_execution_frontiers.end() &&
-                    (!split_frontier || *rewrite_split < *split_frontier)) {
-                    split_frontier   = *rewrite_split;
-                    content_frontier = true;
-                }
+                // (they are not captures): the chunk restarts the recurrence at them and ends on
+                // the last one it reaches (TextContext::prefill_chunk).
+                schedule_state.rewrite_frontiers = std::span<const std::uint32_t>(
+                    staged.prompt.identity.rewrite_execution_frontiers);
                 execution::PrefillChunkResult result;
                 timing.pause();
-                result = execution::prefill_text_chunk(
-                    schedule_state, std::span<const TokenId>(staged.prompt.token_ids), remaining,
-                    split_frontier, final_candidate);
+                if (staged.vision) {
+                    result = execution::prefill_multimodal_chunk(
+                        schedule_state, std::span<const TokenId>(staged.prompt.token_ids),
+                        *staged.vision, remaining, split_frontier, final_candidate);
+                } else {
+                    result = execution::prefill_text_chunk(
+                        schedule_state, std::span<const TokenId>(staged.prompt.token_ids),
+                        remaining, split_frontier, final_candidate);
+                }
                 timing.include(result.timing);
                 timing.resume_post();
                 if (result.processed_tokens == 0 || result.processed_tokens > remaining) {
                     throw std::logic_error("ordinary prefill chunk made invalid progress");
                 }
+                if (staged.vision) { staged.vision->release_encoded_payloads(); }
                 staged.cursor += result.processed_tokens;
                 processed_prompt_tokens += result.processed_tokens;
                 remaining -= result.processed_tokens;
@@ -1078,18 +1105,15 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
 
                 finalized = result.finalized;
                 if (finalized) { break; }
-                // The chunk grid restarts at a content frontier, so the passes after it are the
-                // ones a request resumed at that frontier runs. The step goes on with a full
-                // chunk: ending it there would cost every prompt one more prefill unit, and with
-                // it the decode round the scheduler owes after each unit.
-                if (content_frontier && staged.cursor == *split_frontier) {
-                    remaining = prompt_step_tokens(step_segment());
-                    if (row_constrained(0) && staged.cursor + remaining >= staged.prompt_tokens) {
-                        bind_prefill_grammar_mask(sequence, request);
-                    }
-                    continue;
-                }
                 if (remaining == 0) { break; }
+                // A chunk that ended on a rewrite frontier before the step's tokens ends the
+                // step: the next one starts a full chunk there (the passes a request resumed at
+                // that frontier runs), and the Engine sees the progress of each chunk.
+                if (std::binary_search(staged.prompt.identity.rewrite_execution_frontiers.begin(),
+                                       staged.prompt.identity.rewrite_execution_frontiers.end(),
+                                       staged.cursor)) {
+                    break;
+                }
             }
 
             if (!finalized) {
@@ -1175,12 +1199,19 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             std::copy_n(initial_drafts.begin(), staged.initial_mtp_extent,
                         sequence.mtp_drafts.begin());
         }
-        sequence.tail_hidden_valid      = true;
-        request.timings.prefill_seconds = staged.elapsed_seconds;
+        sequence.tail_hidden_valid = true;
+        // The tower's encodes (their device timers), apart from the forward of the prompt.
+        const double vision_seconds     = staged.vision ? staged.vision->elapsed_seconds() : 0.0;
+        request.timings.vision_seconds  = vision_seconds;
+        request.timings.prefill_seconds = std::max(0.0, staged.elapsed_seconds - vision_seconds);
 
         const bool prompt_frontier_capture =
             staged.next_capture < staged.capture_groups.size() &&
             staged.capture_groups[staged.next_capture].frontier == prompt_tokens;
+        if (request.prefill->vision) {
+            request.prefill->vision->release_encoded_payloads();
+            request.prefill->vision->retire_handoff();
+        }
         if (!prompt_frontier_capture) { request.prefill.reset(); }
         request.pending   = PendingCandidate{.kind          = PendingKind::Begin,
                                              .base_E        = 0,

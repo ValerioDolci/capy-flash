@@ -45,6 +45,8 @@ class PreparedPromptAccess {
 public:
     [[nodiscard]] static const PreparedPromptData& view(const PreparedPrompt& prompt);
     [[nodiscard]] static PreparedPromptData take(PreparedPrompt&& prompt);
+    // A prompt prepared without a Frontend (tests).
+    [[nodiscard]] static PreparedPrompt make(PreparedPromptData&& data);
 };
 
 } // namespace ninfer::models::glimmer

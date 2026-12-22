@@ -20,6 +20,7 @@
 //
 // QSA layer fixture after tests/ops/test_sparse_attention.cpp, GDN fixture after
 // tests/ops/test_flash_next_gdn.cpp. Needs two CUDA devices; 77 with fewer.
+#include "core/settled_copy.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/gated_rmsnorm.h"
 #include "ninfer/ops/gdn_gating.h"
@@ -509,13 +510,12 @@ struct GdnDevice {
             }
             const auto h_bits      = bits(history);
             const Tensor conv_slot = pool->conv_slot(kLayer, slot);
-            cuda_check(cudaMemcpy(conv_slot.data, h_bits.data(), h_bits.size() * 2,
-                                  cudaMemcpyHostToDevice),
+            cuda_check(ninfer::try_copy_to_device(conv_slot.data, h_bits.data(), h_bits.size() * 2),
                        "upload history");
             const std::size_t per_head = static_cast<std::size_t>(kDim) * kDim;
             const Tensor rec           = pool->recurrent_slot(kLayer, slot);
-            cuda_check(cudaMemcpy(rec.data, l.state[slot].data() + head(0) * per_head,
-                                  per_head * Hv * 4, cudaMemcpyHostToDevice),
+            cuda_check(ninfer::try_copy_to_device(
+                           rec.data, l.state[slot].data() + head(0) * per_head, per_head * Hv * 4),
                        "upload state");
         }
         LayoutBuilder builder;

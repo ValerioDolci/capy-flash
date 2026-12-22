@@ -1,5 +1,7 @@
 #include "ninfer/ops/candidate_selector.h"
 
+#include "core/gumbel_noise.h"
+
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
 
@@ -21,8 +23,10 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr std::int32_t kCandidates   = 16;
-int kSteps                           = 7;
+constexpr std::int32_t kCandidates = 16;
+int kSteps                         = 7;
+// The draw of the positive-temperature rows under test.
+ops::CandidateDraw draw_mode         = ops::CandidateDraw::Categorical;
 constexpr std::int32_t kRank         = 256;
 constexpr std::int32_t kCodebookRows = 248320;
 constexpr std::int32_t kTokenDomain  = 248077;
@@ -195,6 +199,17 @@ float oracle_uniform(std::uint64_t seed, std::int32_t position) {
     return static_cast<float>(bits) * (1.0F / 16777216.0F);
 }
 
+// The noise of core/gumbel_noise.h in FP64 from its definition: bit 0 of the hash chooses the half
+// of (0, 1), the others the distance from that half's end.
+double oracle_gumbel(std::uint64_t seed, std::int32_t position, std::int32_t token) {
+    const std::uint64_t key =
+        splitmix64(seed ^ (static_cast<std::uint64_t>(position) * 0xD1B54A32D192ED03ULL));
+    const std::uint64_t bits =
+        splitmix64(key ^ (static_cast<std::uint64_t>(token) * 0x2545F4914F6CDD1DULL));
+    const double distance = std::ldexp(static_cast<double>((bits >> 1) | 1U), -64);
+    return -std::log((bits & 1U) != 0 ? -std::log(distance) : -std::log1p(-distance));
+}
+
 struct WalkResult {
     std::vector<std::int32_t> drafts;
     std::vector<double> probabilities;
@@ -228,6 +243,30 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
                 }
                 for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
                     result.probabilities[candidate_offset(batch, step, candidate)] /= sum;
+                }
+                if (draw_mode == ops::CandidateDraw::SharedGumbel) {
+                    double best   = -std::numeric_limits<double>::infinity();
+                    double second = best;
+                    for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
+                        const double score =
+                            (lattice[edge_base + candidate] - maximum) /
+                                configs[batch].temperature +
+                            oracle_gumbel(configs[batch].seed, base_positions[batch] + step,
+                                          candidate_ids[candidate_offset(batch, step, candidate)]);
+                        if (score > best) {
+                            second   = best;
+                            best     = score;
+                            selected = candidate;
+                        } else {
+                            second = std::max(second, score);
+                        }
+                    }
+                    result.minimum_decision_margin[batch] =
+                        std::min(result.minimum_decision_margin[batch], best - second);
+                    result.drafts[static_cast<std::size_t>(batch) * kSteps + step] =
+                        candidate_ids[candidate_offset(batch, step, selected)];
+                    predecessor_rank = selected;
+                    continue;
                 }
                 const double uniform =
                     oracle_uniform(configs[batch].seed, base_positions[batch] + step);
@@ -323,6 +362,19 @@ int verify_draws(const std::string& label, int batch, const std::vector<int>& id
                 if (configs[b].temperature <= 0 && value != 0 && value != 1) ++failures;
             }
             if (std::abs(mass - 1.0) > 2.0e-6) ++failures;
+            if (draw_mode == ops::CandidateDraw::SharedGumbel && configs[b].temperature > 0) {
+                // The noise makes log q + g the score of the draw, up to the column's constant.
+                double best = -std::numeric_limits<double>::infinity(), drawn = best;
+                for (int c = 0; c < kCandidates; ++c) {
+                    const double score = std::log(static_cast<double>(q[base + c])) +
+                                         gumbel_noise(configs[b].seed, positions[b] + i,
+                                                      static_cast<std::uint32_t>(ids[base + c]));
+                    best = std::max(best, score);
+                    if (ids[base + c] == drafts[b * kSteps + i]) drawn = score;
+                }
+                if (drawn < best - 1.0e-4) ++failures;
+                continue;
+            }
             const float uniform = configs[b].temperature > 0
                                       ? oracle_uniform(configs[b].seed, positions[b] + i)
                                       : 0.0F;
@@ -464,12 +516,14 @@ int run(bool ties = false, bool dependent = false) {
             ops::candidate_selector_path(ids, unary, hidden, anchor, predecessor, successor,
                                          positions,
                                          static_cast<const ops::SamplingConfig*>(config_device.p),
-                                         drafts, q, workspace, stream);
+                                         drafts, q, workspace, stream, draw_mode);
         };
         launch(nullptr);
         cuda_synchronize();
 
-        const std::string label = "candidate_selector_path K=" + std::to_string(kSteps) +
+        const std::string label = std::string("candidate_selector_path ") +
+                                  (draw_mode == ops::CandidateDraw::SharedGumbel ? "shared " : "") +
+                                  "K=" + std::to_string(kSteps) +
                                   " B=" + std::to_string(batch_size);
         failures += verify_exact((label + " drafts").c_str(),
                                  from_device<std::int32_t>(draft_device.data(), draft_count),
@@ -582,7 +636,7 @@ int run(bool ties = false, bool dependent = false) {
             tq(dq.data(), DType::FP32, {kCandidates, kSteps, 3});
         ops::candidate_selector_path(ti, tu, th, ta, predecessor, successor, tp,
                                      static_cast<const ops::SamplingConfig*>(dc.p), td, tq,
-                                     workspace, nullptr);
+                                     workspace, nullptr, draw_mode);
         cuda_synchronize();
         const auto actual_d = from_device<int>(dd.data(), 3 * kSteps);
         const auto actual_q = from_device<float>(dq.data(), 3 * kSteps * kCandidates);
@@ -627,6 +681,15 @@ int main() {
             kSteps = 15;
             failures += run(false, true);
         }
+        // The draw with the target's noise: both routes, the greedy rows between its rows, equal
+        // edges and a predecessor that decides the next column.
+        draw_mode = ops::CandidateDraw::SharedGumbel;
+        for (const int steps : {1, 4, 5, 7, 15}) {
+            kSteps = steps;
+            failures += run();
+        }
+        failures += run(true);
+        failures += run(false, true);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " candidate_selector_path\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

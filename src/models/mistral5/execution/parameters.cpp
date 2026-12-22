@@ -187,6 +187,29 @@ Parameters make_parameters(const Model& model, int device) {
         }
         text.blocks.push_back(std::move(p));
     }
+    if (w.vision) {
+        const auto& v = *w.vision;
+        // The parents are HostMapped: the views' data are the page-locked host copy.
+        const auto words = [&](const LinearParameters& linear) { return linear.weight.qdata; };
+        VisionHostWeights host;
+        host.patch_conv = words(prepare.linear(v.patch_conv));
+        host.ln_pre     = prepare.tensor(v.ln_pre).data;
+        for (const auto& layer : v.layers) {
+            VisionHostLayer l;
+            l.attention_norm = prepare.tensor(layer.attention_norm).data;
+            l.qkv            = words(prepare.stacked({layer.query, layer.key, layer.value}));
+            l.output         = words(prepare.linear(layer.output));
+            l.ffn_norm       = prepare.tensor(layer.ffn_norm).data;
+            l.gate_up        = words(prepare.stacked({layer.gate, layer.up}));
+            l.down           = words(prepare.linear(layer.down));
+            host.layers.push_back(l);
+        }
+        host.pre_norm    = prepare.tensor(v.pre_norm).data;
+        host.merger      = words(prepare.linear(v.merger));
+        host.adapter_in  = words(prepare.linear(v.adapter_in));
+        host.adapter_out = words(prepare.linear(v.adapter_out));
+        out.vision       = std::move(host);
+    }
     if (w.mtp) {
         const auto& m = *w.mtp;
         MtpParameters mtp;

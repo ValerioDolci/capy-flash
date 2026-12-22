@@ -68,6 +68,7 @@
 // reference_logits.npy (the reference head's soft-capped logits, the rows of logits.npy). Exit 77
 // without the artifact or the CUDA devices.
 
+#include "core/settled_copy.h"
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/decode_graph.h"
@@ -1564,10 +1565,10 @@ int run_oracle(const Options& o) {
             const ScopedCurrentDevice scope(r);
             const Tensor& features = drafter.sink(r, T)->features;
             for (std::int32_t j = 0; j < 4; ++j) {
-                CUDA_CHECK(cudaMemcpy(static_cast<std::byte*>(features.data) +
-                                          std::size_t(j) * std::size_t(features.nb[2]),
-                                      &blocks[std::size_t(j) * T * H], std::size_t(T) * H * 2,
-                                      cudaMemcpyHostToDevice));
+                CUDA_CHECK(ninfer::try_copy_to_device(
+                    static_cast<std::byte*>(features.data) +
+                        std::size_t(j) * std::size_t(features.nb[2]),
+                    &blocks[std::size_t(j) * T * H], std::size_t(T) * H * 2));
             }
         }
         drafter.append(first, T);
@@ -1610,7 +1611,7 @@ int run_oracle(const Options& o) {
                 for (int r = 0; r < o.tp; ++r) {
                     const ScopedCurrentDevice scope(r);
                     const std::int32_t values[2] = {tokens[std::size_t(P)], P};
-                    CUDA_CHECK(cudaMemcpy(scalars[r]->p, values, 8, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(ninfer::try_copy_to_device(scalars[r]->p, values, 8));
                 }
                 const auto begin = Clock::now();
                 drafter.propose(anchor, frontier, drafts, 1, 7);

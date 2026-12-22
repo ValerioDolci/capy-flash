@@ -12,12 +12,13 @@ ninfer_add_test(ninfer_glimmer_dflash2_shard_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_loading)
 
-# Speculative rounds with the artifact's drafter against greedy decoding without it, through the
-# Program's execution (test_spec_round.cpp): the same tokens at K = 1, 3, 7 and 15 with the rounds'
-# graphs, and at K = 3 eagerly, on the synthetic artifact (its random drafter proposes and the
-# rounds verify, whatever it accepts) and on the real one, at tp 2: the two-device shapes give a
-# round's columns the bits of decode steps, the one-device NVFP4 shapes do not. Without the
-# artifacts they skip (77).
+# Speculative rounds with the artifact's drafter against decoding without it, through the Program's
+# execution (test_spec_round.cpp): the same tokens at K = 1, 3, 7 and 15 with the rounds' graphs,
+# and at K = 3 eagerly, on the synthetic artifact (its random drafter proposes and the rounds
+# verify, whatever it accepts) and on the real one, at tp 2: the two-device shapes give a round's
+# columns the bits of decode steps, the one-device NVFP4 shapes do not. The sampled test draws at
+# temperature 1 with the drafts drawn by the text's noise or by argmax. Without the artifacts they
+# skip (77).
 ninfer_add_test(ninfer_glimmer_spec_round_tp2_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_spec_round.cpp"
   LIBRARIES ninfer_engine ninfer_model_runtime
@@ -28,10 +29,25 @@ add_test(NAME ninfer_glimmer_spec_round_eager_tp2_test
 add_test(NAME ninfer_glimmer_spec_round_tp2_real_test
   COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_real_args} --tp 2 --max-new 64
   --draft-tokens 3,7,15)
+# Rounds of 2, 3 and 4 rows on one group of lanes: every row's tokens against its prompt alone
+# without the drafter, its accepted drafts against rounds of its own, two rows or all of them sampled,
+# ordinary steps in between, rows that come and go.
+add_test(NAME ninfer_glimmer_spec_round_rows_tp2_real_test
+  COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_real_args} --tp 2 --max-new 64
+  --draft-tokens 7 --rows 2,3,4)
+add_test(NAME ninfer_glimmer_spec_round_sampled_tp2_test
+  COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_synth_args} --tp 2 --max-new 48
+  --draft-tokens 3,7 --seeds 1,2 --no-greedy)
+add_test(NAME ninfer_glimmer_spec_round_sampled_tp2_real_test
+  COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_real_args} --tp 2 --max-new 64
+  --draft-tokens 7 --seeds 1,2 --no-greedy)
 set_tests_properties(
   ninfer_glimmer_spec_round_tp2_test
   ninfer_glimmer_spec_round_eager_tp2_test
   ninfer_glimmer_spec_round_tp2_real_test
+  ninfer_glimmer_spec_round_rows_tp2_real_test
+  ninfer_glimmer_spec_round_sampled_tp2_test
+  ninfer_glimmer_spec_round_sampled_tp2_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # The drafter replayed over a reference's rounds (drafter_replay.cpp; tools/ref_gl/dflash2_ref.py
@@ -54,12 +70,20 @@ ninfer_add_test(ninfer_glimmer_drafter_choice_test
 
 # Rounds and ordinary steps that feed the drafter (--spec auto) from the decode graph against the
 # same calls run eagerly (test_decode_graph.cpp --auto): the same state bytes and tokens after
-# every call. Without the artifacts they skip (77).
+# every call, for one lane and for the rows of two and of four. Without the artifacts they skip
+# (77).
 add_test(NAME ninfer_glimmer_auto_decode_graph_tp2_test
   COMMAND ninfer_glimmer_decode_graph_tp2_test ${glimmer_synth_args} --tp 2 --auto 3)
+foreach(lanes 2 4)
+  add_test(NAME ninfer_glimmer_auto_decode_graph_rows${lanes}_tp2_test
+    COMMAND ninfer_glimmer_decode_graph_tp2_test ${glimmer_synth_args} --tp 2 --lanes ${lanes}
+    --auto 7)
+endforeach()
 add_test(NAME ninfer_glimmer_auto_decode_graph_tp2_real_test
   COMMAND ninfer_glimmer_decode_graph_tp2_test ${glimmer_real_args} --tp 2 --auto 7)
 set_tests_properties(
   ninfer_glimmer_auto_decode_graph_tp2_test
+  ninfer_glimmer_auto_decode_graph_rows2_tp2_test
+  ninfer_glimmer_auto_decode_graph_rows4_tp2_test
   ninfer_glimmer_auto_decode_graph_tp2_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)

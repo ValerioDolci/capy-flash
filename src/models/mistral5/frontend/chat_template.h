@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/mistral5/frontend/tokenizer.h"
+#include "models/vision/prompt_media.h"
 
 #include <ninfer/types.h>
 
@@ -30,6 +31,9 @@ struct ChatEncodeOptions {
     std::span<const std::string> tool_jsons;
     // Encoding stops once the ids reach this count (EncodedChat::truncated).
     std::size_t max_tokens = std::numeric_limits<std::size_t>::max();
+    // The token grid (columns, rows of merged tokens) of every media part, in message and part
+    // order; empty when the messages have none.
+    std::span<const std::pair<std::uint32_t, std::uint32_t>> images;
 };
 
 struct EncodedChat {
@@ -43,7 +47,15 @@ struct EncodedChat {
     // The frontier where each assistant message starts, in order (the end of the message before
     // it: the format writes no header).
     std::vector<std::uint32_t> assistant_begins;
+    // Per media part (ChatEncodeOptions::images order): its [IMG] rows, one span per token row.
+    std::vector<std::vector<vision::TokenSpan>> image_spans;
 };
+
+// The mode a conversation is encoded with: a final assistant message without tool calls is
+// continued even when the client did not ask, since the format has no other way to answer after it
+// (agentic clients send one, e.g. to ask for a closing summary).
+[[nodiscard]] PromptContinuationMode resolve_continuation(std::span<const ChatMessage> messages,
+                                                          PromptContinuationMode requested);
 
 // The chat format v15 of mistral_common (the V15 request normalizer, then InstructTokenizerV15),
 // built as ids: control tokens between the tekken encodings of the texts, so client text that
@@ -52,7 +64,12 @@ struct EncodedChat {
 //   <s> per message, in order:
 //     system:    [SYSTEM_PROMPT]text[/SYSTEM_PROMPT]
 //     user:      ([AVAILABLE_TOOLS]tools[/AVAILABLE_TOOLS] [MODEL_SETTINGS]{"reasoning_effort":
-//                "e"}[/MODEL_SETTINGS], before the first user message only)[INST]text[/INST]
+//                "e"}[/MODEL_SETTINGS], before the first user message only)[INST]content[/INST]
+//
+// A user content is text and image chunks: text runs coalesce as below, an image ends the run
+// and stays a chunk; when the content is text chunks followed by one image, the image goes first
+// (mistral_common's _maybe_put_image_first). An image is its rows of [IMG] tokens, each row ended
+// by [IMG_BREAK], the last by [IMG_END].
 //     assistant: ([THINK]reasoning[/THINK])text([TOOL_CALLS]name[ARGS]arguments)*</s>
 //     tool:      [TOOL_RESULTS]text[/TOOL_RESULTS]
 //
@@ -63,9 +80,10 @@ struct EncodedChat {
 // Tools are json.dumps of [{"type": "function", "function": {"name", "description" (default ""),
 // "parameters" (default {})}}]; call arguments are json.dumps of their JSON value ("{}" when
 // empty, a JSON string when they do not parse). ContinueFinalAssistant leaves the final assistant
-// message open (no </s>). Rejected (std::invalid_argument): media parts, an assistant message
-// with no text, reasoning or calls, a final assistant message of a new turn, a continuation whose
-// final message is not the assistant's, and tool definitions that are not function objects.
+// message open (no </s>). Rejected (std::invalid_argument): media outside user messages, an
+// assistant message with no text, reasoning or calls, a final assistant message of a new turn, a
+// continuation whose final message is not the assistant's, and tool definitions that are not
+// function objects.
 [[nodiscard]] EncodedChat encode_chat(const Tokenizer& tokenizer,
                                       std::span<const ChatMessage> messages,
                                       const ChatEncodeOptions& options);

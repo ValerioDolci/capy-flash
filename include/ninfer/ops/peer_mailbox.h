@@ -10,8 +10,8 @@
 // payloads stay on the staged path, whose results the mailbox reproduces bit for bit.
 //
 // LIFECYCLE. The owner (a Program) creates the mailbox once, before capturing any graph that
-// uses it (cudaHostAlloc and cudaMalloc are neither stream-ordered nor capturable), attaches it
-// to its PeerEvents, and destroys it only after every graph executable captured with it: the
+// uses it (pinning host memory and cudaMalloc are neither stream-ordered nor capturable), attaches
+// it to its PeerEvents, and destroys it only after every graph executable captured with it: the
 // captured kernels bake in the slab and word addresses.
 //
 // SLOTS. Captured exchanges take slots round robin (take_capture_slot()). The epoch protocol
@@ -29,6 +29,13 @@
 // slots. Measured in the engine: 80 KiB exchanges from a 320 KiB-slot slab cost ~2 us more each
 // (+1.7 % per DFlash2 K=7 round at one request), which a slab of their own does not.
 //
+// PAGES. An exchange reads and writes its slab through address translations the hardware keeps for
+// about a hundred pages. A slab of up to 384 KiB fits them on the driver's 4 KiB pages. A larger
+// one does not, unless its pages happen to be contiguous: from the 905 KB slab of Muse Glimmer's
+// rounds each exchange took ~7 us more in most server starts. Such slabs sit on 2 MiB pages
+// (PinnedHostPages::HugeConfirmed). The small ones do not: on a 2 MiB page the 27B's DFlash2 round
+// was 4 % slower in 2 starts of 23, on 4 KiB pages in none.
+//
 // FAULTS. A poller that waits too long for its peer (kPeerSpinLimit, qualified below the 2 s
 // display watchdog by test_allreduce) gives up, skips its combine and sets a sticky hang word;
 // hang_reported() exposes it to the owner, which fails that round and every later one.
@@ -39,12 +46,14 @@
 // MTP draft phase ends its staged collectives with such a rendezvous; the DFlash2 draft share adds
 // its own (execution/tp2/draft_tp2.inc).
 
+#include "core/arena.h"  // PinnedHostBuffer
 #include "core/device.h" // ExecutionContext
 
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace ninfer::ops {
@@ -160,7 +169,7 @@ private:
     // One set of slots: its pinned slab (payloads, then flag lines; the ordinary set's also holds
     // the hang word) and each device's epoch words.
     struct SlotSet {
-        void* slab               = nullptr; // pinned host allocation, UVA-mapped
+        std::optional<PinnedHostBuffer> slab; // mapped
         std::uint8_t* payload[2] = {nullptr, nullptr};
         std::uint32_t* flags[2]  = {nullptr, nullptr}; // [slot][lane * kPeerFlagStride]
         // [slot][lane] epochs.

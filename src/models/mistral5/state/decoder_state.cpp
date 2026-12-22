@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/device_scope.h"
+#include "core/settled_copy.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -232,8 +233,8 @@ DsaKvCache::DsaKvCache(DeviceSpan backing, const DsaKvCacheLayout& layout, Share
     const std::int32_t pages = staging_->total_pages();
     std::vector<std::int32_t> identity(static_cast<std::size_t>(pages));
     for (std::int32_t i = 0; i < pages; ++i) { identity[static_cast<std::size_t>(i)] = i; }
-    CUDA_CHECK(cudaMemcpy(staging_->pages.block_tables.data, identity.data(),
-                          identity.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice));
+    copy_to_device(staging_->pages.block_tables.data, identity.data(),
+                   identity.size() * sizeof(std::int32_t));
     CUDA_CHECK(cudaMemset(staging_->table_row.data, 0, staging_->table_row.bytes()));
     CUDA_CHECK(cudaMemset(staging_->tags.data, 0xFF, staging_->tags.bytes()));
     CUDA_CHECK(cudaMemset(staging_->claims.data, 0, staging_->claims.bytes()));
@@ -245,8 +246,8 @@ DsaKvCache::DsaKvCache(DeviceSpan backing, const DsaKvCacheLayout& layout, Share
         // Epoch 1: zeroed claims never match.
         counters[static_cast<std::size_t>(layer) * ops::kDsaStagingCounterWords] = 1;
     }
-    CUDA_CHECK(cudaMemcpy(staging_->counters.data, counters.data(),
-                          counters.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice));
+    copy_to_device(staging_->counters.data, counters.data(),
+                   counters.size() * sizeof(std::int32_t));
     // Every rewrite of committed page bytes or of a row's binding forgets the cached blocks.
     pages_.set_write_listener([this](cudaStream_t stream) {
         const ScopedCurrentDevice region_device(staging_device_);

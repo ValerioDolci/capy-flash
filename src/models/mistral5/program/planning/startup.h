@@ -1,4 +1,6 @@
 #pragma once
+#include "models/mistral5/vision_config.h"
+#include "models/vision/prefill_session.h"
 #include "models/mistral5/execution/program_parameters.h"
 #include "models/mistral5/execution/text_context.h"
 #include "models/mistral5/program/internal.h"
@@ -56,6 +58,21 @@ struct WorkspacePlan {
     std::size_t routed_capacity  = 0;
     // Prompt chunks wider than the arenas, on workspace the offload backend lends.
     execution::PromptWorkspacePlan prompt;
+    // With Vision: the encoding rank's plan (the tower's encode overlays the general prefix, the
+    // item's handoff follows it) and at tp 2 the other rank's (the handoff only).
+    std::optional<vision::WorkspacePlan> vision;
+    std::optional<vision::WorkspacePlan> vision_receiver;
+    std::size_t receiver_capacity = 0;
+
+    [[nodiscard]] const vision::WorkspacePlan* rank_vision(int rank,
+                                                           int vision_rank) const noexcept {
+        if (vision_receiver && rank != vision_rank) { return &*vision_receiver; }
+        return vision ? &*vision : nullptr;
+    }
+
+    [[nodiscard]] std::size_t rank_capacity(int rank, int vision_rank) const noexcept {
+        return vision_receiver && rank != vision_rank ? receiver_capacity : capacity;
+    }
 };
 
 struct SequencePlanningInputs {
@@ -108,6 +125,8 @@ struct SequencePlanningInputs {
     std::uint32_t kv_ram_cache_blocks  = 0;
     // EngineOptions::validation (tests and validation drivers).
     ValidationOptions validation;
+    // With Vision: merged tokens of the largest image (--max-vision-tokens).
+    std::uint32_t max_vision_item_tokens = kDefaultMaxVisionTokens;
 };
 
 } // namespace ninfer::models::mistral5::detail

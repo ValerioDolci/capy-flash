@@ -1,6 +1,7 @@
 // The tp-2 Q6 output head half [124160, 2560]: the shape's selector routes 2..8 columns to the
 // 32 x 8 sliced-K tile, which gives the same bits as the 32 x 16 tile (the two share the K split
 // and the reduction).
+#include "core/settled_copy.h"
 #include "ops/linear/linear_test_common.h"
 #include "ops/linear/q6/q6_launch.h"
 #include "ops/linear/q6/q6_shapes.h"
@@ -32,7 +33,7 @@ int main() {
         std::printf("FAIL: allocation\n");
         return 1;
     }
-    cudaMemcpy(payload, host.payload.data(), host.payload.size(), cudaMemcpyHostToDevice);
+    ninfer::copy_to_device(payload, host.payload.data(), host.payload.size());
     const Weight weight = host.device_weight(payload);
     std::vector<std::uint16_t> xb(std::size_t(K) * Tmax);
     std::uint32_t state = 12345U;
@@ -43,7 +44,7 @@ int main() {
         std::memcpy(&bits, &f, 4);
         v = static_cast<std::uint16_t>(bits >> 16);
     }
-    cudaMemcpy(x, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice);
+    ninfer::copy_to_device(x, xb.data(), xb.size() * 2);
     int failures = 0;
     std::vector<std::uint16_t> a(std::size_t(N) * Tmax), b(std::size_t(N) * Tmax);
     for (std::int32_t t = 2; t <= Tmax; ++t) {

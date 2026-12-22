@@ -2,6 +2,7 @@
 // (message_gate_launch: the cluster route at the model geometry) at every T, in place (out =
 // hidden, as the FFN gate is called), through the public Op beyond the threshold, and captured in
 // a graph. The narrow routes carry the contract's oracle test (test_message_gate.cpp).
+#include "core/settled_copy.h"
 #include "core/tensor.h"
 #include "ninfer/ops/message_gate.h"
 #include "ops/message_gate/launch.h"
@@ -58,7 +59,7 @@ struct Device {
 
 template <class T>
 bool upload(void* d, const std::vector<T>& h) {
-    return cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess;
+    return ninfer::try_copy_to_device(d, h.data(), h.size() * sizeof(T)) == cudaSuccess;
 }
 
 std::vector<float> download(const void* p, std::size_t count) {

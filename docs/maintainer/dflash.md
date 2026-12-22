@@ -344,8 +344,9 @@ rank 1's context beside rank 0's. Both ranks' persistent layouts are the same, s
 reservation curve bounds both. Retained prefixes resume on both ranks through the mirrors.
 
 The commit folds both ranks' records with the same rows. Graph capture enrolls rank 1's stream in
-one two-device graph per profile; each topology class is budgeted 11 MiB on each rank
-(`tp2_dflash2_graph_class_allowance_bytes` in `core/tp2/device_tuning.h`).
+one two-device graph per profile; each topology class and batch size is budgeted 6 MiB on each
+rank, beside a base of 16 MiB per Program (`tp2_dflash2_graph_*_allowance_bytes` in
+`core/tp2/device_tuning.h`).
 
 ## Execution flow
 

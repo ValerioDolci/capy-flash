@@ -152,11 +152,11 @@ MODELS: List[Dict[str, Any]] = [
         "optional": True,
     },
     {
-        # NemoChonk Nano (Mistral 5 Nano), preview: text only, one request at a time on one or two 16 GB GPUs (one GPU:
-        # 64 GB of RAM), MTP with one draft over the draft token shortlist shipped next to the artifact. The MXFP4
-        # routed experts stay in RAM (page-locked, about 48 GiB) with a VRAM cache of the hot ones; the CPU computes the
-        # others, so the expert CPU threads are this model's setting to tune. Its launcher ships only in the releases
-        # that serve it.
+        # NemoChonk Nano (Mistral 5 Nano), preview: text only, one request at a time on one or two 16 GB GPUs (one
+        # GPU: 64 GB of RAM), MTP with one to three drafts (one GPU: one) over the draft token shortlist shipped next
+        # to the artifact. The MXFP4 routed experts stay in RAM (page-locked, about 48 GiB) with a VRAM cache of the
+        # hot ones; the CPU computes the others, so the expert CPU threads are this model's setting to tune. Its
+        # launcher ships only in the releases that serve it.
         "key": "nemochonk-nano",
         "family": "mistral5",
         "title": "NemoChonk Nano",

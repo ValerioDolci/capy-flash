@@ -31,7 +31,8 @@ Forward<Arena>::Forward(const TextConfig& config, std::array<Rank, 2> ranks, int
     }
     if (bounds_.max_tokens <= 0 || bounds_.max_logit_columns < 0 ||
         bounds_.max_logit_columns > std::max(bounds_.max_tokens, bounds_.max_rows) ||
-        bounds_.max_rows <= 0 || bounds_.max_context == 0) {
+        bounds_.max_rows <= 0 || bounds_.max_row_columns < 0 ||
+        bounds_.max_row_columns > bounds_.max_tokens || bounds_.max_context == 0) {
         throw std::invalid_argument("Glimmer forward bounds are invalid");
     }
     for (int r = 0; r < width_; ++r) {

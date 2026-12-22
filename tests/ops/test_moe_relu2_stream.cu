@@ -12,6 +12,7 @@
 // by a plan into a slot-major device pool with a guard before and after the ring, in one group and
 // in three; every copied plane equals its expert's and the guards are untouched. Reports the
 // copy's rate (no criterion). Merge: fl32(a + b) bit for bit.
+#include "core/settled_copy.h"
 #include "core/device.h"
 #include "core/tensor.h"
 #include "ninfer/ops/moe_relu2.h"
@@ -188,9 +189,9 @@ std::vector<std::int32_t> plan_case(const std::string& name, const std::vector<s
     const auto G     = static_cast<std::size_t>(p.groups);
     DeviceInts d_ids(ids.size()), d_table(G * kE), d_host(kE), d_plan(ops::kRelu2StreamPlanWords),
         d_resident(kE);
-    CUDA_CHECK(cudaMemcpy(d_ids.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ninfer::try_copy_to_device(d_ids.p, ids.data(), ids.size() * 4));
     if (resident != nullptr) {
-        CUDA_CHECK(cudaMemcpy(d_resident.p, resident->data(), kE * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(ninfer::try_copy_to_device(d_resident.p, resident->data(), kE * 4));
     }
     CUDA_CHECK(cudaMemset(d_table.p, 0x55, G * kE * 4));
     CUDA_CHECK(cudaMemset(d_host.p, 0x55, kE * 4));
@@ -274,6 +275,67 @@ void test_plans() {
     }
 }
 
+// Plans ahead of the routing (Relu2StreamPlan::every_expert): the plan of a routing that routes
+// every expert once, whatever `ids` holds (none on the device here).
+void every_case(const std::string& name, const std::vector<std::int32_t>* resident,
+                const ops::Relu2StreamPlan& p) {
+    std::vector<std::int32_t> all(kE);
+    std::iota(all.begin(), all.end(), 0);
+    const auto G = static_cast<std::size_t>(p.groups);
+    DeviceInts d_table(G * kE), d_plan(ops::kRelu2StreamPlanWords), d_resident(kE);
+    if (resident != nullptr) {
+        CUDA_CHECK(ninfer::try_copy_to_device(d_resident.p, resident->data(), kE * 4));
+    }
+    CUDA_CHECK(cudaMemset(d_table.p, 0x55, G * kE * 4));
+    CUDA_CHECK(cudaMemset(d_plan.p, 0xff, ops::kRelu2StreamPlanWords * 4));
+    const Tensor none(nullptr, DType::I32, {1, 1});
+    ops::moe_relu2_stream_plan(none, resident != nullptr ? d_resident.p : nullptr, p, d_table.p,
+                               G > 1 ? d_table.p + kE : nullptr, nullptr, d_plan.p, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const Expected x = reference(all, resident, p);
+    const auto table = read(d_table.p, G * kE);
+    const auto plan  = read(d_plan.p, ops::kRelu2StreamPlanWords);
+    const int n      = x.plan[ops::kRelu2StreamCopies];
+    bool plan_ok     = true;
+    for (int i = 0; i < ops::kRelu2StreamHeader + n; ++i) {
+        if (i == ops::kRelu2StreamHostExperts || i == ops::kRelu2StreamHostRoutes) { continue; }
+        plan_ok =
+            plan_ok && plan[static_cast<std::size_t>(i)] == x.plan[static_cast<std::size_t>(i)];
+    }
+    check(table == x.table, name + ": slot tables");
+    check(plan_ok, name + ": plan header and copy list");
+    std::cout << name << ": copies " << n << " in " << p.groups << " groups\n";
+}
+
+void test_plans_ahead() {
+    std::vector<std::int32_t> resident(kE, -1);
+    for (int e = 0; e < kE; e += 3) { resident[static_cast<std::size_t>(e)] = 7 + e / 3; }
+    ops::Relu2StreamPlan p;
+    p.ring_first   = 1000;
+    p.ring_slots   = 512;
+    p.every_expert = true;
+    every_case("every expert, one GPU", nullptr, p);
+    p.groups = 2;
+    every_case("every expert, one GPU, residents, 2 groups", &resident, p);
+    p.partitions = 2;
+    p.ring_slots = 256;
+    for (int r = 0; r < 2; ++r) {
+        p.partition = r;
+        every_case("every expert, GPU " + std::to_string(r) + "/2, residents, 2 groups", &resident,
+                   p);
+    }
+    // A host share needs the routing: refused.
+    p.host_share = true;
+    bool refused = false;
+    try {
+        DeviceInts d_table(2 * kE), d_plan(ops::kRelu2StreamPlanWords);
+        const Tensor none(nullptr, DType::I32, {1, 1});
+        ops::moe_relu2_stream_plan(none, nullptr, p, d_table.p, d_table.p + kE, nullptr, d_plan.p,
+                                   nullptr);
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "every expert with a host share is refused");
+}
+
 void test_copy() {
     constexpr int kBankExperts              = 48;
     const std::array<std::int64_t, 4> bytes = {
@@ -320,7 +382,7 @@ void test_copy() {
         plan[static_cast<std::size_t>(ops::kRelu2StreamHeader + i)] = kBankExperts - 1 - i;
     }
     DeviceInts d_plan(plan.size());
-    CUDA_CHECK(cudaMemcpy(d_plan.p, plan.data(), plan.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ninfer::try_copy_to_device(d_plan.p, plan.data(), plan.size() * 4));
     cudaEvent_t a = nullptr, b = nullptr;
     CUDA_CHECK(cudaEventCreate(&a));
     CUDA_CHECK(cudaEventCreate(&b));
@@ -363,7 +425,7 @@ void test_copy() {
     for (int g = 0; g < 3; ++g) {
         plan[static_cast<std::size_t>(ops::kRelu2StreamGroupEnds + g)] = ((g + 1) * n + 2) / 3;
     }
-    CUDA_CHECK(cudaMemcpy(d_plan.p, plan.data(), plan.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ninfer::try_copy_to_device(d_plan.p, plan.data(), plan.size() * 4));
     for (int g = 0; g < 3; ++g) {
         ops::moe_relu2_stream_copy(d_plan.p, host_bank, device_pool, kRingFirst, g, 16, nullptr);
     }
@@ -374,7 +436,7 @@ void test_copy() {
     }
     plan[ops::kRelu2StreamCopies] = 0;
     CUDA_CHECK(cudaMemset(pool, 0xA5, static_cast<std::size_t>(slot_bytes) * kSlots));
-    CUDA_CHECK(cudaMemcpy(d_plan.p, plan.data(), plan.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ninfer::try_copy_to_device(d_plan.p, plan.data(), plan.size() * 4));
     ops::moe_relu2_stream_copy(d_plan.p, host_bank, device_pool, kRingFirst, 0, 16, nullptr);
     CUDA_CHECK(cudaMemcpy(got.data(), pool, got.size(), cudaMemcpyDeviceToHost));
     check(std::all_of(got.begin(), got.end(), [](std::byte v) { return v == std::byte{0xA5}; }),
@@ -397,8 +459,8 @@ void test_merge() {
     float *da = nullptr, *db = nullptr;
     CUDA_CHECK(cudaMalloc(&da, kN * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&db, kN * sizeof(float)));
-    CUDA_CHECK(cudaMemcpy(da, a.data(), kN * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(db, b.data(), kN * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(ninfer::try_copy_to_device(da, a.data(), kN * sizeof(float)));
+    CUDA_CHECK(ninfer::try_copy_to_device(db, b.data(), kN * sizeof(float)));
     Tensor ta(da, DType::FP32, {768, 37});
     const Tensor tb(db, DType::FP32, {768, 37});
     ops::moe_relu2_stream_merge(ta, tb, nullptr);
@@ -424,6 +486,7 @@ int main() {
     }
     try {
         test_plans();
+        test_plans_ahead();
         test_copy();
         test_merge();
     } catch (const std::exception& e) {

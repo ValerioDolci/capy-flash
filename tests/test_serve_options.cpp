@@ -1389,6 +1389,22 @@ int main() {
                           "--profile muse-glimmer with a DFlash2 drafter is not --spec auto K=7 "
                           "with the full head and the rest of the profile");
     }
+    {
+        const auto glimmer_spec = [](std::vector<std::string> own) {
+            std::vector<std::string> args{"ninfer-serve", "model.ninfer", "--profile",
+                                          "muse-glimmer"};
+            args.insert(args.end(), own.begin(), own.end());
+            return parse(args).speculative;
+        };
+        const auto fixed = glimmer_spec({"--spec", "dflash2"});
+        const auto wide  = glimmer_spec({"--spec", "dflash2", "--draft-tokens", "15"});
+        const auto off   = glimmer_spec({"--spec", "off"});
+        failures +=
+            check(fixed.backend == ninfer::SpeculativeBackend::DFlash2 && fixed.draft_tokens == 7 &&
+                      wide.draft_tokens == 15 && off.backend == ninfer::SpeculativeBackend::None &&
+                      off.draft_tokens == 0,
+                  "--profile muse-glimmer with --spec dflash2 alone does not draft 7 tokens");
+    }
     // --prefill-chunk auto (0: the Engine picks the chunk) is the 35B profile's; an explicit
     // number after the profile overrides it, and a number must be a positive multiple of 128.
     failures += check(moe35.prefill_chunk == 0 &&

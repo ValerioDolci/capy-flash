@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/device_scope.h"
+#include "core/settled_copy.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/candidate_selector.h"
@@ -149,9 +150,9 @@ DFlash2Drafter::DFlash2Drafter(const DFlash2Config& config, std::array<DFlash2Ra
         own.sampling =
             own.buffer(DType::I32, {std::int32_t((sizeof(ops::SamplingConfig) + 3) / 4)}, total);
         const ops::SamplingConfig greedy{};
-        CUDA_CHECK(cudaMemcpy(own.sampling.data, &greedy, sizeof(greedy), cudaMemcpyHostToDevice));
+        copy_to_device(own.sampling.data, &greedy, sizeof(greedy));
         const std::int32_t zero = 0;
-        CUDA_CHECK(cudaMemcpy(own.count.data, &zero, 4, cudaMemcpyHostToDevice));
+        copy_to_device(own.count.data, &zero, 4);
         const Model& model = d.target->model;
         own.embedding      = native_weight(
             model.weight(model.weights().text.token_embedding, d.target->device).view);
@@ -163,7 +164,7 @@ DFlash2Drafter::DFlash2Drafter(const DFlash2Config& config, std::array<DFlash2Ra
         // The mask token's normed embedding fills columns 1 .. B - 1 of the block's input.
         const std::int32_t mask = static_cast<std::int32_t>(config.mask_token_id);
         Tensor id               = own.work->alloc(DType::I32, {1});
-        CUDA_CHECK(cudaMemcpy(id.data, &mask, 4, cudaMemcpyHostToDevice));
+        copy_to_device(id.data, &mask, 4);
         Tensor embedded = own.work->alloc(DType::BF16, {H, 1});
         ops::embedding(id, own.embedding, embedded, d.stream);
         Tensor column = own.input.slice(1, 1, 1);
@@ -266,8 +267,8 @@ void DFlash2Drafter::append(std::int32_t first, std::int32_t width) {
         CUDA_CHECK(cudaStreamSynchronize(ranks_[at(r)].stream));
         own.work->reset();
         const std::int32_t end = first + width;
-        CUDA_CHECK(cudaMemcpy(own.frontier.data, &end, 4, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(own.count.data, &width, 4, cudaMemcpyHostToDevice));
+        copy_to_device(own.frontier.data, &end, 4);
+        copy_to_device(own.count.data, &width, 4);
         frontier[at(r)] = own.frontier;
     });
     materialize(frontier, width);
@@ -278,7 +279,7 @@ void DFlash2Drafter::clear_pending() {
     each([&](int r) {
         CUDA_CHECK(cudaStreamSynchronize(ranks_[at(r)].stream));
         const std::int32_t zero = 0;
-        CUDA_CHECK(cudaMemcpy(rank_[at(r)]->count.data, &zero, 4, cudaMemcpyHostToDevice));
+        copy_to_device(rank_[at(r)]->count.data, &zero, 4);
     });
 }
 
@@ -291,7 +292,7 @@ void DFlash2Drafter::catch_up(std::int32_t frontier, std::int32_t width) {
         Rank& own = *rank_[at(r)];
         CUDA_CHECK(cudaStreamSynchronize(ranks_[at(r)].stream));
         own.work->reset();
-        CUDA_CHECK(cudaMemcpy(own.frontier.data, &frontier, 4, cudaMemcpyHostToDevice));
+        copy_to_device(own.frontier.data, &frontier, 4);
         frontiers[at(r)] = own.frontier;
     });
     materialize(frontiers, width);

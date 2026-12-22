@@ -20,6 +20,7 @@
 #include "models/load_options.h"
 #include "ninfer/ops/allreduce.h"
 #include "core/decode_graph.h"
+#include "core/settled_copy.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/peer_mailbox.h"
 #include "ninfer/ops/scalar.h"
@@ -749,8 +750,8 @@ private:
         for (int r = 0; r < tp_; ++r) {
             const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
             CUDA_CHECK(cudaStreamSynchronize(stream(r)));
-            CUDA_CHECK(cudaMemcpy(state_[at(r)]->rows(std::int32_t(lanes.size())).data,
-                                  rows_host_.data(), lanes.size() * 4, cudaMemcpyHostToDevice));
+            copy_to_device(state_[at(r)]->rows(std::int32_t(lanes.size())).data, rows_host_.data(),
+                           lanes.size() * 4);
         }
     }
 

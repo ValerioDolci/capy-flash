@@ -22,8 +22,8 @@ void candidate_selector_path_dispatch(const Tensor& candidate_ids, const Tensor&
                                       const Tensor& predecessor_codebook,
                                       const Tensor& successor_codebook,
                                       const Tensor& base_positions, const SamplingConfig* configs,
-                                      Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
-                                      cudaStream_t stream) {
+                                      CandidateDraw draw, Tensor& drafts, Tensor& proposal_q,
+                                      WorkspaceArena& workspace, cudaStream_t stream) {
     const auto route = candidate_selector_path_route(candidate_ids.ne[1], candidate_ids.ne[2]);
     auto scope       = workspace.scope();
     const auto scratch =
@@ -46,6 +46,6 @@ void candidate_selector_path_dispatch(const Tensor& candidate_ids, const Tensor&
     }
     candidate_selector_path_launch(route, candidate_ids, unary_scores, projected_hidden, anchors,
                                    predecessor_codebook, successor_codebook, base_positions,
-                                   configs, drafts, proposal_q, scratch, stream);
+                                   configs, draw, drafts, proposal_q, scratch, stream);
 }
 } // namespace ninfer::ops::detail

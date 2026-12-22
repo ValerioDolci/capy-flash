@@ -2,14 +2,17 @@
 //
 // 1. The plan of one lane at tp 2 and tp 1 for the released geometry: 39 rings of capacity 2063
 //    padded to 2176 rows, K and V BF16, 1 114 112 B a ring layer and lane at tp 2 (43 450 368 B a
-//    lane, one contiguous range planned first), 13 global layers of BF16 pages taking 6 656 B a
+//    lane, one contiguous range), 13 global layers of BF16 pages taking 6 656 B a
 //    token at tp 2, the block table and the batch row; every byte of the layout accounted for.
 // 2. The draft margin and the ring's wrap, simulated on the host over the planned capacity: rounds
 //    that write an anchor and 15 drafts and keep any prefix of them, between prefill blocks wider
 //    and narrower than the ring; every key a later query reads from the ring holds its own
 //    position. A ring two slots short of the margin breaks the same schedule (the check sees it).
 // 3. A pool shared by four lanes: one ring lane each, the pool's pages for every global layer, a
-//    table row per lane; the rejections (a pool at one lane, no context, no lanes).
+//    table row per lane; a pool of one lane, larger than its context; the rejections (no context,
+//    no lanes).
+// 4. The bytes of one lane's rings (a state image) at 1, 3 and 8 lanes: the lane's slice of every
+//    plane, no byte of another lane or of the global pages.
 
 #include "artifact/fixture.h"
 #include "core/layout.h"
@@ -17,6 +20,7 @@
 #include "models/glimmer/execution/tp.h"
 #include "models/glimmer/state/kv_state.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -56,8 +60,9 @@ void plan_one_lane(const glimmer::TextConfig& logical, int tp) {
             "39 rings, 13 global layers, 2048 pages of 64");
     const std::size_t ring_layer = std::size_t(128) * 2176 * kv * 2 * 2;
     require(layout.ring.payload_bytes() == 39 * ring_layer &&
-                layout.ring_end - layout.ring_begin == 39 * ring_layer && layout.ring_begin == 0,
-            "the rings are one contiguous range at the front");
+                glimmer::lane_rings(layout, 0).size() == 1 &&
+                glimmer::lane_rings(layout, 0)[0].bytes == 39 * ring_layer,
+            "the rings are one contiguous range");
     const std::size_t token = 13 * 128 * kv * 2 * 2;
     std::size_t pages_bytes = 0;
     for (std::size_t g = 0; g < 13; ++g) {
@@ -175,14 +180,96 @@ void pool(const glimmer::TextConfig& logical) {
                 layout.table.shape == std::array<std::int32_t, 4>{512, 4, 1, 1} &&
                 layout.row.shape == std::array<std::int32_t, 4>{4, 1, 1, 1},
             "pool pages, table rows and batch rows");
+    LayoutBuilder single;
+    const auto one = glimmer::plan_kv_state(single, c, context, 1, pool_pages);
+    require(one.lanes == 1 && one.pages == 512 && one.pool_pages == pool_pages &&
+                one.global_k[0].shape == layout.global_k[0].shape &&
+                one.table.shape == std::array<std::int32_t, 4>{512, 1, 1, 1} &&
+                glimmer::lane_rings(one, 0).size() == 1 &&
+                glimmer::lane_rings(one, 0)[0].bytes == std::size_t(39) * 1114112,
+            "a pool of one lane");
     LayoutBuilder other;
-    rejects<std::invalid_argument>([&] { (void)glimmer::plan_kv_state(other, c, context, 1, 64); },
-                                   "a pool at one lane");
     rejects<std::invalid_argument>([&] { (void)glimmer::plan_kv_state(other, c, 0); },
                                    "no context");
     rejects<std::invalid_argument>([&] { (void)glimmer::plan_kv_state(other, c, context, 0); },
                                    "no lanes");
     std::printf("pool: %u lanes over %u pages, %zu B\n", lanes, pool_pages, layout.bytes);
+}
+
+// The bytes a copied page takes: its slice of every global plane, as the page table addresses it
+// (the plane's last axis), and nothing else.
+void copied_page(const glimmer::TextConfig& logical) {
+    const auto c                       = glimmer::execution::shard_text_config(logical, 2);
+    constexpr std::uint32_t pool_pages = 700;
+    LayoutBuilder builder;
+    const auto layout = glimmer::plan_kv_state(builder, c, 32768, 2, pool_pages);
+    void* const base  = reinterpret_cast<void*>(std::uintptr_t(1) << 20);
+    for (const std::uint32_t page : {0U, 1U, 317U, pool_pages - 1U}) {
+        const auto ranges = glimmer::page_ranges(layout, page);
+        require(ranges.size() == 26, "a page has one range per global plane");
+        std::size_t next = 0;
+        for (const auto* planes : {&layout.global_k, &layout.global_v}) {
+            for (std::size_t layer = 0; layer < planes->size(); ++layer) {
+                const Tensor slice = (*planes)[layer]
+                                         .bind(DeviceSpan{base, layout.bytes})
+                                         .slice(3, std::int32_t(page), 1);
+                const auto offset =
+                    std::size_t(static_cast<char*>(slice.data) - static_cast<char*>(base));
+                const glimmer::ByteRange& range =
+                    ranges[2U * layer + (planes == &layout.global_v ? 1U : 0U)];
+                require(range.offset == offset && range.bytes == slice.bytes(),
+                        "a page's range in a global plane");
+                next += range.bytes;
+            }
+        }
+        require(next == 425984, "the bytes of a page on every plane");
+    }
+    rejects<std::logic_error>([&] { (void)glimmer::page_ranges(layout, pool_pages); },
+                              "a page too many");
+}
+
+// The bytes a state image copies: lane l's slice of every ring plane, as the forward addresses it
+// (the plane's last axis), and nothing of another lane or of the global pages.
+void ring_lanes(const glimmer::TextConfig& logical) {
+    for (const int tp : {1, 2}) {
+        const auto c = tp == 2 ? glimmer::execution::shard_text_config(logical, 2) : logical;
+        for (const std::uint32_t lanes : {1U, 3U, 8U}) {
+            LayoutBuilder builder;
+            const auto layout = glimmer::plan_kv_state(builder, c, 32768, lanes, 700);
+            std::vector<int> holder(layout.bytes / 256, -1);
+            for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+                std::size_t bytes = 0;
+                for (const glimmer::ByteRange& range : glimmer::lane_rings(layout, lane)) {
+                    require(range.offset % 256 == 0 && range.bytes % 256 == 0 &&
+                                range.offset + range.bytes <= layout.bytes,
+                            "a lane's rings leave the backing or their alignment");
+                    bytes += range.bytes;
+                    for (std::size_t at = range.offset; at < range.offset + range.bytes;
+                         at += 256) {
+                        require(holder[at / 256] == -1, "two lanes share ring bytes");
+                        holder[at / 256] = int(lane);
+                    }
+                }
+                require(bytes * lanes == layout.ring.payload_bytes(), "a lane's ring bytes");
+                for (std::size_t layer = 0; layer < layout.ring.k.size(); ++layer) {
+                    for (const TensorRegion* plane :
+                         {&layout.ring.k[layer], &layout.ring.v[layer]}) {
+                        const Tensor whole = plane->bind(DeviceSpan{
+                            reinterpret_cast<void*>(std::uintptr_t(1) << 20), layout.bytes});
+                        const auto first   = static_cast<std::size_t>(
+                            static_cast<char*>(whole.slice(3, std::int32_t(lane), 1).data) -
+                            reinterpret_cast<char*>(std::uintptr_t(1) << 20));
+                        require(holder[first / 256] == int(lane), "a ring plane's lane is missed");
+                    }
+                }
+            }
+            require(glimmer::lane_rings(layout, 0).size() == (lanes == 1 ? 1U : 78U),
+                    "ranges per lane");
+        }
+    }
+    LayoutBuilder builder;
+    const auto layout = glimmer::plan_kv_state(builder, logical, 32768, 2, 700);
+    rejects<std::logic_error>([&] { (void)glimmer::lane_rings(layout, 2); }, "a lane too many");
 }
 
 } // namespace
@@ -194,6 +281,8 @@ int main() {
         plan_one_lane(c, 1);
         margin(c);
         pool(c);
+        ring_lanes(c);
+        copied_page(c);
         std::cout << "OK glimmer kv state\n";
         return 0;
     } catch (const std::exception& error) {

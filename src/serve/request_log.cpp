@@ -538,9 +538,10 @@ std::string format_server_start_json(
                                                           {"upload_seconds", load.upload_seconds}};
     const ninfer::ContextCacheOptions& cache       = engine_options.context_cache;
     const ninfer::ContextCostSummary& context_cost = load.context_cost;
+    const std::uint32_t device_state_slots =
+        memory.device_state_slots.value_or(cache.device_state_slots.value());
     const std::uint64_t total_device_state_slots =
-        static_cast<std::uint64_t>(engine_options.max_concurrency) +
-        cache.device_state_slots.value();
+        static_cast<std::uint64_t>(engine_options.max_concurrency) + device_state_slots;
     record["engine"] =
         Json{{"device", engine_options.device},
              {"max_context", engine_options.max_context},
@@ -581,7 +582,7 @@ std::string format_server_start_json(
                                    {"preset_path", context_cost.preset_path.string()}}},
              {"context_cache",
               Json{{"enabled", cache.enabled},
-                   {"device_state_slots", cache.device_state_slots.value()},
+                   {"device_state_slots", device_state_slots},
                    {"total_device_state_slots", total_device_state_slots},
                    {"host_state_slots", cache.host_state_slots},
                    {"host_kv_capacity_bytes", cache.host_kv_capacity_bytes},

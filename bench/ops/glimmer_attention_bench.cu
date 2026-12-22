@@ -55,13 +55,14 @@ DeviceBuffer to_device(const std::vector<T>& host) {
 }
 
 struct Options {
-    Op op                    = Op::Local;
-    std::int32_t query_heads = 16;
-    std::int32_t kv_heads    = 1;
-    std::int32_t batch       = 1;
-    bool gate                = true;
-    bool shared_inputs       = false; // every call reads the same q/k/v/gate and writes one out
-    int chain                = 64;
+    Op op                     = Op::Local;
+    std::int32_t query_heads  = 16;
+    std::int32_t kv_heads     = 1;
+    std::int32_t batch        = 1;
+    bool gate                 = true;
+    bool shared_inputs        = false; // every call reads the same q/k/v/gate and writes one out
+    int chain                 = 64;
+    std::int32_t envelope_max = 0; // global envelope [1, N]; 0: exactly the call's keys
     std::vector<std::int32_t> tokens{1};
     std::vector<std::int32_t> contexts{4096};
     int warmup = 5;
@@ -74,7 +75,7 @@ struct Options {
         "error: %s\n"
         "usage: ninfer_glimmer_attention_bench --op qk_prep|local|global|rsa_windowed|"
         "rsa_paged [--heads 16/1|32/2] [--batch B] [--no-gate] [--shared-inputs] [--chain N] "
-        "[--tokens T,...] [--context L,...] [--warmup N] [--repeat N]\n",
+        "[--tokens T,...] [--context L,...] [--envelope-max N] [--warmup N] [--repeat N]\n",
         message);
     std::exit(2);
 }
@@ -143,6 +144,9 @@ Options parse_options(int argc, char** argv) {
             options.tokens = parse_list(next("--tokens requires a value"), "--tokens");
         } else if (argument == "--context") {
             options.contexts = parse_list(next("--context requires a value"), "--context");
+        } else if (argument == "--envelope-max") {
+            options.envelope_max =
+                parse_list(next("--envelope-max requires a value"), "--envelope-max").front();
         } else if (argument == "--warmup") {
             options.warmup = parse_list(next("--warmup requires a value"), "--warmup").front();
         } else if (argument == "--repeat") {
@@ -157,6 +161,10 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.repeat < 1 || options.chain < 1 || options.batch < 1)
         usage("--repeat, --chain and --batch must be positive");
+    for (const std::int32_t context : options.contexts)
+        for (const std::int32_t tokens : options.tokens)
+            if (options.envelope_max != 0 && context + tokens > options.envelope_max)
+                usage("--envelope-max is below a context plus its tokens");
     return options;
 }
 
@@ -366,7 +374,8 @@ private:
 
     ops::GlimmerAttentionEnvelope envelope() const {
         const auto top = static_cast<std::uint32_t>(L_ + T_);
-        return {top, top};
+        if (o_.envelope_max == 0) return {top, top};
+        return {1, static_cast<std::uint32_t>(o_.envelope_max)};
     }
 
     std::int64_t unique_keys() const {
@@ -450,16 +459,18 @@ int main(int argc, char** argv) {
                 const double per_call = all.median_us / options.chain;
                 const double bytes    = data.budget_bytes();
                 const double budget   = bytes / kBudgetBandwidth * 1e6 + kBudgetLaunchUs;
-                std::printf("op=%s heads=%d/%d B=%d T=%d L=%d gate=%d shared=%d chain=%d copies=%d "
-                            "workspace=%zu per_call=%.3f us (min %.3f p95 %.3f) single=%.3f us "
-                            "bytes=%.0f GB/s=%.1f budget=%.3f us TFLOP/s=%.2f\n",
-                            op_name(options.op), options.query_heads, options.kv_heads,
-                            options.batch, tokens, context, options.gate ? 1 : 0,
-                            options.shared_inputs ? 1 : 0, options.chain, data.copies(),
-                            data.workspace_bytes(), per_call, all.min_us / options.chain,
-                            all.p95_us / options.chain, one.median_us, bytes,
-                            bytes / (per_call * 1e-6) / 1e9, budget,
-                            data.flops() / (per_call * 1e-6) / 1e12);
+                std::printf(
+                    "op=%s heads=%d/%d B=%d T=%d L=%d envelope_max=%d gate=%d shared=%d chain=%d "
+                    "copies=%d "
+                    "workspace=%zu per_call=%.3f us (min %.3f p95 %.3f) single=%.3f us "
+                    "bytes=%.0f GB/s=%.1f budget=%.3f us TFLOP/s=%.2f\n",
+                    op_name(options.op), options.query_heads, options.kv_heads, options.batch,
+                    tokens, context, options.envelope_max, options.gate ? 1 : 0,
+                    options.shared_inputs ? 1 : 0, options.chain, data.copies(),
+                    data.workspace_bytes(), per_call, all.min_us / options.chain,
+                    all.p95_us / options.chain, one.median_us, bytes,
+                    bytes / (per_call * 1e-6) / 1e9, budget,
+                    data.flops() / (per_call * 1e-6) / 1e12);
                 std::fflush(stdout);
             }
         }

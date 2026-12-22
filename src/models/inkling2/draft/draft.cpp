@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/device_scope.h"
+#include "core/settled_copy.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/embedding.h"
@@ -124,7 +125,7 @@ Drafter::Drafter(const DraftConfig& config, const TextConfig& text, std::array<D
             own.image_f_rnn = own.buffer(DType::BF16, {H}, total);
         }
         const std::int32_t zero = 0;
-        CUDA_CHECK(cudaMemcpy(own.count.data, &zero, 4, cudaMemcpyHostToDevice));
+        copy_to_device(own.count.data, &zero, 4);
         for (std::int32_t c = 1; c < B; ++c) {
             CUDA_CHECK(cudaMemcpy(static_cast<std::byte*>(own.input.data) + std::size_t(c) * H * 2,
                                   d.parameters->mask_embedding.data, std::size_t(H) * 2,
@@ -222,15 +223,15 @@ void Drafter::append(std::int32_t first, std::int32_t width) {
         CUDA_CHECK(cudaStreamSynchronize(ranks_[at(r)].stream));
         own.work->reset();
         const std::int32_t end = first + width;
-        CUDA_CHECK(cudaMemcpy(own.frontier.data, &end, 4, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(own.count.data, &width, 4, cudaMemcpyHostToDevice));
+        copy_to_device(own.frontier.data, &end, 4);
+        copy_to_device(own.count.data, &width, 4);
         frontier[at(r)] = own.frontier;
     });
     materialize(frontier, width);
     each([&](int r) {
         CUDA_CHECK(cudaStreamSynchronize(ranks_[at(r)].stream));
         const std::int32_t zero = 0;
-        CUDA_CHECK(cudaMemcpy(rank_[at(r)]->count.data, &zero, 4, cudaMemcpyHostToDevice));
+        copy_to_device(rank_[at(r)]->count.data, &zero, 4);
     });
 }
 
@@ -238,7 +239,7 @@ void Drafter::clear_pending() {
     each([&](int r) {
         CUDA_CHECK(cudaStreamSynchronize(ranks_[at(r)].stream));
         const std::int32_t zero = 0;
-        CUDA_CHECK(cudaMemcpy(rank_[at(r)]->count.data, &zero, 4, cudaMemcpyHostToDevice));
+        copy_to_device(rank_[at(r)]->count.data, &zero, 4);
     });
 }
 
@@ -251,7 +252,7 @@ void Drafter::catch_up(std::int32_t frontier, std::int32_t width) {
         Rank& own = *rank_[at(r)];
         CUDA_CHECK(cudaStreamSynchronize(ranks_[at(r)].stream));
         own.work->reset();
-        CUDA_CHECK(cudaMemcpy(own.frontier.data, &frontier, 4, cudaMemcpyHostToDevice));
+        copy_to_device(own.frontier.data, &frontier, 4);
         frontiers[at(r)] = own.frontier;
     });
     materialize(frontiers, width);

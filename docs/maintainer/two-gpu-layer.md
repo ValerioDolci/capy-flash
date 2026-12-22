@@ -158,7 +158,8 @@ on two RTX 5070 Ti. For a new board:
    the new hardware gives its reference; the texts will differ from another board's).
 2. Measure the fields that are per-GPU (the table documents each one's procedure): the CUDA Graph
    allowances (the server logs `cuda graphs | rank N: observed ... allowance ...`; take
-   max(3 x observed, 8 MiB)), the NVFP4 attention shard's TMA tile bound (`bench/ops` on the
+   max(3 x observed, 8 MiB) for ordinary and MTP rounds, and for DFlash2 a base and a value per
+   graph that cover 1.25 x observed from one to eight requests), the NVFP4 attention shard's TMA tile bound (`bench/ops` on the
    [7168,5120] shard at T=1024/1025), and whether the attention plan should size its waves for
    another SM count than the device's.
 3. Add a row above the catch-all with the new values and a `source` naming the board, clocks,

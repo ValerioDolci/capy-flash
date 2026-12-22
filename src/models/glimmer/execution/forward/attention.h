@@ -91,24 +91,27 @@ void Forward<Arena>::attention_rank(std::uint32_t l, int r, const Tensor& h, Ten
                                          work(r), o4, s(r));
         }
     } else {
-        // Every width the forward runs: one row of up to max_tokens columns, or up to max_rows
-        // rows of one column.
+        // Every width the forward runs: one row of up to max_tokens columns, or b of up to max_rows
+        // rows of one column or of as many as max_row_columns holds.
         const std::int32_t rows_max = std::min(bounds_.max_rows, 8);
-        std::size_t bytes           = 0;
+        const auto row_columns      = [&](std::int32_t b) {
+            return std::max(1, bounds_.max_row_columns / b);
+        };
+        std::size_t bytes = 0;
         if (global) {
             const ops::GlimmerAttentionEnvelope envelope{1, bounds_.max_context};
             bytes = ops::glimmer_global_attention_workspace_bytes(geometry, envelope, 1, 1,
                                                                   bounds_.max_tokens);
             for (std::int32_t b = 2; b <= rows_max; ++b) {
                 bytes = std::max(bytes, ops::glimmer_global_attention_workspace_bytes(
-                                            geometry, envelope, b, 1, 1));
+                                            geometry, envelope, b, 1, row_columns(b)));
             }
         } else {
             bytes =
                 ops::glimmer_local_attention_workspace_bytes(geometry, 1, 1, bounds_.max_tokens);
             for (std::int32_t b = 2; b <= rows_max; ++b) {
-                bytes = std::max(bytes,
-                                 ops::glimmer_local_attention_workspace_bytes(geometry, b, 1, 1));
+                bytes = std::max(bytes, ops::glimmer_local_attention_workspace_bytes(
+                                            geometry, b, 1, row_columns(b)));
             }
         }
         reserve(bytes, r);

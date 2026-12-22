@@ -1,7 +1,10 @@
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 
+#include "core/tp2/device_tuning.h"
 #include "ninfer/ops/sparse_attention.h"
 
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -36,9 +39,44 @@ void check_split(const std::vector<GraphExecutionProfile>& profiles, std::uint32
     expect(marked == split, label);
 }
 
+// The tp 2 DFlash2 graph allowance covers 1.25 times the memory the graphs of measured startups
+// took on their larger rank (Qwen3.8-27B; RTX 5070 Ti and RTX 5080).
+void check_dflash2_allowance() {
+    struct Startup {
+        std::uint32_t requests;
+        std::uint32_t context;
+        std::uint32_t drafts;
+        std::uint32_t adaptive_drafts; // 0: no adaptive window
+        std::size_t observed_mib;
+    };
+
+    constexpr Startup kStartups[] = {
+        {1, 32768, 7, 0, 24},   {1, 196608, 7, 0, 26},   {2, 262144, 7, 0, 58},
+        {4, 262144, 7, 0, 118}, {4, 262144, 7, 15, 202}, {8, 64, 15, 0, 38},
+        {8, 128, 15, 0, 76},    {8, 8192, 15, 0, 154},   {8, 65536, 7, 0, 234},
+    };
+    const ninfer::tp2::DeviceTuning& tuning = ninfer::tp2::kDeviceTuningRows.back();
+    for (const Startup& s : kStartups) {
+        const std::uint32_t window = s.adaptive_drafts != 0 ? s.adaptive_drafts : s.drafts;
+        const std::size_t families =
+            s.requests + (s.adaptive_drafts != 0
+                              ? static_cast<std::size_t>(std::popcount(
+                                    detail::dflash_adaptive_drafts(s.adaptive_drafts, s.drafts)))
+                              : 0U);
+        // Every DFlash2 profile is its own topology class, hence its own executable.
+        const std::size_t executables =
+            families * detail::dflash_graph_profiles(s.context, window).size();
+        const std::size_t allowance = tuning.tp2_graph_base_allowance_bytes +
+                                      executables * tuning.tp2_dflash2_graph_class_allowance_bytes;
+        expect(4 * allowance >= 5 * s.observed_mib * ninfer::tp2::kTuningMiB,
+               "DFlash2 graph allowance at tp 2 below 1.25 x a measured startup");
+    }
+}
+
 } // namespace
 
 int main() {
+    check_dflash2_allowance();
     const std::uint32_t capacity = 262144;
     check_split(detail::ordinary_graph_profiles(capacity, true), 1, true, "ordinary, Qwen4Exp QSA");
     check_split(detail::ordinary_graph_profiles(capacity, false), 1, false, "ordinary, no QSA");

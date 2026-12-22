@@ -1,3 +1,4 @@
+#include "models/mistral5/execution/vision.h"
 #include "models/mistral5/execution/forward.h"
 #include "models/mistral5/execution/forward/mtp.h"
 #include "models/mistral5/execution/tp.h"
@@ -22,6 +23,10 @@
 #include <vector>
 
 namespace ninfer::models::mistral5::detail {
+
+// The merged image tokens one prefill chunk holds (WorkspacePlan::handoff_tokens).
+constexpr std::uint32_t kM5ChunkImageTokens = 8192;
+
 namespace {
 
 using execution::dimension;
@@ -376,6 +381,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     phase(out.text_prefill, [&](Layouts& text_prefill) {
         matrix(text_prefill, DType::I32, 1, chunk); // ids
         matrix(text_prefill, DType::I32, 1, chunk); // positions
+        if (plan.inputs.features.vision) {
+            matrix(text_prefill, DType::I32, 1, chunk); // image columns
+        }
         forward(text_prefill, true, chunk, 1, 1, chunk);
         if (plan.inputs.causal_scoring) { return; }
         scoped(text_prefill, [&] {
@@ -388,10 +396,16 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         // autoregressive drafts.
         matrix(text_prefill, DType::I32, 1, chunk); // shifted ids
         scoped(text_prefill, [&] {
+            if (plan.inputs.features.vision) {
+                matrix(text_prefill, DType::I32, 1, chunk); // MTP image columns
+            }
             matrix(text_prefill, DType::BF16, H, chunk);
             mtp(text_prefill, true, chunk, 1, true, 1);
         });
         scoped(text_prefill, [&] {
+            if (plan.inputs.features.vision) {
+                matrix(text_prefill, DType::I32, 1, 1); // MTP image column
+            }
             mtp(text_prefill, true, 1, 1, false);
             head(text_prefill, 1);
             matrix(text_prefill, DType::BF16, H, 1);
@@ -452,6 +466,23 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     out.general_capacity = std::max(
         {out.text_prefill, out.ordinary_round, out.mtp_prefill, out.mtp_round, out.causal_score});
     out.capacity = out.general_capacity;
+    if (plan.inputs.features.vision) {
+        const auto& vision_config = plan.inputs.parameters->model.config().vision;
+        if (!vision_config) { throw std::logic_error("Mistral 5 Vision has no tower config"); }
+        const std::uint32_t items =
+            std::min(plan.inputs.max_vision_item_tokens, plan.inputs.capacity);
+        // Several images per prefill chunk: a handoff of kM5ChunkImageTokens merged tokens (an
+        // agent's screenshots, ~1,700 tokens each at 1920 x 1080), at least one item's.
+        out.vision = execution::plan_vision_workspace(
+            *vision_config, items, out.general_capacity,
+            std::max(items, std::min(kM5ChunkImageTokens, plan.inputs.capacity)));
+        out.capacity = std::max(out.capacity, out.vision->capacity_bytes);
+        if (plan.inputs.tp == 2) {
+            out.vision_receiver = vision::plan_receiver_workspace(*out.vision);
+            out.receiver_capacity =
+                std::max(out.general_capacity, out.vision_receiver->capacity_bytes);
+        }
+    }
     return out;
 }
 
@@ -784,6 +815,7 @@ make_sequence_planner_impl(const execution::ProgramParameters& parameters,
         .kv_ram_region_tokens   = options.kv_ram_region_tokens,
         .kv_ram_cache_blocks    = options.kv_ram_cache_blocks,
         .validation             = options.validation,
+        .max_vision_item_tokens = options.max_vision_tokens.value_or(kDefaultMaxVisionTokens),
     };
     const std::uint32_t logical_pages = page_count(inputs.capacity);
     const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);

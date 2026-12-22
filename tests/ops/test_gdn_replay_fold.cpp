@@ -1,3 +1,4 @@
+#include "core/settled_copy.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/gdn_replay.h"
@@ -167,18 +168,18 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
             }
         }
     }
-    cuda_check(cudaMemcpy(records.conv.data, conv_records.data(), records.conv.bytes(),
-                          cudaMemcpyHostToDevice),
-               "upload conv records");
-    cuda_check(cudaMemcpy(records.key.data, key_records.data(), records.key.bytes(),
-                          cudaMemcpyHostToDevice),
-               "upload key records");
-    cuda_check(cudaMemcpy(records.value.data, value_records.data(), records.value.bytes(),
-                          cudaMemcpyHostToDevice),
-               "upload value records");
-    cuda_check(cudaMemcpy(records.gate.data, gate_records.data(), records.gate.bytes(),
-                          cudaMemcpyHostToDevice),
-               "upload gate records");
+    cuda_check(
+        ninfer::try_copy_to_device(records.conv.data, conv_records.data(), records.conv.bytes()),
+        "upload conv records");
+    cuda_check(
+        ninfer::try_copy_to_device(records.key.data, key_records.data(), records.key.bytes()),
+        "upload key records");
+    cuda_check(
+        ninfer::try_copy_to_device(records.value.data, value_records.data(), records.value.bytes()),
+        "upload value records");
+    cuda_check(
+        ninfer::try_copy_to_device(records.gate.data, gate_records.data(), records.gate.bytes()),
+        "upload gate records");
 
     LayoutBuilder state_builder;
     const LinearAttentionStatePoolLayout state_layout = plan_linear_attention_state_pool(
@@ -212,9 +213,9 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
             }
             const Tensor destination = state_pool.conv_slot(
                 static_cast<std::uint32_t>(layer), source_slots[static_cast<std::size_t>(row)]);
-            cuda_check(cudaMemcpy(destination.data, initial.data(), conv_slot_bytes,
-                                  cudaMemcpyHostToDevice),
-                       "upload initial conv state");
+            cuda_check(
+                ninfer::try_copy_to_device(destination.data, initial.data(), conv_slot_bytes),
+                "upload initial conv state");
 
             std::vector<std::uint16_t> expected = initial;
             const std::int32_t commit           = commits[static_cast<std::size_t>(row)];
@@ -248,9 +249,9 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
             }
             void* expected_destination = offset_pointer(
                 expected_conv.p, static_cast<std::size_t>(layer * rows + row) * conv_slot_bytes);
-            cuda_check(cudaMemcpy(expected_destination, expected.data(), conv_slot_bytes,
-                                  cudaMemcpyHostToDevice),
-                       "upload expected conv state");
+            cuda_check(
+                ninfer::try_copy_to_device(expected_destination, expected.data(), conv_slot_bytes),
+                "upload expected conv state");
         }
     }
 
@@ -281,11 +282,11 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
                 initial_recurrent_values(recurrent_slot_elements, seed, layer, row);
             const Tensor actual_initial = state_pool.recurrent_slot(
                 static_cast<std::uint32_t>(layer), source_slots[static_cast<std::size_t>(row)]);
-            cuda_check(cudaMemcpy(actual_initial.data, initial_recurrent.data(),
-                                  recurrent_slot_bytes, cudaMemcpyHostToDevice),
+            cuda_check(ninfer::try_copy_to_device(actual_initial.data, initial_recurrent.data(),
+                                                  recurrent_slot_bytes),
                        "upload initial recurrent state");
-            cuda_check(cudaMemcpy(local_state.p, initial_recurrent.data(), recurrent_slot_bytes,
-                                  cudaMemcpyHostToDevice),
+            cuda_check(ninfer::try_copy_to_device(local_state.p, initial_recurrent.data(),
+                                                  recurrent_slot_bytes),
                        "upload local reference initial state");
 
             const std::int32_t commit = commits[static_cast<std::size_t>(row)];
@@ -578,8 +579,8 @@ int run_record_fold_rounds() {
         const std::vector<float> recurrent(recurrent_slot_elements, initial_value);
         const Tensor recurrent_slot =
             state_pool.recurrent_slot(static_cast<std::uint32_t>(layer), kInitialSlot);
-        cuda_check(cudaMemcpy(recurrent_slot.data, recurrent.data(), recurrent_slot.bytes(),
-                              cudaMemcpyHostToDevice),
+        cuda_check(ninfer::try_copy_to_device(recurrent_slot.data, recurrent.data(),
+                                              recurrent_slot.bytes()),
                    "upload pair initial recurrent state");
 
         std::vector<std::uint16_t> conv(conv_slot_elements);
@@ -591,9 +592,8 @@ int run_record_fold_rounds() {
         }
         const Tensor conv_slot =
             state_pool.conv_slot(static_cast<std::uint32_t>(layer), kInitialSlot);
-        cuda_check(
-            cudaMemcpy(conv_slot.data, conv.data(), conv_slot.bytes(), cudaMemcpyHostToDevice),
-            "upload pair initial conv state");
+        cuda_check(ninfer::try_copy_to_device(conv_slot.data, conv.data(), conv_slot.bytes()),
+                   "upload pair initial conv state");
     }
 
     DeviceBuffer snapshot_q(static_cast<std::size_t>(2048) * kWidth * sizeof(std::uint16_t));

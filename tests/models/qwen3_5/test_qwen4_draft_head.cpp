@@ -27,6 +27,7 @@
 // registered FP8 shape and is refused), proposal = argmax, log-probability as above.
 // --bench: the BF16 draft head at Flash-Next sizes (K 2560, vocabulary 248320, the production
 // shortlist's 117056 rows = prefix 98304 + 18752 extras) against the full head, B = 1..4.
+#include "core/settled_copy.h"
 #include "models/qwen3_5/execution/qwen4_draft_head.h"
 
 #include "core/arena.h"
@@ -149,9 +150,9 @@ void gpu_cases() {
     CUDA_CHECK(cudaMalloc(&plane[0], codes.size()));
     CUDA_CHECK(cudaMalloc(&plane[1], high.size()));
     CUDA_CHECK(cudaMalloc(&plane[2], scales.size() * 2));
-    CUDA_CHECK(cudaMemcpy(plane[0], codes.data(), codes.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(plane[1], high.data(), high.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(plane[2], scales.data(), scales.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ninfer::try_copy_to_device(plane[0], codes.data(), codes.size()));
+    CUDA_CHECK(ninfer::try_copy_to_device(plane[1], high.data(), high.size()));
+    CUDA_CHECK(ninfer::try_copy_to_device(plane[2], scales.data(), scales.size() * 2));
     LinearParameters head;
     Weight& w         = head.weight;
     w.qtype           = QType::Q6_G64_FP16;
@@ -191,7 +192,7 @@ void gpu_cases() {
     std::copy(split.extras.begin(), split.extras.end(), map.begin() + P);
     std::int32_t* map_d = nullptr;
     CUDA_CHECK(cudaMalloc(&map_d, map.size() * 4));
-    CUDA_CHECK(cudaMemcpy(map_d, map.data(), map.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ninfer::try_copy_to_device(map_d, map.data(), map.size() * 4));
     gather_draft_rows(w, split.extras, extra, 0, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
     {
@@ -228,7 +229,7 @@ void gpu_cases() {
         CUDA_CHECK(cudaMalloc(&logits_d, static_cast<std::size_t>(N) * B * 2));
         CUDA_CHECK(cudaMalloc(&tok_d, B * 4));
         CUDA_CHECK(cudaMalloc(&lp_d, B * 4));
-        CUDA_CHECK(cudaMemcpy(x_d, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(ninfer::try_copy_to_device(x_d, xh.data(), xh.size() * 2));
         // Reference: the whole head through the same T = 1 route, one column at a time.
         for (std::int32_t b = 0; b < B; ++b) {
             Tensor xb(static_cast<std::uint16_t*>(x_d) + static_cast<std::size_t>(b) * K,
@@ -340,9 +341,9 @@ void fp8_cases() {
     const std::size_t scale_offset = (codes.size() + 255) / 256 * 256;
     void* payload                  = nullptr;
     CUDA_CHECK(cudaMalloc(&payload, scale_offset + scales.size() * 2));
-    CUDA_CHECK(cudaMemcpy(payload, codes.data(), codes.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(static_cast<std::byte*>(payload) + scale_offset, scales.data(),
-                          scales.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ninfer::try_copy_to_device(payload, codes.data(), codes.size()));
+    CUDA_CHECK(ninfer::try_copy_to_device(static_cast<std::byte*>(payload) + scale_offset,
+                                          scales.data(), scales.size() * 2));
     const LinearParameters head = fp8_head(payload, N, K);
     const Weight& w             = head.weight;
     check(draft_head_supported(w) && draft_row_multiple(w) == 16,
@@ -387,7 +388,7 @@ void fp8_cases() {
     std::copy(split.extras.begin(), split.extras.end(), map.begin() + P);
     std::int32_t* map_d = nullptr;
     CUDA_CHECK(cudaMalloc(&map_d, map.size() * 4));
-    CUDA_CHECK(cudaMemcpy(map_d, map.data(), map.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ninfer::try_copy_to_device(map_d, map.data(), map.size() * 4));
     Qwen4DraftHead draft;
     draft.prefix_rows = P;
     draft.extra_rows  = M;
@@ -407,7 +408,7 @@ void fp8_cases() {
         CUDA_CHECK(cudaMalloc(&logits_d, static_cast<std::size_t>(N) * B * 2));
         CUDA_CHECK(cudaMalloc(&tok_d, B * 4));
         CUDA_CHECK(cudaMalloc(&lp_d, B * 4));
-        CUDA_CHECK(cudaMemcpy(x_d, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(ninfer::try_copy_to_device(x_d, xh.data(), xh.size() * 2));
         // Reference: all the head's rows through the same T = 1 route, one column at a time.
         for (std::int32_t b = 0; b < B; ++b) {
             Tensor xb(static_cast<std::uint16_t*>(x_d) + static_cast<std::size_t>(b) * K,
@@ -483,7 +484,7 @@ void* upload_rows(const std::vector<std::uint16_t>& head, std::int32_t K,
     }
     void* d = nullptr;
     CUDA_CHECK(cudaMalloc(&d, rows.size() * 2));
-    CUDA_CHECK(cudaMemcpy(d, rows.data(), rows.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ninfer::try_copy_to_device(d, rows.data(), rows.size() * 2));
     return d;
 }
 
@@ -517,7 +518,7 @@ void bf16_cases() {
     for (auto& v : host) { v = bf16(uw(rng)); }
     void* plane = nullptr;
     CUDA_CHECK(cudaMalloc(&plane, host.size() * 2));
-    CUDA_CHECK(cudaMemcpy(plane, host.data(), host.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ninfer::try_copy_to_device(plane, host.data(), host.size() * 2));
     const LinearParameters head = bf16_head(plane, N, K);
     const Weight& w             = head.weight;
     check(draft_head_supported(w), "BF16 head accepted");
@@ -562,7 +563,7 @@ void bf16_cases() {
     std::copy(split.extras.begin(), split.extras.end(), map.begin() + P);
     std::int32_t* map_d = nullptr;
     CUDA_CHECK(cudaMalloc(&map_d, map.size() * 4));
-    CUDA_CHECK(cudaMemcpy(map_d, map.data(), map.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ninfer::try_copy_to_device(map_d, map.data(), map.size() * 4));
     Qwen4DraftHead draft;
     draft.prefix_rows = P;
     draft.extra_rows  = M;
@@ -589,7 +590,7 @@ void bf16_cases() {
         CUDA_CHECK(cudaMalloc(&logits_d, static_cast<std::size_t>(N) * B * 2));
         CUDA_CHECK(cudaMalloc(&tok_d, B * 4));
         CUDA_CHECK(cudaMalloc(&lp_d, B * 4));
-        CUDA_CHECK(cudaMemcpy(x_d, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(ninfer::try_copy_to_device(x_d, xh.data(), xh.size() * 2));
         for (std::int32_t b = 0; b < B; ++b) {
             Tensor xb(static_cast<std::uint16_t*>(x_d) + static_cast<std::size_t>(b) * K,
                       DType::BF16, {K, 1});
@@ -682,8 +683,8 @@ void bf16_bench() {
         for (auto& v : h) { v = bf16(u(rng)); }
         for (std::int32_t r = 0; r < V; r += 4096) {
             const auto rows = std::min(4096, V - r);
-            CUDA_CHECK(cudaMemcpy(static_cast<std::byte*>(plane) + row_bytes * r, h.data(),
-                                  row_bytes * rows, cudaMemcpyHostToDevice));
+            CUDA_CHECK(ninfer::try_copy_to_device(static_cast<std::byte*>(plane) + row_bytes * r,
+                                                  h.data(), row_bytes * rows));
         }
         CUDA_CHECK(cudaMemcpy(extra, plane, row_bytes * Extras, cudaMemcpyDeviceToDevice));
     }
@@ -691,7 +692,7 @@ void bf16_bench() {
     for (std::int32_t i = 0; i < Prefix + Extras; ++i) { map[static_cast<std::size_t>(i)] = i; }
     std::int32_t* map_d = nullptr;
     CUDA_CHECK(cudaMalloc(&map_d, map.size() * 4));
-    CUDA_CHECK(cudaMemcpy(map_d, map.data(), map.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ninfer::try_copy_to_device(map_d, map.data(), map.size() * 4));
     const LinearParameters full = bf16_head(plane, V, K);
     const LinearParameters half = bf16_head(plane, Half, K);
     Qwen4DraftHead tp1; // prefix view + gathered extras (tp 1, or rank 0 alone at tp 2)

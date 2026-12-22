@@ -15,6 +15,9 @@ The text artifact's family chooses where the tower comes from:
   pinned revision over HTTP). The tool checks the safetensors header, then reads the tower's 422 tensors as one range
   of 636.5 MB (never the 19.5 GB file) and processor_config.json, checks their SHA-256 against the pinned revision and
   builds the vision component with the converter (tools/convert/inkling2.py). Needs about 21 GB free beside --out.
+- NemoChonk Nano: the BF16 Pixtral tower of mistralai/NemoChonk-Nano-95B-A7B-Preview (--checkpoint: a local copy of the
+  checkpoint, or of its params.json and the tower's tensors in one safetensors file). The tool copies the MTP draft
+  shortlist beside the new artifact. Needs about 69 GB free beside --out.
 
 Either way the new artifact holds every object of the text artifact byte for byte plus the tower's objects (tensors
 under vision/), the vision component, its bindings and uses; every object is verified by SHA-256 against its source.
@@ -85,6 +88,15 @@ def vision_uses_of(directory) -> list:
     return [u for u in directory.uses if str(u.get("parameter", "")).startswith("vision")]
 
 
+def copy_shortlist(text_entry: Path, out_entry: Path) -> None:
+    """The engine looks for the MTP draft shortlist beside the artifact, under its name."""
+    source, out = (e.with_name(e.name[: -len(".ninfer")] + ".draft_shortlist.txt") for e in (text_entry, out_entry))
+    if source.is_file():
+        shutil.copyfile(source, out)
+    else:
+        print(f"warning: no draft shortlist beside {text_entry}; the engine drafts without it", flush=True)
+
+
 def flash_next(text: Artifact, text_entry: Path, source: str, out_entry: Path) -> None:
     remote = source.startswith(("http://", "https://"))
     vision = RemoteArtifact(source) if remote else Artifact(entry_in(Path(source)))
@@ -137,12 +149,7 @@ def flash_next(text: Artifact, text_entry: Path, source: str, out_entry: Path) -
         )
     if not remote:
         vision.close()
-    stem = out_entry.name[: -len(".ninfer")]
-    shortlist = text_entry.with_name(text_entry.name[: -len(".ninfer")] + ".draft_shortlist.txt")
-    if shortlist.is_file():
-        shutil.copyfile(shortlist, out_entry.parent / f"{stem}.draft_shortlist.txt")
-    else:
-        print(f"warning: no draft shortlist beside {text_entry}; the engine drafts without it", flush=True)
+    copy_shortlist(text_entry, out_entry)
     print(f"ok: {count} objects verified ({len(tdir.objects)} text and MTP, {len(vision_objects)} vision)")
     print(f"serve with: ninfer-serve {out_entry} --profile flash-next --vision [--vision-device N]")
 
@@ -152,7 +159,7 @@ def main(argv=None) -> None:
     ap.add_argument("--text", type=Path, required=True, help="the text artifact (directory or .ninfer entry)")
     ap.add_argument("--out", type=Path, required=True, help="output directory (created; must not hold an artifact)")
     ap.add_argument("--vision", help="Flash-Next: the Vision artifact (directory, .ninfer entry or URL)")
-    ap.add_argument("--checkpoint", type=Path, help="Inkling 2: a local copy of the checkpoint")
+    ap.add_argument("--checkpoint", type=Path, help="Inkling 2 or Mistral 5: a local copy of the checkpoint")
     ap.add_argument("--name", help="output entry stem (default: the text entry's stem + _vision)")
     a = ap.parse_args(argv)
 
@@ -166,7 +173,14 @@ def main(argv=None) -> None:
         if "vision" in text.directory.components:
             die("the text artifact already has a vision component")
         architectures = text.directory.components["text"]["config"].get("architectures")
-        if architectures == [INKLING2_ARCHITECTURE]:
+        if architectures == ["Mistral5ForCausalLM"]:
+            if a.vision:
+                die("--vision is for Flash-Next; a Mistral 5 tower comes from its checkpoint (--checkpoint)")
+            from tools.capy_flash.mistral5_vision import add_tower as add_mistral5_tower
+
+            add_mistral5_tower(text, a.checkpoint, out_entry)
+            copy_shortlist(text_entry, out_entry)
+        elif architectures == [INKLING2_ARCHITECTURE]:
             if a.vision:
                 die("--vision is for Flash-Next; an Inkling 2 tower comes from its checkpoint (--checkpoint)")
             from tools.capy_flash.inkling2_vision import add_tower

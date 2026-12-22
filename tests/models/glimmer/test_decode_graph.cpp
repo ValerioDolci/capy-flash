@@ -7,8 +7,9 @@
 // component, --spec auto with K drafts) the decode mixes rounds and ordinary steps that feed the
 // drafter: a round, two steps, a round, K + 1 steps (more than a round's width pending, at most 16
 // columns, caught up before the next round), again, greedy (the prompt's continuation repeats, so
-// the rounds accept drafts); the rounds' licensed tokens must be the same too.
-// Usage: --artifact PATH [--tp 1|2] [--steps N] [--lanes B | --auto K]; without an artifact it
+// the rounds accept drafts); the rounds' licensed tokens must be the same too. With both, B up to 4
+// sequences take their rounds and steps together, each at its own position.
+// Usage: --artifact PATH [--tp 1|2] [--steps N] [--lanes B] [--auto K]; without an artifact it
 // skips (77).
 
 #include "artifact/reader.h"
@@ -17,6 +18,7 @@
 #include "models/glimmer/load.h"
 #include "models/glimmer/program/execution.h"
 #include "models/glimmer/program/program_impl.h"
+#include "models/glimmer/program/speculative/shape.h"
 
 #include <cuda_runtime.h>
 
@@ -137,35 +139,49 @@ int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uin
     }
     std::vector<std::uint32_t> rows(lanes);
     std::iota(rows.begin(), rows.end(), 0U);
-    std::uint32_t rounds = 0, accepted = 0, position = kPrompt;
-    for (std::uint32_t step = 0; step < steps && position + K + 1U < kContext; ++step) {
+    std::uint32_t rounds = 0, accepted = 0;
+    std::vector<std::uint32_t> positions(lanes, kPrompt);
+    const auto room = [&] {
+        return *std::max_element(positions.begin(), positions.end()) + K + 1U < kContext;
+    };
+    for (std::uint32_t step = 0; step < steps && room(); ++step) {
         std::vector<TokenId> from_graph, from_eager;
         const std::uint32_t phase = K > 0 ? step % (K + 5U) : 1U;
         if (phase == 0 || phase == 3) {
-            from_graph =
-                graph->speculate(0, generated[0].back(), position, K, sampling, generated[0]);
-            from_eager =
-                eager->speculate(0, generated[0].back(), position, K, sampling, generated[0]);
+            const std::uint32_t extent = gl::speculative::round_drafts(K, lanes);
+            std::vector<gl::detail::RoundRow> round;
+            for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+                round.push_back({.lane      = lane,
+                                 .anchor    = generated[lane].back(),
+                                 .frontier  = positions[lane],
+                                 .extent    = extent,
+                                 .select    = &sampling,
+                                 .generated = generated[lane]});
+            }
+            const auto licensed = graph->speculate(round);
+            const auto same     = licensed == eager->speculate(round);
             check("round", step);
-            if (from_graph != from_eager) {
+            if (!same) {
                 std::cerr << "round " << step
                           << ": the licensed tokens of graph and eager differ\n";
                 ++failures;
             }
             if (failures != 0) { break; }
             ++rounds;
-            accepted += std::uint32_t(from_graph.size()) - 1U;
-            position += std::uint32_t(from_graph.size());
-            generated[0].insert(generated[0].end(), from_graph.begin(), from_graph.end());
+            for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+                accepted += std::uint32_t(licensed[lane].size()) - 1U;
+                positions[lane] += std::uint32_t(licensed[lane].size());
+                generated[lane].insert(generated[lane].end(), licensed[lane].begin(),
+                                       licensed[lane].end());
+            }
             continue;
         }
         if (lanes == 1) {
             const std::vector<TokenId> token{generated[0].back()};
-            from_graph.push_back(graph->decode(0, token, position, sampling, generated[0]));
-            from_eager.push_back(eager->decode(0, token, position, sampling, generated[0]));
+            from_graph.push_back(graph->decode(0, token, positions[0], sampling, generated[0]));
+            from_eager.push_back(eager->decode(0, token, positions[0], sampling, generated[0]));
         } else {
             std::vector<TokenId> tokens;
-            std::vector<std::uint32_t> positions(lanes, position);
             std::vector<const ResolvedSamplingParameters*> select(lanes, &sampling);
             std::vector<std::span<const TokenId>> history;
             for (std::uint32_t lane = 0; lane < lanes; ++lane) {
@@ -183,8 +199,8 @@ int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uin
         if (failures != 0) { break; }
         for (std::uint32_t lane = 0; lane < lanes; ++lane) {
             generated[lane].push_back(from_graph[lane]);
+            positions[lane] += 1U;
         }
-        position += 1U;
     }
     std::printf(
         "tp %d, %u lane(s): %zu tokens of %u rounds (%u drafts accepted) and ordinary steps "
@@ -213,7 +229,7 @@ int main(int argc, char** argv) {
             } else if (arg == "--auto" && i + 1 < argc) {
                 K = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             } else {
-                std::cerr << "usage: --artifact PATH [--tp 1|2] [--steps N] [--lanes B | --auto "
+                std::cerr << "usage: --artifact PATH [--tp 1|2] [--steps N] [--lanes B] [--auto "
                              "K]\n";
                 return 2;
             }
@@ -223,8 +239,8 @@ int main(int argc, char** argv) {
             return 77;
         }
         if (lanes == 0 || lanes > 8) { throw std::invalid_argument("--lanes takes 1..8"); }
-        if (K > 15 || (K > 0 && lanes > 1)) {
-            throw std::invalid_argument("--auto takes 1..15, at one lane");
+        if (K > 15 || (K > 0 && lanes > gl::speculative::kMaxRows)) {
+            throw std::invalid_argument("--auto takes 1..15, at up to 4 lanes");
         }
         const int failures = run(path, tp, steps, lanes, K);
         if (failures == 77) { return 77; }

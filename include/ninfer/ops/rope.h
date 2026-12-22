@@ -78,6 +78,32 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x, cudaS
 void rope_axial_2d(const Tensor& positions, float theta, Tensor& q, Tensor& k, cudaStream_t stream);
 
 /**
+ * Op: Pixtral's axial 2-D RoPE (Mistral 5's vision tower) over adjacent interleaved pairs, in
+ * place.
+ *
+ * Math / indexing: with b_i = theta^(-2i/128), i in [0,64), for every Q/K head, token t and feature
+ * pair j in [0,64),
+ *
+ *   ideal[2j]   = x[2j] * cos(phi) - x[2j+1] * sin(phi)
+ *   ideal[2j+1] = x[2j+1] * cos(phi) + x[2j] * sin(phi)
+ *   phi         = positions[0,t] * b_(2j)            for j < 32  (row, Pixtral's freqs[::2])
+ *               = positions[1,t] * b_(2(j-32)+1)     for j >= 32 (column, freqs[1::2]).
+ *
+ * Logical shapes: positions is contiguous I32 [T,2], stored axis-major (positions[axis*T + t]:
+ * axis 0 the patch row, axis 1 the patch column), T >= 1. q and k are BF16 [128,16,T] with
+ * contiguous features and heads, 4-byte-aligned data and an optional padded token stride.
+ *
+ * Supported domain: head_dim = rotary_dim = 128, 16 Q and 16 K heads, theta positive and finite.
+ *
+ * Numeric: frequencies in FP32 from FP64 on the host; angle, sine and cosine FP32; one BF16
+ * rounding per output. Position (0,0) leaves its row bit-exact.
+ *
+ * Effects: rotates q and k in place; q, k and positions do not overlap. Workspace: none.
+ */
+void rope_pixtral_2d(const Tensor& positions, float theta, Tensor& q, Tensor& k,
+                     cudaStream_t stream);
+
+/**
  * YaRN for Text RoPE, as Hugging Face rope_type "yarn": with factor > 1, computes the inverse
  * frequencies and the attention factor of rotary_dim 64 (ops/kernel/yarn.h) and puts them in the
  * constant memory of each of `devices`. From then on every Text RoPE of this rotary_dim and theta

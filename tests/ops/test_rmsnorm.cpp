@@ -1,3 +1,4 @@
+#include "core/settled_copy.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ops/norm_test_common.h"
 #include "core/device.h"
@@ -87,10 +88,12 @@ int run_case(const char* label, const Shape& shape, bool unit_offset, std::uint3
                 device_input.expected[i + offset] = f32_to_bf16(input[i]);
             for (std::size_t i = 0; i < weight.size(); ++i)
                 device_weight.expected[i + offset] = f32_to_bf16(weight[i]);
-            CUDA_CHECK(cudaMemcpy(device_input.storage.p, device_input.expected.data(),
-                                  device_input.expected.size() * 2, cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(device_weight.storage.p, device_weight.expected.data(),
-                                  device_weight.expected.size() * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(ninfer::try_copy_to_device(device_input.storage.p,
+                                                  device_input.expected.data(),
+                                                  device_input.expected.size() * 2));
+            CUDA_CHECK(ninfer::try_copy_to_device(device_weight.storage.p,
+                                                  device_weight.expected.data(),
+                                                  device_weight.expected.size() * 2));
         }
         output.fill(0xff);
         cuda_synchronize();

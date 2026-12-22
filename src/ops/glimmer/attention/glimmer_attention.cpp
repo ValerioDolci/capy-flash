@@ -16,7 +16,7 @@ namespace {
 constexpr std::int32_t D            = detail::kGlimmerHeadDim;
 constexpr std::int32_t kWindow      = 2048;
 constexpr std::int32_t kDraftMargin = 15; // positions a verification round writes past the frontier
-constexpr std::int32_t kMaxBatch    = 8;
+constexpr std::int32_t kMaxBatch    = 16;
 constexpr std::int32_t kPage        = 64;
 constexpr std::uint32_t kMaxVisible = 1048576;
 constexpr const char* kPrep         = "glimmer_qk_prep";

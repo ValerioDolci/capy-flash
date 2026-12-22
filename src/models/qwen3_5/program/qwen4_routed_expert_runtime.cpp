@@ -5,6 +5,7 @@
 #include "core/expert_cache.h"
 #include "ops/host_moe/host_moe_executor.h"
 #include "core/nvtx.h"
+#include "core/settled_copy.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -107,10 +108,8 @@ void Qwen4RoutedExpertRuntime::construct(ProgramImpl& program, const SequencePla
                                      parameters.qwen4_mtp->uniform_gate_up_divisor);
             mtp_host_divisors.resize(static_cast<std::size_t>(gate_up.numel() + down.numel()),
                                      parameters.qwen4_mtp->uniform_down_divisor);
-            CUDA_CHECK(cudaMemcpy(gate_up.data, mtp_host_divisors.data(), gate_up.bytes(),
-                                  cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(down.data, mtp_host_divisors.data() + gate_up.numel(),
-                                  down.bytes(), cudaMemcpyHostToDevice));
+            copy_to_device(gate_up.data, mtp_host_divisors.data(), gate_up.bytes());
+            copy_to_device(down.data, mtp_host_divisors.data() + gate_up.numel(), down.bytes());
             mtp_bank->gate_up_divisors      = static_cast<const float*>(gate_up.data);
             mtp_bank->down_divisors         = static_cast<const float*>(down.data);
             mtp_host_bank->gate_up_divisors = mtp_host_divisors.data();

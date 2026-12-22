@@ -1,4 +1,5 @@
 #pragma once
+#include "models/vision/prefill_session.h"
 #include "models/mistral5/program/internal.h"
 
 #include "core/arena.h"
@@ -60,6 +61,8 @@ struct PrefillContext {
     // Tensor-parallel width 2 under MTP: rank 1's column of the StateImage rank 0's
     // `rewrite_checkpoint_hidden` names (the same slot of rank 1's mirror pool).
     Tensor* peer_rewrite_checkpoint_hidden = nullptr;
+    // The prompt's rewrite execution frontiers (TextContext::set_prefill_rewrite_frontiers).
+    std::span<const std::uint32_t> rewrite_frontiers;
 };
 
 struct OrdinaryBatchContext {
@@ -147,6 +150,13 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
                                                     std::uint32_t nominal_length,
                                                     std::optional<std::uint32_t> split_frontier,
                                                     bool finalize_at_end);
+
+// A prefill chunk of a prompt with images: `session` cuts it before the next image's rows and
+// encodes its image; the image's merged embeddings replace its rows' token embeddings.
+[[nodiscard]] PrefillChunkResult
+prefill_multimodal_chunk(PrefillContext& state, std::span<const TokenId> ids,
+                         vision::PrefillSession& session, std::uint32_t nominal_length,
+                         std::optional<std::uint32_t> split_frontier, bool finalize_at_end);
 
 struct MtpBridgeInput {
     const Tensor* previous_hidden = nullptr;

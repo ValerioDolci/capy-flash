@@ -11,6 +11,7 @@
 // input and the MTP layer's h. The MTP layer's output x' (its final norm applied) has the same
 // shape and feeds the head and the next depth.
 
+#include "models/vision/prefill_session.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/gdn_replay_records.h"
@@ -226,6 +227,12 @@ public:
 
     void set_sampling(const ops::SamplingConfig* config) noexcept { sampling_config_ = config; }
 
+    // The prompt's rewrite execution frontiers (absolute, sorted): a prefill chunk ends on the
+    // last one inside it unless something else ends it, and its GDP recurrence restarts at each.
+    void set_prefill_rewrite_frontiers(std::span<const std::uint32_t> frontiers) noexcept {
+        prefill_rewrite_frontiers_ = frontiers;
+    }
+
     void set_prefill_split_frontier(std::int64_t position) noexcept {
         prefill_split_frontier_ = position;
     }
@@ -256,10 +263,9 @@ public:
     // One prompt chunk from `begin` (the sequence's KV base): at most prefill_chunk tokens, cut at
     // the split frontier. With `finalize_at_end` and the chunk reaching the end, the first token
     // is sampled into RoundState::token and, with MTP, the prompt's proposal is drafted.
-    [[nodiscard]] PrefillChunkResult prefill_chunk(std::span<const int> full_ids,
-                                                   std::uint32_t begin,
-                                                   std::uint32_t nominal_length,
-                                                   bool finalize_at_end);
+    [[nodiscard]] PrefillChunkResult
+    prefill_chunk(std::span<const int> full_ids, std::uint32_t begin, std::uint32_t nominal_length,
+                  bool finalize_at_end, vision::PrefillSession* vision = nullptr);
 
     // One column per lane: ids/cache_positions/kv_table_rows/slots I32 [B]; hidden BF16 [H,B]
     // receives x_final; logits BF16 [V,B] on rank 0.
@@ -370,9 +376,13 @@ private:
     // only (prompt columns that propose nothing).
     void mtp_columns(const RankTensors& ids, const RankTensors& hidden, RankTensors& out,
                      const ForwardColumns& columns, std::array<const Tensor*, 2> rank_columns,
-                     bool append_only);
+                     bool append_only, std::array<const Tensor*, 2> image_rows = {},
+                     std::array<const Tensor*, 2> image_columns = {});
+    // The MTP layer over a prompt chunk: column c reads the embedding of prompt position
+    // base + c + 1, the merged image row there when `image`'s item has one.
     void mtp_prompt_chunk(std::span<const int> prompt, std::uint32_t base, int len, bool is_last,
-                          const RankTensors& xf, const RankTensors& positions);
+                          const RankTensors& xf, const RankTensors& positions,
+                          const vision::Chunk* image);
     void mtp_drafts(RankTensors& ar_hidden, std::uint32_t max_visible);
 
     DeviceContext& ctx_;
@@ -389,11 +399,12 @@ private:
     std::uint32_t text_kv_base_;
     const TpExecution* tp_ = nullptr;
     std::optional<TextConfig> shard_config_;
-    std::int32_t linear_state_source_slot_         = 0;
-    std::int32_t linear_state_destination_slot_    = 0;
-    GdnStateAction gdn_state_action_               = GdnStateAction::UpdateInPlace;
-    const GdnReplayRecords* replay_records_        = nullptr;
-    std::int64_t prefill_split_frontier_           = -1;
+    std::int32_t linear_state_source_slot_      = 0;
+    std::int32_t linear_state_destination_slot_ = 0;
+    GdnStateAction gdn_state_action_            = GdnStateAction::UpdateInPlace;
+    const GdnReplayRecords* replay_records_     = nullptr;
+    std::int64_t prefill_split_frontier_        = -1;
+    std::span<const std::uint32_t> prefill_rewrite_frontiers_;
     Tensor* rewrite_checkpoint_hidden_output_      = nullptr;
     Tensor* peer_rewrite_checkpoint_hidden_output_ = nullptr;
     std::uint32_t mtp_proposal_extent_             = 0;

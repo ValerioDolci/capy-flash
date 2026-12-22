@@ -317,6 +317,24 @@ void normalization() {
     check(!fe::resolve_reasoning_effort({}, typed), "no builder, no settings");
 }
 
+// A final assistant message is continued also without being asked, unless it calls tools.
+void final_assistant() {
+    using Mode         = ninfer::PromptContinuationMode;
+    const auto message = [](ninfer::ChatRole role, std::string text) {
+        return ninfer::ChatMessage{.role = role, .parts = {{.text = std::move(text)}}};
+    };
+    std::vector<ninfer::ChatMessage> messages = {message(ninfer::ChatRole::User, "Hi")};
+    check(fe::resolve_continuation(messages, Mode::NewAssistantTurn) == Mode::NewAssistantTurn,
+          "a user message starts a new turn");
+    messages.push_back(message(ninfer::ChatRole::Assistant, "Summary:"));
+    check(fe::resolve_continuation(messages, Mode::NewAssistantTurn) ==
+              Mode::ContinueFinalAssistant,
+          "a final assistant message is continued");
+    messages.back().tool_calls.push_back({.id = "a", .name = "f", .arguments_json = "{}"});
+    check(fe::resolve_continuation(messages, Mode::NewAssistantTurn) == Mode::NewAssistantTurn,
+          "final tool calls are not continued");
+}
+
 void developer_and_media(const fe::Tokenizer& tokenizer) {
     const auto message = [](ninfer::ChatRole role, std::string text) {
         return ninfer::ChatMessage{.role = role, .parts = {{.text = std::move(text)}}};
@@ -696,6 +714,7 @@ int main() {
         }
         conversations(tokenizer, fixture);
         normalization();
+        final_assistant();
         developer_and_media(tokenizer);
         python_json();
         parser_cases(frontend, tokenizer, fixture);

@@ -1,3 +1,4 @@
+#include "core/settled_copy.h"
 #include "ninfer/ops/short_conv.h"
 #include "ninfer/ops/short_conv_record.h"
 #include "ops/op_tester.h"
@@ -179,15 +180,14 @@ int run_case(std::int32_t C, std::int32_t T, std::int32_t groups, std::uint32_t 
 
     DeviceBuffer tail(sn * 2), committed(4), entry(sizeof(ops::ConvTailFoldEntry));
     const ops::ConvTailFoldEntry host_entry{record.data(), tail.p, C};
-    cuda_check(cudaMemcpy(entry.p, &host_entry, sizeof(host_entry), cudaMemcpyHostToDevice),
-               "cuda copy");
+    cuda_check(ninfer::try_copy_to_device(entry.p, &host_entry, sizeof(host_entry)), "cuda copy");
     for (std::int32_t count = 0; count <= T; ++count) {
         DeviceBuffer expected_state = to_device_bf16(p.state);
         if (count > 0) {
             DeviceBuffer scratch(static_cast<std::size_t>(C) * count * 2);
             run_plain(p, d, count, expected_state.p, scratch.p);
         }
-        cuda_check(cudaMemcpy(committed.p, &count, 4, cudaMemcpyHostToDevice), "cuda copy");
+        cuda_check(ninfer::try_copy_to_device(committed.p, &count, 4), "cuda copy");
         cuda_check(cudaMemset(tail.p, 0xff, sn * 2), "cuda copy");
         ops::conv_tail_fold(static_cast<const ops::ConvTailFoldEntry*>(entry.p), 1, T,
                             Tensor(committed.p, DType::I32, {1}), nullptr);
@@ -219,7 +219,7 @@ int run_many(std::int32_t T, std::int32_t committed_count) {
         host.push_back({records.back().p, tails.back().p, C});
     }
     DeviceBuffer entries = to_device(host), committed(4);
-    cuda_check(cudaMemcpy(committed.p, &committed_count, 4, cudaMemcpyHostToDevice), "cuda copy");
+    cuda_check(ninfer::try_copy_to_device(committed.p, &committed_count, 4), "cuda copy");
     ops::conv_tail_fold(static_cast<const ops::ConvTailFoldEntry*>(entries.p),
                         static_cast<std::int32_t>(host.size()), T,
                         Tensor(committed.p, DType::I32, {1}), nullptr);

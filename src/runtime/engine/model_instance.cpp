@@ -481,6 +481,13 @@ ConstructedModel construct_model_on(const EngineOptions& requested, DeviceContex
             return resolve_kv_capacity_symmetric(options.kv_capacity, planner.capacity_curve(),
                                                  rank_budgets);
         } catch (const std::invalid_argument& error) {
+            // An explicit KV capacity: the refusal names the largest one that fits. Offloaded
+            // experts also need slots beside the KV, so there the curve alone does not tell.
+            if (options.kv_capacity.mode == KvCapacityMode::Explicit && slot_bytes <= 0) {
+                throw std::invalid_argument(
+                    error.what() + smaller_capacity_hint(options.kv_capacity,
+                                                         planner.capacity_curve(), rank_budgets));
+            }
             // An automatic KV capacity is the planner's choice: when even its minimum (each
             // request able to reach max_context) does not fit, the refusal names the smaller
             // requests that do, planned the same way. Requests are not shrunk silently.

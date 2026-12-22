@@ -16,6 +16,7 @@
 // tensors between Ops, so the oracle rounds them to BF16 (RNE) and is FP64 otherwise; g/beta are
 // FP32 public tensors. Criteria: output = recurrent-output criterion + gated_rmsnorm criterion
 // (their composition), state = the recurrent FP32 state criterion; conv history is exact.
+#include "core/settled_copy.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/gated_rmsnorm.h"
 #include "ninfer/ops/gdn_gating.h"
@@ -237,15 +238,14 @@ struct Fixture {
                 random_bf16(static_cast<std::size_t>(C) * 3, 100 + slot, -1.0F, 1.0F);
             const auto h_bits = bits(history);
             const Tensor conv = pool->conv_slot(kLayer, slot);
-            cuda_check(
-                cudaMemcpy(conv.data, h_bits.data(), h_bits.size() * 2, cudaMemcpyHostToDevice),
-                "upload history");
+            cuda_check(ninfer::try_copy_to_device(conv.data, h_bits.data(), h_bits.size() * 2),
+                       "upload history");
             std::vector<float> state(static_cast<std::size_t>(kDim) * kDim * Hv);
             for (std::size_t i = 0; i < state.size(); ++i) {
                 state[i] = hashed(200000ULL * (slot + 1) + i, -0.05F, 0.05F);
             }
             const Tensor rec = pool->recurrent_slot(kLayer, slot);
-            cuda_check(cudaMemcpy(rec.data, state.data(), state.size() * 4, cudaMemcpyHostToDevice),
+            cuda_check(ninfer::try_copy_to_device(rec.data, state.data(), state.size() * 4),
                        "upload state");
         }
     }

@@ -1,3 +1,4 @@
+#include "core/settled_copy.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
@@ -1407,12 +1408,11 @@ public:
             for (int row = 0; row < b_.batch; ++row) {
                 configs_[static_cast<std::size_t>(row)].seed = seeds[static_cast<std::size_t>(row)];
             }
-            CUDA_CHECK(cudaMemcpy(d_configs_.p, configs_.data(),
-                                  configs_.size() * sizeof(ops::SamplingConfig),
-                                  cudaMemcpyHostToDevice));
+            CUDA_CHECK(ninfer::try_copy_to_device(d_configs_.p, configs_.data(),
+                                                  configs_.size() * sizeof(ops::SamplingConfig)));
         }
-        CUDA_CHECK(cudaMemcpy(d_lengths_.p, b_.lengths.data(),
-                              b_.lengths.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(ninfer::try_copy_to_device(d_lengths_.p, b_.lengths.data(),
+                                              b_.lengths.size() * sizeof(std::int32_t)));
         if (!b_.counts.empty()) {
             CUDA_CHECK(cudaMemcpy(d_counts_.p, d_counts_pristine_.p, d_counts_.bytes,
                                   cudaMemcpyDeviceToDevice));

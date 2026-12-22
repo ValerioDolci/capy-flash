@@ -26,6 +26,7 @@
 //
 // Both modes return 77 below two CUDA devices; `real` also returns 77 without the artifact.
 
+#include "core/settled_copy.h"
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "artifact/schema.h"
@@ -798,8 +799,7 @@ void gather_columns(const ExecutionContext& execution, const ops::PeerEvents& ev
     const Tensor partial1 = work1.alloc(DType::BF16, {rows1, kColumns});
     Tensor single         = reference_work.alloc(DType::BF16, {vocab, kColumns});
     for (const Tensor* hidden : {&hidden0, &hidden1}) {
-        CUDA_CHECK(
-            cudaMemcpy(hidden->data, host_hidden.data(), hidden->bytes(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(ninfer::try_copy_to_device(hidden->data, host_hidden.data(), hidden->bytes()));
     }
     for (const DeviceContext* device : {&device0, &device1}) {
         CUDA_CHECK(cudaSetDevice(device->device));

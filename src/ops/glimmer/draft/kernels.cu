@@ -31,31 +31,48 @@ __device__ __forceinline__ int chunk_keys(int total, int chunks) {
 // The first cached position any query of the block reads (column 0's window).
 __device__ __forceinline__ int window_start(int P, int window) { return max(0, P - window + 1); }
 
-// Grid (Hkv, kChunks, column groups), 4 warps; block (g, c, z) takes the c-th chunk of the keys
-// (the cache's [lo, P), then the block's B columns) for the kQ queries of KV head g over block
-// columns [8 z, 8 z + 8); the blocks past the last chunk exit. A warp walks its keys 32 at a time
-// with a lane per key: the lane computes its key's scores for every query against the queries in
-// shared memory, the warp updates each query's running maximum, and the lane owning four of the
-// 128 dimensions adds every key's weighted value from the weights the warp stored in shared memory.
-// Online softmax per warp; the four warps merge at the end. Partials: [group][Hkv][chunk][kQ].
+// The column groups of a row, and the CTA's row and first column in it (z = row * groups + group).
+struct GroupOfRow {
+    int row, column0;
+};
+
+__device__ __forceinline__ GroupOfRow group_of_row(int z, int block) {
+    const int groups = (block + kGroupColumns - 1) / kGroupColumns;
+    const int row    = z / groups;
+    return {row, (z - row * groups) * kGroupColumns};
+}
+
+// Grid (Hkv, kChunks, rows * column groups), 4 warps; block (g, c, z) takes the c-th chunk of the
+// keys of z's row (its sequence's cached [lo, P), then the row's block columns) for the kQ queries
+// of KV head g over the 8 columns of z's group; the blocks past the last chunk exit. A warp walks
+// its keys 32 at a time with a lane per key: the lane computes its key's scores for every query
+// against the queries in shared memory, the warp updates each query's running maximum, and the lane
+// owning four of the 128 dimensions adds every key's weighted value from the weights the warp
+// stored in shared memory.
+// Online softmax per warp; the four warps merge at the end. Partials: [z][Hkv][chunk][kQ].
 __global__ void __launch_bounds__(128)
-    sliding_block_attention_partial_kernel(const __nv_bfloat16* __restrict__ qkv, int rows,
+    sliding_block_attention_partial_kernel(const __nv_bfloat16* __restrict__ call_qkv, int rows,
                                            int query_heads, int kv_heads, int block,
-                                           const __nv_bfloat16* __restrict__ k_cache,
-                                           const __nv_bfloat16* __restrict__ v_cache, int capacity,
-                                           const int* __restrict__ frontier, int window,
+                                           ContextRings rings, const int* __restrict__ lanes,
+                                           const int* __restrict__ frontiers, int window,
                                            float scale, float* __restrict__ partial) {
     __shared__ float q_s[kQ][kD];
     // The warps' weights of a tile ([4][kQ][32]) during the walk, the merged accumulators
     // ([kQ][kD]) after it: the same size.
     __shared__ float scratch[kQ * kD];
     __shared__ float m_s[4][kQ], l_s[4][kQ];
-    const int g = blockIdx.x, chunk = blockIdx.y, column0 = blockIdx.z * kGroupColumns;
+    const int g = blockIdx.x, chunk = blockIdx.y;
+    const auto [row, column0] = group_of_row(blockIdx.z, block);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int queries = kGroup * min(kGroupColumns, block - column0);
+    const int queries        = kGroup * min(kGroupColumns, block - column0);
+    const int capacity       = rings.capacity;
+    const std::size_t ring   = std::size_t(lanes != nullptr ? lanes[row] : 0) * rings.slots;
+    const __nv_bfloat16* qkv = call_qkv + std::size_t(row) * block * rows;
+    const auto* k_cache      = static_cast<const __nv_bfloat16*>(rings.k) + ring * kv_heads * kD;
+    const auto* v_cache      = static_cast<const __nv_bfloat16*>(rings.v) + ring * kv_heads * kD;
     const auto p_s = [&](int w, int q, int k) -> float& { return scratch[(w * kQ + q) * 32 + k]; };
     const auto acc_s = [&](int q, int d) -> float& { return scratch[q * kD + d]; };
-    const int P      = *frontier;
+    const int P      = frontiers[row];
     const int lo     = window_start(P, window);
     const int n_ctx  = P - lo;
     const int total  = n_ctx + block;
@@ -206,16 +223,17 @@ __global__ void __launch_bounds__(128)
     }
 }
 
-// Grid (Hkv, kQ, column groups), a thread per dimension: the chunks' partials of one query.
+// Grid (Hkv, kQ, rows * column groups), a thread per dimension: the chunks' partials of one query.
 __global__ void sliding_block_attention_combine_kernel(const float* __restrict__ partial,
                                                        int chunks, int query_heads, int block,
-                                                       const int* __restrict__ frontier, int window,
+                                                       const int* __restrict__ frontiers,
+                                                       int window,
                                                        __nv_bfloat16* __restrict__ out) {
     const int g = blockIdx.x, q = blockIdx.y, z = blockIdx.z, d = threadIdx.x;
-    const int column0 = z * kGroupColumns;
+    const auto [batch_row, column0] = group_of_row(z, block);
     if (q >= kGroup * min(kGroupColumns, block - column0)) return;
     // The chunks the partial kernel wrote (the same cut).
-    const int P     = *frontier;
+    const int P     = frontiers[batch_row];
     const int total = P - window_start(P, window) + block;
     const int len   = chunk_keys(total, chunks);
     const int used  = min(chunks, (total + len - 1) / len);
@@ -235,25 +253,76 @@ __global__ void sliding_block_attention_combine_kernel(const float* __restrict__
             A += p[2 + d] * f;
         }
     }
-    const int b = column0 + q / kGroup, h = g * kGroup + q % kGroup;
+    const int b = batch_row * block + column0 + q / kGroup, h = g * kGroup + q % kGroup;
     out[(std::size_t(b) * query_heads + h) * kD + d] = __float2bfloat16_rn(A / L);
+}
+
+// Grid (W, B): one column each.
+__global__ void gather_columns_kernel(const uint4* __restrict__ source,
+                                      const int* __restrict__ lanes, const int* __restrict__ counts,
+                                      uint4* __restrict__ out, int vectors,
+                                      std::size_t lane_stride) {
+    const int j = blockIdx.x, b = blockIdx.y;
+    const bool live  = j < counts[b];
+    const uint4* src = source + std::size_t(lanes[b]) * lane_stride + std::size_t(j) * vectors;
+    uint4* dst       = out + (std::size_t(b) * gridDim.x + j) * vectors;
+    for (int v = threadIdx.x; v < vectors; v += blockDim.x) {
+        dst[v] = live ? src[v] : make_uint4(0, 0, 0, 0);
+    }
+}
+
+// Grid (W, B, layers): the K then the V heads of one column of one layer into its slot.
+__global__ void context_store_kernel(ContextStoreLayers layers, int kv_heads, int capacity,
+                                     int slots, const int* __restrict__ positions,
+                                     const int* __restrict__ lanes,
+                                     const int* __restrict__ counts) {
+    const int j = blockIdx.x, b = blockIdx.y;
+    if (j >= counts[b]) return;
+    const ContextStoreLayer& layer = layers.l[blockIdx.z];
+    const int vectors              = kv_heads * kD / 8; // of the K heads, and of the V heads
+    const std::size_t column       = std::size_t(b) * gridDim.x + j;
+    const std::size_t slot =
+        std::size_t(lanes[b]) * slots + std::size_t(positions[column] % capacity);
+    const auto* src = static_cast<const uint4*>(layer.projected) + column * 2 * vectors;
+    auto* k         = static_cast<uint4*>(layer.k) + slot * vectors;
+    auto* v         = static_cast<uint4*>(layer.v) + slot * vectors;
+    for (int i = threadIdx.x; i < vectors; i += blockDim.x) {
+        k[i] = src[i];
+        v[i] = src[vectors + i];
+    }
 }
 
 } // namespace
 
 void sliding_block_attention_launch(const void* qkv, int rows, int query_heads, int kv_heads,
-                                    int block, const void* k_cache, const void* v_cache,
-                                    int capacity, const int* frontier, int window, float scale,
+                                    int block, int batch, const ContextRings& rings,
+                                    const int* lanes, const int* frontiers, int window, float scale,
                                     float* partial, void* out, cudaStream_t stream) {
-    const auto groups = unsigned((block + kGroupColumns - 1) / kGroupColumns);
+    const auto groups = unsigned(batch * ((block + kGroupColumns - 1) / kGroupColumns));
     sliding_block_attention_partial_kernel<<<dim3{unsigned(kv_heads), unsigned(kChunks), groups},
                                              128, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(qkv), rows, query_heads, kv_heads, block,
-        static_cast<const __nv_bfloat16*>(k_cache), static_cast<const __nv_bfloat16*>(v_cache),
-        capacity, frontier, window, scale, partial);
+        static_cast<const __nv_bfloat16*>(qkv), rows, query_heads, kv_heads, block, rings, lanes,
+        frontiers, window, scale, partial);
     sliding_block_attention_combine_kernel<<<dim3{unsigned(kv_heads), unsigned(kQ), groups}, kD, 0,
                                              stream>>>(
-        partial, kChunks, query_heads, block, frontier, window, static_cast<__nv_bfloat16*>(out));
+        partial, kChunks, query_heads, block, frontiers, window, static_cast<__nv_bfloat16*>(out));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gather_columns_launch(const void* source, const int* lanes, const int* counts, void* out,
+                           int vectors, int width, int batch, std::size_t lane_stride,
+                           cudaStream_t stream) {
+    gather_columns_kernel<<<dim3{unsigned(width), unsigned(batch)}, 256, 0, stream>>>(
+        static_cast<const uint4*>(source), lanes, counts, static_cast<uint4*>(out), vectors,
+        lane_stride);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void context_store_launch(const ContextStoreLayers& layers, int count_layers, int kv_heads,
+                          int capacity, int slots, int width, int batch, const int* positions,
+                          const int* lanes, const int* counts, cudaStream_t stream) {
+    context_store_kernel<<<dim3{unsigned(width), unsigned(batch), unsigned(count_layers)}, 64, 0,
+                           stream>>>(layers, kv_heads, capacity, slots, positions, lanes, counts);
     CUDA_CHECK(cudaGetLastError());
 }
 

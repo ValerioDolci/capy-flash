@@ -11,8 +11,8 @@
 // and the output head over rmsnorm(x, final_norm): logits = cap * tanh(m (W x) / cap) in FP32.
 //
 // One call processes T >= 1 consecutive tokens of one sequence (a prefill block, or T = 1 for a
-// decode step) against that sequence's KvState, which it advances by T positions, or one token of
-// each of B rows (ForwardColumns::rows).
+// decode step) against that sequence's KvState, which it advances by T positions, or the same
+// number of tokens of each of B rows (ForwardColumns::rows).
 //
 // One template serves execution (Arena = WorkspaceArena: allocates and launches) and workspace
 // sizing (Arena = WorkspaceLayoutBuilder: the same allocations in the same scopes, each Op
@@ -116,9 +116,10 @@ struct ForwardCollectives {
 // `first_position` (the positions the state already holds). `logit_columns` = the number of last
 // columns whose logits the head computes (0: none, the head is skipped).
 //
-// With `rows` > 1 the T columns are one decode token of each of `rows` sequences: column b is
-// batch row b, at the position in ForwardRank::positions[b], over the lane in KvState::rows()[b].
-// Such a call has no taps; its sinks receive every row's column.
+// With `rows` > 1 the T columns are T / rows consecutive tokens of each of `rows` sequences (a
+// decode step, or a round's anchors and drafts): batch row b holds columns [b T / rows,
+// (b + 1) T / rows), at their positions in ForwardRank::positions, over the lane in
+// KvState::rows()[b]. Such a call has no taps; its sinks receive every column.
 //
 // The global attention's envelope: [min_visible_keys, max_visible_keys] bounds the largest p + 1
 // of the call's queries over every row. Zero (one row only): the call's own first_position +
@@ -138,13 +139,15 @@ struct ForwardLogits {
     Tensor* logits = nullptr;
 };
 
-// The extents a planned forward covers: calls of up to `max_tokens` columns (one row) or
-// `max_rows` rows of one column, `max_logit_columns` logit columns, positions up to
-// `max_context` (the global attention's envelope).
+// The extents a planned forward covers: calls of up to `max_tokens` columns (one row), of up to
+// `max_rows` rows of one column or of several rows of more columns, up to `max_row_columns` in all
+// (0: none, at most max_tokens), `max_logit_columns` logit columns, positions up to `max_context`
+// (the global attention's envelope).
 struct ForwardBounds {
     std::int32_t max_tokens        = 1;
     std::int32_t max_logit_columns = 0;
     std::int32_t max_rows          = 1;
+    std::int32_t max_row_columns   = 0;
     std::uint32_t max_context      = 1;
 };
 

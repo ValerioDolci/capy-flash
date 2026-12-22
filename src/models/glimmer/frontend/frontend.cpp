@@ -263,6 +263,10 @@ PreparedPromptData PreparedPromptAccess::take(PreparedPrompt&& prompt) {
     return std::move(*data);
 }
 
+PreparedPrompt PreparedPromptAccess::make(PreparedPromptData&& data) {
+    return PreparedPrompt(std::make_unique<PreparedPromptData>(std::move(data)));
+}
+
 Frontend::Frontend(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 Frontend::Frontend(const Frontend&)                = default;

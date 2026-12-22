@@ -15,6 +15,7 @@
 // BF16 output rounding alone is 2^-9 relative; 2^-14 * m absorbs FP32 accumulation and the
 // cancellation of near-zero outputs. Any NaN/Inf fails. Determinism: two launches of the same call
 // are bitwise identical (fixed reduction order).
+#include "core/settled_copy.h"
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
@@ -180,7 +181,7 @@ void report(const std::string& name, int bad, int total) {
 void run_linear(const HostQ3& h, const DeviceBytes& dw, int t) {
     const auto x = make_x(h.k, t, 1000u + t);
     DeviceBytes dx(x.size() * 2), dout(static_cast<std::size_t>(h.n) * t * 2);
-    cuda_ok(cudaMemcpy(dx.p, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "x");
+    cuda_ok(ninfer::try_copy_to_device(dx.p, x.data(), x.size() * 2), "x");
     Tensor tx(dx.p, DType::BF16, {h.k, t});
     Tensor tout(dout.p, DType::BF16, {h.n, t});
     const Weight w = device_weight(h, dw);
@@ -205,8 +206,8 @@ void run_add(const HostQ3& h, const DeviceBytes& dw, int t) {
     const auto x        = make_x(h.k, t, 2000u + t);
     const auto residual = make_x(h.n, t, 3000u + t);
     DeviceBytes dx(x.size() * 2), dr(residual.size() * 2);
-    cuda_ok(cudaMemcpy(dx.p, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "x");
-    cuda_ok(cudaMemcpy(dr.p, residual.data(), residual.size() * 2, cudaMemcpyHostToDevice), "r");
+    cuda_ok(ninfer::try_copy_to_device(dx.p, x.data(), x.size() * 2), "x");
+    cuda_ok(ninfer::try_copy_to_device(dr.p, residual.data(), residual.size() * 2), "r");
     Tensor tx(dx.p, DType::BF16, {h.k, t});
     Tensor tr(dr.p, DType::BF16, {h.n, t});
     const Weight w = device_weight(h, dw);
@@ -229,7 +230,7 @@ void run_swiglu(const HostQ3& h, const DeviceBytes& dw, int t) {
     const int half = h.n / 2;
     const auto x   = make_x(h.k, t, 4000u + t);
     DeviceBytes dx(x.size() * 2), dout(static_cast<std::size_t>(half) * t * 2);
-    cuda_ok(cudaMemcpy(dx.p, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "x");
+    cuda_ok(ninfer::try_copy_to_device(dx.p, x.data(), x.size() * 2), "x");
     Tensor tx(dx.p, DType::BF16, {h.k, t});
     Tensor tout(dout.p, DType::BF16, {half, t});
     const Weight w = device_weight(h, dw);
@@ -258,7 +259,7 @@ void run_swiglu(const HostQ3& h, const DeviceBytes& dw, int t) {
 void run_segments(const HostQ3& h, const DeviceBytes& dw, int t, std::vector<int> rows) {
     const auto x = make_x(h.k, t, 5000u + t);
     DeviceBytes dx(x.size() * 2);
-    cuda_ok(cudaMemcpy(dx.p, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "x");
+    cuda_ok(ninfer::try_copy_to_device(dx.p, x.data(), x.size() * 2), "x");
     std::vector<DeviceBytes*> outs;
     detail::Q3RowSegments seg;
     seg.count = static_cast<int>(rows.size());
@@ -320,26 +321,26 @@ int main() {
     for (const auto& s : linear_shapes) {
         const HostQ3 h = make_q3(s.n, s.k, 7u * s.n + s.k);
         DeviceBytes dw(h.payload.size());
-        cuda_ok(cudaMemcpy(dw.p, h.payload.data(), h.payload.size(), cudaMemcpyHostToDevice), "w");
+        cuda_ok(ninfer::try_copy_to_device(dw.p, h.payload.data(), h.payload.size()), "w");
         for (int t : tokens) run_linear(h, dw, t);
         for (int t : {1, 4, 9, 64}) run_add(h, dw, t);
     }
     {
         const HostQ3 h = make_q3(34816, 5120, 34816u);
         DeviceBytes dw(h.payload.size());
-        cuda_ok(cudaMemcpy(dw.p, h.payload.data(), h.payload.size(), cudaMemcpyHostToDevice), "w");
+        cuda_ok(ninfer::try_copy_to_device(dw.p, h.payload.data(), h.payload.size()), "w");
         for (int t : {1, 4, 8, 9, 64}) run_swiglu(h, dw, t);
     }
     {
         const HostQ3 h = make_q3(14336, 5120, 14336u);
         DeviceBytes dw(h.payload.size());
-        cuda_ok(cudaMemcpy(dw.p, h.payload.data(), h.payload.size(), cudaMemcpyHostToDevice), "w");
+        cuda_ok(ninfer::try_copy_to_device(dw.p, h.payload.data(), h.payload.size()), "w");
         for (int t : {1, 4, 9, 64}) run_segments(h, dw, t, {6144, 1024, 6144, 1024});
     }
     {
         const HostQ3 h = make_q3(16384, 5120, 16384u);
         DeviceBytes dw(h.payload.size());
-        cuda_ok(cudaMemcpy(dw.p, h.payload.data(), h.payload.size(), cudaMemcpyHostToDevice), "w");
+        cuda_ok(ninfer::try_copy_to_device(dw.p, h.payload.data(), h.payload.size()), "w");
         for (int t : {1, 4, 9, 64}) run_segments(h, dw, t, {10240, 6144});
     }
     std::printf("%s (%d failing checks)\n", failures ? "FAIL" : "PASS", failures);

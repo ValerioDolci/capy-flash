@@ -1,11 +1,12 @@
 #pragma once
 
-// The DFlash2 block drafter of Glimmer over one sequence, at one device or split over two ranks:
-// context in arrears, the block in one non-causal forward of K + 1 columns, the Text output head's
-// top candidates over the vocabulary halves with one exchange, the candidate selector's greedy
-// walk. Mathematics: the drafter checkpoint's (vLLM DFlash2DraftModel over the Glimmer target);
-// Ops: ninfer/ops/dflash2_draft.h, dspark_draft.h (norm + RoPE, context store), glimmer_draft.h
-// (block attention over a sliding window), glimmer_head.h (embedding gather, output head),
+// The DFlash2 block drafter of Glimmer over the sequences of one or more lanes, at one device or
+// split over two ranks: context in arrears, the blocks of up to four sequences in one non-causal
+// forward of K + 1 columns each, the Text output head's top candidates over the vocabulary halves
+// with one exchange, the candidate selector's walk. Mathematics: the drafter checkpoint's
+// (vLLM DFlash2DraftModel over the Glimmer target); Ops: ninfer/ops/dflash2_draft.h, dspark_draft.h
+// (norm + RoPE, context store), glimmer_draft.h (block attention over a sliding window, the rows'
+// features and context by lane), glimmer_head.h (embedding gather, output head),
 // candidate_selector.h.
 //
 //   Context (materialize): the Text block outputs of five layers at the columns a call licensed
@@ -20,9 +21,20 @@
 //   whole block, output projection; gate|up, SiLU product, down projection) and the output-side
 //   convolution added to the residual; then the final norm of columns 1..K, their 16 best output
 //   head rows by the raw logits bf16(W_head x) (no multiplier, no soft cap; the unary scores) and
-//   the selector's walk from the anchor (scores = unary + predecessor/successor correction; argmax
-//   per step). The block's width is the round's K + 1: the convolutions and the non-causal
-//   attention of a column read the whole block, so the drafts of K depend on K.
+//   the selector's walk from the anchor (scores = unary + predecessor/successor correction; per
+//   step the argmax, or a draw at a temperature of the raw scores with the noise the target's
+//   sampler adds at that position). The block's width is the round's K + 1: the convolutions and
+//   the non-causal attention of a column read the whole block, so the drafts of K depend on K.
+//
+// Rows: a round drafts for `rows` sequences at once, each with the K of the round, its own anchor,
+// position and context; every Op but the convolutions and the final norm runs over the columns of
+// all of them together. No row reads another's columns, so a row's drafts do not depend on the
+// others.
+//
+// Lanes: each has its rings and its pending features. With one lane the pending features are the
+// buffer the target's calls write (sink()); with several, that buffer is shared by the calls and
+// each lane keeps the columns of its last round or of its ordinary steps in its own (pending()),
+// which a round gathers by the device's row lanes. The caller counts the pending columns.
 //
 // Tensor parallelism (width 2): every rank holds its heads and MLP half (row-parallel output and
 // down projections, one all-reduce each), its ring of its KV heads, and the output head's
@@ -39,6 +51,7 @@
 #include "models/glimmer/draft/parameters.h"
 #include "models/glimmer/execution/forward.h"
 #include "models/glimmer/execution/parameters.h"
+#include "ninfer/ops/sampling.h"
 
 #include <cuda_runtime.h>
 
@@ -76,13 +89,37 @@ public:
                          cudaStream_t stream) = 0;
 };
 
+// The most sequences of one round, and its most columns: rows (K + 1).
+inline constexpr std::int32_t kMaxRows    = 4;
+inline constexpr std::int32_t kMaxColumns = 16;
+
+// With several lanes: the pending columns each keeps between the rounds that consume them.
+inline constexpr std::int32_t kLaneColumns = 64;
+
+// One round's proposals: `rows` sequences of `proposals` drafts each, rows (proposals + 1) at most
+// kMaxColumns. Per rank, device I32: the anchors, their positions and the pending columns of each
+// row [rows], at most `width` (the columns a row's materialization runs), the rows' lanes [rows]
+// (no data with one lane) and the destination of the drafts, row b's from b proposals on. `draw`
+// is each rank's device array of one configuration per row, the same on both ranks: at temperature
+// <= 0 a row's proposals are its argmax, otherwise the selector's draw with the noise of the row's
+// (seed, position) (CandidateDraw::SharedGumbel).
+struct DFlash2Round {
+    std::int32_t rows      = 1;
+    std::int32_t proposals = 0;
+    std::int32_t width     = 0;
+    std::array<Tensor, 2> anchor, frontier, pending, lanes, drafts;
+    std::array<const ops::SamplingConfig*, 2> draw{};
+};
+
 class DFlash2Drafter {
 public:
     // `config` is the logical drafter config; `max_width` the widest call whose features the
-    // drafter consumes (prefill blocks and verification calls), at least the block size.
+    // drafter consumes (prefill blocks and verification calls), at least the block size; `lanes`
+    // the sequences it holds a context of; `images` the state images it keeps room for
+    // (save_image). Every ring starts at zeros.
     DFlash2Drafter(const DFlash2Config& config, std::array<DFlash2Rank, 2> ranks, int width,
                    execution::ForwardCollectives collectives, std::int32_t max_width,
-                   bool with_image = false);
+                   std::int32_t lanes = 1, std::uint32_t images = 0);
     ~DFlash2Drafter();
 
     DFlash2Drafter(const DFlash2Drafter&)            = delete;
@@ -91,43 +128,51 @@ public:
     // The most drafts of one block (block size - 1).
     [[nodiscard]] std::uint32_t proposals() const noexcept { return config_.proposals(); }
 
-    // Rank r's sink for a target call of `width` columns: the call writes its five states into
-    // the pending features, which the next materialization consumes.
+    // Rank r's sink for a target call of `width` columns: the call writes its five states there,
+    // for the append() or keep() that follows.
     [[nodiscard]] const execution::FeatureSink* sink(int rank, std::int32_t width);
 
-    // Eager: the pending features of the last call (`width` columns at positions first..) become
-    // context; then nothing is pending.
-    void append(std::int32_t first, std::int32_t width);
+    // Rank r's pending features, BF16 [5 H, columns, lanes]: columns [0, n) of a lane are the last
+    // n positions fed to it that are not context yet. An ordinary step appends to them; with one
+    // lane they are the sink's buffer.
+    [[nodiscard]] Tensor pending(int rank) const;
 
-    // In a round (stream-ordered, capturable), every rank from its own device scalars: the pending
-    // features of the last call (count = the last commit()) become context at positions
-    // frontier - count .., then the block of `proposals` + 1 columns (1 .. block size - 1
-    // proposals) at the anchor's position `frontier` writes the proposals into drafts (I32
-    // [>= proposals] per rank). `width` is the width of the call whose features are pending.
-    void propose(const std::array<Tensor, 2>& anchor, const std::array<Tensor, 2>& frontier,
-                 const std::array<Tensor, 2>& drafts, std::int32_t width, std::int32_t proposals);
+    [[nodiscard]] std::int32_t pending_columns() const noexcept {
+        return lanes_ > 1 ? kLaneColumns : max_width_;
+    }
 
-    // In a round after acceptance: the last call licensed `count` (I32 [1] per rank) columns.
-    void commit(const std::array<Tensor, 2>& count);
+    // Eager: the features of the last call (`width` columns at positions first.., of lane `lane`)
+    // become context.
+    void append(std::int32_t lane, std::int32_t first, std::int32_t width);
 
-    // The anchor image of the context a position-ordered resume cannot rebuild (every layer's
-    // ring), on every rank; restore_image leaves nothing pending.
-    void save_image();
-    void restore_image();
-    // Nothing pending: the next round materializes no context (a new sequence or a resume).
-    void clear_pending();
-    // Eager: the pending features of the last round (a call of `width` columns, the device's
-    // pending count of them, ending at position `frontier`) become context; then none is pending.
-    void catch_up(std::int32_t frontier, std::int32_t width);
+    // Eager: the lane's first `count` pending columns, ending at position `frontier`, become
+    // context.
+    void catch_up(std::int32_t lane, std::int32_t frontier, std::int32_t count);
 
-    // Device bytes per rank of the state (with the image when `image`) and of the workspace of a
-    // drafter of rank geometry `rank` (shard_dflash2_config of `config`) over `rows` output-head
-    // rows.
+    // In a round (stream-ordered, capturable), every rank from its own device scalars: each row's
+    // pending features become context at positions frontier - pending .., then its block of
+    // `proposals` + 1 columns at the anchor's position `frontier` writes its proposals.
+    void propose(const DFlash2Round& round);
+
+    // In a round after the target's call of `width` columns per row: they become the pending
+    // features of the rows' lanes (`columns` I32 [rows] = width). Nothing to do with one lane.
+    void keep(const std::array<Tensor, 2>& lanes, const std::array<Tensor, 2>& columns,
+              std::int32_t rows, std::int32_t width);
+
+    // State image `image` of the context of lane `lane` a position-ordered resume cannot rebuild
+    // (every layer's ring), on every rank; the lane's pending features are not part of it.
+    void save_image(std::int32_t lane, std::uint32_t image);
+    void restore_image(std::int32_t lane, std::uint32_t image);
+
+    // Device bytes per rank of the state (without images) and of the workspace of a drafter of rank
+    // geometry `rank` (shard_dflash2_config of `config`) over `rows` output-head rows.
     [[nodiscard]] static std::size_t planned_bytes(const DFlash2Config& config,
                                                    const DFlash2Config& rank, std::int32_t rows,
-                                                   std::int32_t max_width, bool image);
+                                                   std::int32_t max_width, std::int32_t lanes);
+    // Device bytes per rank of one state image: every layer's ring.
+    [[nodiscard]] static std::size_t image_bytes(const DFlash2Config& rank);
 
-    // The merged candidates of the last proposal of `proposals` drafts on `rank`: ids I32
+    // The merged candidates of the last one-row proposal of `proposals` drafts on `rank`: ids I32
     // [16, proposals] and their unary scores FP32 [16, proposals] (the raw logits), best first.
     [[nodiscard]] std::array<Tensor, 2> candidates(int rank, std::int32_t proposals) const;
 
@@ -144,8 +189,19 @@ private:
     template <class Body>
     void each(Body&& body);
 
-    void materialize(const std::array<Tensor, 2>& frontier, std::int32_t width);
-    void copy_image(bool save);
+    // Context from `features` (BF16 [5 H, width rows], row b's columns from b width on): the first
+    // count[b] of a row, ending at frontier[b], in the rings of the rows' `lanes`, or without them
+    // one row in those of `lane`.
+    struct Arrears {
+        std::int32_t rows = 1, width = 0, lane = 0;
+        std::array<Tensor, 2> features, frontier, count, lanes;
+    };
+
+    void materialize(const Arrears& arrears);
+    // An eager materialization of `width` columns of `features` ending at `frontier`.
+    void materialize_lane(std::int32_t lane, std::int32_t frontier, std::int32_t width,
+                          const std::array<Tensor, 2>& features);
+    void copy_image(std::int32_t lane, std::uint32_t image, bool save);
     // The row-parallel projection of `x` by every rank's `weight` into `out` (BF16 [H, W]).
     void project_rows(const std::array<Tensor, 2>& x, std::array<const LinearParameters*, 2> weight,
                       std::array<Tensor, 2>& out);
@@ -155,6 +211,7 @@ private:
     int width_;
     execution::ForwardCollectives tp_;
     std::int32_t max_width_;
+    std::int32_t lanes_;
     std::array<std::unique_ptr<Rank>, 2> rank_;
     std::size_t state_bytes_ = 0, workspace_bytes_ = 0;
     DraftTap* tap_ = nullptr;

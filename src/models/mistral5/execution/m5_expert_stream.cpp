@@ -65,11 +65,34 @@ void M5ExpertStream::begin_window(cudaEvent_t wait_first, std::int32_t ring_firs
     ring_slots_ = ring_slots;
     open_       = true;
     std::fill(planned_layers_.begin(), planned_layers_.end(), 0);
+    ahead_.assign(planned_layers_.size(), 0);
 }
 
 void M5ExpertStream::plan(std::int32_t layer, const Tensor& ids, const std::int32_t* resident,
                           const ops::Relu2StreamCost* host_share, bool host_table,
                           cudaStream_t compute) {
+    if (layer >= 0 && static_cast<std::size_t>(layer) < ahead_.size() &&
+        ahead_[static_cast<std::size_t>(layer)] != 0) {
+        if (host_share != nullptr || host_table) {
+            throw std::logic_error("Mistral 5 expert stream: a layer planned ahead takes no "
+                                   "host share");
+        }
+        ahead_[static_cast<std::size_t>(layer)] = 0; // planned, copying since plan_ahead
+        return;
+    }
+    issue(layer, ids, resident, host_share, host_table, false, compute);
+}
+
+void M5ExpertStream::plan_ahead(std::int32_t layer, const std::int32_t* resident,
+                                cudaStream_t compute) {
+    const Tensor none(nullptr, DType::I32, {1, 1});
+    issue(layer, none, resident, nullptr, false, true, compute);
+    ahead_.at(static_cast<std::size_t>(layer)) = 1;
+}
+
+void M5ExpertStream::issue(std::int32_t layer, const Tensor& ids, const std::int32_t* resident,
+                           const ops::Relu2StreamCost* host_share, bool host_table, bool every,
+                           cudaStream_t compute) {
     if (!open_) { throw std::logic_error("Mistral 5 expert stream: no open window"); }
     if (!streams(layer)) {
         throw std::logic_error("Mistral 5 expert stream: layer " + std::to_string(layer) +
@@ -78,12 +101,13 @@ void M5ExpertStream::plan(std::int32_t layer, const Tensor& ids, const std::int3
     const auto l = static_cast<std::size_t>(layer);
     ScopedCurrentDevice scope(config_.device);
     ops::Relu2StreamPlan p;
-    p.partitions = config_.partitions;
-    p.partition  = config_.partition;
-    p.ring_first = ring_first_;
-    p.ring_slots = ring_slots_;
-    p.host_share = host_share != nullptr;
-    p.groups     = config_.groups;
+    p.partitions   = config_.partitions;
+    p.partition    = config_.partition;
+    p.ring_first   = ring_first_;
+    p.ring_slots   = ring_slots_;
+    p.host_share   = host_share != nullptr;
+    p.groups       = config_.groups;
+    p.every_expert = every;
     if (host_share != nullptr) { p.cost = *host_share; }
     std::int32_t* words = plan_words(layer);
     ops::moe_relu2_stream_plan(

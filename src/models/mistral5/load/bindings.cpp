@@ -137,6 +137,38 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& prefix,
 
 } // namespace
 
+VisionWeights bind_vision(Bindings& b, const VisionConfig& c) {
+    const std::uint64_t hv = c.hidden_size, f = c.intermediate_size, h = c.text_hidden_size;
+    VisionWeights out;
+    out.patch_conv = b.parameter("vision/patch_conv", {hv, c.patch_features()},
+                                 {"vision/patch_input"}, QType::BF16);
+    out.ln_pre     = b.direct("vision/ln_pre", {hv});
+    for (std::uint32_t layer = 0; layer < c.num_layers; ++layer) {
+        const auto p = "vision/layers/" + std::to_string(layer) + "/";
+        const std::vector<std::string> attention{p + "attention_input"};
+        const std::vector<std::string> mlp{p + "mlp_input"};
+        VisionLayerWeights w;
+        w.attention_norm = b.direct(p + "attention_norm", {hv});
+        w.query          = b.parameter(p + "attention/query", {hv, hv}, attention, QType::BF16);
+        w.key            = b.parameter(p + "attention/key", {hv, hv}, attention, QType::BF16);
+        w.value          = b.parameter(p + "attention/value", {hv, hv}, attention, QType::BF16);
+        w.output =
+            b.parameter(p + "attention/output", {hv, hv}, {p + "attention_output"}, QType::BF16);
+        w.ffn_norm = b.direct(p + "ffn_norm", {hv});
+        w.gate     = b.parameter(p + "mlp/gate", {f, hv}, mlp, QType::BF16);
+        w.up       = b.parameter(p + "mlp/up", {f, hv}, mlp, QType::BF16);
+        w.down     = b.parameter(p + "mlp/down", {hv, f}, {p + "mlp_activation"}, QType::BF16);
+        out.layers.push_back(w);
+    }
+    out.pre_norm = b.direct("vision/pre_norm", {hv});
+    out.merger   = b.parameter("vision/merger", {hv, 4 * hv}, {"vision/merger/input"}, QType::BF16);
+    out.adapter_in =
+        b.parameter("vision/adapter_in", {h, hv}, {"vision/adapter/input"}, QType::BF16);
+    out.adapter_out =
+        b.parameter("vision/adapter_out", {h, h}, {"vision/adapter/activation"}, QType::BF16);
+    return out;
+}
+
 TextWeights bind_text(Bindings& b, const TextConfig& c, bool mtp) {
     const auto h = c.hidden_size;
     TextWeights out;

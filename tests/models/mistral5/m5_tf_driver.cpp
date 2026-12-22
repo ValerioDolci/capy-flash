@@ -26,6 +26,7 @@
 // Ids: a whitespace-separated text file, or a JSON with prompt_ids (+ generated_ids when scoring)
 // or ids (reference prompts). Exit 77 without the artifact or the CUDA devices.
 
+#include "core/settled_copy.h"
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/device.h"
@@ -292,7 +293,7 @@ public:
                 DType::FP32,
                 {dimension(config_.vocab_size / static_cast<std::uint32_t>(options.tp)), T});
             const std::int32_t row = s.row.row_index();
-            CUDA_CHECK(cudaMemcpy(s.table_row.data, &row, sizeof(row), cudaMemcpyHostToDevice));
+            CUDA_CHECK(ninfer::try_copy_to_device(s.table_row.data, &row, sizeof(row)));
             if (!options.serial) {
                 CUDA_CHECK(cudaStreamCreateWithFlags(&s.routed, cudaStreamNonBlocking));
                 CUDA_CHECK(cudaEventCreateWithFlags(&s.shortcut_ready, cudaEventDisableTiming));
@@ -356,13 +357,11 @@ public:
         for (int r = 0; r < tp; ++r) {
             auto& s = ranks_[static_cast<std::size_t>(r)];
             const ScopedCurrentDevice device(r);
-            CUDA_CHECK(
-                cudaMemcpy(s.ids.data, ids, sizeof(std::int32_t) * n, cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(s.positions.data, positions.data(), sizeof(std::int32_t) * n,
-                                  cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(s.source_slot.data, &source, 4, cudaMemcpyHostToDevice));
-            CUDA_CHECK(
-                cudaMemcpy(s.destination_slot.data, &destination, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(ninfer::try_copy_to_device(s.ids.data, ids, sizeof(std::int32_t) * n));
+            CUDA_CHECK(ninfer::try_copy_to_device(s.positions.data, positions.data(),
+                                                  sizeof(std::int32_t) * n));
+            CUDA_CHECK(ninfer::try_copy_to_device(s.source_slot.data, &source, 4));
+            CUDA_CHECK(ninfer::try_copy_to_device(s.destination_slot.data, &destination, 4));
             positions_view_[at(r)] = s.positions.slice(0, 0, n).view({n, 1});
             source_view_[at(r)]    = s.source_slot;
             dest_view_[at(r)]      = s.destination_slot;

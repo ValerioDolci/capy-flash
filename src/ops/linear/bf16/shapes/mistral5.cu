@@ -38,4 +38,24 @@ template Bf16Launch select_bf16_mistral5<3072, 1536>(std::int32_t);
 template Bf16Launch select_bf16_mistral5<3072, 768>(std::int32_t);
 template Bf16Launch select_bf16_mistral5<768, 3072>(std::int32_t);
 template Bf16Launch select_bf16_mistral5<132, 3072>(std::int32_t);
+
+// The Pixtral vision tower: q|k|v [6144, 2048], the attention output [2048, 2048], gate|up
+// [12288, 2048], down [2048, 6144], the patch merger [2048, 8192] and the adapter [3072, 2048],
+// [3072, 3072], at an image's patch widths (hundreds to ~13,600 columns; the MLP in passes of
+// 1,024). They took the generic tiled GEMM, 80 % of an encode; the TMA kernel computes the
+// same bits (see above). 128 x 128 grouped tiles from T = 513, 64 x 128 row-fast below.
+template <int Rows, int K>
+Bf16Launch select_bf16_mistral5_vision(std::int32_t tokens) {
+    if (tokens <= kGenericMaxTokens) return launch_bf16_generic;
+    if (tokens >= kWideTileMinTokens) return launch_bf16_tma_mma<TmaR128T128K64S2>;
+    return launch_bf16_tma_mma<TmaR64T128K64S2>;
+}
+
+template Bf16Launch select_bf16_mistral5_vision<6144, 2048>(std::int32_t);
+template Bf16Launch select_bf16_mistral5_vision<2048, 2048>(std::int32_t);
+template Bf16Launch select_bf16_mistral5_vision<12288, 2048>(std::int32_t);
+template Bf16Launch select_bf16_mistral5_vision<2048, 6144>(std::int32_t);
+template Bf16Launch select_bf16_mistral5_vision<2048, 8192>(std::int32_t);
+template Bf16Launch select_bf16_mistral5_vision<3072, 2048>(std::int32_t);
+template Bf16Launch select_bf16_mistral5_vision<3072, 3072>(std::int32_t);
 } // namespace ninfer::ops::detail

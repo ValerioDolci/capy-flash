@@ -6,18 +6,19 @@
 //   local layers   K/V BF16 on a cyclic ring of window + kKvStateMaxDrafts positions (RingKv, one
 //                  ring layer per local layer, slot x mod capacity holds position x)
 //   global layers  K/V BF16 of every position in page-major planes [D, 64, Hkv_r, pages] read
-//                  through a block table; at one lane the table is the identity
+//                  through a block table; at one lane without a pool the table is the identity
 //
 // No other state is recurrent: every K/V row is written before a call reads it, and reset()
 // clears only the batch row.
 //
-// With `lanes` > 1 the state holds that many sequences: the rings have one lane each, the global
+// With `lanes` > 1 the state holds that many sequences: the rings have one lane each and the global
 // planes hold `pages` pages per lane (lane l's row of the block table maps page p to l * pages +
-// p) or, with a pool of `pool_pages`, the pool's pages, which a lane's table row maps as the
-// caller assigns them (map_pages); the forward's batch row b reads the lane in rows()[b] for its
-// ring lane and its table row. At tp 2 each rank holds its own KvState over its KV heads. The
-// layout is planned into a caller-owned backing (LayoutBuilder), like the engine's other fixed
-// state, the rings first: they are one contiguous range (an anchor image).
+// p); the forward's batch row b reads the lane in rows()[b] for its ring lane and its table row.
+// With a pool of `pool_pages` (any number of lanes) the planes hold the pool's pages instead, which
+// a lane's table row maps as the caller assigns them (map_pages), so pages no lane maps can keep
+// the global K/V of sequences that do not run. At tp 2 each rank holds its own KvState over its KV
+// heads. The layout is planned into a caller-owned backing (LayoutBuilder), like the engine's other
+// fixed state. A state image is a copy of one lane's rings (lane_rings).
 
 #include "core/layout.h"
 #include "core/tensor.h"
@@ -55,7 +56,7 @@ struct KvStateLayout {
     std::uint32_t max_context = 0; // positions a sequence may reach
     std::uint32_t lanes       = 1; // sequences held
     std::uint32_t pages       = 0; // per global layer and lane (a lane's table row)
-    std::uint32_t pool_pages  = 0; // > 0: the planes' pages, shared by the lanes
+    std::uint32_t pool_pages  = 0; // > 0: the planes' pages, mapped by the caller (map_pages)
     // Per layer: the ring layer or the global plane index.
     std::vector<LayerKind> kinds;
     std::vector<std::uint32_t> index;
@@ -64,14 +65,24 @@ struct KvStateLayout {
     TensorRegion table;                           // I32 [pages, lanes]
     TensorRegion row;                             // I32 [lanes]: the batch rows' lanes
     TensorRegion arrivals; // I32: the attention Ops' coordination words, zero between calls
-    // The rings' one contiguous byte range (empty without local layers).
-    std::size_t ring_begin = 0;
-    std::size_t ring_end   = 0;
-    std::size_t bytes      = 0;
+    std::size_t bytes = 0;
 };
 
+struct ByteRange {
+    std::size_t offset = 0;
+    std::size_t bytes  = 0;
+};
+
+// The backing's bytes that hold lane `lane`'s rings, in layout order: one range at one lane, one
+// per ring plane at more, whose last axis is the lane. Every lane's are the same bytes long.
+[[nodiscard]] std::vector<ByteRange> lane_rings(const KvStateLayout& layout, std::uint32_t lane);
+
+// The backing's bytes that hold page `page` of the global planes, one range per plane in layout
+// order. Every page's are the same bytes long.
+[[nodiscard]] std::vector<ByteRange> page_ranges(const KvStateLayout& layout, std::uint32_t page);
+
 // Plans the state of one rank for `lanes` sequences of up to `max_context` positions each, their
-// global K/V in `pool_pages` shared pages when given (lanes > 1). `config` is the rank's geometry
+// global K/V in a pool of `pool_pages` pages when given. `config` is the rank's geometry
 // (execution/tp.h shard_text_config at tp 2).
 [[nodiscard]] KvStateLayout plan_kv_state(LayoutBuilder& builder, const TextConfig& config,
                                           std::uint32_t max_context, std::uint32_t lanes = 1,
@@ -96,9 +107,10 @@ public:
     // only; with more, the caller writes the rows' lanes before every call.
     void reset(cudaStream_t stream) const;
 
-    // With a pool: lane `lane`'s table row maps its pages 0.. to `pages` (pool page indices);
+    // With a pool: lane `lane`'s table row maps its pages first.. to `pages` (pool page indices);
     // synchronous.
-    void map_pages(std::uint32_t lane, std::span<const std::int32_t> pages) const;
+    void map_pages(std::uint32_t lane, std::uint32_t first,
+                   std::span<const std::int32_t> pages) const;
 
     [[nodiscard]] bool global(std::uint32_t layer) const;
     // The K/V of a local layer (ring) or of a global layer (pages); the other kind throws.

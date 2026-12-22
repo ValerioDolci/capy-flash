@@ -93,7 +93,7 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& predecessor_codebook, const Tensor& successor_codebook,
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
-                             cudaStream_t stream) {
+                             cudaStream_t stream, CandidateDraw draw) {
     const std::int32_t batch_size = candidate_ids.ne[2];
     const std::int32_t kSteps     = candidate_ids.ne[1];
     if (kSteps < 1 || kSteps > 15)
@@ -124,7 +124,7 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
 
     detail::candidate_selector_path_dispatch(
         candidate_ids, unary_scores, projected_hidden, anchors, predecessor_codebook,
-        successor_codebook, base_positions, configs, drafts, proposal_q, workspace, stream);
+        successor_codebook, base_positions, configs, draw, drafts, proposal_q, workspace, stream);
 }
 
 } // namespace ninfer::ops

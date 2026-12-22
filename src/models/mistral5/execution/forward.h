@@ -72,6 +72,13 @@ struct ForwardColumns {
     // Speculative verification (W columns per lane): GDP writes its records instead of its
     // state; the commit folds the accepted prefix (GdpReplayFoldPlan).
     const GdnReplayRecords* replay_records = nullptr;
+    // A prefill chunk across rewrite execution frontiers: the chunk-relative columns where the
+    // GDP recurrence restarts (sorted, inside (0, width)); the rest of the block runs once.
+    std::span<const std::int32_t> gdp_restarts;
+    // A prefill chunk with image rows: the merged embeddings BF16 [H, V] that replace the token
+    // embeddings of the chunk's columns `image_columns` (I32 [V]); null otherwise.
+    const Tensor* image_rows    = nullptr;
+    const Tensor* image_columns = nullptr;
 };
 
 // Teacher-forcing and diagnostic taps (execution/m5_tfdump.h): called with the rank-0 tensors
@@ -318,7 +325,8 @@ private:
     struct Buffers {
         RankTensors x_mix, sc, x_ffn, u_mix, ffn_out, routed, staging; // M, BF16 [H,T]
         RankTensors ids, weights, latent, partial;                     // R: [k,T] I32/FP32, [L,T]
-        RankTensors partial_staging;                                   // M: X1 staging FP32 [L,T]
+        RankTensors route_work; // R: router FP32 [2E,T] (T <= kMoeSigmoidRouteWorkspaceMaxColumns)
+        RankTensors partial_staging; // M: X1 staging FP32 [L,T]
     };
 
     Buffers buffers();

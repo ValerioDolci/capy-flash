@@ -30,6 +30,7 @@
 // one mapped page-locked host copy (LoadOptions::embedding_host). Exit 77 without the artifact or
 // the CUDA devices.
 
+#include "core/settled_copy.h"
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/decode_graph.h"
@@ -530,8 +531,7 @@ private:
             positions_[r]->copy_from_host(positions.data(), positions.size() * 4);
             if (lanes_ > 1) {
                 const Tensor device = state_[r]->rows(std::int32_t(rows.size()));
-                CUDA_CHECK(
-                    cudaMemcpy(device.data, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice));
+                CUDA_CHECK(ninfer::try_copy_to_device(device.data, rows.data(), rows.size() * 4));
             }
         }
     }

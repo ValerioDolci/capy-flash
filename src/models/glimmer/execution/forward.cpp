@@ -39,8 +39,8 @@ std::size_t forward_workspace_bytes(const TextConfig& config,
         plan[r].work       = &builders[r];
         plan[r].device     = ranks[r].device;
     }
-    // One row of max_tokens columns covers the buffers of every narrower call and of max_rows
-    // rows of one column (whose columns are no more than max(max_tokens, max_rows)).
+    // One row of max_tokens columns covers the buffers of every narrower call and of every call of
+    // several rows (whose columns are no more than max(max_tokens, max_rows)).
     ForwardBounds planned = bounds;
     planned.max_tokens    = std::max(bounds.max_tokens, bounds.max_rows);
     Forward<WorkspaceLayoutBuilder> forward(config, plan, width, {}, planned);

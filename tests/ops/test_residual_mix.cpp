@@ -7,6 +7,7 @@
 // bit equal to the same column called alone. Every source count 1..9, Q 1..4, T 1..16, the state
 // advanced in place (T = 1) and recorded (any T), a width that is a multiple of the CTA and one
 // that is not.
+#include "core/settled_copy.h"
 #include "ninfer/ops/depth_attention.h"
 #include "ninfer/ops/residual_f32.h"
 #include "ninfer/ops/residual_mix.h"
@@ -56,11 +57,11 @@ struct Buffer {
         if (dtype == DType::FP32) {
             std::vector<float> h(count);
             for (auto& v : h) v = next_uniform() * scale;
-            cudaMemcpy(p, h.data(), bytes, cudaMemcpyHostToDevice);
+            ninfer::copy_to_device(p, h.data(), bytes);
         } else {
             std::vector<std::uint16_t> h(count);
             for (auto& v : h) v = to_bf16(next_uniform() * scale);
-            cudaMemcpy(p, h.data(), bytes, cudaMemcpyHostToDevice);
+            ninfer::copy_to_device(p, h.data(), bytes);
         }
     }
 

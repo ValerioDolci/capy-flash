@@ -1,6 +1,7 @@
 #include "models/inkling2/state/visit_state.h"
 
 #include "core/device.h"
+#include "core/settled_copy.h"
 #include "ninfer/ops/short_conv.h"
 
 #include <algorithm>
@@ -127,8 +128,7 @@ VisitState::VisitState(DeviceSpan backing, const VisitStateLayout& layout)
     // pool page 0 until map_pages.
     std::vector<std::int32_t> identity(std::size_t(layout_.pages) * layout_.lanes, 0);
     if (layout_.pool_pages == 0) { std::iota(identity.begin(), identity.end(), 0); }
-    CUDA_CHECK(cudaMemcpy(table_.data, identity.data(), identity.size() * sizeof(std::int32_t),
-                          cudaMemcpyHostToDevice));
+    copy_to_device(table_.data, identity.data(), identity.size() * sizeof(std::int32_t));
     CUDA_CHECK(cudaDeviceSynchronize());
 }
 
@@ -189,9 +189,8 @@ void VisitState::map_pages(std::uint32_t lane, std::span<const std::int32_t> pag
         throw std::logic_error("Inkling 2 visit state: pages outside the pool or the lane");
     }
     if (pages.empty()) { return; }
-    CUDA_CHECK(
-        cudaMemcpy(static_cast<std::int32_t*>(table_.data) + std::size_t(lane) * layout_.pages,
-                   pages.data(), pages.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice));
+    copy_to_device(static_cast<std::int32_t*>(table_.data) + std::size_t(lane) * layout_.pages,
+                   pages.data(), pages.size() * sizeof(std::int32_t));
 }
 
 Tensor VisitState::rows(std::int32_t count) const {

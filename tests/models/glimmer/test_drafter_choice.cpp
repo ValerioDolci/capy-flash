@@ -10,7 +10,12 @@
 //    acceptance alone gives only a few rounds;
 // 3. at the longest context, where a round costs more than its expected tokens, a request starts
 //    with ordinary steps, and its first probe waits for the same share;
-// 4. a calibration that makes long rounds cheap makes rounds pay there.
+// 4. a calibration that makes long rounds cheap makes rounds pay there;
+// 5. rows that step together: one row chooses as alone; a round pays by the sum of the rows'
+// tokens,
+//    each bounded by the drafts it verifies, so a row that accepts nothing still drafts beside one
+//    that accepts, and rows that verify none do not; a probe waits for the row that drafted last;
+//    a round of fewer drafts never lowers the mean of a row that accepted them all.
 
 #include "models/glimmer/program/drafter_choice.h"
 
@@ -124,12 +129,15 @@ int main() {
         }
         {
             DrafterChoice choice;
-            const double gap = probe_gap(table, longest, choice.mean());
-            require(gap > 1.0, "the table's longest context makes rounds too dear");
+            StepCosts dear;
+            dear.calibrate(StepKind::Round, longest, 4.5 * kCosts.back().step);
+            dear.calibrate(StepKind::Ordinary, longest, kCosts.back().step);
+            const double gap = probe_gap(dear, longest, choice.mean());
+            require(gap > 1.0, "these costs make long rounds too dear");
             std::uint32_t first = 0;
-            while (!choice.choose(longest, table)) { ++first; }
+            while (!choice.choose(longest, dear)) { ++first; }
             require(first >= gap && first <= gap + 1.0,
-                    "a long request starts with ordinary steps and probes after " +
+                    "such a request starts with ordinary steps and probes after " +
                         std::to_string(gap) + " of them, not " + std::to_string(first));
         }
         {
@@ -138,6 +146,57 @@ int main() {
             cheap.calibrate(StepKind::Ordinary, longest, kCosts.back().step);
             DrafterChoice choice;
             require(choice.choose(longest, cheap), "cheap long rounds pay");
+        }
+        {
+            using Row = DrafterChoice::Row;
+            // One row, step by step, as a lane alone.
+            for (const std::uint32_t position : {shortest, longest}) {
+                DrafterChoice alone, row;
+                for (std::uint32_t i = 0; i < 900; ++i) {
+                    const Row rows[] = {{&row, 7}};
+                    const bool round = alone.choose(position, table);
+                    require(DrafterChoice::choose(rows, position, table) == round,
+                            "one row chooses otherwise than a lane alone");
+                    if (!round) { continue; }
+                    alone.observe(i % 4 / 3);
+                    row.observe(i % 4 / 3, 7);
+                }
+                require(alone.steps() > 0 && alone.steps() == row.steps() &&
+                            alone.rounds() == row.rounds() && near(alone.mean(), row.mean()),
+                        "one row counts otherwise than a lane alone");
+            }
+            // Two rows at 20 ms a round and 10 ms a step: a round pays from 4 tokens on.
+            StepCosts pair;
+            pair.calibrate(StepKind::Round, shortest, 20.0);
+            pair.calibrate(StepKind::Ordinary, shortest, 10.0);
+            const auto lane = [](std::uint32_t accepted) {
+                DrafterChoice choice;
+                for (int i = 0; i < 400; ++i) { choice.observe(accepted); }
+                return choice;
+            };
+            DrafterChoice good = lane(5), bad = lane(0);
+            const Row both[] = {{&good, 7}, {&bad, 7}};
+            require(DrafterChoice::choose(both, shortest, pair), "5 + 0 drafts pay for two rows");
+            const Row ends[] = {{&good, 1}, {&bad, 7}};
+            require(!DrafterChoice::choose(ends, shortest, pair), "1 + 0 drafts do not");
+            require(good.steps() == 1 && bad.steps() == 1 && good.rounds() == 1 &&
+                        bad.rounds() == 1,
+                    "every row counts the steps of all");
+            // The probe: both lanes' ordinary steps cover it, from the one that drafted last on.
+            DrafterChoice first = lane(0), second = lane(0);
+            const Row waiting[] = {{&first, 7}};
+            for (int i = 0; i < 50; ++i) { (void)DrafterChoice::choose(waiting, shortest, pair); }
+            const Row probed[]  = {{&first, 7}, {&second, 7}};
+            std::uint32_t steps = 0;
+            while (!DrafterChoice::choose(probed, shortest, pair)) { ++steps; }
+            // 20 ms for the two tokens that two rows take 10 ms for: 10 ms at 1 % of the steps.
+            require(steps >= 99 && steps <= 101,
+                    "a probe of two rows after " + std::to_string(steps) + " steps");
+            const double before = good.mean();
+            good.observe(3, 3);
+            require(near(good.mean(), before), "three drafts of three lower a mean of 5");
+            good.observe(2, 3);
+            require(good.mean() < before, "two drafts of three do not lower it");
         }
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());

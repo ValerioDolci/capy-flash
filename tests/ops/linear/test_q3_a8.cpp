@@ -13,6 +13,7 @@
 //       SwiGLU within 2^-8 relative + 2^-20 absolute of the emulated silu(g) * u (device expf);
 //   (3) repeated launches are bitwise identical; T < 64 never takes an A8 route (== route 1).
 // NINFER_Q3_BENCH=1 adds a timing table (routes 1/2/3 at T = 512, 2048, 4096; 27B and TP2 shapes).
+#include "core/settled_copy.h"
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
@@ -213,8 +214,7 @@ std::vector<std::uint16_t> call(Kind kind, const HostQ3& h, const DeviceBytes& d
         if (kind == Kind::Linear) {
             detail::q3_linear_dispatch(tx, w, to, nullptr, q3ws);
         } else {
-            cuda_ok(cudaMemcpy(d.p, residual.data(), residual.size() * 2, cudaMemcpyHostToDevice),
-                    "r");
+            cuda_ok(ninfer::try_copy_to_device(d.p, residual.data(), residual.size() * 2), "r");
             detail::q3_linear_add_dispatch(tx, w, to, nullptr, q3ws);
         }
         cuda_ok(cudaDeviceSynchronize(), "call");
@@ -276,7 +276,7 @@ void check(Kind kind, const HostQ3& h, const DeviceBytes& dw, int t, bool emulat
     const auto x        = make_x(h.k, t, 7000u + t);
     const auto residual = make_x(h.n, t, 8000u + t);
     DeviceBytes dx(x.size() * 2);
-    cuda_ok(cudaMemcpy(dx.p, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "x");
+    cuda_ok(ninfer::try_copy_to_device(dx.p, x.data(), x.size() * 2), "x");
     const std::size_t need = ws_bytes(h.k, t);
     DeviceBytes ws(need + 256);
     const std::string tag = std::string(kind_name(kind)) + " [" + std::to_string(h.n) + "," +
@@ -342,12 +342,12 @@ void bench() {
     for (const auto& s : shapes) {
         const HostQ3 h = make_q3(s.n, s.k, 99u + s.n);
         DeviceBytes dw(h.payload.size());
-        cuda_ok(cudaMemcpy(dw.p, h.payload.data(), h.payload.size(), cudaMemcpyHostToDevice), "w");
+        cuda_ok(ninfer::try_copy_to_device(dw.p, h.payload.data(), h.payload.size()), "w");
         const Weight w = device_weight(h, dw);
         for (int t : {512, 2048, 4096}) {
             const auto x = make_x(s.k, t, 5u);
             DeviceBytes dx(x.size() * 2), dout(static_cast<std::size_t>(s.n) * t * 2);
-            cuda_ok(cudaMemcpy(dx.p, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "x");
+            cuda_ok(ninfer::try_copy_to_device(dx.p, x.data(), x.size() * 2), "x");
             cuda_ok(cudaMemset(dout.p, 0, static_cast<std::size_t>(s.n) * t * 2), "o");
             const std::size_t need = ws_bytes(s.k, t);
             DeviceBytes ws(need + 256);
@@ -429,7 +429,7 @@ int main() {
     for (const auto& s : shapes) {
         const HostQ3 h = make_q3(s.n, s.k, 11u * s.n + s.k);
         DeviceBytes dw(h.payload.size());
-        cuda_ok(cudaMemcpy(dw.p, h.payload.data(), h.payload.size(), cudaMemcpyHostToDevice), "w");
+        cuda_ok(ninfer::try_copy_to_device(dw.p, h.payload.data(), h.payload.size()), "w");
         const double macs = static_cast<double>(s.n) * s.k;
         for (int t : {9, 64, 65, 127, 128, 129, 200, 2048}) {
             // Host emulation where it stays cheap (<= ~3e9 MACs).

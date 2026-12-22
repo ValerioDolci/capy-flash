@@ -16,6 +16,7 @@
 // device share stays within moe_slots' W4A4 bound (relative L2 0.18, test_moe_slots kW4A4), the
 // host share within 0.05 (W4A8 measured 0.011-0.013; 4x margin) and their sum within 0.18.
 #include <thread>
+#include "core/settled_copy.h"
 #include "host_moe_fixture.h"
 #include "core/arena.h"
 #include "core/tensor.h"
@@ -121,7 +122,7 @@ void table_and_slices(HostMoeMailboxConfig cfg, const std::vector<HostExpertLaye
     CK(cudaMalloc(&dalpha, nr * 4));
     CK(cudaMalloc(&dids, nr * 4));
     CK(cudaMalloc(&dtable, static_cast<std::size_t>(L) * E * 4));
-    CK(cudaMemcpy(dx, xs.data(), nx * 2, cudaMemcpyHostToDevice));
+    CK(ninfer::try_copy_to_device(dx, xs.data(), nx * 2));
     HostMoeMailbox mailbox(cfg, layers);
     cudaStream_t s;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
@@ -159,10 +160,10 @@ void table_and_slices(HostMoeMailboxConfig cfg, const std::vector<HostExpertLaye
                 alpha[r * K + k] = w(rng);
             }
         }
-        CK(cudaMemcpy(dids, ids.data(), nr * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dalpha, alpha.data(), nr * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dtable, table.data(), table.size() * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dyf, y0s.data(), nx * 4, cudaMemcpyHostToDevice));
+        CK(ninfer::try_copy_to_device(dids, ids.data(), nr * 4));
+        CK(ninfer::try_copy_to_device(dalpha, alpha.data(), nr * 4));
+        CK(ninfer::try_copy_to_device(dtable, table.data(), table.size() * 4));
+        CK(ninfer::try_copy_to_device(dyf, y0s.data(), nx * 4));
         // A cudaMemcpy from pageable memory may return before its DMA lands, and the non-blocking
         // stream s does not wait for the default stream: settle the uploads before the launch.
         CK(cudaDeviceSynchronize());
@@ -401,8 +402,8 @@ void split_shares(HostMoeMailboxConfig cfg, const LayerData& data, const std::ve
     __nv_bfloat16* dx = nullptr;
     CK(cudaMalloc(&d13, 4 * 2 * E));
     CK(cudaMalloc(&d2, 4 * E));
-    CK(cudaMemcpy(d13, layer.gate_up.divisors, 4 * 2 * E, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d2, layer.down.divisors, 4 * E, cudaMemcpyHostToDevice));
+    CK(ninfer::try_copy_to_device(d13, layer.gate_up.divisors, 4 * 2 * E));
+    CK(ninfer::try_copy_to_device(d2, layer.down.divisors, 4 * E));
     CK(cudaMalloc(&dyf, 4 * T * H));
     CK(cudaMalloc(&dz, 4 * T * H));
     CK(cudaMalloc(&ds, 4 * T * H));
@@ -416,7 +417,7 @@ void split_shares(HostMoeMailboxConfig cfg, const LayerData& data, const std::ve
     CK(cudaMalloc(&dx, 2 * T * H));
     std::vector<std::int32_t> ident(E);
     for (int e = 0; e < E; ++e) ident[e] = e;
-    CK(cudaMemcpy(dident, ident.data(), 4 * E, cudaMemcpyHostToDevice));
+    CK(ninfer::try_copy_to_device(dident, ident.data(), 4 * E));
     ninfer::WorkspaceArena work(nops::moe_slots_nvfp4_workspace_bytes(nops::kMoeFlashNext, T));
     cudaStream_t s;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
@@ -503,11 +504,11 @@ void split_shares(HostMoeMailboxConfig cfg, const LayerData& data, const std::ve
             for (auto v : x) xmax = std::max(xmax, std::abs(static_cast<double>(from_bf16(v))));
             x_divisor = static_cast<float>(448.0 * 6.0 / xmax);
             h_divisor = oracle.hmax > 0 ? static_cast<float>(448.0 * 6.0 / oracle.hmax) : 2000.0F;
-            CK(cudaMemcpy(dx, x.data(), 2 * T * H, cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(dids, ids.data(), 4 * T * K, cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(dalpha, alpha.data(), 4 * T * K, cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(dtable, table.data(), 4 * E, cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(dyf, y0.data(), 4 * T * H, cudaMemcpyHostToDevice));
+            CK(ninfer::try_copy_to_device(dx, x.data(), 2 * T * H));
+            CK(ninfer::try_copy_to_device(dids, ids.data(), 4 * T * K));
+            CK(ninfer::try_copy_to_device(dalpha, alpha.data(), 4 * T * K));
+            CK(ninfer::try_copy_to_device(dtable, table.data(), 4 * E));
+            CK(ninfer::try_copy_to_device(dyf, y0.data(), 4 * T * H));
             // Pageable uploads may still be in flight; s does not wait for the default stream.
             CK(cudaDeviceSynchronize());
             mailbox.clear_route_flags();
@@ -744,11 +745,11 @@ void idle_wake(const HostMoeMailboxConfig& cfg, const std::vector<HostExpertLaye
     CK(cudaMalloc(&dalpha, nr * 4));
     CK(cudaMalloc(&dids, nr * 4));
     CK(cudaMalloc(&dslot, nr * 4));
-    CK(cudaMemcpy(dx, x.data(), nx * 2, cudaMemcpyHostToDevice));
+    CK(ninfer::try_copy_to_device(dx, x.data(), nx * 2));
     const Routing r = route(L, T, K, E, rng, false);
-    CK(cudaMemcpy(dids, r.ids.data(), nr * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dslot, r.slot.data(), nr * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dalpha, r.alpha.data(), nr * 4, cudaMemcpyHostToDevice));
+    CK(ninfer::try_copy_to_device(dids, r.ids.data(), nr * 4));
+    CK(ninfer::try_copy_to_device(dslot, r.slot.data(), nr * 4));
+    CK(ninfer::try_copy_to_device(dalpha, r.alpha.data(), nr * 4));
     CK(cudaDeviceSynchronize());
     {
         HostMoeMailbox mailbox(cfg, layers);
@@ -850,7 +851,7 @@ int main() {
     CK(cudaMalloc(&dalpha, nr * 4));
     CK(cudaMalloc(&dids, nr * 4));
     CK(cudaMalloc(&dslot, nr * 4));
-    CK(cudaMemcpy(dx, x.data(), nx * 2, cudaMemcpyHostToDevice));
+    CK(ninfer::try_copy_to_device(dx, x.data(), nx * 2));
 
     {
         HostMoeMailbox mailbox(cfg, layers);
@@ -876,11 +877,11 @@ int main() {
         int compared = 0;
         for (int replay = 0; replay < 4; ++replay) {
             const Routing r = route(L, T, K, E, rng, true);
-            CK(cudaMemcpy(dids, r.ids.data(), nr * 4, cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(dslot, r.slot.data(), nr * 4, cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(dalpha, r.alpha.data(), nr * 4, cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(dy, y0.data(), nx * 2, cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(dyf, y0f.data(), nx * 4, cudaMemcpyHostToDevice));
+            CK(ninfer::try_copy_to_device(dids, r.ids.data(), nr * 4));
+            CK(ninfer::try_copy_to_device(dslot, r.slot.data(), nr * 4));
+            CK(ninfer::try_copy_to_device(dalpha, r.alpha.data(), nr * 4));
+            CK(ninfer::try_copy_to_device(dy, y0.data(), nx * 2));
+            CK(ninfer::try_copy_to_device(dyf, y0f.data(), nx * 4));
             // Pageable uploads may still be in flight; s does not wait for the default stream.
             CK(cudaDeviceSynchronize());
             mailbox.clear_trace();
@@ -933,9 +934,9 @@ int main() {
         Routing r = route(L, T, K, E, rng, false);
         for (int t = 0; t < T; ++t) r.slot[(2 * T + t) * K] = -1;
         r.ids[2 * T * K] = E + 5; // layer 2, token 0
-        CK(cudaMemcpy(dids, r.ids.data(), nr * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dslot, r.slot.data(), nr * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dy, y0.data(), nx * 2, cudaMemcpyHostToDevice));
+        CK(ninfer::try_copy_to_device(dids, r.ids.data(), nr * 4));
+        CK(ninfer::try_copy_to_device(dslot, r.slot.data(), nr * 4));
+        CK(ninfer::try_copy_to_device(dy, y0.data(), nx * 2));
         CK(cudaDeviceSynchronize());
         CK(cudaGraphLaunch(exec, s));
         CK(cudaStreamSynchronize(s)); // must not hang

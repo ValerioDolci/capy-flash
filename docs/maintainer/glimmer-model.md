@@ -25,7 +25,7 @@ for the output format, `quantization/modelopt.py` for the NVFP4 semantics), with
 |---|---|
 | Text generation and CausalScoring through the public Engine (`ninfer-serve`, `ninfer`, `ninfer-perplexity`) | Images and video (the checkpoint's vision tower is not converted) |
 | `--tp 2` on compute capability 12.0 for the released model; `--tp 1` for artifacts that fit one board (the synthetic test artifact) | `--kv-dtype` other than `bf16` |
-| `--max-concurrency 1` with the context cache; `2` to `16` with `--no-prefix-reuse` ([Several requests](#several-requests)) | More than 16 requests at a time; a Host or disk tier of the context cache |
+| `--max-concurrency 1` to `16`, with the context cache or without (`--no-prefix-reuse`) ([Several requests](#several-requests)) | More than 16 requests at a time; a Host or disk tier of the context cache |
 | Speculative decoding with the artifact's DFlash2 drafter (component `dflash2`): `--spec dflash2 --draft-tokens 1..15`, or a round or an ordinary step chosen for every step, `--spec auto --draft-tokens 1..7` ([Choosing the step](#choosing-the-step---spec-auto)) | `--spec mtp`, `--lm-head-draft` |
 | Greedy decoding and host sampling from the FP32 logits (temperature, top-k up to 64, top-p, min-p, presence and frequency penalties) | Structured output and grammars, `--mask-scripts`, loop contrast |
 | Tool calls, reasoning effort, thinking budget, stop tokens and strings | `tool_choice` other than automatic (`required`, allowed names, `parallel=false`, strict constraints); the reasoning EOS guard |
@@ -161,13 +161,14 @@ Each rank owns a `KvState` ([`state/kv_state.h`](../../src/models/glimmer/state/
   global pages are rewritten from the frontier.
 - The global K/V costs 13 layers × 2 × 128 × 2 bytes = 6,656 bytes per token on each rank at `--tp 2`; the rings
   do not grow with the context.
-- The pool holds one lane of `--max-context` positions, or with several lanes the pages of `--kv-capacity` tokens,
-  given to a request at admission (prompt, output limit, a round's drafts and one position more); there
-  `--kv-capacity auto` sizes it from the free memory after the weights.
+- The pool holds `--max-context` positions, or with several lanes the pages of `--kv-capacity` tokens; there
+  `--kv-capacity auto` sizes it from the free memory after the weights. With the context cache the running requests
+  share it with the kept conversations ([Context cache](#context-cache)); without it several lanes give a request all
+  its pages at admission (prompt, output limit, a round's drafts and one position more).
 - On two 16 GB boards with `--profile muse-glimmer` (the token embedding in host memory, the drafter loaded) the
-  startup line reports 5.48 GiB of runtime and 1.89 GiB free per rank at the profile's 786,432 tokens;
-  at the checkpoint's 1,048,576, 7.11 GiB of runtime and about 0.25 GiB free (the difference is the global pages,
-  262,144 × 6,656 bytes).
+  startup line reports, with one state image of the context cache, 5.48 GiB of runtime and 1.89 GiB free per rank at
+  the profile's 786,432 tokens; at the checkpoint's 1,048,576, 7.11 GiB of runtime and about 0.25 GiB free (the
+  difference is the global pages, 262,144 × 6,656 bytes). The further images come out of the free memory.
 
 ## Execution
 
@@ -190,7 +191,8 @@ Each rank owns a `KvState` ([`state/kv_state.h`](../../src/models/glimmer/state/
 
 - The feed-forward parents run A4 only above 16 columns (prompt chunks); decode and verification stay A16.
 - Prompt chunks (`--prefill-chunk`) run eagerly on one lane. A single-token decode replays one captured graph, and a
-  decode step of B lanes runs as one forward of B rows with one captured graph per B.
+  decode step of B lanes runs as one forward of B rows with one captured graph per B, as does a round of drafts of B
+  lanes ([Several rows](#several-rows)).
 - Steps 6 and 11 are one `glimmer_norm_residual_norm` each (the post norm, the add and the next norm).
 - At `--tp 2` without P2P a prompt chunk of at least 768 tokens runs as its two halves (`prefill_overlap_split`: the
   first a multiple of 128, both at least 384), issued block by block (attention A, attention B, FFN A, FFN B, ...;
@@ -199,41 +201,161 @@ Each rank owns a `KvState` ([`state/kv_state.h`](../../src/models/glimmer/state/
   (`allreduce_sum_receive`) and its residual step adds the two partials as the combine does, so one half's exchange
   overlaps the other half's compute with the bits of the chunk as one call.
 - Rows past the vocabulary come out of the head as −inf. A greedy row takes the argmax of the FP32 logits on the GPU;
-  a row with sampling or penalties copies its logits to the host sampler.
+  a row with sampling or penalties copies its logits to the host sampler
+  ([`core/host_sampler.h`](../../src/core/host_sampler.h)), which draws at a temperature by adding to each kept token's
+  `logit / T` a Gumbel noise that is a pure function of (seed, position, token)
+  ([`core/gumbel_noise.h`](../../src/core/gumbel_noise.h)) and taking the largest: a draw from the kept distribution.
 
 ### Several requests
 
-With `--max-concurrency` above 1 (and `--no-prefix-reuse`) the lanes share the pool of global pages; each lane owns
-its rings and its block-table row, and a call writes only its rows' lanes. The context cache keeps one lane's
-sequence, so `validate_options` refuses a `--max-concurrency` above 1 with it on: `Glimmer with --max-concurrency above
-1 has no context cache: pass --no-prefix-reuse`.
+With `--max-concurrency` above 1 the lanes share the pool of global pages; each lane owns its rings and its
+block-table row, and a call writes only its rows' lanes. The context cache keeps conversations beside the running
+requests, in the same pool. With the drafter each lane also owns the drafter's context and pending features: at
+`--tp 2` 20,971,520 + 4,259,840 bytes (24.06 MiB) per lane and rank.
+
+### Context cache
+
+The Program ([`program/program_impl.cpp`](../../src/models/glimmer/program/program_impl.cpp)) keeps the finished
+conversations on the device while the page pool and the state images last. The common resource manager
+catalogues each as one private continuation with two checkpoints, and the leading blocks they start with as shared
+prefixes ([below](#shared-leading-blocks)):
+
+- the **endpoint**, every executed token;
+- the **prompt anchor**, the state after the prompt, from which a turn that changes or drops the last answer resumes.
+
+| What | Where |
+|---|---|
+| Global K/V of both checkpoints | the conversation's pool pages, trimmed to its executed tokens when its request finishes; they stay in place and only change owner, or have several (those of a shared leading block) |
+| The lane's rings and the drafter's context of a checkpoint | one state image, which any lane can take: at `--tp 2` 43,450,368 bytes of rings and 20,971,520 of drafter context (without a drafter only the rings) per rank, and 425,984 for one page of global K/V when leading blocks are shared |
+| Endpoint of the last conversation that ran in a lane | the lane itself, until another conversation takes it; continuing it there copies nothing |
+
+- A request that continues a conversation takes over its pages, restores the checkpoint's image, and is catalogued in
+  its place when it finishes. An image is copied stream-ordered on every rank after the drafter has consumed its
+  pending features, so a resume computes the bits of a resume in the lane. A copy covers one lane's rings
+  (`lane_rings`): the other lanes write on between two of their steps.
+- One request continues a conversation: another that asks for it at the same moment starts from the shared leading
+  block, or from the root.
+- A request that continues a conversation goes to the lane that still holds its endpoint. Any other goes to a free lane
+  without one, or to the one whose endpoint is the cheapest to move (`admission_lane`): it moves to an image.
+- `--device-state-slots` counts the images. `resolve_context_memory`
+  ([`program/state_images.h`](../../src/models/glimmer/program/state_images.h)) takes as many as fit beside the pool
+  with 192 MiB kept free, 64 MiB for the first one (or `--vram-headroom-mib` with `--kv-capacity auto`, whose pool takes
+  what the images leave). A pool that fits without images starts without: a conversation is then kept only in its lane.
+  With one lane two conversations alternate from their endpoints with three images and from their prompt anchors with
+  two; with one image the cache holds one conversation. A request admitted while the running ones hold every image has
+  no prompt anchor.
+- Admission takes the pages of the prompt and of one `--kv-lease-window` of output, not of the whole output limit, and
+  leaves every running request its next window. A decode step that comes near the end of its pages first extends them
+  by another window; when the pool is short the Engine releases idle conversations (`device_kv_lease_shortfall`). The
+  pool holds at least `--max-context` positions, so with one lane a running answer always gets its pages. With several,
+  once no conversation is left to release, an answer goes on to the end of the pages it holds and ends there with
+  `kv_cache_capacity`, unless pages come back first (`device_kv_lease_settlement_tokens`); no request is admitted in
+  the meantime.
+- When pages or images do not suffice for an admission, the pressure session
+  ([`program/pressure_planner.cpp`](../../src/models/glimmer/program/pressure_planner.cpp)) offers the common planner
+  every combination of evicting a conversation or a shared block and reducing a conversation to one checkpoint (its
+  prompt anchor, or its endpoint while a lane the request does not take still holds it), down to evicting all but the
+  source; the planner picks the cheapest to prefill again, aged by how long nobody returned to it. A request with a
+  one-token output limit is catalogued as disposable and goes before the conversations.
+- A cancelled request is catalogued with what it had run. A failed call clears the cache: every page and image returns.
+- [`test_context_cache.cpp`](../../tests/models/glimmer/test_context_cache.cpp) runs the Program and the resource
+  manager over a model of the execution on the CPU, with one lane and with several; `test_prefix_reuse.cpp` compares
+  resumed and cold answers on the GPUs.
+
+### Shared leading blocks
+
+The leading block of a chat prompt is its system block: identity, tools, effort and the system message
+(`PromptLayout::leading_frontier`). Conversations that start with the same one read it once.
+
+- The prefill of a prompt whose leading block has at least 1,024 tokens (`kSharedPrefixTokens`) ends a chunk at the
+  block's end, whether anybody shares it or not and also with prefix reuse off for the request. A request that starts
+  from the block therefore reads the rest in the chunks it would have from the root, and computes the same bits.
+- At that point the Program offers the state to the common resource manager (`PrefillProgress::capture`), which takes
+  it as one shared prefix, skips it, or first makes room for it (`begin_capture_pressure_planning`). A block nobody has
+  asked for before only takes a free place and a free image; the second conversation that brings it may also take those
+  of what is worth less. The offer needs the Engine's automatic sharing or a client's mark that ends in the block; a
+  mark counts as the Engine's own evidence, without the credit that would keep an idle block from a running answer.
+- The block's full pages stay where they are and have several users: the lane that read them, the block and every
+  sequence that starts from it ([`program/page_pool.h`](../../src/models/glimmer/program/page_pool.h) counts them). A
+  page returns to the pool with its last user. Nobody writes a page that has two: the execution refuses the call, for a
+  round of several rows each row's K + 1 positions. The K/V of a last page that the block fills only in part is in the
+  block's state image, and is copied into a page of the sequence's own.
+- A block takes one image, and there are at most as many blocks as images beyond `--max-concurrency` (and
+  `--max-shared-prefixes`), so every running request has its prompt anchor's. With no image to spare nothing is shared
+  and no chunk ends early.
+- An evicted block frees its image, and its pages once no conversation uses them. A conversation evicted while its
+  block stays costs what follows the block.
+- Requests with the same new block that arrive together: the Engine admits none while another reads its prompt, so the
+  second waits for that. It starts from the block if the first found a free image to keep it in; otherwise it reads the
+  block again and keeps it, and the third starts from there.
+- The block's image has the drafter's context of the lane that read it: a conversation that starts from the block drafts
+  from its first step on, in any lane and beside any other request.
 
 ### Speculative decoding
 
 [`program/speculative/round.cpp`](../../src/models/glimmer/program/speculative/round.cpp) and
 [`draft/dflash2.cpp`](../../src/models/glimmer/draft/dflash2.cpp):
 
-- The forward writes the five target states of every committed column into pending features; the drafter consumes
-  them at the start of the next round: `c = rmsnorm(fc · features, context_norm)` per position, and each drafter layer
+- The forward writes the five target states of every committed column into the lane's pending features; the drafter
+  consumes them at the start of the lane's next round: `c = rmsnorm(fc · features, context_norm)` per position, and each drafter layer
   stores the K/V of `c` (with its key norm and RoPE) in its context ring.
 - A round of K drafts runs the drafter on the 16-column block, takes the candidates from the target's head (raw,
   `glimmer_head` RawBf16), merges the two ranks' top 16 (`vocab_top16_slots`, `allreduce_sum_f32`,
   `vocab_top16_merge`) and runs the candidate selector; the target then verifies K + 1 columns in one forward, from
-  one captured graph per K.
+  one captured graph per number of rows.
 - A greedy row keeps the drafts up to the first one that differs from the target's argmax
   (`speculative_accept_greedy_drafts`). A sampled row draws each verified column on the host from its FP32 logits and
-  keeps the drafts while they equal the draws; the verification is then recommitted to that count.
+  keeps the drafts while they equal the draws; only that many columns then stay pending for the drafter.
+- For a sampled row the drafter draws too: at each position the selector takes the largest of
+  `score / T + noise`, over its 16 candidates, with the noise the host sampler adds to those tokens there
+  (`CandidateDraw::SharedGumbel`). Two distributions drawn with the same noise agree more often than the drafter's most
+  likely token and the draw do. The scores are the raw ones (no multiplier, no softcap), the scale on which the drafter's
+  softmax at temperature 1 predicts the target. The device computes the noise's logarithms with its own FP32 library:
+  within `kGumbelTolerance` of the host's, a difference that can cost a draft and never changes the text, which only the
+  host draws. `NINFER_GLIMMER_DRAFT_DRAW` and `NINFER_GLIMMER_DRAFT_TEMPERATURE`
+  ([diagnostics](../capy-flash/diagnostics.md#6-validation-controlled-execution)) switch the draw for comparisons.
 - Each verified column computes the bits of a decode step (the two-rank shapes, the attention Ops and the head keep
-  one arithmetic per column up to 16 columns), so the greedy text is the same with and without the drafter.
-- With several lanes the drafter follows one lane's sequence: the lane that started while it followed none, until
-  that lane decodes as a row of a multi-row step.
+  one arithmetic per column up to 16 columns), so the text, greedy or sampled with a seed, is the same with and without
+  the drafter and however the tokens are divided into rounds.
+- On the global layers `glimmer_global_attention` reads each tile of 64 keys once for four adjacent columns of a row
+  (`shared_split_kernel`), with the chunks, the order of sums and so the bits of the one-column kernel; one column
+  keeps that kernel.
+- [`program/drafter_context.h`](../../src/models/glimmer/program/drafter_context.h) knows which positions of its
+  sequence every lane's drafter context and every state image hold: a row is drafted only when they end at its frontier
+  and cover the drafter's window of 2,048 positions or start at the root. A conversation resumed without its context
+  decodes without drafts until its lane was fed a whole window again: by prompts and rounds, and by ordinary steps too
+  with `--spec auto` or several lanes.
+
+#### Several rows
+
+The rows of a decode step take one round together, within 16 columns in all
+([`speculative/shape.h`](../../src/models/glimmer/program/speculative/shape.h)): above 16 the feed-forward parents would
+quantize their activations and the text would no longer be the one of ordinary steps.
+
+| Rows | Drafts per row, at most K | Columns at K = 7 |
+|---|---|---|
+| 1 | 15 | 8 |
+| 2 | 7 | 16 |
+| 3 | 4 | 15 |
+| 4 | 3 | 16 |
+| 5 and more | ordinary steps | |
+
+- One forward proposes for all rows (each reads its own lane's context), one verifies them. Every row accepts its own
+  count.
+- Every sampled row's drafts are drawn at its own temperature with the noise of its own seed.
+- Every row has its own extent, the drafts a round may accept of it: none when its lane's context does not cover its
+  frontier, fewer at the end of its output limit. A row without drafts takes its ordinary token from the round. A row
+  whose context would end within the round's columns takes an ordinary step beside it; a row with forced tokens runs
+  them alone first.
+- With several lanes the ordinary steps and the prompt chunks feed every lane's context, also with `--spec dflash2`: a
+  lane that decoded with four others must find its context complete when fewer remain.
 
 ### Choosing the step: `--spec auto`
 
-A round verifies K + 1 columns over the whole K/V of the 13 global layers, so its cost grows with the context much
-faster than an ordinary step's: drafting pays at short contexts and stops paying at long ones, sooner the fewer drafts
-the text gets accepted. With `--spec auto --draft-tokens K` (the profile's K = 7) the Program chooses, for every
-decode step of the lane the drafter follows, a round or an ordinary step
+A round verifies K + 1 columns over the whole K/V of the 13 global layers, read once for every four columns, so its
+cost grows with the context a little faster than an ordinary step's: drafting pays unless the text gets few drafts
+accepted. With `--spec auto --draft-tokens K` (the profile's K = 7) the Program chooses, for every
+decode step, a round or an ordinary step
 ([`DrafterChoice`](../../src/models/glimmer/program/drafter_choice.h)), as Inkling 2 does with its two drafters
 ([Inkling 2 model](inkling2-model.md#both-drafters---spec-auto)):
 
@@ -247,51 +369,61 @@ decode step of the lane the drafter follows, a round or an ordinary step
   the probe's expected loss, round - (1 + mean) step, is at most `kProbeShare` of it. A request whose context makes
   rounds too dear for its expected acceptance starts with ordinary steps.
 - The costs ([`StepCosts`](../../src/models/glimmer/program/drafter_costs.h)) are a table by context (the shape)
-  times one scale per kind and table knot. At startup (one lane, CUDA Graphs) the execution times five fed ordinary
-  steps and five rounds at every context of the table that the capacity holds and at the last position where a round
-  fits (the median of each block's last three), which sets each knot's scale: another board or faster kernels enter
+  times one scale per kind and table knot, one set of scales for each number of rows of a round. At startup (CUDA
+  Graphs), for each of these numbers, the execution times five fed ordinary steps and five rounds at every context of
+  the table that the capacity and the pool hold and at the last position where a round fits (the median of each
+  block's last three), which sets each knot's scale: another board or faster kernels enter
   the choice by themselves; the server's line `tensor parallel | DFlash2 drafter: …` prints these timings. Then every
-  round (except one right after ordinary steps, which may catch up first) and every single-token ordinary step moves
-  the scale of the knot nearest in log context (weight 0.05, measurements beyond three times the estimate clamped). A
+  round (except one right after ordinary steps, which may catch up first) and every ordinary step without forced
+  tokens moves the scale of the knot nearest in log context (weight 0.05, measurements beyond three times the estimate clamped). A
   knot not timed takes the nearest timed knot's scale.
-- Ordinary steps feed the drafter, so that a round can follow them: the decode step's graph copies the token's five
-  states into a staging column and scatters it into the pending features at the pending count (the step words after
-  the token, the position and the argmax: column, states copied, count), a few microseconds a step. The next round
+- Ordinary steps feed the drafter, so that a round can follow them: the step's graph copies each row's five states
+  into a staging column and scatters it into its lane's pending features at the column in the step's words, a few
+  microseconds a step. The next round
   materializes up to K + 1 pending columns inside its graph and more eagerly before it (`catch_up`), as does a step
-  that finds the pending features full (the prefill chunk's width). `--spec dflash2` and `off` keep their graphs.
+  that finds the pending features full (the prefill chunk's width, or 64 columns with several lanes). With one lane `--spec dflash2` does not feed them.
 - K stays the one given: the drafts of a block depend on its width, so another K is another drafter's acceptance and
   another round graph, for little gain where a round of 7 does not pay either.
 - The constants and the table live in [`drafter_tuning.h`](../../src/models/glimmer/program/drafter_tuning.h), with
   what they were measured on in `drafter_tuning.json` beside it. Retune them after a change of the drafter, of K or of
   the chat template (they depend on how many drafts real text gets accepted); a change of the kernels' speed only moves
   the costs, which the engine measures.
-- With several lanes, as with `--spec dflash2`: the drafter follows one lane until it decodes in a multi-row step.
+- Rows that step together take one choice: a round yields the sum over the rows of 1 + min(mean, extent) tokens, an
+  ordinary step one token per row, at the costs of that many rows and the rows' mean position; a probe waits until the
+  ordinary steps of every row cover its expected loss. A row that accepted every draft of a round narrower than K does
+  not lower its mean.
 
-What a round and a step cost on two RTX 5070 Ti at tp 2 (perf-max clocks, K = 7; decode time over rounds of
-`--spec dflash2`, over steps of `--spec off`), and the accepted drafts per round from which a round pays:
+What a round (K = 7) and a step cost on two RTX 5070 Ti at tp 2 (perf-max clocks, the startup timing), and the
+accepted drafts per round from which a round pays; the last column is the round of v0.19.0, whose verification read
+the global K/V once per column:
 
-| Context | Round | Ordinary step | Round / step | A round pays from |
-|---|---|---|---|---|
-| 0.2-0.5k | 14.8 ms | 10.6 ms | 1.40 | 0.40 drafts |
-| 67k | 18.0 ms | 11.2 ms | 1.61 | 0.61 drafts |
-| 523k | 48.5 ms | 14.9 ms | 3.27 | 2.27 drafts |
+| Context | Round | Ordinary step | Round / step | A round pays from | Round, v0.19.0 |
+|---|---|---|---|---|---|
+| 2k | 15.9 ms | 10.5 ms | 1.52 | 0.52 drafts | 15.6 ms |
+| 16k | 16.3 ms | 10.6 ms | 1.54 | 0.54 drafts | 16.2 ms |
+| 65k | 17.0 ms | 11.0 ms | 1.55 | 0.55 drafts | 18.0 ms |
+| 262k | 19.8 ms | 12.6 ms | 1.57 | 0.57 drafts | 31.9 ms |
+| 524k | 23.5 ms | 14.7 ms | 1.60 | 0.60 drafts | 49.2 ms |
+| 786k | 27.2 ms | 16.8 ms | 1.62 | 0.62 drafts | 66.1 ms |
 
-The step grows by about 0.8 ms per 100k tokens of context, the round by about 6.7 ms: the verification reads the
-global K/V once per column. Texts accept 1.8 to 4.0 drafts per round at K = 7 (prose, code, reasoning, tool calls):
-rounds pay at short and medium contexts for every text and from about 500k tokens only for texts that accept more
-than about 2.3. At 1M tokens (startup timing: a round 82.9 ms, a step 19.1 ms) a round pays from 3.35 drafts, so
-`--spec auto` decodes there about as `--spec off`. Measured (one request at a time, 256 tokens, T 0; the 4 prompts
-of the gate twice at 0.2k, three turns of a conversation over a book at 67k and at 523k), decode in tokens per
-second:
+Each 100k tokens of context add about 0.8 ms to the step and 1.4 ms to the round (6.7 ms with one read per column).
+Texts accept 1.8 to 4.0 drafts per round at K = 7 (prose, code, reasoning, tool calls), so rounds pay for all of them at
+every context; `--spec auto` still turns to ordinary steps on a text that accepts fewer than about 0.6. Decode with
+the launcher's flags (`--spec auto`; five questions about one text of C++ code, 256 tokens each, from the context
+cache, three at T 0 and two at T 1; two sessions each), in tokens per second, the same texts on both:
 
-| Context | `--spec off` | `--spec dflash2` K 7 | `--spec auto` K 7 |
-|---|---|---|---|
-| 0.2k (8 requests) | 94.6 | 254.6 | 253.9 |
-| 67k (3 turns) | 89.5 | 192.7 | 192.4 |
-| 523k: prose / code / reasoning | 67.3 / 67.3 / 67.3 | 59.0 / 73.2 / 87.6 (from the costs) | 65.7 / 73.6 / 87.1 |
+| Context | One read per column | One read for four |
+|---|---|---|
+| 0.2k | 211.5 | 208.9 |
+| 64k | 165.9 | 179.4 |
+| 127k | 150.8 | 192.3 |
 
-The greedy text is the same in the three modes on every request. The worst case is prose at 523k (1.9 drafts a
-round, just below what pays): 0.976 times `--spec off`, which the probes cost.
+At 0.2k the difference is within what one build varies between launches (209 to 214).
+
+The choice itself was checked with one read per column (one request at a time, 256 tokens, T 0): the greedy text is
+the same with `--spec off`, `dflash2` and `auto` on every request, and `auto` was within 0.3 % of `dflash2` where
+rounds pay (253.9 and 254.6 tokens per second at 0.2k, against 94.6 without drafts). Its worst case was prose at 523k
+(1.9 drafts a round, just below what paid there then): 0.976 times `--spec off`, which the probes cost.
 
 ## Program and Engine integration
 
@@ -299,8 +431,8 @@ round, just below what pays): 0.976 times `--spec off`, which the probes cost.
   plans the sequence and resolves the KV capacity against the free memory of the two ranks (the smaller one), then
   creates the Program. The startup line `capacity | KV N tokens … | runtime … | free … | prefill chunk C` reports the
   result.
-- The context cache, at one lane, keeps the last sequence on the device: its endpoint and the anchor at the end of its
-  prompt, as StateImages holding the rings (the global pages stay in place). It has no Host or disk tier.
+- The context cache keeps finished conversations on the device ([Context cache](#context-cache)). It has no Host or
+  disk tier.
 - [`engine_family.cpp`](../../src/models/glimmer/engine_family.cpp) connects the Program to the Engine's generation
   and scoring cores; the Engine branches on `is_glimmer_artifact` before the Qwen families.
 
@@ -381,7 +513,8 @@ The engine's perplexity over the floor's at the same precision has a 95 % interv
   `NINFER_TEST_GLIMMER_SYNTH_IDS` for the forward tests (tp 2 against tp 1, prefill blocks of 1, 7 and 16 and four
   lanes against single-lane decode bit for bit, the decode graph against eager); `NINFER_TEST_GLIMMER_ARTIFACT`, the
   released model, for loading, the decode graph, prefix reuse and the speculative rounds
-  (`ninfer_glimmer_spec_round_tp2_test`: the same tokens with and without the drafter at K = 1, 3, 7 and 15). With
+  (`ninfer_glimmer_spec_round_tp2_test`: the same tokens with and without the drafter at K = 1, 3, 7 and 15; with
+  `--rows 2,3,4` those of rounds of several rows against each prompt alone without drafts). With
   `--spec auto`: `ninfer_glimmer_drafter_choice_test` (CPU: the costs and the choice on constructed sequences) and
   `ninfer_glimmer_auto_decode_graph_tp2{,_real}_test` (rounds and fed ordinary steps from the graphs against eager,
   the same state bytes and tokens after every call).

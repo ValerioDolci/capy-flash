@@ -70,8 +70,8 @@ using runtime::StartResult;
 using runtime::TargetKVRequirement;
 
 // The context-cache identity of a prepared prompt (runtime/contract/prepared_context.h). The
-// Glimmer Program resumes only from its one resident sequence, matched by token identity, so it
-// plans with the empty value: no session key, no opportunity.
+// Glimmer Program resumes from the conversations it keeps, matched by token identity, without
+// session keys; its one opportunity is the end of a leading block long enough to share.
 using runtime::PreparedCacheOpportunity;
 using runtime::PreparedContextCache;
 using runtime::PreparedSessionKey;
@@ -108,10 +108,12 @@ class CapturePressurePlan;
 class CapturePressureCandidate;
 
 // The Glimmer execution and resource contract: the same shapes as every model family's, so the
-// common Engine core instantiates over them. This Program serves up to eight requests at a
-// time; with one lane its context cache keeps the last sequence on the device (an endpoint and
-// the prompt anchor) and resumes a request from it. Pressure planning, captures, shared prefixes
-// and the Host and disk tiers reject their calls explicitly.
+// common Engine core instantiates over them. This Program serves up to sixteen requests at a time.
+// Its context cache keeps finished conversations on the device (each with an endpoint and the
+// prompt anchor) while the KV pool and the state images last, and resumes a request from the one it
+// continues; and the leading blocks (the system message and the tools) that conversations start
+// with, each read once and shared. Private captures and the Host and disk tiers reject their calls
+// explicitly.
 
 class SequencePlan {
 public:
@@ -150,7 +152,11 @@ public:
     [[nodiscard]] const runtime::SequenceCapacityCurve& capacity_curve() const noexcept;
     // One rank's global-attention KV pool device bytes at `main_page_groups` pages.
     [[nodiscard]] std::size_t kv_pool_bytes(std::uint32_t main_page_groups) const noexcept;
-    [[nodiscard]] SequencePlan finalize(std::uint32_t main_page_groups) &&;
+    // One rank's device bytes of one state image of the context cache (0 without the cache). The
+    // curve's reservation holds none; finalize adds `state_images` to it.
+    [[nodiscard]] std::size_t state_image_bytes() const noexcept;
+    [[nodiscard]] SequencePlan finalize(std::uint32_t main_page_groups,
+                                        std::uint32_t state_images) &&;
 
 public:
     explicit SequencePlanner(std::unique_ptr<detail::SequencePlannerImpl> impl) noexcept;
@@ -694,6 +700,8 @@ public:
                                                   std::uint32_t first_target);
     // Prompt tokens a root admission would resume from the disk tier (0 without one).
     [[nodiscard]] std::uint32_t disk_resume_tokens(const PreparedPrompt& prompt);
+    // The free lane for a request that continues `source` (null: from the root).
+    [[nodiscard]] runtime::LaneId admission_lane(const ContinuationHandle* source) const;
     [[nodiscard]] std::optional<AdmissionCandidate> inspect_admission(
         const PreparedPrompt& prompt, const RequestBasePlan& base, runtime::LaneId destination,
         const ContinuationHandle* source, const SharedPrefixHandle* shared_source,
@@ -898,6 +906,7 @@ private:
     explicit Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept;
     std::unique_ptr<detail::ProgramImpl> impl_;
 
+    friend struct detail::RuntimeContractAccess;
     friend std::unique_ptr<Program> create_program(const execution::Parameters&,
                                                    const execution::Parameters*, SequencePlan&&,
                                                    ExecutionContext&, const StartupObserver&);
@@ -925,6 +934,9 @@ struct RuntimeContractAccess : runtime::detail::ProgramHandleAccess {
         out.timing_     = timing;
         return out;
     }
+
+    // The Program over `impl`, for a test that runs one over an execution of its own.
+    [[nodiscard]] static std::unique_ptr<Program> make_program(std::unique_ptr<ProgramImpl> impl);
 
     static void set_constraint_failed(PendingBatch& pending, std::size_t row, bool failed) {
         pending.constraint_failed_.at(row) = failed;

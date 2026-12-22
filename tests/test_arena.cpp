@@ -205,5 +205,21 @@ int main() {
     failures += expect_size(pinned.size(), 128, "pinned.size");
     std::memset(pinned.data(), 0x5a, pinned.size());
 
+    // Larger than one 2 MiB page. HugeConfirmed falls back to the Default allocation on systems
+    // that cannot give the pages: the buffer must work the same either way.
+    for (const ninfer::PinnedHostPages pages :
+         {ninfer::PinnedHostPages::Huge, ninfer::PinnedHostPages::HugeConfirmed}) {
+        const std::size_t bytes = (std::size_t{2} << 20) + 4096;
+        ninfer::PinnedHostBuffer huge(bytes, ninfer::HostMapping::Yes, pages);
+        failures += expect_size(huge.size(), bytes, "huge pinned.size");
+        std::memset(huge.data(), 0x3c, bytes);
+        std::vector<unsigned char> back(bytes);
+        CUDA_CHECK(cudaMemcpy(back.data(), huge.device_data(), bytes, cudaMemcpyDefault));
+        if (back != std::vector<unsigned char>(bytes, 0x3c)) {
+            ++failures;
+            std::cerr << "a pinned buffer on 2 MiB pages does not read back\n";
+        }
+    }
+
     return failures == 0 ? 0 : fail("arena test failed");
 }

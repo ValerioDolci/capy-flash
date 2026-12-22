@@ -155,6 +155,16 @@ These variables change execution on purpose so that runs can be compared exactly
 | `NINFER_QWEN4_HC_GENERAL` | `1` | Q8/NVFP4 hyper-connection mixers take the general (non-fused) route, to separate route from weight format. | may change rounding |
 | `NINFER_QWEN4_FUSED` | `0` / unset (on) | Every Qwen4Exp block takes the generic chain (Linear, row copies, elementwise Ops) instead of the fused Ops registered for its geometry (hidden 5120: GDN input projection and gating, QSA input projection, SwiGLU). Flash-Next (hidden 2560) has none; a dense Qwen3.5 model's blocks always take their fused Ops. | numerics |
 
+Muse Glimmer's DFlash2 drafter (`--spec dflash2` or `auto`), for requests that sample
+([Glimmer model](../maintainer/glimmer-model.md#speculative-decoding)). Read when the engine starts; the startup line
+`DFlash2 drafter: ...` names any value other than the default. A seed writes the same text whatever they say, so two
+runs with the same seeds differ only in the number of rounds:
+
+| variable | values | effect |
+|---|---|---|
+| `NINFER_GLIMMER_DRAFT_DRAW` | `shared` (default), `argmax` | `shared`: the drafter draws its proposals with the noise the sampler draws the text with. `argmax`: it proposes its most likely tokens. Same tokens. |
+| `NINFER_GLIMMER_DRAFT_TEMPERATURE` | `1` (default), a positive number | With `shared`: the drafter's temperature as a multiple of the request's; towards 0 the drafts become the most likely tokens. Same tokens. |
+
 ## 7. Precision defaults: speed against distance from BF16
 
 Each default below is a chosen trade-off, not a kernel selector: it runs faster than the exact path at the price of a

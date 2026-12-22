@@ -68,11 +68,14 @@ std::uint64_t segmented_prefill_chunks(std::uint32_t begin, std::uint32_t end,
 }
 
 runtime::PrefillWork scheduled_prefill_work(std::uint32_t begin, std::uint32_t end,
+                                            std::uint64_t vision_items,
+                                            std::uint64_t vision_patches,
                                             std::uint32_t prefill_chunk,
                                             std::span<const CaptureGroup> captures,
                                             std::span<const std::uint32_t> rewrite_frontiers) {
     if (end < begin) { throw std::logic_error("prefill work interval is reversed"); }
-    runtime::PrefillWork work = runtime::make_prefill_work(begin, end - begin, 0, 0, prefill_chunk);
+    runtime::PrefillWork work =
+        runtime::make_prefill_work(begin, end - begin, vision_items, vision_patches, prefill_chunk);
     work.chunks = segmented_prefill_chunks(begin, end, prefill_chunk, captures, rewrite_frontiers);
     return work;
 }
@@ -121,8 +124,21 @@ runtime::PrefillWork rebuild_work_at_frontier(const PreparedPromptData& prompt,
                                               std::uint32_t frontier, std::uint32_t prefill_chunk,
                                               std::span<const CaptureGroup> captures,
                                               std::span<const std::uint32_t> rewrite_frontiers) {
-    (void)prompt;
-    return scheduled_prefill_work(0, frontier, prefill_chunk, captures, rewrite_frontiers);
+    const vision::PrefillVisionWork vision_work =
+        vision::rebuild_work(prompt.vision_items, frontier);
+    return scheduled_prefill_work(0, frontier, vision_work.items, vision_work.patches,
+                                  prefill_chunk, captures, rewrite_frontiers);
+}
+
+// The prefill that remains past `reuse_base`, with the images it encodes.
+runtime::PrefillWork remaining_work_from(const PreparedPromptData& prompt, std::uint32_t reuse_base,
+                                         std::uint32_t prompt_tokens, std::uint32_t prefill_chunk,
+                                         std::span<const CaptureGroup> captures) {
+    const vision::PrefillVisionWork vision_work = vision::suffix_work(
+        prompt.vision_items, vision::suffix_uses(prompt.vision_items, reuse_base, false));
+    return scheduled_prefill_work(reuse_base, prompt_tokens, vision_work.items, vision_work.patches,
+                                  prefill_chunk, captures,
+                                  prompt.identity.rewrite_execution_frontiers);
 }
 
 detail::PhysicalDeviceResources
@@ -635,9 +651,8 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     plan->summary.service_work_quanta =
         projected_service_work(plan->summary, plan->reuse_base, prefill_chunk, plan->capture_groups,
                                prompt.identity.rewrite_execution_frontiers);
-    plan->remaining_prefill_work =
-        scheduled_prefill_work(plan->reuse_base, plan->summary.prompt_tokens, prefill_chunk,
-                               plan->capture_groups, prompt.identity.rewrite_execution_frontiers);
+    plan->remaining_prefill_work = remaining_work_from(
+        prompt, plan->reuse_base, plan->summary.prompt_tokens, prefill_chunk, plan->capture_groups);
     plan->transfer_requirements.reserve(4);
     const auto add_state_transfer = [&](runtime::ContextTransferDirection direction) {
         const TransferWork work = state_image_transfer_work(state_images->host_layout());
@@ -1138,9 +1153,8 @@ void ProgramImpl::select_shared_captures(AdmissionCandidate& candidate,
     plan.summary.service_work_quanta =
         projected_service_work(plan.summary, plan.reuse_base, prefill_chunk, plan.capture_groups,
                                prompt.identity.rewrite_execution_frontiers);
-    plan.remaining_prefill_work =
-        scheduled_prefill_work(plan.reuse_base, plan.summary.prompt_tokens, prefill_chunk,
-                               plan.capture_groups, prompt.identity.rewrite_execution_frontiers);
+    plan.remaining_prefill_work = remaining_work_from(
+        prompt, plan.reuse_base, plan.summary.prompt_tokens, prefill_chunk, plan.capture_groups);
 }
 
 runtime::PrefillWork

@@ -8,6 +8,7 @@
 // Usage: ninfer_mistral5_mtp_check --artifact A --ref DIR --baseline DIR [--rows N]
 // Exit 77 without the artifact or a CUDA device.
 
+#include "core/settled_copy.h"
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/device.h"
@@ -303,12 +304,10 @@ int main(int argc, char** argv) {
             const float* x = as_f32(final_npy);
             for (std::size_t i = 0; i < H * R; ++i) { host_hidden[i] = bf16_rne(x[i]); }
             const std::int32_t row_index = row.row_index();
-            CUDA_CHECK(cudaMemcpy(ids.data, host_ids.data(), 4 * R, cudaMemcpyHostToDevice));
-            CUDA_CHECK(
-                cudaMemcpy(positions.data, host_positions.data(), 4 * R, cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(table_row.data, &row_index, 4, cudaMemcpyHostToDevice));
-            CUDA_CHECK(
-                cudaMemcpy(hidden.data, host_hidden.data(), 2 * H * R, cudaMemcpyHostToDevice));
+            CUDA_CHECK(ninfer::try_copy_to_device(ids.data, host_ids.data(), 4 * R));
+            CUDA_CHECK(ninfer::try_copy_to_device(positions.data, host_positions.data(), 4 * R));
+            CUDA_CHECK(ninfer::try_copy_to_device(table_row.data, &row_index, 4));
+            CUDA_CHECK(ninfer::try_copy_to_device(hidden.data, host_hidden.data(), 2 * H * R));
         }
 
         const auto run = [&](std::int32_t first, std::int32_t n, bool prefill) {

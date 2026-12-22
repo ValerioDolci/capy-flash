@@ -113,6 +113,33 @@ int main() {
     failures += check(kept.main_page_groups == 4 && kept.automatic_headroom_bytes == 500,
                       "automatic KV headroom above the startup margin changed");
 
+    // An explicit capacity that does not fit names the largest one that does, on the tightest
+    // rank and beside the startup margin; the named capacity resolves, one page more does not.
+    {
+        const auto hint = [&](std::uint32_t tokens, std::size_t tight) {
+            const std::array<std::size_t, 2> budgets{10000, tight};
+            return ninfer::runtime::smaller_capacity_hint(
+                ninfer::KvCapacityPolicy::explicit_capacity(tokens), margined, budgets);
+        };
+        failures += check(hint(384, 1400) == "; at most --kv-capacity 256 fits",
+                          "explicit KV capacity hint did not name the largest fitting capacity");
+        const auto named = ninfer::runtime::resolve_kv_capacity(
+            ninfer::KvCapacityPolicy::explicit_capacity(256), margined, 1400);
+        failures += check(named.main_page_groups == 4,
+                          "the capacity named by the explicit KV capacity hint does not resolve");
+        failures +=
+            check(!failure_message([&] {
+                       (void)ninfer::runtime::resolve_kv_capacity(
+                           ninfer::KvCapacityPolicy::explicit_capacity(257), margined, 1400);
+                   }).empty(),
+                  "a capacity above the explicit KV capacity hint fits");
+        failures += check(hint(384, 1100) == "; at most --kv-capacity 128 fits",
+                          "explicit KV capacity hint missed the curve's minimum");
+        failures += check(hint(384, 1099).empty() && hint(384, 1612).empty() &&
+                              hint(128, 1050).empty() && hint(1024, 1400).empty(),
+                          "explicit KV capacity hint named a capacity without one to name");
+    }
+
     // A request that does not fit names the largest smaller ones that do: a Program of
     // 1000 + 100 per request + 10 per 64-token page in a budget of 2000 bytes.
     int planned     = 0;

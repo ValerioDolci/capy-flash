@@ -2,6 +2,7 @@
 #include "core/tensor.h"
 #include "core/layout.h"
 #include "core/arena.h"
+#include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/sampling.h"
 #include <cuda_runtime.h>
 
@@ -30,6 +31,6 @@ void candidate_selector_path_dispatch(const Tensor& candidate_ids, const Tensor&
                                       const Tensor& predecessor_codebook,
                                       const Tensor& successor_codebook,
                                       const Tensor& base_positions, const SamplingConfig* configs,
-                                      Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
-                                      cudaStream_t stream);
+                                      CandidateDraw draw, Tensor& drafts, Tensor& proposal_q,
+                                      WorkspaceArena& workspace, cudaStream_t stream);
 } // namespace ninfer::ops::detail

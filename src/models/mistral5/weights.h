@@ -139,9 +139,21 @@ struct MtpWeights {
     WeightUseId output_head_use;
 };
 
+// The vision tower (component `vision`), BF16 in one host copy (HostMapped): q|k|v and gate|up are
+// rows of one parent each.
+struct VisionLayerWeights {
+    WeightId attention_norm, query, key, value, output, ffn_norm, gate, up, down;
+};
+
+struct VisionWeights {
+    WeightId patch_conv, ln_pre, pre_norm, merger, adapter_in, adapter_out;
+    std::vector<VisionLayerWeights> layers;
+};
+
 struct ModelWeights {
     TextWeights text;
-    std::optional<MtpWeights> mtp; // with the mtp component and --spec mtp
+    std::optional<MtpWeights> mtp;       // with the mtp component and --spec mtp
+    std::optional<VisionWeights> vision; // with the vision component and --vision
 };
 
 } // namespace ninfer::models::mistral5

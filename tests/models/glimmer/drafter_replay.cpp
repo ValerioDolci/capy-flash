@@ -18,6 +18,7 @@
 //        [--dump ANCHOR,... --dump-out FILE]
 // Without an artifact or reference it skips (77).
 
+#include "core/settled_copy.h"
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/device_scope.h"
@@ -26,6 +27,7 @@
 #include "models/glimmer/execution/parameters.h"
 #include "models/glimmer/load.h"
 #include "ninfer/ops/allreduce.h"
+#include "ninfer/ops/sampling.h"
 
 #include <nlohmann/json.hpp>
 
@@ -232,16 +234,25 @@ int run(const std::filesystem::path& artifact, const std::filesystem::path& refe
     DumpTap dump;
     if (!dump_out.empty()) { drafter.set_tap(&dump); }
 
-    // Every rank's anchor, frontier and drafts.
-    std::array<std::unique_ptr<DeviceBuffer>, 2> scalars;
-    std::array<Tensor, 2> anchors, frontiers, drafts;
+    // Every rank's anchor, frontier, pending columns and drafts, and the greedy draw of the
+    // reference's drafts.
+    std::array<std::unique_ptr<DeviceBuffer>, 2> scalars, configs;
+    const ops::SamplingConfig greedy_config;
+    gl::draft::DFlash2Round round{.rows = 1, .proposals = std::int32_t(K), .width = 1};
+    std::array<Tensor, 2>& drafts = round.drafts;
     for (int r = 0; r < tp; ++r) {
         const ScopedCurrentDevice scope(execution.dev[std::size_t(r)]->device);
-        scalars[std::size_t(r)]   = std::make_unique<DeviceBuffer>(4 * 20);
-        auto* base                = static_cast<std::int32_t*>(scalars[std::size_t(r)]->p);
-        anchors[std::size_t(r)]   = Tensor(base, DType::I32, {1});
-        frontiers[std::size_t(r)] = Tensor(base + 1, DType::I32, {1});
-        drafts[std::size_t(r)]    = Tensor(base + 4, DType::I32, {16});
+        scalars[std::size_t(r)]        = std::make_unique<DeviceBuffer>(4 * 20);
+        auto* base                     = static_cast<std::int32_t*>(scalars[std::size_t(r)]->p);
+        round.anchor[std::size_t(r)]   = Tensor(base, DType::I32, {1});
+        round.frontier[std::size_t(r)] = Tensor(base + 1, DType::I32, {1});
+        round.pending[std::size_t(r)]  = Tensor(base + 2, DType::I32, {1});
+        drafts[std::size_t(r)]         = Tensor(base + 4, DType::I32, {16});
+        configs[std::size_t(r)]        = std::make_unique<DeviceBuffer>(sizeof(greedy_config));
+        CUDA_CHECK(ninfer::try_copy_to_device(configs[std::size_t(r)]->p, &greedy_config,
+                                              sizeof(greedy_config)));
+        round.draw[std::size_t(r)] =
+            static_cast<const ops::SamplingConfig*>(configs[std::size_t(r)]->p);
     }
     const auto synchronize = [&] {
         for (int r = 0; r < tp; ++r) {
@@ -266,24 +277,25 @@ int run(const std::filesystem::path& artifact, const std::filesystem::path& refe
             for (int r = 0; r < tp; ++r) {
                 const ScopedCurrentDevice scope(execution.dev[std::size_t(r)]->device);
                 const auto* sink = drafter.sink(r, width);
-                CUDA_CHECK(cudaMemcpy(sink->features.data,
-                                      stored.bytes.data() + std::size_t(context) * F * 2,
-                                      std::size_t(width) * F * 2, cudaMemcpyHostToDevice));
+                CUDA_CHECK(ninfer::try_copy_to_device(
+                    sink->features.data, stored.bytes.data() + std::size_t(context) * F * 2,
+                    std::size_t(width) * F * 2));
             }
-            drafter.append(std::int32_t(context), width);
+            drafter.append(0, std::int32_t(context), width);
             context += width;
         }
-        const std::array<std::int32_t, 2> words{std::int32_t(anchor_id[i]),
-                                                std::int32_t(anchor_pos[i])};
+        // Every feature is context: nothing is pending.
+        const std::array<std::int32_t, 3> words{std::int32_t(anchor_id[i]),
+                                                std::int32_t(anchor_pos[i]), 0};
         for (int r = 0; r < tp; ++r) {
             const ScopedCurrentDevice scope(execution.dev[std::size_t(r)]->device);
-            CUDA_CHECK(
-                cudaMemcpy(scalars[std::size_t(r)]->p, words.data(), 8, cudaMemcpyHostToDevice));
+            CUDA_CHECK(ninfer::try_copy_to_device(scalars[std::size_t(r)]->p, words.data(),
+                                                  sizeof(words)));
         }
         const bool dumped = std::find(dump_anchors.begin(), dump_anchors.end(), anchor_pos[i]) !=
                             dump_anchors.end();
         dump.prefix = dumped ? "r" + std::to_string(anchor_pos[i]) + "/" : std::string();
-        drafter.propose(anchors, frontiers, drafts, 1, K);
+        drafter.propose(round);
         synchronize();
         dump.prefix.clear();
         const auto columns_of_round = static_cast<std::size_t>(K);

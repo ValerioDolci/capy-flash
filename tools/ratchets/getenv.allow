@@ -3,6 +3,7 @@
 2 src/artifact/materializer.cpp
 1 src/core/device.cu
 3 src/core/expert_cache.cu
+1 src/models/glimmer/program/speculative/draft_draw.cpp
 1 src/models/qwen3_5/execution/parameters.cpp
 3 src/models/qwen3_5/execution/qwen4_experts.cpp
 1 src/models/qwen3_5/execution/text_forward/moe.h

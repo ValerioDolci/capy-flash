@@ -44,9 +44,15 @@ struct DeviceTuning {
     // ops/attn_input_proj/tp2/nvfp4_attn_input_shard_a4.cu.
     std::int32_t nvfp4_attn_input_shard_first_tiled256_tokens;
 
-    // CUDA Graph memory allowance per device at tp 2 (program/planning/startup.cpp):
-    // max(3 x observed, 8 MiB), observed = the free memory prepare_graphs() consumed per rank at
-    // 32K context, concurrency 1, INT8 KV; scaled by max concurrency.
+    // CUDA Graph memory allowance per device at tp 2 (program/planning/startup.cpp); observed =
+    // the free memory prepare_graphs() consumed per rank. Ordinary and MTP rounds:
+    // max(3 x observed, 8 MiB) at 32K context, concurrency 1, INT8 KV, scaled by max concurrency.
+    // DFlash2 rounds: base and value per executable, at least 1.25 x the observed at every
+    // measured count of executables (5 to 66: one to eight requests, 64 to 262,144 tokens of
+    // context, 6 to 15 drafts, with and without the adaptive window). The base, once per Program
+    // of a dense model or with DFlash2, covers what the startup takes outside the graphs beyond
+    // the planner's startup margin.
+    std::size_t tp2_graph_base_allowance_bytes;          // once per Program
     std::size_t tp2_ordinary_graph_allowance_bytes;      // per batch size (one class)
     std::size_t tp2_mtp_graph_class_allowance_bytes;     // per topology class and batch size
     std::size_t tp2_dflash2_graph_class_allowance_bytes; // per topology class and batch size
@@ -58,10 +64,10 @@ inline constexpr std::size_t kTuningMiB = 1024ULL * 1024ULL;
 inline constexpr std::array<DeviceTuning, 2> kDeviceTuningRows{{
     {"RTX 5070 Ti (sm_120, 70 SMs), 2x on PCIe 5.0 x8 without P2P, 2.08 GHz, 2026-09: "
      "attn shard tile 2a596191; graph allowances measured ordinary 2.0/2.0 MiB, MTP3 2.0/2.0 MiB, "
-     "DFlash2 K=4 18.0/12.0 MiB over five classes (rank 0/1)",
-     120, 70, 0, 1025, 8 * kTuningMiB, 8 * kTuningMiB, 11 * kTuningMiB},
-    {"any other device: the RTX 5070 Ti values, not re-measured", 0, 0, 0, 1025, 8 * kTuningMiB,
-     8 * kTuningMiB, 11 * kTuningMiB},
+     "DFlash2 24 MiB with 5 executables, 118 with 24, 234 with 48, 270 with 66 (larger rank)",
+     120, 70, 0, 1025, 16 * kTuningMiB, 8 * kTuningMiB, 8 * kTuningMiB, 6 * kTuningMiB},
+    {"any other device: the RTX 5070 Ti values, not re-measured", 0, 0, 0, 1025, 16 * kTuningMiB,
+     8 * kTuningMiB, 8 * kTuningMiB, 6 * kTuningMiB},
 }};
 static_assert(kDeviceTuningRows.back().compute_capability == 0 &&
               kDeviceTuningRows.back().sm_count == 0);

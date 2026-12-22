@@ -6,6 +6,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
+
 namespace ninfer::ops {
 
 // Capacity for every K/B pair in the inclusive intervals, K=1..15 and B=1..8.
@@ -13,6 +15,17 @@ namespace ninfer::ops {
                                                                            std::int32_t max_steps,
                                                                            std::int32_t min_batch,
                                                                            std::int32_t max_batch);
+
+// How a positive-temperature row draws its candidate from softmax(edge/temperature).
+enum class CandidateDraw : std::uint8_t {
+    // One uniform draw per position against the cumulative distribution: independent of the
+    // target's draws, for acceptance by rejection.
+    Categorical,
+    // argmax_c (edge[c]/temperature + gumbel_noise(seed, position, id[c])) (core/gumbel_noise.h):
+    // the target's own noise, for a target that draws its token with it (core/host_sampler.h) and
+    // keeps a draft when it is that token.
+    SharedGumbel,
+};
 
 /**
  * Op: candidate_selector_path
@@ -34,10 +47,12 @@ namespace ninfer::ops {
  *
  * A row with configs[b].temperature<=0 selects the lowest candidate rank attaining max(edge) and
  * writes its exact one-hot distribution. A positive-temperature row writes the FP32 softmax of
- * edge/temperature, then draws a candidate with counter key
- * (configs[b].seed,base_positions[b]+i,kSamplePurposeDFlash2Proposal). The selected global id is
- * written to drafts[i,b] and becomes the next predecessor. The Op ignores all other
- * SamplingConfig fields and never updates token_counts.
+ * edge/temperature, then draws a candidate from it: with CandidateDraw::Categorical by counter key
+ * (configs[b].seed,base_positions[b]+i,kSamplePurposeDFlash2Proposal), with
+ * CandidateDraw::SharedGumbel as the lowest candidate rank attaining the maximum of
+ * edge[c]/temperature + gumbel_noise(configs[b].seed,base_positions[b]+i,candidate_ids[c,i,b]),
+ * in FP32. The selected global id is written to drafts[i,b] and becomes the next predecessor. The
+ * Op ignores all other SamplingConfig fields and never updates token_counts.
  *
  * drafts is contiguous I32 [K,B] and proposal_q is contiguous FP32 [16,K,B]. Both outputs are
  * completely overwritten. Inputs, outputs, codebooks, and the config array must be pairwise
@@ -49,6 +64,6 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& predecessor_codebook, const Tensor& successor_codebook,
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
-                             cudaStream_t stream);
+                             cudaStream_t stream, CandidateDraw draw = CandidateDraw::Categorical);
 
 } // namespace ninfer::ops

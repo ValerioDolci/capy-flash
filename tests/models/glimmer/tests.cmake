@@ -120,15 +120,40 @@ set_tests_properties(
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # Prefix reuse through the public Engine on the real artifact at tp 2 (test_prefix_reuse.cpp):
-# endpoint and prompt-anchor resumes against the same requests from the root, and an eviction;
-# blocks of 16 make the resumed and the cold runs compare bit for bit. Without the artifact it
-# skips (77).
+# endpoint and prompt-anchor resumes against the same requests from the root, two conversations that
+# alternate, an eviction, an answer that outgrows the free pages and conversations that share their
+# system message; blocks of 16 make the resumed and the cold runs compare bit for bit. Then the same
+# with the drafter, and both on three lanes, where conversations also resume while the other lanes
+# write. The shared system message once more with wide blocks, where only a prefill that always
+# stops at its end gives the cold run's bits. Without the artifact they skip (77).
 ninfer_add_test(ninfer_glimmer_prefix_reuse_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_reuse.cpp"
   LIBRARIES ninfer_engine
   ARGS ${glimmer_real_args} --tp 2 --prefill-chunk 16)
-set_tests_properties(ninfer_glimmer_prefix_reuse_test PROPERTIES SKIP_RETURN_CODE 77
-  RESOURCE_LOCK ninfer_gpu_memory)
+add_test(NAME ninfer_glimmer_prefix_reuse_dflash2_test
+  COMMAND ninfer_glimmer_prefix_reuse_test ${glimmer_real_args} --tp 2 --prefill-chunk 16
+  --draft-tokens 7)
+add_test(NAME ninfer_glimmer_prefix_reuse_lanes_test
+  COMMAND ninfer_glimmer_prefix_reuse_test ${glimmer_real_args} --tp 2 --prefill-chunk 16 --lanes 3)
+add_test(NAME ninfer_glimmer_prefix_reuse_lanes_dflash2_test
+  COMMAND ninfer_glimmer_prefix_reuse_test ${glimmer_real_args} --tp 2 --prefill-chunk 16 --lanes 3
+  --draft-tokens 7)
+add_test(NAME ninfer_glimmer_prefix_reuse_shared_test
+  COMMAND ninfer_glimmer_prefix_reuse_test ${glimmer_real_args} --tp 2 --prefill-chunk 1024 --lanes 2
+  --draft-tokens 7 --part shared)
+set_tests_properties(ninfer_glimmer_prefix_reuse_test ninfer_glimmer_prefix_reuse_dflash2_test
+  ninfer_glimmer_prefix_reuse_lanes_test ninfer_glimmer_prefix_reuse_lanes_dflash2_test
+  ninfer_glimmer_prefix_reuse_shared_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# The context cache of the Program (test_context_cache.cpp): the real Program and ResourceManager
+# over a model of the execution whose every value depends on all the state visible at its position,
+# against the same requests from the root: conversations that alternate, anchors, evictions, lease
+# growth, shared leading blocks, cancellations, failures and a random mix, on one lane and on
+# several (CPU only, no artifact).
+ninfer_add_test(ninfer_glimmer_context_cache_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_context_cache.cpp"
+  LIBRARIES ninfer_engine ninfer_model_runtime)
 
 # The frontend's tests and the drafter's join with their own fragments.
 include(${CMAKE_CURRENT_LIST_DIR}/frontend_tests.cmake OPTIONAL)

@@ -23,14 +23,19 @@ auto Forward<Arena>::buffers() -> Buffers {
     const std::int32_t T = columns(), H = hidden();
     const std::int32_t k = dimension(config_.experts_per_token);
     const std::int32_t L = dimension(config_.expert_latent);
+    const std::int32_t E = dimension(config_.num_experts);
     Buffers out;
     for (RankTensors* t :
          {&out.x_mix, &out.sc, &out.x_ffn, &out.u_mix, &out.ffn_out, &out.routed, &out.staging}) {
         *t = alloc(DType::BF16, {H, T});
     }
     if (config_.count(Ffn::Moe) != 0) {
-        out.ids             = alloc_routed(DType::I32, {k, T});
-        out.weights         = alloc_routed(DType::FP32, {k, T});
+        out.ids     = alloc_routed(DType::I32, {k, T});
+        out.weights = alloc_routed(DType::FP32, {k, T});
+        // The router's workspace serves decode and verification widths only.
+        if (T <= ops::kMoeSigmoidRouteWorkspaceMaxColumns) {
+            out.route_work = alloc_routed(DType::FP32, {2 * E, T});
+        }
         out.latent          = alloc_routed(DType::BF16, {L, T});
         out.partial         = alloc_routed(DType::FP32, {L, T});
         out.partial_staging = alloc(DType::FP32, {L, T});
@@ -172,13 +177,29 @@ void Forward<Arena>::gdp_mixer(std::size_t b, const RankTensors& x, RankTensors&
             Tensor state_in  = state(r).linear->recurrent_slot(layer, col.source_slot);
             Tensor state_out = state(r).linear->recurrent_slot(layer, col.destination_slot);
             {
-                auto scope = work(r).scope();
-                ops::gated_delta_product(
-                    q[at(r)].view({ops::kGdpKeyDim, heads, T}),
-                    k[at(r)].view({ops::kGdpKeyDim, ops::kGdpHouseholder, heads, T}),
-                    v[at(r)].view({ops::kGdpValueDim, ops::kGdpHouseholder, heads, T}), a3, b3,
-                    g.a_log, g.dt_bias, work(r), state_in, state_out, out,
-                    DeviceExecutionView{s(r), r_[at(r)].execution.multiprocessor_count});
+                // One call per piece between the chunk's GDP restarts: the first from the
+                // source slot, the others from the destination the previous piece wrote.
+                const Tensor q4 = q[at(r)].view({ops::kGdpKeyDim, heads, T});
+                const Tensor k4 = k[at(r)].view({ops::kGdpKeyDim, ops::kGdpHouseholder, heads, T});
+                const Tensor v4 =
+                    v[at(r)].view({ops::kGdpValueDim, ops::kGdpHouseholder, heads, T});
+                std::int32_t begin = 0;
+                for (std::size_t i = 0; i <= col.gdp_restarts.size(); ++i) {
+                    const std::int32_t end = i < col.gdp_restarts.size() ? col.gdp_restarts[i] : T;
+                    if (end <= begin || end > T) {
+                        throw std::invalid_argument(
+                            "Mistral 5 GDP restarts are not inside the chunk");
+                    }
+                    const std::int32_t n = end - begin;
+                    auto scope           = work(r).scope();
+                    Tensor piece_out     = out.slice(2, begin, n);
+                    ops::gated_delta_product(
+                        q4.slice(2, begin, n), k4.slice(3, begin, n), v4.slice(3, begin, n),
+                        a3.slice(1, begin, n), b3.slice(2, begin, n), g.a_log, g.dt_bias, work(r),
+                        begin == 0 ? state_in : state_out, state_out, piece_out,
+                        DeviceExecutionView{s(r), r_[at(r)].execution.multiprocessor_count});
+                    begin = end;
+                }
             }
             tap(b, "gdp.o", r, out);
             ops::gdp_output_gate_norm(out, z.view({ops::kGdpValueDim, heads, T}), g.output_norm,
@@ -327,9 +348,11 @@ void Forward<Arena>::moe_routed(std::size_t b, Buffers& buffers) {
                 CUDA_CHECK(cudaStreamWaitEvent(routed->stream, routed->shortcut_ready, 0));
             }
             const cudaStream_t R = routed_stream(r);
-            ops::moe_sigmoid_route(buffers.sc[at(r)], m.router, m.router_bias, k,
-                                   config_.route_scale, buffers.ids[at(r)], buffers.weights[at(r)],
-                                   R, c(r).valid_columns);
+            ops::moe_sigmoid_route(
+                buffers.sc[at(r)], m.router, m.router_bias, k, config_.route_scale,
+                buffers.ids[at(r)], buffers.weights[at(r)], R, c(r).valid_columns,
+                columns() <= ops::kMoeSigmoidRouteWorkspaceMaxColumns ? &buffers.route_work[at(r)]
+                                                                      : nullptr);
             if (r == 0 && state(0).taps != nullptr &&
                 state(0).taps->wants(static_cast<std::int32_t>(b))) {
                 state(0).taps->route(static_cast<std::int32_t>(b), buffers.ids[0],

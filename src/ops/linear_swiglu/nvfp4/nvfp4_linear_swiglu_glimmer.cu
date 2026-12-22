@@ -27,17 +27,18 @@ struct GlimmerSwiGluEpilogue {
     }
 };
 
+// One column. At more columns the Linear and silu_mul are faster on two RTX 5070 Ti: 3.5 % on the
+// decode with rounds of 8 columns, 1.9 % with two requests at a time, 2.9 % with eight.
+//
 // A 16-row MMA tile holds 8 gate rows over their 8 up rows (Nvfp4SwiGluRows<8>): a CTA reduces
 // the same rows over K as the Linear's, in the same order, and finishes each gate/up pair in one
 // thread.
 void launch_fused(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
-    nvfp4_gate_up_6656::with_schedule(x.ne[1], [&]<class Schedule>() {
-        launch_nvfp4_a16_sliced_k_mma<
-            Nvfp4ScheduleInstance<Schedule, kNvfp4GlimmerGateUpInputRows>>(
-            nvfp4_a16_operands(x, weight),
-            LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), weight.n / 2},
-            GlimmerSwiGluEpilogue{}, stream, Nvfp4SwiGluRows<8>{});
-    });
+    launch_nvfp4_a16_sliced_k_mma<
+        Nvfp4ScheduleInstance<nvfp4_gate_up_6656::OneColumn, kNvfp4GlimmerGateUpInputRows>>(
+        nvfp4_a16_operands(x, weight),
+        LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), weight.n / 2},
+        GlimmerSwiGluEpilogue{}, stream, Nvfp4SwiGluRows<8>{});
 }
 
 template <class Allocator>
@@ -53,12 +54,12 @@ std::size_t nvfp4_glimmer_linear_swiglu_workspace_capacity_bytes(LinearPolicy po
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("nvfp4 linear_swiglu workspace: invalid token interval");
     }
-    if (max_tokens <= nvfp4_gate_up_6656::kColumnStableTokens) { return 0; }
+    if (max_tokens == 1) { return 0; }
     WorkspaceLayoutBuilder layout;
     (void)allocate_gate_up(layout, max_tokens);
     const std::size_t linear = ::ninfer::ops::linear_workspace_capacity_bytes(
         QType::NVFP4, kNvfp4GlimmerGateUpRows, kNvfp4GlimmerGateUpInputRows, policy,
-        std::max(min_tokens, nvfp4_gate_up_6656::kColumnStableTokens + 1), max_tokens);
+        std::max(min_tokens, 2), max_tokens);
     if (linear > 0) { (void)layout.alloc_bytes(linear); }
     return layout.peak_bytes(1);
 }
@@ -67,12 +68,12 @@ void nvfp4_glimmer_linear_swiglu_dispatch(const Tensor& x, const Weight& weight,
                                           LinearPolicy policy, WorkspaceArena* workspace,
                                           cudaStream_t stream) {
     const std::int32_t tokens = x.ne[1];
-    if (tokens <= nvfp4_gate_up_6656::kColumnStableTokens) {
+    if (tokens == 1) {
         launch_fused(x, weight, out, stream);
         return;
     }
     if (workspace == nullptr) {
-        throw std::invalid_argument("nvfp4 linear_swiglu: T above 16 requires caller workspace");
+        throw std::invalid_argument("nvfp4 linear_swiglu: T above 1 requires caller workspace");
     }
     auto scope     = workspace->scope();
     Tensor gate_up = allocate_gate_up(*workspace, tokens);

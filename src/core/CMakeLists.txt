@@ -16,6 +16,7 @@ add_library(ninfer_core STATIC
   decode_graph.cpp
   expert_cache_policy.cpp
   draft_policy.cpp
+  host_sampler.cpp
   suffix_drafter.cpp
   expert_cache.cu
   elastic_arena.cu

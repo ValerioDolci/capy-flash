@@ -1463,6 +1463,9 @@ struct MemorySummary {
     // prefill_chunk 0). prefill_chunk above is wider when prompt chunks run on lent workspace.
     std::uint32_t base_prefill_chunk = 0;
     bool prefill_chunk_automatic     = false;
+    // The context cache's Device state images, for a model that takes at startup only as many of
+    // ContextCacheOptions::device_state_slots as fit (Muse Glimmer 1.5); nullopt: all of them.
+    std::optional<std::uint32_t> device_state_slots;
 };
 
 // Worker-owned monotonic nanosecond counters. Top-level Host phases are mutually exclusive;

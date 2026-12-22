@@ -131,19 +131,26 @@ int main() {
             std::uint32_t seed;
         };
 
+        // The text projections, then the vision tower's (q|k|v, output, gate|up, down, merger,
+        // adapter in and out).
         constexpr Shape kShapes[]{{18528, 3072, 501U}, {9264, 3072, 503U}, {3072, 1536, 505U},
-                                  {3072, 768, 507U},   {768, 3072, 509U},  {132, 3072, 511U}};
+                                  {3072, 768, 507U},   {768, 3072, 509U},  {132, 3072, 511U},
+                                  {6144, 2048, 513U},  {2048, 2048, 515U}, {12288, 2048, 517U},
+                                  {2048, 6144, 519U},  {2048, 8192, 521U}, {3072, 2048, 523U},
+                                  {3072, 3072, 525U}};
         cudaStream_t stream;
         cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
         int failures = 0;
         for (const Shape& s : kShapes) {
             const DeviceWeight weight(make_patterned(s.n, s.k, s.seed));
             for (const std::int32_t t :
-                 {1, 4, 16, 17, 64, 65, 127, 128, 129, 200, 512, 513, 1031, 4096}) {
+                 {1, 2, 4, 16, 17, 64, 65, 127, 128, 129, 200, 512, 513, 1031, 4096}) {
                 failures += run_case(weight, t, false, stream);
             }
             failures += run_case(weight, 129, true, stream);
             if (s.n == 9264 || s.n == 768) failures += run_case(weight, 8448, false, stream);
+            // An image's patches in one call (58 x 92 patches).
+            if (s.n == 6144 && s.k == 2048) failures += run_case(weight, 5336, false, stream);
             failures += weight.verify_preserved("BF16 mistral5 weight");
         }
         cuda_check(cudaStreamDestroy(stream), "stream");

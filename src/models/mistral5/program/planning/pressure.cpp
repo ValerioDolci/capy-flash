@@ -394,6 +394,8 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_admission(
     mix(identity_work.remaining_prefill_work.chunks);
     mix(identity_work.remaining_prefill_work.tokens);
     mix(identity_work.remaining_prefill_work.attention_pairs);
+    mix(identity_work.remaining_prefill_work.vision_items);
+    mix(identity_work.remaining_prefill_work.vision_patches);
     for (const TransferWork transfer : identity_work.candidate_transfers) {
         mix(transfer.payload_bytes);
         mix(transfer.copy_operations);

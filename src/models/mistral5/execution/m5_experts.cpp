@@ -5,6 +5,7 @@
 
 #include "core/device.h"
 #include "core/device_scope.h"
+#include "core/settled_copy.h"
 #include "ninfer/ops/moe_relu2.h"
 #include "ops/host_relu2/host_relu2_mailbox.h"
 
@@ -909,8 +910,7 @@ void M5OffloadExperts::setup_split_calibration() {
         for (std::int32_t k = 0; k < kMissSplitSlots; ++k) { host_picks[k] = (k * 37) % kExperts; }
         const auto time_copy = [&](std::int32_t n) {
             host_picks[kMissSplitSlots] = n;
-            CUDA_CHECK(
-                cudaMemcpy(picks, host_picks.data(), sizeof host_picks, cudaMemcpyHostToDevice));
+            copy_to_device(picks, host_picks.data(), sizeof host_picks);
             float best = std::numeric_limits<float>::max();
             for (int rep = 0; rep < 14; ++rep) {
                 CUDA_CHECK(cudaEventRecord(e0, s));
@@ -933,7 +933,7 @@ void M5OffloadExperts::setup_split_calibration() {
         share_copy_us_       = std::max((t16 - t4) / static_cast<float>(kMissSplitSlots - 4), 0.0F);
         share_copy_fixed_us_ = std::max(t4 - 4.0F * share_copy_us_, 0.0F);
         host_picks[kMissSplitSlots] = 0;
-        CUDA_CHECK(cudaMemcpy(picks, host_picks.data(), sizeof host_picks, cudaMemcpyHostToDevice));
+        copy_to_device(picks, host_picks.data(), sizeof host_picks);
         CUDA_CHECK(cudaEventDestroy(e0));
         CUDA_CHECK(cudaEventDestroy(e1));
         CUDA_CHECK(cudaStreamDestroy(s));
@@ -944,8 +944,7 @@ void M5OffloadExperts::setup_split_calibration() {
     for (int r = 0; r < (split_on_peer_ ? 2 : 1); ++r) {
         const ScopedCurrentDevice on(device_ids_[static_cast<std::size_t>(r)]);
         CUDA_CHECK(cudaMalloc(&split_live_[static_cast<std::size_t>(r)], sizeof measuring));
-        CUDA_CHECK(cudaMemcpy(split_live_[static_cast<std::size_t>(r)], &measuring,
-                              sizeof measuring, cudaMemcpyHostToDevice));
+        copy_to_device(split_live_[static_cast<std::size_t>(r)], &measuring, sizeof measuring);
     }
     mailbox_->collect_cost_samples(kSplitCalibrationCalls);
 }
@@ -1320,6 +1319,16 @@ void M5OffloadExperts::stream_call(int rank, std::int32_t layer, const M5ExpertB
     }
     if (last > 0) { ops::moe_relu2_stream_merge(partial, part, stream); }
     if (host_experts) { mailbox_->accumulate(stream, layer, T, static_cast<float*>(partial.data)); }
+    // The next layer's copies ahead (kM5StreamAheadColumns): after this layer's expert kernels on
+    // the same stream, so they overwrite no ring slot those kernels read.
+    const std::int32_t next = layer + 1;
+    if (T >= kM5StreamAheadColumns && !host_share && next < s.config().layers && s.streams(next)) {
+        s.plan_ahead(next,
+                     cache_->lent(next) ? nullptr
+                                        : (rank == 0 ? memory_.table : peer_.table) +
+                                              static_cast<std::size_t>(next) * kExperts,
+                     stream);
+    }
 }
 
 // The id of the capture `stream` takes part in, 0 when it is not capturing.

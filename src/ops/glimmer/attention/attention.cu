@@ -12,8 +12,10 @@
 
 #include <array>
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <mutex>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -232,6 +234,9 @@ tile_step(const unsigned (&qa)[D / 16][4], unsigned k_base, unsigned v_base, int
 //   - otherwise (waiting blocks would hold the SMs the rest of the grid needs, or a worker would
 //     combine several heads in turn): the split kernel writes the partials and the finish kernel
 //     combines them and appends.
+// Several columns of a row over long pages (T >= 2, chunks of more than one tile) take
+// shared_split_kernel instead of split_kernel, which reads each key tile once for four columns and
+// writes the same partials.
 // The appended row's slot holds no position a query of the call reads (ring capacity >= window +
 // 15, positions L .. L + 15; pages are written only at the call's positions, read below L).
 // ---------------------------------------------------------------------------------------------
@@ -252,6 +257,7 @@ struct SplitReduction {
 };
 
 static_assert(sizeof(SplitReduction) <= sizeof(SplitShared<1>));
+static_assert(2 * sizeof(SplitReduction) <= sizeof(SplitShared<2>));
 
 // The chunk maxima and normalizers of one head, shared by the block's threads.
 struct SplitMerge {
@@ -288,6 +294,68 @@ __device__ __forceinline__ float combine_chunks(const GlimmerAttentionOperands& 
 __device__ __forceinline__ const __nv_bfloat16* gate_row(const GlimmerAttentionOperands& op, int t,
                                                          int b, int h) {
     return op.gate != nullptr ? op.gate + t * op.g_stride[0] + b * op.g_stride[1] + h * D : nullptr;
+}
+
+// The query rows of one (column, KV head) as MMA operands: rows g4 and g4 + 8 of this lane.
+__device__ __forceinline__ void load_query(const GlimmerAttentionOperands& op, int column, int h0,
+                                           int g4, int q4, unsigned (&qa)[D / 16][4]) {
+    const __nv_bfloat16* q0 =
+        op.q + (static_cast<std::int64_t>(column) * op.query_heads + h0 + g4) * D;
+    const __nv_bfloat16* q1 = q0 + 8 * D;
+#pragma unroll
+    for (int kk = 0; kk < D / 16; ++kk) {
+        const int d = kk * 16 + q4 * 2;
+        qa[kk][0]   = load_pair(q0 + d);
+        qa[kk][1]   = load_pair(q1 + d);
+        qa[kk][2]   = load_pair(q0 + d + 8);
+        qa[kk][3]   = load_pair(q1 + d + 8);
+    }
+}
+
+// Warp `warp` of a column leaves its partials in the column's reduction buffer.
+__device__ __forceinline__ void deposit_warp(SplitReduction& red, int warp, int g4, int q4,
+                                             const float (&m)[2], float (&l)[2],
+                                             const float (&o)[D / 8][4]) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        l[i] = __fadd_rn(l[i], __shfl_xor_sync(0xffffffffU, l[i], 1));
+        l[i] = __fadd_rn(l[i], __shfl_xor_sync(0xffffffffU, l[i], 2));
+        if (q4 == 0) {
+            red.m[warp][g4 + 8 * i] = m[i];
+            red.l[warp][g4 + 8 * i] = l[i];
+        }
+#pragma unroll
+        for (int nd = 0; nd < D / 8; ++nd) {
+            red.o[warp][g4 + 8 * i][nd * 8 + q4 * 2]     = o[nd][2 * i];
+            red.o[warp][g4 + 8 * i][nd * 8 + q4 * 2 + 1] = o[nd][2 * i + 1];
+        }
+    }
+}
+
+// Thread d of a column's 128 combines the four warps in warp order and writes the partials of the
+// column's 16 heads over `chunk`.
+__device__ __forceinline__ void write_partials(const GlimmerAttentionOperands& op,
+                                               const SplitReduction& red, int column, int h0,
+                                               int chunk, int d) {
+    for (int r = 0; r < kGlimmerGroup; ++r) {
+        float top = red.m[0][r];
+#pragma unroll
+        for (int w = 1; w < kSplitWarps; ++w) top = fmaxf(top, red.m[w][r]);
+        float acc = 0.0f, z = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kSplitWarps; ++w) {
+            const float weight = exp2_approx(__fsub_rn(red.m[w][r], top));
+            acc                = __fmaf_rn(weight, red.o[w][r][d], acc);
+            z                  = __fmaf_rn(weight, red.l[w][r], z);
+        }
+        const std::int64_t at =
+            (static_cast<std::int64_t>(column) * op.query_heads + h0 + r) * op.slots + chunk;
+        op.partial_o[at * D + d] = acc;
+        if (d == 0) {
+            op.partial_m[at] = top;
+            op.partial_z[at] = z;
+        }
+    }
 }
 
 template <class Cache, int Stages, bool Combine>
@@ -333,19 +401,7 @@ __global__ void __launch_bounds__(kSplitThreads)
         const int begin = lo + chunk * keys;
         const int end   = min(begin + keys, p + 1);
         unsigned qa[D / 16][4];
-        {
-            const __nv_bfloat16* q0 =
-                op.q + (static_cast<std::int64_t>(column) * op.query_heads + h0 + g4) * D;
-            const __nv_bfloat16* q1 = q0 + 8 * D;
-#pragma unroll
-            for (int kk = 0; kk < D / 16; ++kk) {
-                const int d = kk * 16 + q4 * 2;
-                qa[kk][0]   = load_pair(q0 + d);
-                qa[kk][1]   = load_pair(q1 + d);
-                qa[kk][2]   = load_pair(q0 + d + 8);
-                qa[kk][3]   = load_pair(q1 + d + 8);
-            }
-        }
+        load_query(op, column, h0, g4, q4, qa);
         float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
         float o[D / 8][4] = {};
         const float c     = __fmul_rn(op.scale, kLog2e);
@@ -373,41 +429,9 @@ __global__ void __launch_bounds__(kSplitThreads)
         }
         // Combine the four warps in warp order.
         auto& red = *reinterpret_cast<SplitReduction*>(split_smem);
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            l[i] = __fadd_rn(l[i], __shfl_xor_sync(0xffffffffU, l[i], 1));
-            l[i] = __fadd_rn(l[i], __shfl_xor_sync(0xffffffffU, l[i], 2));
-            if (q4 == 0) {
-                red.m[warp][g4 + 8 * i] = m[i];
-                red.l[warp][g4 + 8 * i] = l[i];
-            }
-#pragma unroll
-            for (int nd = 0; nd < D / 8; ++nd) {
-                red.o[warp][g4 + 8 * i][nd * 8 + q4 * 2]     = o[nd][2 * i];
-                red.o[warp][g4 + 8 * i][nd * 8 + q4 * 2 + 1] = o[nd][2 * i + 1];
-            }
-        }
+        deposit_warp(red, warp, g4, q4, m, l, o);
         __syncthreads();
-        const int d = threadIdx.x;
-        for (int r = 0; r < kGlimmerGroup; ++r) {
-            float top = red.m[0][r];
-#pragma unroll
-            for (int w = 1; w < kSplitWarps; ++w) top = fmaxf(top, red.m[w][r]);
-            float acc = 0.0f, z = 0.0f;
-#pragma unroll
-            for (int w = 0; w < kSplitWarps; ++w) {
-                const float weight = exp2_approx(__fsub_rn(red.m[w][r], top));
-                acc                = __fmaf_rn(weight, red.o[w][r][d], acc);
-                z                  = __fmaf_rn(weight, red.l[w][r], z);
-            }
-            const std::int64_t at =
-                (static_cast<std::int64_t>(column) * op.query_heads + h0 + r) * op.slots + chunk;
-            op.partial_o[at * D + d] = acc;
-            if (d == 0) {
-                op.partial_m[at] = top;
-                op.partial_z[at] = z;
-            }
-        }
+        write_partials(op, red, column, h0, chunk, threadIdx.x);
     }
     if constexpr (!Combine) return;
     // Publish the partial (release, cumulative over the barrier) and arrive.
@@ -438,9 +462,103 @@ __global__ void __launch_bounds__(kSplitThreads)
         arrivals.store(0, cuda::memory_order_relaxed);
 }
 
-// Finish (grids not resident at once): one block per (column, query head) combines the column's
-// chunks, writes the (gated) output and, for head 0, appends the column's K/V rows. The split
-// kernel has completed (it is the previous kernel), so ring rows it read are no longer needed.
+// Columns of one block of shared_split_kernel: with four warps each they fill an SM's registers.
+constexpr int kSharedColumns = 4;
+constexpr int kSharedThreads = kSharedColumns * kSplitThreads;
+
+// Split over pages for several columns of a row. The visible keys of every column start at 0 and
+// chunks are whole tiles, so the columns read the same key tiles: one block per (group of
+// kSharedColumns adjacent columns, chunk slot, KV head) loads a tile once, and four warps per
+// column run on it the steps of split_kernel (the same chunks, warps and order of sums, hence the
+// same partials). A column masks the later columns' keys of its last tile. The groups of a chunk
+// are adjacent in the grid, so they run together and find its rows in L2.
+__global__ void __launch_bounds__(kSharedThreads)
+    shared_split_kernel(GlimmerAttentionOperands op, PageAccess cache) {
+    extern __shared__ __align__(16) unsigned char split_smem[];
+    auto& sh          = *reinterpret_cast<SplitShared<2>*>(split_smem);
+    const int groups  = (op.tokens + kSharedColumns - 1) / kSharedColumns; // of a row
+    const int b       = blockIdx.x / groups;
+    const int t0      = (blockIdx.x % groups) * kSharedColumns;
+    const int chunk   = blockIdx.y;
+    const int g       = blockIdx.z;
+    const int column0 = b * op.tokens + t0;
+    const int member  = threadIdx.x / kSplitThreads;
+    const int warp    = threadIdx.x / kWarp % kSplitWarps;
+    const int lane    = threadIdx.x % kWarp;
+    const int g4 = lane / 4, q4 = lane % 4;
+    {
+        // The guess of split_kernel, for the group's first column.
+        const int p     = max(__ldcg(op.positions + column0), 0);
+        const int L     = __ldcg(op.positions + b * op.tokens);
+        const int row   = __ldcg(op.rows + b);
+        const int keys  = glimmer_chunk_keys(p + 1);
+        const int begin = chunk * keys;
+        const int end   = min(min(begin + min(keys, 2 * kTile), p + 1), L);
+        for (int i = threadIdx.x; i < (end - begin) * 4; i += blockDim.x) {
+            const __nv_bfloat16* at = cache.guess(row, g, begin + i / 4, (i / 2) % 2);
+            if (at != nullptr) prefetch_l2(at + (i % 2) * 64);
+        }
+    }
+    pdl_enter();
+    const int L   = op.positions[b * op.tokens];
+    const int row = op.rows[b];
+    // [own_begin, own_end) are the chunk's keys of this column, empty past its last chunk;
+    // [begin, end) spans those of the group. The columns differ in their last key and, where the
+    // chunk size steps between two of them, in whole tiles.
+    int begin = INT_MAX, end = 0, own_begin = 0, own_end = 0;
+    for (int i = 0; i < kSharedColumns && t0 + i < op.tokens; ++i) {
+        const int visible = op.positions[column0 + i] + 1;
+        const int keys    = glimmer_chunk_keys(visible);
+        const int from = chunk * keys, to = min(from + keys, visible);
+        if (from >= to) continue;
+        begin = min(begin, from);
+        end   = max(end, to);
+        if (i == member) {
+            own_begin = from;
+            own_end   = to;
+        }
+    }
+    if (begin >= end) return;
+    const bool live = own_begin < own_end;
+    const int h0    = g * kGlimmerGroup;
+    unsigned qa[D / 16][4];
+    load_query(op, live ? column0 + member : column0, h0, g4, q4, qa);
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+    float o[D / 8][4] = {};
+    const float c     = __fmul_rn(op.scale, kLog2e);
+    const int tiles   = (end - begin + kTile - 1) / kTile;
+    load_tile(op, cache, row, g, b, L, begin, begin, end, sh.k[0], sh.v[0]);
+    __pipeline_commit();
+    for (int tile = 0; tile < tiles; ++tile) {
+        const int s0     = begin + tile * kTile;
+        const int buffer = tile & 1;
+        if (tile + 1 < tiles)
+            load_tile(op, cache, row, g, b, L, begin, s0 + kTile, end, sh.k[buffer ^ 1],
+                      sh.v[buffer ^ 1]);
+        __pipeline_commit();
+        __pipeline_wait_prior(1);
+        __syncthreads();
+        if (s0 >= own_begin && s0 < own_end)
+            tile_step<16>(
+                qa, smem_addr(&sh.k[buffer][0][0]), smem_addr(&sh.v[buffer][0][0]), warp * 16, c,
+                [&](int key, int) { return s0 + key < own_end; }, m, l, o);
+        __syncthreads();
+    }
+    // The tiles' memory holds the reductions of two columns at a time.
+    auto& red = reinterpret_cast<SplitReduction*>(split_smem)[member % 2];
+    for (int pair = 0; pair < kSharedColumns / 2; ++pair) {
+        const bool turn = live && member / 2 == pair;
+        if (turn) deposit_warp(red, warp, g4, q4, m, l, o);
+        __syncthreads();
+        if (turn) write_partials(op, red, column0 + member, h0, chunk, threadIdx.x % kSplitThreads);
+        __syncthreads();
+    }
+}
+
+// Finish (grids not resident at once, and shared_split_kernel): one block per (column, query head)
+// combines the column's chunks, writes the (gated) output and, for head 0, appends the column's K/V
+// rows. The split kernel has completed (it is the previous kernel), so ring rows it read are no
+// longer needed.
 template <class Cache>
 __global__ void __launch_bounds__(D) finish_kernel(GlimmerAttentionOperands op, Cache cache) {
     __shared__ SplitMerge merge;
@@ -626,6 +744,14 @@ private:
     std::mutex mutex_;
 };
 
+template <class Cache>
+void launch_finish(const GlimmerAttentionOperands& op, const Cache& cache, cudaStream_t stream) {
+    const int columns = op.tokens * op.batch;
+    launch_maybe_dependent(
+        true, dim3(static_cast<unsigned>(columns), static_cast<unsigned>(op.query_heads)), dim3(D),
+        0, stream, finish_kernel<Cache>, op, cache);
+}
+
 template <class Cache, int Stages>
 void launch_split(const GlimmerAttentionOperands& op, const Cache& cache, std::size_t smem,
                   cudaStream_t stream) {
@@ -650,9 +776,20 @@ void launch_split(const GlimmerAttentionOperands& op, const Cache& cache, std::s
     }
     launch_maybe_dependent(true, grid, dim3(kSplitThreads), smem, stream,
                            split_kernel<Cache, Stages, false>, op, cache);
-    launch_maybe_dependent(
-        true, dim3(static_cast<unsigned>(columns), static_cast<unsigned>(op.query_heads)), dim3(D),
-        0, stream, finish_kernel<Cache>, op, cache);
+    launch_finish(op, cache, stream);
+}
+
+void launch_shared_split(const GlimmerAttentionOperands& op, const PageAccess& cache,
+                         cudaStream_t stream) {
+    constexpr int kBytes = sizeof(SplitShared<2>);
+    static FuncAttrPerDevice attribute;
+    attribute.ensure(shared_split_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes);
+    const int groups = (op.tokens + kSharedColumns - 1) / kSharedColumns * op.batch;
+    launch_maybe_dependent(true,
+                           dim3(static_cast<unsigned>(groups), static_cast<unsigned>(op.slots),
+                                static_cast<unsigned>(op.kv_heads)),
+                           dim3(kSharedThreads), kBytes, stream, shared_split_kernel, op, cache);
+    launch_finish(op, cache, stream);
 }
 
 template <class Cache>
@@ -661,10 +798,17 @@ void launch_routes(const GlimmerAttentionOperands& op, const Cache& cache, int m
     const int columns = op.tokens * op.batch;
     if (op.tokens <= kGlimmerSplitMaxTokens) {
         // A single tile per chunk needs no second stage (more blocks per SM).
-        if (glimmer_chunk_keys(max_visible) == kTile)
+        if (glimmer_chunk_keys(max_visible) == kTile) {
             launch_split<Cache, 1>(op, cache, sizeof(SplitShared<1>), stream);
-        else
-            launch_split<Cache, 2>(op, cache, sizeof(SplitShared<2>), stream);
+            return;
+        }
+        if constexpr (std::is_same_v<Cache, PageAccess>) {
+            if (op.tokens > 1) {
+                launch_shared_split(op, cache, stream);
+                return;
+            }
+        }
+        launch_split<Cache, 2>(op, cache, sizeof(SplitShared<2>), stream);
         return;
     }
     constexpr int kBytes = sizeof(FlashShared);
