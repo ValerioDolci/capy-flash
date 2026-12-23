@@ -549,10 +549,10 @@ struct EngineOptions {
     // patches of one prompt at the ceiling must fit `media_live_bytes`. Requires `enable_vision`.
     std::optional<std::uint32_t> max_prompt_vision_tokens;
     bool use_cuda_graph = true;
-    // At tp 2 with CUDA Graphs and GPUs without peer access, the captured decode all-reduces
-    // exchange through pinned host memory (ops::PeerMailbox) instead of event-ordered
-    // cross-device copies; false keeps the copies, and so does direct P2P. Both transports
-    // produce identical results. Unused at tp 1.
+    // At tp 2 with CUDA Graphs, the captured decode all-reduces exchange through pinned host
+    // memory (ops::PeerMailbox) instead of event-ordered cross-device copies, with or without
+    // peer access; false keeps the copies. Both transports produce identical results. Unused at
+    // tp 1.
     bool tp_mailbox = true;
     // Keep the text token embedding table in one copy in mapped page-locked host memory that the
     // gather kernels of every rank read in place over PCIe, instead of one copy in each rank's
@@ -1819,8 +1819,8 @@ struct LoadSummary {
     // tp 2 with CUDA Graphs: the transport of the captured all-reduces once startup is done.
     // "mailbox" (the pinned-host mailbox passed its startup probe), "mailbox, MTP draft on copies"
     // (a full MTP round hung in its first launch), "copies"
-    // (cross-device copies: --no-tp-mailbox, direct peer access, no CUDA Graphs, the probe
-    // failed, or a round hung with the draft phase on copies too), empty at tp 1.
+    // (cross-device copies: --no-tp-mailbox, no CUDA Graphs, the probe failed, or a round hung
+    // with the draft phase on copies too), empty at tp 1.
     std::string tp_transport;
     // Round trip of the startup probe exchange in milliseconds; 0 when no probe ran.
     double tp_mailbox_probe_ms = 0.0;

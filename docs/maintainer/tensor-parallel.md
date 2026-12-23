@@ -42,8 +42,8 @@ cross-device transfer is a stream-ordered `cudaMemcpyAsync(..., cudaMemcpyDevice
 unified virtual addresses: a direct PCIe copy with peer access, staged by the driver through host
 memory without it, as on the GeForce boards the mode was verified on. `cudaMemcpyPeerAsync` is not
 used because stream capture rejects it (`pull_peer` in
-[`allreduce.cu`](../../src/ops/common/allreduce.cu)). When the driver grants peer access,
-`Engine::Impl` turns the pinned-host mailbox off (§4): it was qualified only without P2P.
+[`allreduce.cu`](../../src/ops/common/allreduce.cu)). Peer access does not change the captured
+transport: the pinned-host mailbox (§4) is used with and without it.
 
 What the mode rejects, and where the first check sits:
 
@@ -272,7 +272,8 @@ the mailbox replaces that with one kernel per device. It cannot replace the copi
 exchange has no host reset point and no event ordering, so both halves must be nodes of one graph
 that every launch runs on both devices (an eager call would spin without a partner). Wider payloads
 and the one-sided pulls (logits, acceptance results, draft tokens, Vision embeddings) are copies by
-nature. With direct P2P the staged path is a direct copy, so the Engine keeps it there.
+nature. With direct P2P the staged path is a direct copy, but it keeps its event chain, so the
+mailbox stays the captured transport there too.
 
 Eager calls (every prefill and warmup) are never captured, so `construct_tensor_parallel` gives
 them their own split transport for the prefill overlap, chosen once from peer access and
@@ -337,7 +338,7 @@ mailbox's addresses, and then takes one step down. The loop then captures everyt
 |---|---|---|
 | 1 | `mailbox` | the probe passed (or was skipped) |
 | 2 | `mailbox, MTP draft on copies` or `mailbox, DFlash2 draft on copies` | `--spec mtp` or `--spec dflash2`: a first launch hung at step 1 |
-| 3 | `copies` | a first launch hung at step 2, or at step 1 without speculative decoding; also `--no-tp-mailbox`, direct P2P, `--no-cuda-graph`, or a failed probe |
+| 3 | `copies` | a first launch hung at step 2, or at step 1 without speculative decoding; also `--no-tp-mailbox`, `--no-cuda-graph`, or a failed probe |
 
 Step 2 creates a **new** mailbox and sets `TpExecution::staged_draft_collectives`. The MTP or DFlash2
 round then opens a `PeerEvents::StagedScope` around its draft phase, so the verification's all-reduces
@@ -714,8 +715,7 @@ short DFlash2 run. It is the gate of every change to the tp2 layer
 ## 11. Known limits and not-done items
 
 - **Two ranks, one verified pair.** Verified only on two RTX 5070 Ti 16 GB without P2P, Linux,
-  CUDA 13.1. P2P-capable pairs (which keep the copies as captured transport) and other boards are
-  untested.
+  CUDA 13.1. P2P-capable pairs and other boards are untested by the maintainers.
 - **Memory report.** `ProgramImpl::memory_summary` describes rank 0's device (weights, persistent,
   workspace), and `available_after_startup_bytes` is the bottleneck rank's free memory; rank 1 shows
   only in `LoadSummary::devices` and the per-rank graph observation.

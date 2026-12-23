@@ -73,7 +73,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--max-vision-tokens N` | merged Vision tokens of one image or video item (`64..16384`); larger media are resized and the encode workspace is planned for `N` | `16384`; Inkling 2 `4096` |
 | `--max-prompt-vision-tokens N` | merged Vision tokens of all images and videos in one prompt, at least `--max-vision-tokens`; a prompt over it gets HTTP 400 `media_budget_exceeded` (an agent that resends a screenshot every turn reaches the default in a long session). One prompt at `N` holds `N` x 12 KiB of prepared patches (Inkling 2: `N` x 9,600 bytes), which `--media-live-mib` must fit (checked at startup; the default 2,048 MiB holds 174,762, for Inkling 2 223,696), and a higher `N` lets fewer prompts prepare media at the same time | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
-| `--no-tp-mailbox` | keep the captured `--tp 2` all-reduces on cross-device copies; see [Two GPUs](#two-gpus) | mailbox on without P2P |
+| `--no-tp-mailbox` | keep the captured `--tp 2` all-reduces on cross-device copies; see [Two GPUs](#two-gpus) | mailbox on |
 | `--embedding-host` | keep the token embedding table in one copy in pinned host memory that every GPU reads in place over PCIe, instead of one copy per GPU: frees its VRAM (1.18 GiB per GPU for Qwen3.8-27B, 0.86 GiB for Inkling 2 Mini, and 0.19 GiB more for the codebooks of Inkling's DFlash2 drafter, which go there too) for the KV pool, identical results; see [Two GPUs](#two-gpus) | off |
 | `--host-pinned-max-gib G` | keep at most `G` GiB of the host-mapped weights (Flash-Next expert banks) page-locked; the banks of the least used layers beyond it stay in pageable RAM (CPU reads them in place, GPU copies go through a pinned staging ring, no prefill streaming for them); slower where pageable, and on long prompts the tokens can differ from a fully pinned run (the CPU computes those layers' experts instead of streaming them). Unset: the whole page-locked allocation is tried first and the fallback starts only if the driver refuses it (Windows WDDM / WSL2). With `--kv-ram-active` its Host KV planes count in the limit (the weights keep the rest page-locked). `NINFER_HOST_PINNED_MAX_GIB` also sets it | no limit |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
@@ -311,8 +311,7 @@ have no peer access. In CUDA Graph decode, an all-reduce of one request's activa
 state across the verified columns) instead runs one kernel per GPU that exchanges the two halves
 through a small pinned host mailbox, which costs far less than the staged copies' event chain;
 wider multi-request payloads keep the copies. Both transports give identical results.
-The mailbox is used only when the two GPUs have no peer access (the P2P line of the startup log
-says which); with direct P2P the copies stay the transport. `--no-tp-mailbox` keeps every
+The mailbox is used with or without direct P2P between the two GPUs. `--no-tp-mailbox` keeps every
 all-reduce on the copies, for comparison. If a mailbox exchange ever waits too long for the other
 GPU (under WSL2 it occasionally does while serving), the two ranks' results have diverged: the
 requests that were running fail with HTTP 503 (`service_unavailable`, an error event on a stream
