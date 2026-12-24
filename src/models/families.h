@@ -25,6 +25,8 @@ struct ModelFamily {
     // runtime::normalize_engine_options; `execution` outlives the family.
     std::unique_ptr<runtime::EngineFamily> (*start)(const EngineOptions& options,
                                                     ExecutionContext& execution);
+    // Whether it serves EngineOptions::lora; the Engine refuses an adapter for the others.
+    bool lora = false;
 };
 
 // The family that serves the artifact at `path`. An artifact that does not open, or that no family

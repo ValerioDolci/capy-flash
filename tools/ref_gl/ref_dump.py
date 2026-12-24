@@ -19,6 +19,7 @@ Row specs: "auto" (the last 512 positions and one every 64), "all", "a-b,c,..." 
 negative = from the end), "last:N".
 --window: keys a query sees on the sliding layers, itself included (2048 = vLLM; 2049 tests the other convention).
 --rope gptj: interleaved pairs instead of NEOX halves (a check of the weight layout only).
+--lora PEFT_DIR: with that adapter on the text layers (glref Lora), producer gl-<mode>+lora.
 --gpu-noise TABLE --noise-seed N: a noise realization of the mode (glref gpu_noise), producer gl-<mode>+noise<N>.
 
 Copied from tools/ref_ink/ref_dump.py @ 6c17e8fbb (row specs, one-forward dump, meta). What changes: the model is
@@ -76,6 +77,7 @@ def main():
     p.add_argument("--no-hidden", action="store_true", help="logits and log-probabilities only")
     p.add_argument("--gpu-noise", help="sigma table (calib_sigma.py): GPU noise on the products (glref gpu_noise)")
     p.add_argument("--noise-seed", type=int, default=0)
+    p.add_argument("--lora", help="PEFT adapter directory (glref Lora)")
     a = p.parse_args()
     threads = glref.set_threads(a.threads)
     ck = glref.Checkpoint(a.checkpoint)
@@ -84,7 +86,8 @@ def main():
         ids = ids[: a.max_tokens]
     n = len(ids)
     rows = parse_rows(a.rows, n)
-    model = glref.Model(ck, a.mode, window=a.window, rope_style=a.rope)
+    lora = glref.Lora(a.lora) if a.lora else None
+    model = glref.Model(ck, a.mode, window=a.window, rope_style=a.rope, lora=lora)
     noise = None
     if a.gpu_noise:
         noise = {"table": a.gpu_noise, "sha256": glref.sha256_file(a.gpu_noise), "seed": a.noise_seed}
@@ -98,7 +101,8 @@ def main():
     lp = res["logprobs"][:-1]
     meta = {
         "format": tfdump.FORMAT,
-        "producer": PRODUCERS[a.mode] + (f"+noise{a.noise_seed}" if noise else ""),
+        "producer": PRODUCERS[a.mode] + ("+lora" if lora else "") + (f"+noise{a.noise_seed}" if noise else ""),
+        "lora": a.lora,
         "gpu_noise": noise,
         "vllm": "wt-merge1212",
         "model": ck.model_id,

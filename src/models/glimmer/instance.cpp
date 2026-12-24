@@ -3,11 +3,13 @@
 #include "artifact/reader.h"
 #include "models/glimmer/chat_format.h"
 #include "models/glimmer/load.h"
+#include "models/glimmer/load/lora.h"
 #include "models/lanes/options.h"
 #include "models/load_options.h"
 #include "models/vision/engine_options.h"
 #include "runtime/engine/family_engine.h"
 
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -63,6 +65,25 @@ struct Startup {
     static LoadPlan plan(const artifact::Reader& reader, const EngineOptions& options) {
         validate_artifact(options, parse_config(reader.directory(), models::load_options(options)));
         return plan_load(reader, models::load_options(options));
+    }
+
+    // The LoRA adapter of --lora, read and checked before the base weights, so a bad one fails at
+    // once; empty without the flag.
+    static std::optional<loading::Lora> adapter(const artifact::Reader& reader,
+                                                const EngineOptions& options) {
+        if (options.lora.path.empty()) { return std::nullopt; }
+        const Config config = parse_config(reader.directory(), models::load_options(options));
+        return loading::load_lora(options.lora, config.text, options.tp);
+    }
+
+    static void describe_adapter(const loading::Lora& lora, const EngineOptions& options,
+                                 LoadSummary& summary) {
+        summary.lora = LoraSummary{.name           = lora.name,
+                                   .path           = options.lora.path,
+                                   .scale          = lora.scale,
+                                   .sites          = lora.sites,
+                                   .max_rank       = lora.max_rank,
+                                   .bytes_per_rank = lora.rank_bytes(0)};
     }
 
     static std::unique_ptr<Model> materialize(LoadPlan&& plan, ExecutionContext& execution,

@@ -595,6 +595,12 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                   memory.base_prefill_chunk, memory.prefill_chunk_automatic ? " (auto)" : "");
 
     if (engine.tp == 2) { log_tensor_parallel(*logger_, service, engine, cache, memory); }
+    if (const auto& lora = service.load_summary().lora) {
+        logger_->info("LoRA | {} | {} | scale {:g} | {} sites, max rank {} | {:.1f} MiB per GPU",
+                      lora->name, lora->path.filename().string(), lora->scale, lora->sites,
+                      lora->max_rank,
+                      static_cast<double>(lora->bytes_per_rank) / (1024.0 * 1024.0));
+    }
 
     if (cache.enabled) {
         logger_->info(
