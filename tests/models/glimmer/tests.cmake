@@ -12,6 +12,13 @@ ninfer_add_test(ninfer_glimmer_shard_map_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_runtime)
 
+# The LoRA adapter's file checks, scaling and per-rank operands against a one-device reference
+# (CPU only).
+ninfer_add_test(ninfer_glimmer_lora_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_loading)
+
 # The per-rank KV state: its plan at tp 1 and tp 2, the draft margin and the rings' wrap simulated
 # over the planned capacity, a pool of several lanes (CPU only).
 ninfer_add_test(ninfer_glimmer_kv_state_test
@@ -75,6 +82,8 @@ ninfer_add_test(ninfer_glimmer_tf_driver
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/glimmer_tf_driver.cpp"
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_glimmer_tf_driver PROPERTIES DISABLED TRUE)
+set(NINFER_TEST_GLIMMER_SYNTH_LORA "" CACHE FILEPATH
+  "Converted LoRA adapter of the synthetic Glimmer artifact (tools/ref_gl/synthetic.py gls-8l-lora)")
 set(glimmer_forward_args)
 if(NINFER_TEST_GLIMMER_SYNTH_ARTIFACT AND NINFER_TEST_GLIMMER_SYNTH_IDS)
   set(glimmer_forward_args --artifact "${NINFER_TEST_GLIMMER_SYNTH_ARTIFACT}"
@@ -101,6 +110,25 @@ set_tests_properties(
   ninfer_glimmer_forward_blocks_tp2_test
   ninfer_glimmer_forward_chunks_tp2_test
   ninfer_glimmer_forward_graph_tp2_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+# The same bit-for-bit checks with an adapter on the text layers.
+set(glimmer_lora_args)
+if(glimmer_forward_args AND NINFER_TEST_GLIMMER_SYNTH_LORA)
+  set(glimmer_lora_args ${glimmer_forward_args} --lora "${NINFER_TEST_GLIMMER_SYNTH_LORA}")
+endif()
+add_test(NAME ninfer_glimmer_forward_lora_blocks_tp2_test
+  COMMAND ninfer_glimmer_tf_driver ${glimmer_lora_args} --mode blocks --tp 2 --block 1,7,16
+  --lanes 4)
+add_test(NAME ninfer_glimmer_forward_lora_chunks_tp2_test
+  COMMAND ninfer_glimmer_tf_driver ${glimmer_lora_args} --mode chunks --tp 2 --length 9100
+  --block 768,1500,2048,2900,4096)
+add_test(NAME ninfer_glimmer_forward_lora_graph_tp2_test
+  COMMAND ninfer_glimmer_tf_driver ${glimmer_lora_args} --mode generate --tp 2 --block 16
+  --max-new 32 --graph-check)
+set_tests_properties(
+  ninfer_glimmer_forward_lora_blocks_tp2_test
+  ninfer_glimmer_forward_lora_chunks_tp2_test
+  ninfer_glimmer_forward_lora_graph_tp2_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # The decode step from the captured CUDA Graphs against the same step run eagerly, through the

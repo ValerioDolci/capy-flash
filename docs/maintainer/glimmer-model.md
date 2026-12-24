@@ -33,6 +33,7 @@ Transformers' `muse_glimmer` (the tower, the image processor and the processor),
 | Greedy decoding and host sampling from the FP32 logits (temperature, top-k up to 64, top-p, min-p, presence and frequency penalties) | `--mask-scripts`, loop contrast |
 | Tool calls, reasoning effort, thinking budget, stop tokens and strings, [structured output](#structured-output) | `tool_choice` other than automatic (`required`, allowed names, `parallel=false`, strict constraints); the reasoning EOS guard |
 | Decode from CUDA Graphs (`--no-cuda-graph`: eager); `--embedding-host` | |
+| One LoRA adapter on the text layers for the life of the process, `--lora` ([Glimmer LoRA adapters](glimmer-lora.md)) | An adapter per request; adapters of the image tower, the embedding, the output head or the drafter |
 
 The refusals live in `parse_config` ([`config.cpp`](../../src/models/glimmer/config.cpp)), `Startup::validate` and
 `validate_artifact` ([`instance.cpp`](../../src/models/glimmer/instance.cpp)), the checks every lane family shares
@@ -695,7 +696,7 @@ First token: through the server with the profile and `--vision --vision-device 1
 
 - CPU tests: `ninfer_glimmer_config_test`, `ninfer_glimmer_shard_map_test`, `ninfer_glimmer_kv_state_test`,
   `ninfer_glimmer_rotary_test`, `ninfer_glimmer_dflash2_config_test`, `ninfer_glimmer_dflash2_shard_test`,
-  `ninfer_glimmer_effort_test`; with `NINFER_TEST_GLIMMER_TOKENIZER_DIR` (a checkpoint directory with its tokenizer,
+  `ninfer_glimmer_effort_test`, `ninfer_glimmer_lora_test`; with `NINFER_TEST_GLIMMER_TOKENIZER_DIR` (a checkpoint directory with its tokenizer,
   generation config and template) `ninfer_glimmer_frontend_test` and `ninfer_glimmer_frontend_contract_test`, against
   `tests/models/glimmer/frontend_fixture.json` (Hugging Face tokenizer and template, vLLM's parser; written by
   `tools/ref_gl/frontend_fixtures.py`). For images: `ninfer_glimmer_vision_processor_test` (grids of 20,000 sizes and
@@ -725,6 +726,11 @@ First token: through the server with the profile and `--vision --vision-device 1
 - A change of the forward is checked against a CPU reference written from vLLM's modeling (teacher-forced logits on
   short and 8k-token prompts, compared with `ninfer_glimmer_tf_driver --mode score` and `tools/ref_q4/tf_compare.py`),
   and a change of the frontend through the server on the OpenAI and Anthropic endpoints, streaming and not.
+- A change of the LoRA path: `ninfer_linear_bf16_a16_test` holds the factors' shapes against FP64; with the synthetic
+  adapter (`tools/ref_gl/synthetic.py --kind gls-8l-lora`, `NINFER_TEST_GLIMMER_SYNTH_LORA`) the
+  `ninfer_glimmer_forward_lora_*` tests repeat the bit-for-bit checks of the forward, and `ref_dump.py --lora PEFT_DIR`
+  against `ninfer_glimmer_tf_driver --mode score --lora FILE` compares every layer and the logits with a reference that
+  reads the PEFT files itself (`tools/ref_gl/gate_a.py`).
 - No change of this family may change the kernels or files of another family.
 
 ## Where things are
@@ -733,6 +739,7 @@ First token: through the server with the profile and `--vision --vision-device 1
 |---|---|
 | Config and component recognition | `src/models/glimmer/config.{h,cpp}`, `draft/config.{h,cpp}` |
 | Logical names, bindings, sharding, loading | `src/models/glimmer/weights.h`, `load/` |
+| LoRA adapter: file checks, scaling, sharding | `src/models/glimmer/load/lora.{h,cpp}`; converter `tools/convert/glimmer_lora.py` |
 | Per-rank state | `src/models/glimmer/state/` |
 | Forward | `src/models/glimmer/execution/` |
 | Program, lanes, rounds | `src/models/glimmer/program/` |

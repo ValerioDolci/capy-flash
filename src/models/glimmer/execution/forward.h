@@ -30,6 +30,10 @@
 // all-reduce moving on its slice's HostExchange lane while the other slices compute and its combine
 // folded into the slice's next residual step, with the bits of the chunk as one call.
 //
+// With a LoRA adapter (docs/maintainer/glimmer-lora.md) each Linear's output takes B (A x) before
+// its first reader, and a row-parallel projection's partial before the all-reduce. Without one the
+// forward launches exactly the Ops above.
+//
 // This header declares the forward. Its members are defined by responsibility in forward/ (core,
 // layer, attention, ffn, overlap, head) and instantiated once for execution and once for planning
 // in forward.cpp; callers include this header only.
@@ -262,16 +266,28 @@ private:
     // Rank r's Linear; in planning its scratch over every planned width.
     void linear(int r, const Tensor& x, const LinearParameters& p, ops::LinearPolicy policy,
                 Tensor& out);
+    // out += b (a x) of rank r's adapter `p`, both products BF16; nothing when p is absent.
+    void lora_add(int r, const Tensor& x, const LoraParameters& p, Tensor& out);
+
+    // Every rank's adapter of layer l's operand `p`.
+    [[nodiscard]] std::array<const LoraParameters*, 2> lora(std::uint32_t l,
+                                                            LoraParameters LayerLora::* p) const {
+        return {&(layer(0, l).lora.*p), width_ == 2 ? &(layer(1, l).lora.*p) : nullptr};
+    }
+
     // The row-parallel projection of every rank's `x` by its `w` into the exchanged `y` (one
-    // Linear at width 1). In a block of a slice it only begins the all-reduce, on the slice's lane,
-    // and the slice's next block finishes it (close_slice).
+    // Linear at width 1), each rank's partial with its adapter `lora`. In a block of a slice it
+    // only begins the all-reduce, on the slice's lane, and the slice's next block finishes it
+    // (close_slice).
     void row_parallel(const RankTensors& x, std::array<const LinearParameters*, 2> w,
-                      ops::LinearPolicy policy, RankTensors& y);
+                      ops::LinearPolicy policy, std::array<const LoraParameters*, 2> lora,
+                      RankTensors& y);
     // The same projection of u = silu_mul(gate_up) from every rank's gate|up projection `gate_up`
     // (ops::swiglu_linear, which then never stores u past the decode widths), with row_parallel()'s
-    // all-reduce.
+    // all-reduce. An adapter stores u for itself.
     void row_parallel_swiglu(const RankTensors& gate_up, std::array<const LinearParameters*, 2> w,
-                             ops::LinearPolicy policy, RankTensors& y);
+                             ops::LinearPolicy policy, std::array<const LoraParameters*, 2> lora,
+                             RankTensors& y);
 
     // At tp 2, for each rank's next captured exchange of a [H, T_] BF16 value: the leading rows of
     // that rank's `next` weight (the GEMM after the exchange), up to the mailbox's prefetch budget,

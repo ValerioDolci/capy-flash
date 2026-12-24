@@ -32,7 +32,8 @@
 // Ids: a whitespace-separated text file, or a reference JSON whose prompt_ids (+ generated_ids
 // when scoring) are used. --embedding-host loads every mode's model with the token embedding in
 // one mapped page-locked host copy (LoadOptions::embedding_host). Exit 77 without the artifact or
-// the CUDA devices.
+// the CUDA devices. --lora FILE [--lora-scale S] applies that adapter
+// (docs/maintainer/glimmer-lora.md) to every load of the run.
 
 #include "core/settled_copy.h"
 #include "artifact/reader.h"
@@ -45,6 +46,7 @@
 #include "models/glimmer/execution/parameters.h"
 #include "models/glimmer/execution/tp.h"
 #include "models/glimmer/load.h"
+#include "models/glimmer/load/lora.h"
 #include "models/glimmer/state/kv_state.h"
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/m5_head.h"
@@ -306,6 +308,9 @@ private:
 // --embedding-host, for every Session of the run.
 bool embedding_host = false;
 
+// --lora, --lora-scale, for every Session of the run.
+LoraOptions lora_options;
+
 std::uint64_t used_bytes(int device) {
     const ScopedCurrentDevice scope(device);
     std::size_t free = 0, total = 0;
@@ -338,9 +343,14 @@ public:
                                   .max_logit_columns = std::max<std::int32_t>(max_logits, std::int32_t(lanes)),
                                   .max_rows          = std::int32_t(lanes),
                                   .max_context       = max_context};
+        std::optional<gl::loading::Lora> lora;
+        if (!lora_options.path.empty()) {
+            lora = gl::loading::load_lora(lora_options, config_, tp);
+        }
         for (int r = 0; r < tp; ++r) {
             const ScopedCurrentDevice scope(r);
-            parameters_[r] = std::make_unique<exec::Parameters>(*model_, r);
+            parameters_[r] =
+                std::make_unique<exec::Parameters>(*model_, r, lora ? &*lora : nullptr);
         }
         const std::int32_t columns = std::max(max_block, std::int32_t(lanes));
         if (tp == 2 && !peer_) {
@@ -1041,13 +1051,17 @@ int main(int argc, char** argv) {
                 o.context = static_cast<std::uint32_t>(std::stoul(next()));
             } else if (arg == "--embedding-host") {
                 embedding_host = true;
+            } else if (arg == "--lora") {
+                lora_options.path = next();
+            } else if (arg == "--lora-scale") {
+                lora_options.scale = std::stof(next());
             } else {
                 std::cerr << "usage: --artifact PATH --ids FILE [--mode score|generate|tp-parity|"
                              "blocks|chunks] [--tp 1|2] [--block N[,N...]] [--lanes B] "
                              "[--length N] [--out PATH] "
                              "[--rows SPEC] [--logit-rows SPEC] [--max-new N] [--eos ID] "
                              "[--context N] [--kl-mean X --kl-max X] [--graph [--graph-check]] "
-                             "[--embedding-host]\n";
+                             "[--embedding-host] [--lora FILE [--lora-scale S]]\n";
                 return 2;
             }
         }

@@ -68,6 +68,7 @@ other references own narrower contracts:
 | [Tuning `--spec auto`](maintainer/inkling2-auto-tuning.md) | Inkling 2's choice between its two drafters: what adapts by itself, what to retune, `tools/inkling2_tune` (`tune.sh`, `check.sh`) |
 | [Mistral 5 model](maintainer/mistral5-model.md) | NemoChonk Nano mathematics (wide residual, gated DeltaProduct, sparse attention with an indexer, latent MoE), its artifact, two-rank placement, per-sequence state, forward on two streams, routed experts in host memory, MTP, Program and frontend |
 | [Muse Glimmer model](maintainer/glimmer-model.md) | Muse Glimmer 1.5 mathematics (sandwich norms, gated attention over sliding-window and global layers, softcapped logits), its NVFP4 artifact, two-rank placement, ring and paged KV state, forward, the DFlash2 drafter and speculative decoding, Program and frontend |
+| [Glimmer LoRA adapters](maintainer/glimmer-lora.md) | `--lora` on Muse Glimmer 1.5: the converted adapter's file format, scaling and two-rank placement |
 | [DFlash2](maintainer/dflash.md) | conditioning, masked draft computation, proposal distributions and backend state |
 | [Resource scheduling and context cache](maintainer/resource-scheduling-and-context-cache.md) | candidate selection, retention, materialization and Device/Host checkpoint policy |
 | [Paged KV context store](maintainer/paged-kv-cache.md) | typed pools, pages, replicas, address spaces, reservations and consumer views |

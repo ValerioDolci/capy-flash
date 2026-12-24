@@ -46,7 +46,7 @@ void Forward<Arena>::attention(std::uint32_t l, const RankTensors& h, RankTensor
     each([&](int r) { attention_rank(l, r, h[at(r)], o[at(r)]); });
     row_parallel(
         o, {&layer(0, l).attention_output, width_ == 2 ? &layer(1, l).attention_output : nullptr},
-        layer(0, l).attention_output.policy, y);
+        layer(0, l).attention_output.policy, lora(l, &LayerLora::attention_output), y);
 }
 
 template <class Arena>
@@ -66,6 +66,7 @@ void Forward<Arena>::attention_rank(std::uint32_t l, int r, const Tensor& h, Ten
     Tensor q             = work(r).alloc(DType::BF16, {D, Hq, C});
     Tensor k             = work(r).alloc(DType::BF16, {D, Hkv, C});
     linear(r, h, p.attention_input, p.attention_input.policy, P);
+    lora_add(r, h, p.lora.attention_input, P);
 
     const ops::AttentionHeadGeometry geometry{D, Hq, Hkv};
     const float scale = 1.0F / std::sqrt(static_cast<float>(D));

@@ -18,7 +18,7 @@ namespace {
 constexpr std::array kFamilies{
     ModelFamily{.recognizes = inkling2::is_inkling2, .start = inkling2::start_engine},
     ModelFamily{.recognizes = mistral5::is_mistral5, .start = mistral5::start_engine},
-    ModelFamily{.recognizes = glimmer::is_glimmer, .start = glimmer::start_engine},
+    ModelFamily{.recognizes = glimmer::is_glimmer, .start = glimmer::start_engine, .lora = true},
     ModelFamily{.recognizes = [](const artifact::Directory&) { return true; },
                 .start      = qwen3_5::start_engine},
 };

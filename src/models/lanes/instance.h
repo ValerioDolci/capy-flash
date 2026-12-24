@@ -41,11 +41,14 @@ struct ModelInstance {
     const std::uint32_t capacity;
     std::unique_ptr<typename Runtime::Program> program;
 
+    // `adapter` (none, or the family's one pointer) goes to every rank's Parameters.
+    template <class... Adapter>
     ModelInstance(std::unique_ptr<Model> source, const ChatFrontendResources& resources,
-                  const EngineOptions& options)
-        : model(std::move(source)), parameters(*model),
-          peer_parameters(model->device_count() == 2 ? std::make_unique<const Parameters>(*model, 1)
-                                                     : nullptr),
+                  const EngineOptions& options, const Adapter*... adapter)
+        : model(std::move(source)), parameters(*model, 0, adapter...),
+          peer_parameters(model->device_count() == 2
+                              ? std::make_unique<const Parameters>(*model, 1, adapter...)
+                              : nullptr),
           frontend(Runtime::Frontend::load(resources, chat_frontend_options(options))),
           capacity(options.max_context) {}
 
@@ -61,6 +64,10 @@ struct ModelInstance {
 //   kHintsKvCapacity     a refused --kv-capacity says what fits (runtime::kv_capacity_hint)
 //   validate(options, execution)       the options the family does not serve
 //   plan(reader, options)              the artifact's load plan, after the artifact's own limits
+//   adapter(reader, options)           optional: the family's std::optional adapter, read before
+//   the
+//                                      weights and passed to every rank's Parameters
+//   describe_adapter(adapter, options, summary)   with adapter(): its LoadSummary fields
 //   materialize(plan, execution, observer)
 //   frontend_resources(model)
 //   describe(instance, summary)        the LoadSummary fields that are the family's: architecture,
@@ -68,21 +75,36 @@ struct ModelInstance {
 template <class Startup>
 [[nodiscard]] runtime::ConstructedModel<typename Startup::Instance>
 construct_model(const EngineOptions& options, ExecutionContext& execution) {
-    using Instance = typename Startup::Instance;
-    using Contract = typename Instance::ModelContract;
+    using Instance         = typename Startup::Instance;
+    using Contract         = typename Instance::ModelContract;
+    constexpr bool kAdapts = requires(const artifact::Reader& r) { Startup::adapter(r, options); };
     Startup::validate(options, execution);
     const auto start = std::chrono::steady_clock::now();
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     artifact::Reader reader(options.artifact_path);
     inspect.complete();
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
-    auto plan = Startup::plan(reader, options);
+    auto plan          = Startup::plan(reader, options);
+    const auto adapter = [&] {
+        if constexpr (kAdapts) {
+            return Startup::adapter(reader, options);
+        } else {
+            return nullptr;
+        }
+    }();
     binding.complete();
     auto model = Startup::materialize(std::move(plan), execution, &options.startup_observer);
     runtime::synchronize_ranks(execution);
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
     const ChatFrontendResources resources = Startup::frontend_resources(*model);
-    auto instance = std::make_unique<Instance>(std::move(model), resources, options);
+    auto instance                         = [&] {
+        if constexpr (kAdapts) {
+            return std::make_unique<Instance>(std::move(model), resources, options,
+                                              adapter ? &*adapter : nullptr);
+        } else {
+            return std::make_unique<Instance>(std::move(model), resources, options);
+        }
+    }();
     if ((execution.tp == 2) != (instance->peer_parameters != nullptr)) {
         throw std::logic_error("loaded Model device count does not match the Engine tp");
     }
@@ -152,6 +174,9 @@ construct_model(const EngineOptions& options, ExecutionContext& execution) {
     summary.tp_transport       = instance->program->tp_transport().transport;
     summary.tp_eager_transport = instance->program->tp_transport().eager_transport;
     Startup::describe(*instance, summary);
+    if constexpr (kAdapts) {
+        if (adapter) { Startup::describe_adapter(*adapter, options, summary); }
+    }
     return {std::move(instance), std::move(summary), std::move(context_cost.model)};
 }
 

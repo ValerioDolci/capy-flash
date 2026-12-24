@@ -1328,6 +1328,20 @@ int main() {
                           "a --loopcd without strength, an unknown mode or a strength above 4 "
                           "was accepted");
     }
+    {
+        const ServeOptions lora = parse(
+            {"ninfer-serve", "model.ninfer", "--lora-scale", "0.5", "--lora", "a.lora.ninfer"});
+        failures += check(defaults.lora.path.empty() && defaults.lora.scale == 1.0F,
+                          "a LoRA adapter is on by default");
+        failures += check(lora.lora.path == "a.lora.ninfer" && lora.lora.scale == 0.5F,
+                          "--lora --lora-scale were not parsed");
+        failures += check(
+            rejects({"ninfer-serve", "model.ninfer", "--lora-scale", "0.5"}) &&
+                rejects({"ninfer-serve", "model.ninfer", "--lora", ""}) &&
+                rejects({"ninfer-serve", "model.ninfer", "--lora", "a", "--lora-scale", "nan"}) &&
+                rejects({"ninfer-serve", "model.ninfer", "--lora", "a", "--lora-scale", "4.1"}),
+            "--lora-scale alone, an empty --lora or a scale outside 0..4 was accepted");
+    }
     const ServeOptions vision =
         parse({"ninfer-serve", "model.ninfer", "--tp", "2", "--devices", "0,1", "--vision",
                "--vision-device", "1", "--max-vision-tokens", "4096"});
