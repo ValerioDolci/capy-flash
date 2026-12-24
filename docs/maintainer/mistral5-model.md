@@ -330,12 +330,19 @@ slots of them. S and the block buffers are per call, not state.
 With `--kv-ram-active` the K/V planes of both pools live in page-locked host memory, one copy for
 both ranks (`DsaHostKv`, an `ElasticArena` mapped for every device): rank 0's pool grows and
 trims it in steps of 128 pages, rank 1's writes the same bytes at the same addresses. The indexer
-planes stay in VRAM. Each attention call stages the rows it reads into a device region
+planes stay in VRAM, in an elastic arena backed up to the pages in use in the same steps; the rest
+of their memory holds elastic columns of the expert slot pool, one slot per layer each, which a
+growing conversation takes back between expert windows
+([`storage/elastic_index.h`](../../src/models/mistral5/program/storage/elastic_index.h)). Each attention call stages the rows it reads into a device region
 ([`execution/kv_staging.h`](../../src/models/mistral5/execution/kv_staging.h)): decode and
 verification the selected 4-token blocks through a per-layer block cache (`--kv-ram-cache-blocks`,
-4,096 by default); a prompt chunk the visible pages while one layer of `--kv-ram-region-tokens`
-(by default the whole context) holds them, else the union of its selections. The attention reads
-the same bytes in the same order, so results are bit-identical to VRAM placement
+4,096 by default); a prompt chunk the visible pages, or the union of its selections when that is less. One layer of
+`--kv-ram-region-tokens` (262,144 by default) is always backed for them, the pages past it follow
+the conversation in the elastic arena. CausalScoring, resident experts and a fixed `--expert-slots`
+keep both fixed: there the region holds the whole context by default, and with a smaller one a chunk
+whose visible pages do not fit stages the union of its selections. The copies between two GPUs
+always go through host memory with the elastic arena, which a peer cannot read. The attention reads the same bytes in the same order, so results are
+bit-identical to VRAM placement
 ([Active KV in RAM](active-kv-in-ram.md) describes the mode for Qwen4Exp).
 
 ## Execution

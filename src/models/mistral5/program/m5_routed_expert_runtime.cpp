@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -96,7 +97,8 @@ void apply_freeze(execution::M5OffloadOptions& options, ExpertResidencyFreeze fr
 void M5RoutedExpertRuntime::construct(ProgramImpl& program, const RoutedExpertOptions& options,
                                       bool mtp, std::size_t budget_bytes,
                                       const execution::PromptWorkspacePlan& prompt,
-                                      ExpertResidencyFreeze freeze) {
+                                      ExpertResidencyFreeze freeze,
+                                      const DecoderStateLayout& decoder) {
     const execution::ProgramParameters& parameters = program.parameters;
     DeviceContext& device                          = program.device;
     const int ranks                                = program.peer ? 2 : 1;
@@ -169,36 +171,63 @@ void M5RoutedExpertRuntime::construct(ProgramImpl& program, const RoutedExpertOp
                         : 0;
         }
         slots = std::min(slots, most);
+        // Elastic indexer keys: of the slots that fit now, the columns to give up until the whole
+        // KV capacity is backed (at most one granule per plane of rounding).
+        std::int32_t columns = 0;
+        if (program.index_arena) {
+            const ElasticArena& index = *program.index_arena;
+            const std::size_t most_bytes =
+                index.span().bytes + index.range_count() * index.granule();
+            const std::size_t unbacked = most_bytes - std::min(most_bytes, index.physical_bytes());
+            columns                    = static_cast<std::int32_t>(std::min<std::size_t>(
+                (unbacked + static_cast<std::size_t>(slot) - 1U) / static_cast<std::size_t>(slot),
+                static_cast<std::size_t>(std::max(slots, 0))));
+            slots -= columns;
+        }
         if (slots < 10) {
             throw std::invalid_argument(
                 "Mistral 5 offloaded experts: " + std::to_string(budget_bytes) +
                 " bytes of device memory left give " + std::to_string(slots) +
                 " expert slots per layer (at least 10): lower --max-context or --kv-capacity");
         }
-        offload.slots_per_layer  = slots;
-        const auto pool_bytes    = static_cast<std::size_t>(slot) * slots;
+        offload.slots_per_layer = slots;
+        offload.elastic_columns = columns;
+        const auto pool_bytes   = static_cast<std::size_t>(slot) * (slots + columns);
+        // The base slots, then the elastic columns, all of them backed at startup.
+        const auto make_slots = [&](int device_id) {
+            const std::size_t base = static_cast<std::size_t>(slot) * slots;
+            const ElasticRangeSpec tail{base, pool_bytes - base, pool_bytes - base};
+            return std::make_unique<ElasticArena>(device_id, pool_bytes,
+                                                  std::span<const ElasticRangeSpec>(&tail, 1));
+        };
         const auto offsets       = execution::M5OffloadExperts::slot_plane_offsets();
         const auto cache_entries = static_cast<std::size_t>(layers) * geo.experts;
         const auto plane_bytes =
             std::array<std::int64_t, 4>{geo.up_code_bytes(), geo.up_scale_bytes(),
                                         geo.down_code_bytes(), geo.down_scale_bytes()};
-        const auto allocate_memory = [&](DeviceArena& arena, std::array<std::byte*, 4>& pool,
+        const std::size_t arena_bytes = fixed + (columns > 0 ? 0U : pool_bytes);
+        const auto allocate_memory    = [&](DeviceArena& arena, const ElasticArena* elastic_slots,
+                                         std::array<std::byte*, 4>& pool,
                                          std::array<std::byte*, 4>& staging,
                                          std::int32_t*& stage_table, std::int32_t*& picks) {
-            auto* base = static_cast<std::byte*>(arena.alloc_bytes(pool_bytes, 4096).data);
+            auto* base = static_cast<std::byte*>(elastic_slots != nullptr
+                                                        ? elastic_slots->span().data
+                                                        : arena.alloc_bytes(pool_bytes, 4096).data);
             for (std::size_t q = 0; q < 4; ++q) { pool[q] = base + offsets[q]; }
             if (staged) {
                 for (std::size_t q = 0; q < 4; ++q) {
                     staging[q] = take<std::byte>(arena, static_cast<std::size_t>(plane_bytes[q]) *
-                                                            execution::kMissSplitSlots);
+                                                               execution::kMissSplitSlots);
                 }
                 stage_table = take<std::int32_t>(arena, static_cast<std::size_t>(geo.experts));
                 picks       = take<std::int32_t>(arena, execution::kMissSplitSlots + 1U);
             }
         };
         execution::M5OffloadExperts::DeviceMemory memory;
-        memory_.emplace(pool_bytes + fixed);
-        allocate_memory(*memory_, memory.pool, memory.staging, memory.stage_table, memory.picks);
+        if (columns > 0) { slots_arena = make_slots(device.device); }
+        memory_.emplace(arena_bytes);
+        allocate_memory(*memory_, slots_arena.get(), memory.pool, memory.staging,
+                        memory.stage_table, memory.picks);
         memory.table = take<std::int32_t>(*memory_, cache_entries);
         memory.reads = take<std::int32_t>(*memory_, static_cast<std::size_t>(geo.top_k) * 8U);
         memory.stream_tables = take<std::int32_t>(*memory_, stream_entries);
@@ -207,12 +236,13 @@ void M5RoutedExpertRuntime::construct(ProgramImpl& program, const RoutedExpertOp
             memory.mirror        = take<std::int32_t>(*memory_, cache_entries);
             DeviceContext& rank1 = program.peer->device;
             const ScopedCurrentDevice scope(rank1.device);
-            peer_memory_.emplace(pool_bytes + fixed);
+            if (columns > 0) { peer_slots_arena = make_slots(rank1.device); }
+            peer_memory_.emplace(arena_bytes);
             peer.emplace();
             peer->device = rank1.device;
             peer->stream = rank1.stream;
-            allocate_memory(*peer_memory_, peer->pool, peer->staging, peer->stage_table,
-                            peer->picks);
+            allocate_memory(*peer_memory_, peer_slots_arena.get(), peer->pool, peer->staging,
+                            peer->stage_table, peer->picks);
             peer->table  = take<std::int32_t>(*peer_memory_, cache_entries);
             peer->mirror = take<std::int32_t>(*peer_memory_, cache_entries);
             peer->reads =
@@ -226,6 +256,16 @@ void M5RoutedExpertRuntime::construct(ProgramImpl& program, const RoutedExpertOp
             const ScopedCurrentDevice scope(program.peer->device.device);
             peer_experts = std::make_unique<execution::M5OffloadPeerExperts>(
                 layers, slots, *peer, backend.get(), offload.elastic_columns);
+        }
+        if (columns > 0) {
+            std::vector<ElasticIndexVram::Rank> owners{{program.index_arena.get(),
+                                                        slots_arena.get(), program.decoder.get(),
+                                                        device.stream}};
+            if (ranks == 2) {
+                owners.push_back({program.peer->index_arena.get(), peer_slots_arena.get(),
+                                  program.peer->decoder.get(), program.peer->device.stream});
+            }
+            elastic = std::make_unique<ElasticIndexVram>(std::move(owners), decoder, *backend);
         }
         experts           = std::move(backend);
         expert_slots      = static_cast<std::uint32_t>(slots);

@@ -127,6 +127,13 @@ void host_planes(const mistral5::TextConfig& c) {
     deep.staging_region_tokens = 65536;
     require(mistral5::plan_decoder_state(other, deep).text_kv.staging->state.cache_blocks == 4096,
             "the region cap");
+    // Elastic indexer keys: the staging planes join them and reach the capacity past the cap.
+    LayoutBuilder main, index;
+    const auto elastic  = mistral5::plan_decoder_state(main, deep, &index);
+    const auto& staging = elastic.text_kv.staging->state;
+    require(staging.cache_blocks == 4096 && staging.total_pages() == 524288 / kPagedKVPageSize &&
+                staging.fixed_pages() == (8 * 4096 + 4 * 2048) / 16,
+            "elastic staging pages reach the capacity");
 }
 
 void rejections(const mistral5::TextConfig& c) {

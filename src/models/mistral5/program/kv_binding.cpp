@@ -2,6 +2,7 @@
 #include "models/mistral5/state/kv_view.h"
 #include "core/device.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -90,6 +91,18 @@ void ProgramImpl::install_request(SequenceState& sequence, RequestControl& reque
                                   const AdmissionCandidateImpl& plan) {
     install_sampling(sequence, request, plan.sampling, plan.accepted_length_steps,
                      plan.summary.effective_output_tokens);
+}
+
+void ProgramImpl::size_elastic_kv(std::uint32_t text_tokens, std::uint32_t backend_tokens,
+                                  std::uint32_t output_tokens) {
+    if (!routed_experts.elastic) { return; }
+    // The prompt and the first decode tokens, up to one step; what stays free holds experts.
+    const std::uint32_t ahead = std::min<std::uint32_t>(
+        output_tokens + round_columns,
+        kActiveKvHostStepPages * static_cast<std::uint32_t>(kPagedKVPageSize));
+    routed_experts.elastic->rebalance(
+        std::min(capacity, text_tokens + ahead),
+        backend_tokens == 0 ? 0U : std::min(capacity, backend_tokens + ahead));
 }
 
 void ProgramImpl::trim_host_kv() {

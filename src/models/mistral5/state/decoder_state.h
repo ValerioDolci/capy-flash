@@ -47,7 +47,8 @@ struct DecoderStateSpec {
     // blocks per layer (0: 4,096), and an overflow area for `staging_window` columns of each of
     // the `kv_table_rows` lanes of top_k blocks each. The Main region is raised so that it holds
     // one layer of `capacity`, at most `staging_region_tokens` (0: the whole capacity): a prompt
-    // chunk stages whole pages; beyond it, the union of its selections.
+    // chunk stages whole pages; beyond it, the union of its selections. With an elastic index
+    // arena (plan_decoder_state) the Main region has the pages of the whole capacity.
     bool kv_ram_active                  = false;
     std::int32_t staging_window         = 1;
     std::int32_t text_top_k             = 0; // dsa.top_k
@@ -56,7 +57,8 @@ struct DecoderStateSpec {
     std::uint32_t staging_region_tokens = 0;
 };
 
-// The device staging region of a pool with Host K/V planes (in the main persistent layout).
+// The device staging region of a pool with Host K/V planes (in the main persistent layout, or
+// its K/V planes in the elastic index arena).
 struct DsaStagingLayout {
     TensorRegion k_codes;
     TensorRegion v_codes;
@@ -75,6 +77,8 @@ struct DsaKvCacheLayout {
     // absent when off).
     std::size_t host_bytes = 0;
     std::optional<DsaStagingLayout> staging;
+    // The indexer planes and the staging region's K/V planes lie in the index arena.
+    bool elastic_index = false;
 
     // Device bytes of the planes (Host planes excluded; the staging region is not a plane).
     [[nodiscard]] std::size_t payload_bytes() const noexcept { return pages.payload_bytes(); }
@@ -96,7 +100,7 @@ struct DsaKvCacheLayout {
 class DsaKvCache {
 public:
     DsaKvCache(DeviceSpan backing, const DsaKvCacheLayout& layout, ElasticArena* host = nullptr,
-               bool grows_host = false);
+               bool grows_host = false, DeviceSpan index = {});
 
     DsaKvCache(const DsaKvCache&)            = delete;
     DsaKvCache& operator=(const DsaKvCache&) = delete;
@@ -171,8 +175,12 @@ private:
 // Bytes per token of one pool layer: 660 FP8, 1 156 BF16.
 [[nodiscard]] std::size_t dsa_kv_token_bytes(ops::DsaKvProfile profile);
 
+// With `index` (active KV in RAM) the indexer planes and the staging regions' K/V planes are
+// planned there, for a device arena whose backing follows the pages in use
+// (program/storage/elastic_index.h).
 [[nodiscard]] DecoderStateLayout plan_decoder_state(LayoutBuilder& builder,
-                                                    const DecoderStateSpec& spec);
+                                                    const DecoderStateSpec& spec,
+                                                    LayoutBuilder* index = nullptr);
 
 // The spec of `config` (the logical Text config: the KV is replicated at tp 2).
 [[nodiscard]] DecoderStateSpec decoder_state_spec(const TextConfig& config, std::uint32_t capacity,
@@ -189,9 +197,11 @@ struct DecoderState {
     std::optional<DsaKvCache> mtp_kv;
 
     // `host` backs the Host planes of a layout planned with kv_ram_active (the same object on
-    // both ranks); `grows_host`: this rank hands out the pages (rank 0).
+    // both ranks); `grows_host`: this rank hands out the pages (rank 0). `index` is the memory of
+    // a layout planned with an index arena.
     DecoderState(DeviceSpan backing, const DecoderStateLayout& layout,
-                 std::shared_ptr<DsaHostKv> host = nullptr, bool grows_host = true);
+                 std::shared_ptr<DsaHostKv> host = nullptr, bool grows_host = true,
+                 DeviceSpan index = {});
 
     [[nodiscard]] DsaKvCache* mtp_cache() noexcept;
     [[nodiscard]] const DsaKvCache* mtp_cache() const noexcept;

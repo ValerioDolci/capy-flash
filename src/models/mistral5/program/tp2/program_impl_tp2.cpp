@@ -47,7 +47,8 @@ const PersistentLayout& ProgramImpl::PeerRuntime::layout(const SequencePlanImpl&
 
 ProgramImpl::PeerRuntime::PeerRuntime(DeviceContext& peer_device, const SequencePlanImpl& plan,
                                       std::shared_ptr<mistral5::DsaHostKv> host_kv)
-    : device(peer_device), persistent(layout(plan).bytes, ZeroFill::Yes),
+    : device(peer_device), index_arena(make_index_arena(layout(plan), peer_device.device)),
+      persistent(layout(plan).bytes, ZeroFill::Yes),
       workspace_storage(plan.workspace.rank_capacity(1, plan.inputs.features.vision_rank),
                         ZeroFill::Yes),
       work(DeviceSpan{workspace_storage.base(), plan.workspace.general_capacity}),
@@ -56,7 +57,8 @@ ProgramImpl::PeerRuntime::PeerRuntime(DeviceContext& peer_device, const Sequence
     const DeviceSpan backing    = persistent.alloc_bytes(own.bytes, 256);
     // Rank 1 reads and writes rank 0's Host K/V planes; rank 0 hands out and backs the pages.
     decoder =
-        std::make_unique<mistral5::DecoderState>(backing, own.decoder, std::move(host_kv), false);
+        std::make_unique<mistral5::DecoderState>(backing, own.decoder, std::move(host_kv), false,
+                                                 index_arena ? index_arena->span() : DeviceSpan{});
     state_images = std::make_unique<mistral5::StateImageDevicePool>(backing, own.state_images);
     if (own.replay_records) {
         replay_records.emplace(backing, *own.replay_records);
@@ -112,12 +114,14 @@ void ProgramImpl::construct_tensor_parallel(
             // instead of the driver-staged peer copy that blocks the host per call. That copy is
             // only staged without P2P: with peer access it is a direct device-to-device copy and
             // faster than two host hops (more than twice the prefill throughput on a P2P board).
-            // So with P2P the direct copy stays.
+            // So with P2P the direct copy stays, except with elastic indexer keys
+            // (eager_transport.h).
             // enable_peer_access() only reports here: the Engine enabled it already, idempotently.
             // With peer access and no HostExchange the split-phase sums take ops::PeerLanes (the
             // direct copy on a side stream per rank), as eager_transport.h decides.
-            const bool peer_access        = ops::enable_peer_access(*execution_context);
-            const Tp2EagerTransport eager = tp2_eager_transport(peer_access);
+            const bool peer_access = ops::enable_peer_access(*execution_context);
+            const Tp2EagerTransport eager =
+                tp2_eager_transport(peer_access, plan.persistent.index_bytes != 0);
             if (eager.host_exchange) {
                 // All of its page-locked memory now, for the widest prompt chunk, round and
                 // logits the plan runs: serving allocates none, and a budget too small for it

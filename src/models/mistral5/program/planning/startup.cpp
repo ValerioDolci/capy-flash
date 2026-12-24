@@ -33,6 +33,9 @@ using execution::dimension;
 
 constexpr std::size_t kMiB        = 1024ULL * 1024ULL;
 constexpr std::size_t kArenaAlign = 256ULL;
+// The staging region that stays reserved beside elastic indexer keys, unless --kv-ram-region-tokens
+// sets it: Qwen4Exp's default.
+constexpr std::uint32_t kElasticStagingRegionTokens = 262144;
 // Device memory a Program's startup takes beyond its reservation, per device: the modules of the
 // kernels its warmup launches first, the tp 2 exchange buffers, the peak of the CUDA Graph
 // instantiation (a margin measured on two RTX 5070 Ti).
@@ -141,7 +144,19 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan, int rank_index)
         decoder_spec.staging_cache_blocks  = plan.inputs.kv_ram_cache_blocks;
         decoder_spec.staging_region_tokens = plan.inputs.kv_ram_region_tokens;
     }
-    out.decoder = mistral5::plan_decoder_state(builder, decoder_spec);
+    // The indexer keys share their memory with the offload backend's expert slots
+    // (storage/elastic_index.h). The staging pages past the fixed region do too, so by default
+    // that region is not the whole context.
+    LayoutBuilder index;
+    const bool elastic_index = plan.inputs.kv_ram_active && !plan.inputs.causal_scoring &&
+                               plan.inputs.experts.backend == RoutedExpertBackend::Offload &&
+                               plan.inputs.experts.slots_per_layer == 0;
+    if (elastic_index && decoder_spec.staging_region_tokens == 0) {
+        decoder_spec.staging_region_tokens = kElasticStagingRegionTokens;
+    }
+    out.decoder =
+        mistral5::plan_decoder_state(builder, decoder_spec, elastic_index ? &index : nullptr);
+    if (elastic_index) { out.index_bytes = index.finish(kArenaAlign, "indexer key layout"); }
     const mistral5::StateImageSpec state_image_spec{
         .linear = mistral5::gdp_state_spec(rank, state_image_slots),
         .hidden = carried_hidden,
