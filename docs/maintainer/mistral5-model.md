@@ -393,13 +393,18 @@ from `RoutedExpertOptions` (`--experts offload|resident`; the mapped backend thr
 - **Prompt passes** (prefill streaming, chunks of at least 4,096 columns on the lent workspace):
   consecutive chunks run as one pass, block by block, every chunk of a block before the next block
   (`Forward::run_pass`), so a layer's experts are copied once for all of them. The chunks are
-  those of one call each, with the same widths and the same cuts at the capture frontiers, and so
-  are the kernels; from the second chunk on the GDP state advances in place in the destination
-  slot. Each further chunk keeps S and its pending write on the lent workspace: a pass takes as
-  many chunks as the slots can lend, at most `RoutedExpertOptions::prompt_pass_chunks` (4; 2 at
-  tp 2) and the 32,768 columns of a prefill step, so progress and cancellation keep their steps.
+  those of one call each (but for a narrow rest, below), with the same widths and the same cuts at
+  the capture frontiers, and so are the kernels; from the second chunk on the GDP state advances in
+  place in the destination slot. Each further chunk keeps S and its pending write on the lent
+  workspace: a pass takes as many chunks as the slots can lend, at most
+  `RoutedExpertOptions::prompt_pass_chunks` (4; 2 at tp 2) and the 32,768 columns of a prefill step,
+  so progress and cancellation keep their steps.
   Chunks of a prompt with images run one by one, and so does every chunk when `--stream-min-tokens`
   is above 4,096: a later chunk of the pass could then be too narrow to stream.
+  A rest of fewer than 4,096 columns could not join either and would copy every layer's experts once
+  more for itself. Where the prompt (or its split frontier) ends in the prefill step and the pass has
+  room for one more chunk, the chunk before the rest hands it the columns it lacks
+  (17,215 tokens: 13,056 and 4,159 instead of 16,384 and 831).
 - **Resident**: every expert of the rank's parity copied once to the device at startup.
 - **Mapped**: every expert read in place from the host bank over PCIe.
 

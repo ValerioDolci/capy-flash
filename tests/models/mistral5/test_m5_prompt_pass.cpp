@@ -3,14 +3,16 @@
 // NINFER_TEST_M5_ARTIFACT or --artifact (with the mtp component); skips (77) without it or with
 // fewer CUDA devices than --tp.
 //
-// Each scenario runs on two Engines that differ in the pass alone and must generate the same
-// tokens, with the same reuse of cached prefixes:
+// Each scenario runs on two Engines that differ in the pass alone (and with it in the cut before a
+// narrow rest) and must generate the same tokens, with the same reuse of cached prefixes:
 //   root      a prompt of four wide chunks and a rest.
 //   endpoint  the next turn of that conversation, one more wide chunk and a half long.
 //   shared    two chats with one long system message: the first one's prefill is split at its end,
 //             the second resumes there, and a fresh Engine generates the second one's tokens.
 //   cancel    a prompt cancelled after its first prefill step; the same prompt again from the root.
 //   lanes     two long prompts submitted together.
+//   rest      a wide chunk and a rest too narrow to join its pass: one prefill call, because the
+//             wide chunk hands the rest the columns it lacks (from --wide 8192 on).
 //
 // A pass needs the slots of several expert layers beside the streaming ring: the released artifact
 // has them, the synthetic one's two routed Text layers hold the ring alone and the test skips (77)
@@ -127,15 +129,19 @@ Turn run(Engine& engine, const std::vector<TokenId>& ids, const char* label, int
     return wait(submit(engine, engine.prepare_tokens(ids)), label, cancel);
 }
 
-// Whether a prompt of four wide chunks and a rest runs in fewer prefill calls (one expert window
-// each) than chunks.
-bool runs_passes(const EngineOptions& options) {
-    Engine engine(options);
+// The prefill calls (one expert window each) of a prompt.
+std::uint64_t prefill_calls(Engine& engine, const std::vector<TokenId>& ids) {
     const std::uint64_t before            = engine.runtime_stats().expert_cache.windows;
     RequestOptions one                    = greedy();
     one.execution.requested_output_tokens = 1;
-    (void)engine.submit(engine.prepare_tokens(prompt(4 * wide + 700, 0)), one).wait();
-    const std::uint64_t calls = engine.runtime_stats().expert_cache.windows - before;
+    (void)engine.submit(engine.prepare_tokens(ids), one).wait();
+    return engine.runtime_stats().expert_cache.windows - before;
+}
+
+// Whether a prompt of four wide chunks and a rest runs in fewer prefill calls than chunks.
+bool runs_passes(const EngineOptions& options) {
+    Engine engine(options);
+    const std::uint64_t calls = prefill_calls(engine, prompt(4 * wide + 700, 0));
     std::printf("five prompt chunks in %llu prefill calls\n",
                 static_cast<unsigned long long>(calls));
     return calls < 5;
@@ -172,7 +178,8 @@ PromptInput chat_prompt(const std::string& question) {
 
 // Every turn of the scenarios on one Engine.
 struct Scenario {
-    Turn root, endpoint, shared_a, shared_b, cancelled, again, lane_a, lane_b;
+    Turn root, endpoint, shared_a, shared_b, cancelled, again, lane_a, lane_b, rest;
+    std::uint64_t rest_calls = 0;
 };
 
 Scenario run_scenario(const EngineOptions& options, bool chat) {
@@ -199,6 +206,8 @@ Scenario run_scenario(const EngineOptions& options, bool chat) {
     GenerationHandle b = submit(engine, engine.prepare_tokens(prompt(2 * wide + 900, 4)));
     out.lane_a         = wait(std::move(a), "lane a");
     out.lane_b         = wait(std::move(b), "lane b");
+    out.rest           = run(engine, prompt(wide + 700, 5), "rest");
+    out.rest_calls     = prefill_calls(engine, prompt(wide + 700, 6));
     return out;
 }
 
@@ -299,6 +308,15 @@ int main(int argc, char** argv) {
               "cancel: the prompt again generates the same tokens");
         same(pass.lane_a, one.lane_a, "lane a");
         same(pass.lane_b, one.lane_b, "lane b");
+        same(pass.rest, one.rest, "rest");
+        // Two calls chunk by chunk: the slots lent exactly --wide (wider ones hold the whole
+        // prompt, narrower ones cut it into more chunks).
+        if (wide >= 8192 && one.rest_calls == 2) {
+            check(pass.rest_calls == 1, "rest: one prefill call");
+        } else {
+            std::printf("rest: not checked, %llu prefill calls chunk by chunk\n",
+                        static_cast<unsigned long long>(one.rest_calls));
+        }
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());
         return 1;

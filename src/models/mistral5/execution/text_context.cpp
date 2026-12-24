@@ -656,8 +656,9 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
     std::vector<Chunk> chunks{cut(base_i, len)};
     len                   = chunks[0].len;
     const bool lent_arena = lends && chunks[0].len > lend_plan->base_chunk;
-    // The chunks after it that join its pass: the ones the next calls would run, as long as the
-    // backend holds one more and they are wide enough to share a layer's experts.
+    // The chunks after it that join its pass: the ones the next calls would run (but for a
+    // widened rest), as long as the backend holds one more and they are wide enough to share a
+    // layer's experts.
     if (lent_arena && vision == nullptr && taps_ == nullptr) {
         const std::int32_t widest =
             std::min(static_cast<std::int32_t>(prefill_chunk_), experts0->prompt_chunk_columns());
@@ -666,7 +667,29 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
         const std::int64_t segment = split_abs > base_i
                                          ? std::min<std::int64_t>(split_abs, full_ids.size())
                                          : static_cast<std::int64_t>(full_ids.size());
+        // A rest too narrow to join the pass would stream every layer's experts for itself: where
+        // the prompt or its split frontier ends in this step, the chunk before the rest hands it
+        // the columns it lacks. Not where that chunk would leave the pass itself, or where a
+        // rewrite frontier shortens it so far that the rest no longer fits one chunk.
+        const auto widen_rest = [&] {
+            const Chunk& last       = chunks.back();
+            const std::int64_t left = segment - (last.begin + last.len);
+            if (nominal < segment || left <= 0 || left >= kM5StreamAheadColumns) { return; }
+            constexpr std::int32_t kGranule = 128;
+            const std::int32_t least =
+                chunks.size() == 1 ? std::max(kM5StreamAheadColumns,
+                                              static_cast<std::int32_t>(lend_plan->base_chunk) + 1)
+                                   : kM5StreamAheadColumns;
+            const std::int32_t columns =
+                (last.len + static_cast<std::int32_t>(left) - kM5StreamAheadColumns) / kGranule *
+                kGranule;
+            if (columns < least) { return; }
+            Chunk shorter = cut(last.begin, columns);
+            if (shorter.len < least || last.len + left - shorter.len > widest) { return; }
+            chunks.back() = std::move(shorter);
+        };
         while (static_cast<std::int32_t>(chunks.size()) < most) {
+            widen_rest();
             const Chunk& last       = chunks.back();
             const std::int64_t next = last.begin + last.len;
             const std::int64_t left = std::min(nominal, segment) - next;
@@ -681,6 +704,7 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
             if (more.len < kM5StreamAheadColumns) { break; }
             chunks.push_back(std::move(more));
         }
+        len = chunks[0].len;
     }
     const std::int32_t end_i = chunks.back().begin + chunks.back().len;
     if (experts0 != nullptr) {
