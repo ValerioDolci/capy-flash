@@ -11,7 +11,7 @@
 #include "core/tensor.h"
 #include "models/mistral5/state/decoder_state.h"
 #include "models/mistral5/program/round_buffers.h"
-#include "models/mistral5/state/state_image.h"
+#include "models/context/storage/state_image.h"
 #include "models/load_options.h"
 
 #include <algorithm>

@@ -200,12 +200,12 @@ The MTP layer proposes over a draft token shortlist when `<stem>.draft_shortlist
 most frequent other tokens of measured corpora); every draft is still verified over the whole vocabulary, so the
 list changes which tokens can be drafted, not which are accepted.
 
-Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`, text only) converts with `muse_glimmer_nvfp4`. Nothing
+Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`) converts with `muse_glimmer_nvfp4`. Nothing
 is requantized: the ModelOpt NVFP4 codes, E4M3 group scales and per-tensor divisors are copied as released, the
 feed-forward projections keep their static activation divisor (`input_scale`, W4A4 above the token threshold), the
 attention projections, embedding and output head stay W4A16, and the output head is padded to 202 240 rows with empty
 rows. `--components text,dflash2 --source dflash2=DIR` adds the released NVFP4 DFlash2 drafter
-(`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`); the vision tower is not converted:
+(`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`); the image tower is added afterwards (below):
 
 ```bash
 python3 -m tools.convert \
@@ -219,6 +219,12 @@ python3 -m tools.convert \
 
 `tools/ref_gl/check_conversion.py --checkpoint DIR --draft DIR --artifact X.ninfer` compares every parameter of the
 artifact with the checkpoint tensors it comes from and exits non-zero on any mismatch.
+
+`tools/capy_flash/add_vision.py --text X.ninfer --out DIR` adds the image tower to that artifact. The tower is the BF16
+one of `meta-models/Muse-Glimmer-1.5-30B` at a pinned revision, not the quantized one of the NVFP4 release: the tool
+reads the safetensors header and the 809 tensors as one range of 3.84 GB (never the 61 GB checkpoint; `--checkpoint DIR`
+reads a local copy), checks both against the SHA-256 recorded for that revision and builds the `vision` component. The
+new artifact holds every object of the text one byte for byte plus the tower.
 
 These names select conversion choices. Runtime execution is selected from the architecture,
 configuration and actual bindings stored in the artifact. `--name` sets the public model name;

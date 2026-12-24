@@ -1,6 +1,7 @@
 #include "ops/gdn_input_proj/gdn_projected_conv.h"
 
 #include "core/device.h"
+#include "ops/common/pdl_launch.cuh"
 #include "ops/gdn_input_proj/gdn_conv.cuh"
 
 #include <cuda_bf16.h>
@@ -11,18 +12,18 @@
 namespace ninfer::ops::detail {
 namespace {
 
-template <int Channels, int QueryRows, int KeyRows, int ValueRows, int StaticWidth, class Publish>
-__global__ void gdn_projected_conv_kernel(
-    const __nv_bfloat16* __restrict__ projected, const __nv_bfloat16* __restrict__ conv_weight,
-    const __nv_bfloat16* __restrict__ state_read, const std::int32_t* __restrict__ valid_columns,
-    const std::int32_t* __restrict__ initial_state_slots, __nv_bfloat16* __restrict__ query,
-    __nv_bfloat16* __restrict__ key, __nv_bfloat16* __restrict__ value, std::int32_t width,
-    Publish publish) {
+// Channel `row` of lane `batch`: its convolution over the lane's columns, `projected` holding one
+// column of Pitch rows per token.
+template <int Channels, int Pitch, int QueryRows, int KeyRows, int ValueRows, class Publish>
+__device__ __forceinline__ void
+convolve_channel(std::int32_t row, std::int32_t batch, const __nv_bfloat16* __restrict__ projected,
+                 const __nv_bfloat16* __restrict__ conv_weight,
+                 const __nv_bfloat16* __restrict__ state_read,
+                 const std::int32_t* __restrict__ valid_columns,
+                 const std::int32_t* __restrict__ initial_state_slots,
+                 __nv_bfloat16* __restrict__ query, __nv_bfloat16* __restrict__ key,
+                 __nv_bfloat16* __restrict__ value, std::int32_t width, const Publish& publish) {
     static_assert(Channels == QueryRows + KeyRows + ValueRows);
-    const std::int32_t row = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (row >= Channels) { return; }
-    const std::int32_t batch = static_cast<std::int32_t>(blockIdx.y);
-    if constexpr (StaticWidth != 0) { width = StaticWidth; }
 
     std::int32_t valid                 = valid_columns == nullptr ? width : valid_columns[batch];
     valid                              = valid < 0 ? 0 : (valid > width ? width : valid);
@@ -50,7 +51,7 @@ __global__ void gdn_projected_conv_kernel(
             continue;
         }
 
-        const float p              = __bfloat162float(projected[column * Channels + row]);
+        const float p              = __bfloat162float(projected[column * Pitch + row]);
         float conv                 = fmaf(w0, s0, 0.0F);
         conv                       = fmaf(w1, s1, conv);
         conv                       = fmaf(w2, s2, conv);
@@ -70,6 +71,47 @@ __global__ void gdn_projected_conv_kernel(
     }
 }
 
+template <int Channels, int QueryRows, int KeyRows, int ValueRows, int StaticWidth, class Publish>
+__global__ void gdn_projected_conv_kernel(
+    const __nv_bfloat16* __restrict__ projected, const __nv_bfloat16* __restrict__ conv_weight,
+    const __nv_bfloat16* __restrict__ state_read, const std::int32_t* __restrict__ valid_columns,
+    const std::int32_t* __restrict__ initial_state_slots, __nv_bfloat16* __restrict__ query,
+    __nv_bfloat16* __restrict__ key, __nv_bfloat16* __restrict__ value, std::int32_t width,
+    Publish publish) {
+    pdl_enter();
+    const std::int32_t row = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= Channels) { return; }
+    if constexpr (StaticWidth != 0) { width = StaticWidth; }
+    convolve_channel<Channels, Channels, QueryRows, KeyRows, ValueRows>(
+        row, static_cast<std::int32_t>(blockIdx.y), projected, conv_weight, state_read,
+        valid_columns, initial_state_slots, query, key, value, width, publish);
+}
+
+// The whole Q|K|V|Z projection of a verification window: rows [0, Channels) convolve and publish
+// their record, rows [Channels, Channels + ValueRows) are the output gate z, copied.
+template <int Channels, int QueryRows, int KeyRows, int ValueRows>
+__global__ void gdn_projection_conv_record_kernel(
+    const __nv_bfloat16* __restrict__ projection, const __nv_bfloat16* __restrict__ conv_weight,
+    const __nv_bfloat16* __restrict__ state_read, const std::int32_t* __restrict__ valid_columns,
+    const std::int32_t* __restrict__ initial_state_slots, __nv_bfloat16* __restrict__ query,
+    __nv_bfloat16* __restrict__ key, __nv_bfloat16* __restrict__ value,
+    __nv_bfloat16* __restrict__ z, std::int32_t width, RecordColumnPublish publish) {
+    constexpr int kPitch = Channels + ValueRows;
+    pdl_enter();
+    const std::int32_t row   = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const std::int32_t batch = static_cast<std::int32_t>(blockIdx.y);
+    if (row < Channels) {
+        convolve_channel<Channels, kPitch, QueryRows, KeyRows, ValueRows>(
+            row, batch, projection, conv_weight, state_read, valid_columns, initial_state_slots,
+            query, key, value, width, publish);
+    } else if (row < kPitch) {
+        for (std::int32_t token = 0; token < width; ++token) {
+            const std::int64_t column = static_cast<std::int64_t>(batch) * width + token;
+            z[column * ValueRows + row - Channels] = projection[column * kPitch + row];
+        }
+    }
+}
+
 template <int Channels, int QueryRows, int KeyRows, int ValueRows, class Publish>
 void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& state_read,
             const Tensor& valid_columns, const Tensor& initial_state_slots, Tensor& query,
@@ -81,33 +123,35 @@ void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& st
     if constexpr (Channels == 10240 || Channels == 5120) {
         if (width == 4 && batch == 1) {
             constexpr int kT4Threads = 64;
-            gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 4>
-                <<<(Channels + kT4Threads - 1) / kT4Threads, kT4Threads, 0, stream>>>(
-                    static_cast<const __nv_bfloat16*>(projected.data),
-                    static_cast<const __nv_bfloat16*>(conv_weight.data),
-                    static_cast<const __nv_bfloat16*>(state_read.data),
-                    valid_columns.data == nullptr
-                        ? nullptr
-                        : static_cast<const std::int32_t*>(valid_columns.data),
-                    static_cast<const std::int32_t*>(initial_state_slots.data),
-                    static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-                    static_cast<__nv_bfloat16*>(value.data), width, publish);
+            launch_maybe_dependent(
+                true, dim3((Channels + kT4Threads - 1) / kT4Threads), dim3(kT4Threads), 0, stream,
+                gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 4, Publish>,
+                static_cast<const __nv_bfloat16*>(projected.data),
+                static_cast<const __nv_bfloat16*>(conv_weight.data),
+                static_cast<const __nv_bfloat16*>(state_read.data),
+                valid_columns.data == nullptr
+                    ? nullptr
+                    : static_cast<const std::int32_t*>(valid_columns.data),
+                static_cast<const std::int32_t*>(initial_state_slots.data),
+                static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
+                static_cast<__nv_bfloat16*>(value.data), width, publish);
             CUDA_CHECK(cudaGetLastError());
             return;
         }
     }
     const dim3 grid((Channels + kDefaultThreads - 1) / kDefaultThreads,
                     static_cast<unsigned>(batch));
-    gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 0>
-        <<<grid, kDefaultThreads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(projected.data),
-            static_cast<const __nv_bfloat16*>(conv_weight.data),
-            static_cast<const __nv_bfloat16*>(state_read.data),
-            valid_columns.data == nullptr ? nullptr
-                                          : static_cast<const std::int32_t*>(valid_columns.data),
-            static_cast<const std::int32_t*>(initial_state_slots.data),
-            static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-            static_cast<__nv_bfloat16*>(value.data), width, publish);
+    launch_maybe_dependent(
+        width * batch <= kDependentLaunchMaxTokens, grid, dim3(kDefaultThreads), 0, stream,
+        gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 0, Publish>,
+        static_cast<const __nv_bfloat16*>(projected.data),
+        static_cast<const __nv_bfloat16*>(conv_weight.data),
+        static_cast<const __nv_bfloat16*>(state_read.data),
+        valid_columns.data == nullptr ? nullptr
+                                      : static_cast<const std::int32_t*>(valid_columns.data),
+        static_cast<const std::int32_t*>(initial_state_slots.data),
+        static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
+        static_cast<__nv_bfloat16*>(value.data), width, publish);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -166,6 +210,57 @@ void gdn_projected_conv_record_launch(const Tensor& conv_record, const Tensor& c
                                       Tensor& value, cudaStream_t stream) {
     dispatch(conv_record, conv_weight, conv_states, valid_columns, initial_state_slots, query, key,
              value, NoHistoryPublish{}, stream);
+}
+
+namespace {
+
+template <int Channels, int QueryRows, int KeyRows, int ValueRows>
+void launch_projection_record(const Tensor& projection, const Tensor& conv_weight,
+                              const Tensor& conv_states, const Tensor& valid_columns,
+                              const Tensor& initial_state_slots, Tensor& conv_record, Tensor& query,
+                              Tensor& key, Tensor& value, Tensor& z, cudaStream_t stream) {
+    constexpr int kThreads   = 256;
+    const std::int32_t width = projection.ne[1];
+    const std::int32_t batch = projection.ne[2];
+    const dim3 grid((Channels + ValueRows + kThreads - 1) / kThreads, static_cast<unsigned>(batch));
+    launch_maybe_dependent(
+        width * batch <= kDependentLaunchMaxTokens, grid, dim3(kThreads), 0, stream,
+        gdn_projection_conv_record_kernel<Channels, QueryRows, KeyRows, ValueRows>,
+        static_cast<const __nv_bfloat16*>(projection.data),
+        static_cast<const __nv_bfloat16*>(conv_weight.data),
+        static_cast<const __nv_bfloat16*>(conv_states.data),
+        static_cast<const std::int32_t*>(valid_columns.data),
+        static_cast<const std::int32_t*>(initial_state_slots.data),
+        static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
+        static_cast<__nv_bfloat16*>(value.data), static_cast<__nv_bfloat16*>(z.data), width,
+        RecordColumnPublish{static_cast<__nv_bfloat16*>(conv_record.data), Channels, width});
+}
+
+} // namespace
+
+void gdn_projection_conv_record_launch(const Tensor& projection, const Tensor& conv_weight,
+                                       const Tensor& conv_states, const Tensor& valid_columns,
+                                       const Tensor& initial_state_slots, Tensor& conv_record,
+                                       Tensor& query, Tensor& key, Tensor& value, Tensor& z,
+                                       cudaStream_t stream) {
+    const auto registered = [&](std::int32_t q, std::int32_t v) {
+        return query.ne[0] == q && key.ne[0] == q && value.ne[0] == v && z.ne[0] == v;
+    };
+    const auto run = [&](auto launch) {
+        launch(projection, conv_weight, conv_states, valid_columns, initial_state_slots,
+               conv_record, query, key, value, z, stream);
+    };
+    if (registered(2048, 6144)) {
+        run(launch_projection_record<10240, 2048, 2048, 6144>);
+    } else if (registered(1024, 3072)) {
+        run(launch_projection_record<5120, 1024, 1024, 3072>);
+    } else if (registered(2048, 4096)) {
+        run(launch_projection_record<8192, 2048, 2048, 4096>);
+    } else if (registered(1024, 2048)) {
+        run(launch_projection_record<4096, 1024, 1024, 2048>);
+    } else {
+        throw std::invalid_argument("GDN projection record received an unregistered geometry");
+    }
 }
 
 } // namespace ninfer::ops::detail

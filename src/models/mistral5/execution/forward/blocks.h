@@ -44,9 +44,31 @@ auto Forward<Arena>::buffers() -> Buffers {
 }
 
 template <class Arena>
+auto Forward<Arena>::narrow(const Buffers& buffers, std::int32_t columns) const -> Buffers {
+    Buffers out = buffers;
+    for (RankTensors* t :
+         {&out.x_mix, &out.sc, &out.x_ffn, &out.u_mix, &out.ffn_out, &out.routed, &out.staging,
+          &out.ids, &out.weights, &out.latent, &out.partial, &out.partial_staging}) {
+        for (int r = 0; r < width_; ++r) {
+            Tensor& tensor = (*t)[at(r)];
+            if (tensor.data != nullptr) { tensor = tensor.slice(1, 0, columns); }
+        }
+    }
+    return out;
+}
+
+template <class Arena>
 void Forward<Arena>::run_block(std::size_t b, Residual& residual, Buffers& buffers) {
+    mixer_part(b, residual, buffers);
+    ffn_part(b, residual, buffers);
+    join_part(b, residual, buffers);
+}
+
+template <class Arena>
+void Forward<Arena>::mixer_part(std::size_t b, Residual& residual, Buffers& buffers) {
     const Block& kind = config_.blocks[b];
     const bool moe    = kind.ffn == Ffn::Moe;
+    settle();
     // M1: the pending write, then the mixer's read and (MoE) the shortcut read of S before the
     // mixer.
     {
@@ -71,18 +93,22 @@ void Forward<Arena>::run_block(std::size_t b, Residual& residual, Buffers& buffe
     } else {
         dsa_mixer(b, buffers.x_mix, buffers.u_mix, buffers.staging);
     }
-    if (kind.ffn == Ffn::None) {
-        set_pending(residual, b, buffers.u_mix, nullptr, false);
-        return;
-    }
-    // M3: the mixer's write, then the FFN read of S after the mixer.
     set_pending(residual, b, buffers.u_mix, nullptr, false);
+}
+
+template <class Arena>
+void Forward<Arena>::ffn_part(std::size_t b, Residual& residual, Buffers& buffers) {
+    const Block& kind = config_.blocks[b];
+    const bool moe    = kind.ffn == Ffn::Moe;
+    if (kind.ffn == Ffn::None) { return; }
+    settle();
+    // M3: the mixer's write, then the FFN read of S after the mixer.
     {
         const Read read = ffn_read(b, buffers.x_ffn);
         step(residual, read, nullptr);
     }
     tap(b, "x_ffn", 0, buffers.x_ffn[0]);
-    // M4: the shared expert or the dense FFN; then the join with the routed experts.
+    // M4: the shared expert or the dense FFN.
     std::array<const LinearParameters*, 2> up{}, down{};
     for (int r = 0; r < width_; ++r) {
         const auto& p = block(r, b);
@@ -90,15 +116,22 @@ void Forward<Arena>::run_block(std::size_t b, Residual& residual, Buffers& buffe
         down[at(r)]   = moe ? &p.moe->shared_down : &p.dense->down;
     }
     const std::uint32_t intermediate = moe ? rc().shared_intermediate : rc().dense_intermediate;
+    const std::size_t prefetch       = exchange_prefetch();
     if (prefetch != 0) { stage_prefetch(ffn_hint(b, prefetch)); }
     relu2_ffn(b, buffers.x_ffn, up, down, dimension(intermediate), buffers.ffn_out,
               buffers.staging);
     if (moe) {
-        moe_join(b, buffers);
-        set_pending(residual, b, buffers.routed, &buffers.ffn_out, true);
+        moe_exchange(b, buffers);
     } else {
         set_pending(residual, b, buffers.ffn_out, nullptr, true);
     }
+}
+
+template <class Arena>
+void Forward<Arena>::join_part(std::size_t b, Residual& residual, Buffers& buffers) {
+    if (config_.blocks[b].ffn != Ffn::Moe) { return; }
+    moe_join(b, buffers);
+    set_pending(residual, b, buffers.routed, &buffers.ffn_out, true);
 }
 
 template <class Arena>
@@ -265,7 +298,8 @@ void Forward<Arena>::dsa_mixer(std::size_t b, const RankTensors& x, RankTensors&
         tap(b, "attn.kw", r, kw[at(r)]);
     });
     if constexpr (kExecute) {
-        each([&](int r) {
+        // K/V and indexer keys, then the selection of columns [first, first + n).
+        const auto select = [&](int r, std::int32_t first, std::int32_t n) {
             const auto& p             = *block(r, b).attention;
             const ForwardColumns& col = c(r);
             const std::int32_t W = col.width, B = col.batch;
@@ -277,7 +311,6 @@ void Forward<Arena>::dsa_mixer(std::size_t b, const RankTensors& x, RankTensors&
             const Tensor valid = col.valid_columns != nullptr ? *col.valid_columns : Tensor{};
             // I32 [W,B]: an ordinary decode batch passes its positions as [B].
             const Tensor positions = col.cache_positions->view({W, B});
-            Tensor tq              = q[at(r)];
             Tensor tk              = split_rows(r, kv_proj[at(r)], 0, p.kv_rows, k[at(r)]);
             Tensor tv              = split_rows(r, kv_proj[at(r)], p.kv_rows, p.kv_rows, v[at(r)]);
             Tensor key             = split_rows(r, kw[at(r)], 0, index_dim, ikey[at(r)]);
@@ -285,15 +318,24 @@ void Forward<Arena>::dsa_mixer(std::size_t b, const RankTensors& x, RankTensors&
             ops::dsa_append(tk.view({D, W, B}), tv.view({D, W, B}), key.view({index_dim, W, B}),
                             p.indexer.key_norm_weight, p.indexer.key_norm_bias, positions, valid,
                             *col.table_rows, kv, s(r));
-            Tensor selected = sel[at(r)].view({top_k, W, B});
-            Tensor count    = counts[at(r)].view({W, B});
-            {
-                auto scope = work(r).scope();
-                ops::dsa_select(iq[at(r)].view({index_dim, index_heads, W, B}),
-                                head_weights.view({index_heads, W, B}), positions, valid,
-                                *col.table_rows, kv, top_k, col.max_visible, work(r), selected,
-                                count, s(r));
-            }
+            Tensor selected = sel[at(r)].view({top_k, W, B}).slice(1, first, n);
+            Tensor count    = counts[at(r)].view({W, B}).slice(0, first, n);
+            auto scope      = work(r).scope();
+            ops::dsa_select(iq[at(r)].view({index_dim, index_heads, W, B}).slice(2, first, n),
+                            head_weights.view({index_heads, W, B}).slice(1, first, n),
+                            positions.slice(0, first, n), valid, *col.table_rows, kv, top_k,
+                            col.max_visible, work(r), selected, count, s(r));
+        };
+        const auto attend = [&](int r) {
+            const auto& p             = *block(r, b).attention;
+            const ForwardColumns& col = c(r);
+            const std::int32_t W = col.width, B = col.batch;
+            const ops::DsaKvLayerView kv = state(r).kv->text_kv.layer_view(layer);
+            const Tensor valid     = col.valid_columns != nullptr ? *col.valid_columns : Tensor{};
+            const Tensor positions = col.cache_positions->view({W, B});
+            const Tensor tq        = q[at(r)];
+            Tensor selected        = sel[at(r)].view({top_k, W, B});
+            Tensor count           = counts[at(r)].view({W, B});
             if (r == 0 && state(0).taps != nullptr &&
                 state(0).taps->wants(static_cast<std::int32_t>(b))) {
                 state(0).taps->topk(static_cast<std::int32_t>(b), selected, count,
@@ -312,7 +354,20 @@ void Forward<Arena>::dsa_mixer(std::size_t b, const RankTensors& x, RankTensors&
                                    *col.table_rows, kv, scale, work(r), out, s(r));
             }
             tap(b, "attn.o", r, attended[at(r)]);
-        });
+        };
+        if (splits_selection()) {
+            const std::int32_t half = T / 2;
+            each([&](int r) { select(r, r * half, half); });
+            ops::allgather_halves(sel, *tp_.execution, *tp_.events);
+            ops::allgather_halves({counts[0].view({1, T}), counts[1].view({1, T})}, *tp_.execution,
+                                  *tp_.events);
+            each(attend);
+        } else {
+            each([&](int r) {
+                select(r, 0, c(r).width);
+                attend(r);
+            });
+        }
     } else {
         for (int r = 0; r < width_; ++r) {
             const ForwardColumns& col = c(r);
@@ -334,6 +389,20 @@ void Forward<Arena>::dsa_mixer(std::size_t b, const RankTensors& x, RankTensors&
     });
     exchange(u, staging);
     tap(b, "u_mix", 0, u[0]);
+}
+
+template <class Arena>
+bool Forward<Arena>::splits_selection() const {
+    if constexpr (kExecute) {
+        const ForwardColumns& col = c(0);
+        return width_ == 2 && col.prefill && col.batch == 1 && col.valid_columns == nullptr &&
+               col.width >= kSplitSelectionColumns && col.width % 2 == 0 &&
+               col.max_visible >= kSplitSelectionKeys &&
+               static_cast<std::size_t>(config_.dsa.top_k) * sizeof(std::int32_t) / 2 <=
+                   exchange_column_bytes(config_);
+    } else {
+        return false;
+    }
 }
 
 template <class Arena>
@@ -395,6 +464,29 @@ void Forward<Arena>::moe_routed(std::size_t b, Buffers& buffers) {
 }
 
 template <class Arena>
+void Forward<Arena>::moe_exchange(std::size_t b, Buffers& buffers) {
+    if constexpr (kExecute) {
+        each([&](int r) {
+            if (const auto& routed = r_[at(r)].routed) {
+                CUDA_CHECK(cudaStreamWaitEvent(s(r), routed->routed_ready, 0));
+            }
+        });
+        if (width_ == 2 && lane_ >= 0) {
+            ops::allreduce_sum_f32_begin(buffers.partial, buffers.partial_staging, *tp_.execution,
+                                         *tp_.events, partial_lane(lane_));
+            partial_open_[at(lane_)] = true;
+        } else if (width_ == 2) {
+            ops::allreduce_sum_f32(buffers.partial, buffers.partial_staging, nullptr,
+                                   *tp_.execution, *tp_.events);
+        }
+        experts_exchanged(b);
+    } else {
+        (void)b;
+        (void)buffers;
+    }
+}
+
+template <class Arena>
 void Forward<Arena>::moe_join(std::size_t b, Buffers& buffers) {
     const std::int32_t T = columns();
     const std::int32_t L = dimension(config_.expert_latent);
@@ -402,16 +494,11 @@ void Forward<Arena>::moe_join(std::size_t b, Buffers& buffers) {
     for (int r = 0; r < width_; ++r) { scopes[at(r)].emplace(work(r).scope()); }
     RankTensors latent = alloc(DType::BF16, {L, T});
     if constexpr (kExecute) {
-        each([&](int r) {
-            if (const auto& routed = r_[at(r)].routed) {
-                CUDA_CHECK(cudaStreamWaitEvent(s(r), routed->routed_ready, 0));
-            }
-        });
-        if (width_ == 2) {
-            ops::allreduce_sum_f32(buffers.partial, buffers.partial_staging, nullptr,
-                                   *tp_.execution, *tp_.events);
+        if (lane_ >= 0 && partial_open_[at(lane_)]) {
+            partial_open_[at(lane_)] = false;
+            ops::allreduce_sum_f32_finish(buffers.partial, buffers.partial_staging, *tp_.execution,
+                                          *tp_.events, partial_lane(lane_));
         }
-        experts_exchanged(b);
         each([&](int r) {
             ops::rmsnorm_f32(buffers.partial[at(r)], block(r, b).moe->latent_norm,
                              config_.rms_norm_eps, latent[at(r)], s(r));

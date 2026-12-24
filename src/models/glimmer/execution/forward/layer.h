@@ -10,8 +10,8 @@
 //   x  = x + rmsnorm(z, 1 + post_ffn_norm, post_eps)              [replicated]
 //
 // Each residual step (the post norm, the add and the norm after it) is one
-// glimmer_norm_residual_norm call, with the chain's arithmetic. A chunk under the half-chunk
-// overlap runs the same steps per half (forward/overlap.h).
+// glimmer_norm_residual_norm call, with the chain's arithmetic. A chunk cut in slices runs the same
+// steps per slice (forward/overlap.h).
 //
 // Member definitions of Forward (forward.h), included only by forward.cpp.
 
@@ -62,13 +62,27 @@ void Forward<Arena>::run(const RankTensors& ids, const ForwardColumns& columns,
                   sink->layers != r_[0].features->layers || sink->features.nb[0] != 2 ||
                   sink->features.ne[0] != hidden() * std::int32_t(sink->layers.size()) ||
                   sink->features.nb[1] < 2 * std::int64_t(sink->features.ne[0]) ||
-                  sink->features.ne[1] != columns.width)) ||
+                  sink->first < 0 || sink->first != r_[0].features->first ||
+                  sink->features.ne[1] != columns.width - sink->first)) ||
                 (sink != nullptr &&
                  std::any_of(sink->layers.begin(), sink->layers.end(),
                              [&](std::uint32_t l) { return l >= config_.num_hidden_layers; }))) {
                 throw std::invalid_argument("Glimmer forward rank " + std::to_string(r) +
-                                            ": feature sinks must be BF16 {H * layers, T} on "
-                                            "every rank, for the same layers");
+                                            ": feature sinks must be BF16 {H * layers, T - first} "
+                                            "on every rank, for the same layers and columns");
+            }
+            const ForwardImage* image = rank.image;
+            if ((image == nullptr) != (r_[0].image == nullptr) ||
+                (image != nullptr &&
+                 (many || image->rows.dtype != DType::BF16 || image->rows.ne[0] != hidden() ||
+                  image->rows.ne[1] < 1 || image->rows.ne[2] != 1 || image->rows.ne[3] != 1 ||
+                  !image->rows.is_contiguous() || image->column < 0 ||
+                  image->column > columns.width - image->rows.ne[1] ||
+                  image->column != r_[0].image->column ||
+                  image->rows.ne[1] != r_[0].image->rows.ne[1]))) {
+                throw std::invalid_argument("Glimmer forward rank " + std::to_string(r) +
+                                            ": image rows must be BF16 [H, n] inside the columns "
+                                            "of a one-sequence call, the same on every rank");
             }
         }
         T_        = columns.width;
@@ -98,20 +112,36 @@ void Forward<Arena>::run(const RankTensors& ids, const ForwardColumns& columns,
                          s(r));
         }
     });
-    if (const std::int32_t split = overlap_split(columns); split > 0) {
-        overlap_layers({split, T_ - split}, x, h);
-    } else {
+    const auto whole_layers = [&] {
         for (std::uint32_t l = 0; l < config_.num_hidden_layers; ++l) {
             layer_step(l, x, h);
             tap(static_cast<std::int32_t>(l), "", x);
             sink(l, x);
         }
-    }
-    if constexpr (!kExecute) {
-        // The overlap's buffers and half-width blocks, for the widest halves it runs.
-        if (const auto widths = prefill_overlap_widths(T_); width_ == 2 && widths[0] > 0) {
-            overlap_layers(widths, x, h);
+    };
+    if constexpr (kExecute) {
+        if (const PrefillSlices slices = slices_of(columns); slices.count > 0) {
+            std::array<std::int32_t, kMaxPrefillSlices> widths{};
+            for (std::int32_t i = 0; i < slices.count; ++i) {
+                widths[at(i)] = slices.columns(i, T_);
+            }
+            sliced_layers(widths, x, h);
+        } else {
+            whole_layers();
         }
+    } else {
+        // The widest call that runs whole, then the slices' buffers and blocks at their widest.
+        const ForwardBounds bounds = bounds_;
+        const auto widths          = prefill_slice_widths(T_);
+        const bool sliced          = width_ == 2 && widths[0] > 0;
+        if (sliced) { T_ = bounds_.max_tokens = std::max(unsliced_columns(T_), bounds.max_rows); }
+        whole_layers();
+        T_ = bounds.max_tokens;
+        if (sliced) {
+            bounds_.max_tokens = *std::max_element(widths.begin(), widths.end());
+            sliced_layers(widths, x, h);
+        }
+        bounds_ = bounds;
     }
     head(h, columns, out);
 }
@@ -123,6 +153,12 @@ void Forward<Arena>::embed(const RankTensors& ids, RankTensors& x) {
             const EmbeddingParameters& e = text(r).embedding;
             ops::glimmer_embedding_nvfp4(ids[at(r)], e.table, e.global_scale, true,
                                          config_.rms_norm_eps, x[at(r)], s(r));
+            // The image's rows are normed already.
+            if (const ForwardImage* image = r_[at(r)].image) {
+                const Tensor columns = x[at(r)].slice(1, image->column, image->rows.ne[1]);
+                CUDA_CHECK(::ninfer::memcpy_device_async(columns.data, image->rows.data,
+                                                         image->rows.bytes(), s(r)));
+            }
         }
     });
 }

@@ -41,6 +41,14 @@ add_test(NAME ninfer_glimmer_spec_round_sampled_tp2_test
 add_test(NAME ninfer_glimmer_spec_round_sampled_tp2_real_test
   COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_real_args} --tp 2 --max-new 64
   --draft-tokens 7 --seeds 1,2 --no-greedy)
+# Rounds that draft K tokens or 15 and verify as many as pay (--adaptive-draft 15): prices and
+# extents that go through both blocks and every width.
+add_test(NAME ninfer_glimmer_spec_round_adaptive_tp2_test
+  COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_synth_args} --tp 2 --max-new 96
+  --draft-tokens 3,7 --adaptive --seeds 1)
+add_test(NAME ninfer_glimmer_spec_round_adaptive_tp2_real_test
+  COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_real_args} --tp 2 --max-new 128
+  --draft-tokens 7 --adaptive --seeds 1)
 set_tests_properties(
   ninfer_glimmer_spec_round_tp2_test
   ninfer_glimmer_spec_round_eager_tp2_test
@@ -48,6 +56,8 @@ set_tests_properties(
   ninfer_glimmer_spec_round_rows_tp2_real_test
   ninfer_glimmer_spec_round_sampled_tp2_test
   ninfer_glimmer_spec_round_sampled_tp2_real_test
+  ninfer_glimmer_spec_round_adaptive_tp2_test
+  ninfer_glimmer_spec_round_adaptive_tp2_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # The drafter replayed over a reference's rounds (drafter_replay.cpp; tools/ref_gl/dflash2_ref.py
@@ -66,6 +76,13 @@ ninfer_add_test(ninfer_glimmer_drafter_choice_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_drafter_choice.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/glimmer/program/drafter_choice.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/glimmer/program/drafter_costs.cpp"
+  LIBRARIES ninfer_core)
+
+# The drafts a round of --adaptive-draft verifies (program/speculative/width.h): the graph widths,
+# free and dear columns, confident and doubtful blocks (CPU only).
+ninfer_add_test(ninfer_glimmer_round_width_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_round_width.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/glimmer/program/speculative/width.cpp"
   LIBRARIES ninfer_core)
 
 # Rounds and ordinary steps that feed the drafter (--spec auto) from the decode graph against the

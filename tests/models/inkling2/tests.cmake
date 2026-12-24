@@ -192,13 +192,13 @@ set_tests_properties(
   ninfer_inkling2_vision_splice_tp1_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
-# Images through the public Engine on the synthetic artifact (test_engine_vision.cpp): the prompt
-# ceiling against Inkling 2's item ceiling, determinism, four lanes with images submitted together
+# Images through the public Engine on the synthetic artifact (tests/models/vision/
+# test_engine_vision.cpp): the prompt ceiling against the item ceiling, determinism, four lanes with images submitted together
 # against each alone, and prefix reuse around images against the same prompts from the root; at
 # tp 2 with the tower on rank 1 and at tp 1. --part runs one of them. Without the artifact they
 # skip (77).
 ninfer_add_test(ninfer_inkling2_engine_vision_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_vision.cpp"
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../vision/test_engine_vision.cpp"
   LIBRARIES ninfer_engine ninfer::json
   ARGS ${inkling2_synth_args} --tp 2 --vision-device 1)
 add_test(NAME ninfer_inkling2_engine_vision_tp1_test

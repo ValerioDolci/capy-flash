@@ -5,7 +5,9 @@
 // reusable prefix covers.
 
 #include "models/vision/prompt_media.h"
+#include "ninfer/types.h"
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -60,6 +62,11 @@ struct PrefillVisionWork {
 // Modality, grid, patch range, content digest, timestamps and token spans are all equal.
 [[nodiscard]] bool same_item(const Item& left, const Item& right);
 
+// Whether the items inside the first `frontier` tokens are the same in both lists, and neither
+// list has an item across the frontier.
+[[nodiscard]] bool same_covered_items(const std::vector<Item>& left, const std::vector<Item>& right,
+                                      std::size_t frontier);
+
 // Passes the 64-bit words of an item's identity in a prefix digest to `mix`, in this order:
 // modality, grid (temporal, height, width), patch begin and count, the content digest byte by byte,
 // the timestamps and the token spans (begin, count), each sequence after its length.
@@ -80,5 +87,13 @@ void for_each_identity_word(const Item& item, Mix&& mix) {
         mix(std::uint64_t{span.count});
     }
 }
+
+// Prefix identity of a token sequence and its items: two independent 64-bit polynomial hashes.
+using PrefixDigest = std::array<std::uint64_t, 2>;
+
+// digests[f] = digest of tokens[0..f) and of the items among them: an item enters after its last
+// row, so the digest of a frontier inside an item holds its rows but not the item.
+[[nodiscard]] std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens,
+                                                       std::span<const Item> items);
 
 } // namespace ninfer::models::vision

@@ -122,15 +122,12 @@ void Forward<Arena>::row_parallel(const RankTensors& x, std::array<const LinearP
         linear(0, x[0], *w[0], policy, y[0]);
         return;
     }
-    if (half_ != nullptr) {
+    if (slice_ != nullptr) {
         // The partials of linear_row_parallel, then only the first phase of its all-reduce, on
-        // the half's lane and staging columns: the same bits once the half's next block has
+        // the slice's lane and staging columns: the same bits once the slice's next block has
         // received it and formed the sum in its residual step.
         each([&](int r) { linear(r, x[at(r)], *w[at(r)], policy, y[at(r)]); });
-        if constexpr (kExecute) {
-            ops::allreduce_sum_begin(y, half_->staging, *tp_.execution, *tp_.events, half_->lane);
-        }
-        half_->open = true;
+        close_slice(y);
         return;
     }
     const auto held = scopes();
@@ -165,12 +162,9 @@ void Forward<Arena>::row_parallel_swiglu(const RankTensors& gate_up,
         partials();
         return;
     }
-    if (half_ != nullptr) {
+    if (slice_ != nullptr) {
         partials();
-        if constexpr (kExecute) {
-            ops::allreduce_sum_begin(y, half_->staging, *tp_.execution, *tp_.events, half_->lane);
-        }
-        half_->open = true;
+        close_slice(y);
         return;
     }
     const auto held = scopes();
@@ -228,14 +222,18 @@ void Forward<Arena>::sink(std::uint32_t l, const RankTensors& x, std::int32_t fi
             const FeatureSink& sink = *r_[at(r)].features;
             const auto found        = std::find(sink.layers.begin(), sink.layers.end(), l);
             if (found == sink.layers.end()) { return; }
+            // Columns [begin, end) of the call, those of x the sink takes.
+            const std::int32_t begin = std::max(first, sink.first), end = first + x[at(r)].ne[1];
+            if (begin >= end) { return; }
             const auto block  = static_cast<std::size_t>(found - sink.layers.begin());
             const auto row    = std::size_t(hidden()) * 2;
             const auto stride = std::size_t(sink.features.nb[1]);
             auto* column      = static_cast<std::byte*>(sink.features.data) + block * row +
-                           std::size_t(first) * stride;
-            CUDA_CHECK(cudaMemcpy2DAsync(column, stride, x[at(r)].data, row, row,
-                                         std::size_t(x[at(r)].ne[1]), cudaMemcpyDeviceToDevice,
-                                         s(r)));
+                           std::size_t(begin - sink.first) * stride;
+            const auto* source =
+                static_cast<const std::byte*>(x[at(r)].data) + std::size_t(begin - first) * row;
+            CUDA_CHECK(cudaMemcpy2DAsync(column, stride, source, row, row, std::size_t(end - begin),
+                                         cudaMemcpyDeviceToDevice, s(r)));
         });
     } else {
         (void)l, (void)x, (void)first;

@@ -18,6 +18,16 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCES = ("src", "include", "apps")
 SUFFIXES = {".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".inc"}
 
+MODELS = (ROOT / "src/models/CMakeLists.txt").read_text(encoding="utf-8")
+FAMILIES = re.search(r"set\(NINFER_MODEL_FAMILIES ([^)]+)\)", MODELS).group(1).split()
+
+
+def allowed_include(path, match):
+    """A model header included by its own family or by the table of the families, or one that is no family's."""
+    family = match.group(1)
+    return family not in FAMILIES or path.startswith((f"src/models/{family}/", "src/models/families.cpp"))
+
+
 # rule -> (pattern, comments only, why)
 RULES = {
     "getenv": (
@@ -40,7 +50,15 @@ RULES = {
         False,
         "messages go through the logger with a level",
     ),
+    "family_include": (
+        re.compile(r'#\s*include\s+"models/(\w+)/'),
+        False,
+        "a model family is reached through its row in src/models/families.cpp; what families share is not in one's "
+        "directory",
+    ),
 }
+# rule -> the matches it does not count
+EXEMPT = {"family_include": allowed_include}
 
 
 STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
@@ -77,16 +95,18 @@ def comment_text(lines):
 
 def count(rule):
     pattern, comments_only, _ = RULES[rule]
+    exempt = EXEMPT.get(rule, lambda path, match: False)
     counts = {}
     for top in SOURCES:
         for path in sorted((ROOT / top).rglob("*")):
             if path.suffix not in SUFFIXES or not path.is_file():
                 continue
+            name = path.relative_to(ROOT).as_posix()
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
             texts = comment_text(lines) if comments_only else lines
-            n = sum(len(pattern.findall(text)) for text in texts)
+            n = sum(not exempt(name, match) for text in texts for match in pattern.finditer(text))
             if n:
-                counts[path.relative_to(ROOT).as_posix()] = n
+                counts[name] = n
     return counts
 
 

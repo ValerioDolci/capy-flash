@@ -753,7 +753,7 @@ void TextContext::proposal_argmax_tp2(const RankTensors& hidden, Tensor& logits,
                 dimension(parameters_.model.resources().public_token_count), ctx_.stream);
 }
 
-void TextContext::mtp_forward_decode_batch(const Tensor& ids, const RankTensors& hidden,
+void TextContext::mtp_forward_decode_batch(const RankTensors& ids, const RankTensors& hidden,
                                            const RankTensors& cache_positions,
                                            const RankTensors& rope_positions,
                                            const RankTensors& valid_columns,
@@ -767,14 +767,14 @@ void TextContext::mtp_forward_decode_batch(const Tensor& ids, const RankTensors&
                                  kv_table_rows, envelope, mtp_hidden);
         return;
     }
-    const std::int32_t width = ids.ne[0];
-    const std::int32_t batch = ids.ne[1];
+    const std::int32_t width = ids[0].ne[0];
+    const std::int32_t batch = ids[0].ne[1];
     if (width <= 0 || width > static_cast<std::int32_t>(kMaximumMtpDraftTokens + 1) || batch <= 0 ||
         batch > static_cast<std::int32_t>(kMaximumConcurrency)) {
         throw std::invalid_argument("MTP decode batch shape is outside the supported domain");
     }
     const std::int32_t H = dimension(config_.hidden_size);
-    require_tensor_shape(ids, DType::I32, {width, batch}, "MTP decode batch ids");
+    require_tensor_shape(ids[0], DType::I32, {width, batch}, "MTP decode batch ids");
     for (std::size_t r = 0; r < 2; ++r) {
         require_tensor_shape(hidden[r], DType::BF16, {H, width, batch},
                              "MTP decode batch target hidden");
@@ -795,7 +795,7 @@ void TextContext::mtp_forward_decode_batch(const Tensor& ids, const RankTensors&
     ScopedValue<const Tensor*> peer_valid_binding(peer_valid_columns_, &valid_columns[1]);
     ScopedValue<std::int32_t> batch_binding(active_sequence_batch_, batch);
     ScopedValue<std::int32_t> width_binding(active_sequence_width_, width);
-    mtp_forward_core_tp2(ids, hidden, cache_positions, rope_positions, envelope, mtp_hidden,
+    mtp_forward_core_tp2(ids[0], hidden, cache_positions, rope_positions, envelope, mtp_hidden,
                          nullptr);
 }
 

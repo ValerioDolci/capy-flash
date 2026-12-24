@@ -12,8 +12,8 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/test_access.h"
 #include "models/qwen3_5/frontend_fixture.h"
-#include "models/qwen3_5/program/prefix_identity.h"
-#include "models/qwen3_5/program/storage/disk_identity.h"
+#include "models/context/storage/prefix_identity.h"
+#include "models/context/storage/disk_identity.h"
 #include "models/qwen3_5/program/vision_control.h"
 #include "models/vision/prefill_plan.h"
 #include "models/vision/prompt_media.h"
@@ -35,8 +35,9 @@
 
 namespace {
 
-namespace q      = ninfer::models::qwen3_5;
-namespace vision = ninfer::models::vision;
+namespace q       = ninfer::models::qwen3_5;
+namespace context = ninfer::models::context;
+namespace vision  = ninfer::models::vision;
 using namespace qwen3_5_fixture;
 
 // FNV-1a over a typed serialization: every value is written at a fixed width and every sequence
@@ -436,7 +437,7 @@ void prepared_prompt(const std::string& name, const Frontend& frontend, ninfer::
                 });
     record(name + "/control", tables);
 
-    q::detail::PrefixShortlistDigests digests;
+    context::PrefixShortlistDigests digests;
     digests.assign(p);
     Hash shortlist;
     shortlist.u64(digests.size());
@@ -445,20 +446,22 @@ void prepared_prompt(const std::string& name, const Frontend& frontend, ninfer::
     }
     record(name + "/shortlist_digests", shortlist);
 
-    q::detail::ResidentPrefixIdentity resident;
+    context::ResidentPrefixIdentity resident;
     resident.assign(p);
     Hash prefix;
     prefix.u64(resident.size());
-    prefix.u64(resident.text_only());
+    prefix.u64(resident.vision_items().empty() &&
+               std::all_of(resident.token_types().begin(), resident.token_types().end(),
+                           [](std::uint8_t type) { return type == 0; }));
     for (std::size_t count = 0; count <= p.token_ids.size(); ++count) {
-        prefix.u64(q::detail::prefix_matches(p, p.token_ids, resident, count));
+        prefix.u64(context::prefix_matches(p, p.token_ids, resident, count));
         prefix.u64(vision::splits_item(p.vision_items, count));
     }
     record(name + "/prefix_rule", prefix);
 
     std::vector<ninfer::TokenId> disk;
     Hash disk_hash;
-    disk_hash.u64(q::detail::disk_identity(p.token_ids, p.token_types, p.vision_items, disk));
+    disk_hash.u64(context::disk_identity(p.token_ids, p.token_types, p.vision_items, disk));
     disk_hash.each(std::span<const ninfer::TokenId>(disk),
                    [&](ninfer::TokenId t) { disk_hash.i64(t); });
     record(name + "/disk_identity", disk_hash);

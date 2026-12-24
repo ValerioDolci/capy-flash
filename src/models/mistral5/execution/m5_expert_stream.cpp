@@ -66,6 +66,7 @@ void M5ExpertStream::begin_window(cudaEvent_t wait_first, std::int32_t ring_firs
     open_       = true;
     std::fill(planned_layers_.begin(), planned_layers_.end(), 0);
     ahead_.assign(planned_layers_.size(), 0);
+    whole_.assign(planned_layers_.size(), 0);
 }
 
 void M5ExpertStream::plan(std::int32_t layer, const Tensor& ids, const std::int32_t* resident,
@@ -88,6 +89,7 @@ void M5ExpertStream::plan_ahead(std::int32_t layer, const std::int32_t* resident
     const Tensor none(nullptr, DType::I32, {1, 1});
     issue(layer, none, resident, nullptr, false, true, compute);
     ahead_.at(static_cast<std::size_t>(layer)) = 1;
+    whole_.at(static_cast<std::size_t>(layer)) = 1;
 }
 
 void M5ExpertStream::issue(std::int32_t layer, const Tensor& ids, const std::int32_t* resident,

@@ -8,8 +8,10 @@
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/linear.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ninfer::models::mistral5::execution {
 
@@ -125,10 +127,61 @@ Tensor Forward<Arena>::split_rows(int r, const Tensor& source, std::int32_t row0
 template <class Arena>
 void Forward<Arena>::exchange(RankTensors& x, const RankTensors& staging) {
     if constexpr (kExecute) {
-        if (width_ == 2) { ops::allreduce_sum(x, staging, *tp_.execution, *tp_.events); }
+        if (width_ != 2) { return; }
+        if (lane_ < 0) {
+            ops::allreduce_sum(x, staging, *tp_.execution, *tp_.events);
+            return;
+        }
+        ops::allreduce_sum_begin(x, staging, *tp_.execution, *tp_.events, lane_);
+        open_[at(lane_)] = true;
     } else {
         (void)x;
         (void)staging;
+    }
+}
+
+template <class Arena>
+void Forward<Arena>::settle() {
+    if constexpr (kExecute) {
+        if (lane_ < 0 || !open_[at(lane_)]) { return; }
+        open_[at(lane_)] = false;
+        ops::allreduce_sum_finish(*tp_.execution, *tp_.events, lane_);
+    }
+}
+
+template <class Arena>
+bool Forward<Arena>::overlaps(std::span<const PassChunk> chunks) const {
+    if constexpr (kExecute) {
+        if (width_ != 2 || chunks.size() < 2 || chunks.size() > kPassOverlapChunks ||
+            !ops::allreduce_sum_split_available(*tp_.execution, *tp_.events)) {
+            return false;
+        }
+        for (int r = 0; r < width_; ++r) {
+            if (!r_[at(r)].routed || r_[at(r)].routed->pass_ready[0] == nullptr) { return false; }
+        }
+        if (const ForwardTaps* taps = state(0).taps; taps != nullptr) {
+            // Intermediates are read as a block computes them.
+            for (std::size_t b = 0; b < config_.blocks.size(); ++b) {
+                if (taps->wants_intermediates(static_cast<std::int32_t>(b))) { return false; }
+            }
+        }
+        if (tp_.events->peer_lanes() != nullptr) { return true; }
+        const ops::HostExchange* exchange = tp_.events->host_exchange();
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            const std::size_t bytes = std::size_t(hidden()) * sizeof(std::uint16_t) *
+                                      std::size_t(chunks[i].columns[0].width);
+            const std::size_t partial = std::size_t(dimension(config_.expert_latent)) *
+                                        sizeof(float) * std::size_t(chunks[i].columns[0].width);
+            const int lane = static_cast<int>(i);
+            if (exchange == nullptr || exchange->lane_capacity(lane) < bytes ||
+                exchange->lane_capacity(partial_lane(lane)) < partial) {
+                return false;
+            }
+        }
+        return true;
+    } else {
+        (void)chunks;
+        return false;
     }
 }
 
@@ -177,6 +230,107 @@ void Forward<Arena>::run(const RankTensors& ids, RankTensors& x_final) {
         run_block(block, residual, b);
     }
     readout(residual, x_final);
+}
+
+template <class Arena>
+void Forward<Arena>::run_pass(std::span<PassChunk> chunks) {
+    if (chunks.empty()) { throw std::invalid_argument("Mistral 5 forward: a pass has no chunk"); }
+    std::array<std::optional<typename Arena::Scope>, 2> scopes;
+    std::array<std::optional<typename Arena::Scope>, 2> routed_scopes;
+    for (int r = 0; r < width_; ++r) {
+        scopes[at(r)].emplace(work(r).scope());
+        if (r_[at(r)].routed) { routed_scopes[at(r)].emplace(routed_work(r).scope()); }
+    }
+    const bool overlap = overlaps(chunks);
+    std::array<cudaEvent_t, 2> routed_ready{};
+    for (int r = 0; r < width_; ++r) {
+        if (r_[at(r)].routed) { routed_ready[at(r)] = r_[at(r)].routed->routed_ready; }
+    }
+    const auto enter = [&](std::size_t i) {
+        for (int r = 0; r < width_; ++r) {
+            r_[at(r)].columns = chunks[i].columns[at(r)];
+            if (overlap) { r_[at(r)].routed->routed_ready = r_[at(r)].routed->pass_ready[i]; }
+        }
+        if (overlap) { lane_ = static_cast<int>(i); }
+    };
+    const std::int32_t H = hidden(), L = dimension(config_.expert_latent);
+    // The blocks' buffers are shared: a chunk is done with them when the next one enters the
+    // block. What a chunk carries from block to block is its own: S and the pending write's
+    // operands (u_mix, or the FFN's and the routed experts' outputs; u_mix is written to S before
+    // the block's routed output exists, so one tensor serves both). With overlapped exchanges also
+    // what it carries from part to part: the stagings of its open lanes, and the shortcut and the
+    // partial, which R reads and writes while M runs the other chunks.
+    enter(static_cast<std::size_t>(std::max_element(chunks.begin(), chunks.end(),
+                                                    [](const PassChunk& a, const PassChunk& b) {
+                                                        return a.columns[0].width <
+                                                               b.columns[0].width;
+                                                    }) -
+                                   chunks.begin()));
+    const Buffers shared = buffers();
+
+    struct Live {
+        Residual residual;
+        Buffers buffers;
+    };
+
+    std::vector<Live> live(chunks.size());
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
+        enter(i);
+        const std::int32_t T     = columns();
+        live[i].residual.streams = alloc(DType::FP32, {H, 3, T});
+        live[i].buffers          = narrow(shared, T);
+        if (i > 0) {
+            live[i].buffers.u_mix   = alloc(DType::BF16, {H, T});
+            live[i].buffers.routed  = live[i].buffers.u_mix;
+            live[i].buffers.ffn_out = alloc(DType::BF16, {H, T});
+            if (overlap) {
+                live[i].buffers.sc              = alloc(DType::BF16, {H, T});
+                live[i].buffers.staging         = alloc(DType::BF16, {H, T});
+                live[i].buffers.partial         = alloc(DType::FP32, {L, T});
+                live[i].buffers.partial_staging = alloc(DType::FP32, {L, T});
+            }
+        }
+        embed(chunks[i].ids, live[i].residual);
+    }
+    const auto every = [&](auto&& part) {
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            enter(i);
+            part(live[i].residual, live[i].buffers);
+        }
+    };
+    try {
+        for (std::size_t b = 0; b < config_.blocks.size(); ++b) {
+            if (!overlap) {
+                every([&](Residual& s, Buffers& t) { run_block(b, s, t); });
+                continue;
+            }
+            every([&](Residual& s, Buffers& t) { mixer_part(b, s, t); });
+            every([&](Residual& s, Buffers& t) { ffn_part(b, s, t); });
+            every([&](Residual& s, Buffers& t) { join_part(b, s, t); });
+        }
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            enter(i);
+            settle();
+            readout(live[i].residual, chunks[i].x_final);
+        }
+    } catch (...) {
+        // Close the open lanes: their buffers belong to the caller again.
+        for (std::size_t i = 0; overlap && i < chunks.size(); ++i) {
+            lane_ = static_cast<int>(i);
+            try {
+                settle();
+                if (partial_open_[i]) {
+                    partial_open_[i] = false;
+                    ops::allreduce_sum_receive(*tp_.execution, *tp_.events, partial_lane(lane_));
+                }
+            } catch (...) {}
+        }
+        throw;
+    }
+    lane_ = -1;
+    for (int r = 0; r < width_; ++r) {
+        if (r_[at(r)].routed) { r_[at(r)].routed->routed_ready = routed_ready[at(r)]; }
+    }
 }
 
 } // namespace ninfer::models::mistral5::execution

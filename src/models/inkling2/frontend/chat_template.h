@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/frontend/chat_context.h"
 #include "text/byte_span.h"
 #include "text/jinja.h"
 
@@ -12,12 +13,7 @@
 
 namespace ninfer::models::inkling2::frontend {
 
-struct RenderedChat {
-    std::string text;
-    // Client-supplied text (message content, reasoning, tool names and arguments): encoded as
-    // ordinary text even where it spells an added token.
-    std::vector<text::ByteSpan> literal_spans;
-};
+using models::RenderedChat;
 
 // The checkpoint's chat_template.jinja, rendered with the engine's Jinja interpreter from the
 // public prompt input. The template has no generation prompt: the rendering ends with the

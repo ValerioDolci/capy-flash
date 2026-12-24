@@ -503,10 +503,9 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
         options_.load_min_free_auto ? free_device_memory() : std::vector<std::size_t>{};
     build_engine(std::move(startup_observer));
     validate_server_sampling(sampling_defaults_, options_.sampling_overrides);
-    engine_options_ = engine_->options();
-    effort_family_  = reasoning_effort_family(load_summary_.chat_format);
-    if (options_.default_reasoning_effort_level &&
-        effort_family_ != ReasoningEffortFamily::Inkling2) {
+    engine_options_    = engine_->options();
+    reasoning_efforts_ = load_summary_.reasoning_efforts;
+    if (options_.default_reasoning_effort_level && !load_summary_.reasoning_efforts.takes_number) {
         throw std::invalid_argument("--default-reasoning-effort: " + load_summary_.architecture +
                                     " takes an effort name, not a number");
     }
@@ -865,7 +864,7 @@ PreparedRequest GenerationService::prepare_impl(
     prepared.speculation_detail      = speculation_detail;
     prepared.constraint_param        = request.constraint_param;
     const ResolvedPromptSemantics semantics =
-        resolve_prompt_semantics(request, options_, effort_family_);
+        resolve_prompt_semantics(request, options_, reasoning_efforts_);
     ninfer::RequestOptions request_options = to_request_options(
         request, options_, semantics, cache_participation == CacheParticipation::ReadWrite);
     prepared.thinking_budget        = request_options.execution.thinking.budget;
@@ -928,7 +927,7 @@ PreparedRequest GenerationService::prepare_impl(
             retry->request_options   = request_options;
             prepared.reasoning_retry = std::move(retry);
         }
-        if (!prepared.enable_thinking) {
+        if (!prompt.summary().may_reason()) {
             request_options.execution.thinking.budget.reset();
             prepared.thinking_budget.reset();
         }
@@ -966,7 +965,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& original,
     const Clock::time_point deadline =
         Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
     const ResolvedPromptSemantics semantics =
-        resolve_prompt_semantics(request, options_, effort_family_);
+        resolve_prompt_semantics(request, options_, reasoning_efforts_);
     try {
         std::size_t remaining_media_bytes =
             std::min(options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes);

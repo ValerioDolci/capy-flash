@@ -2,14 +2,14 @@
 #include "core/device.h"
 #include "ops/common/math.h"
 #include "ops/linear/q5/q5_a16_gemv.cuh"
-#include "ops/linear/q5/q5_operands.h"
+#include "ops/linear/rowsplit/rowsplit_operands.cuh"
 
 namespace ninfer::ops::detail {
 template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool Dependent = false,
           class Output, class Epilogue>
-void launch_q5_a16_gemv(const Q5LinearOperands& operands, Output output, Epilogue epilogue,
-                        cudaStream_t stream) {
-    validate_q5_operands(operands);
+void launch_q5_a16_gemv(const RowSplitLinearOperands<Q5RowSplit>& operands, Output output,
+                        Epilogue epilogue, cudaStream_t stream) {
+    validate_rowsplit_operands(operands);
     if (operands.tokens != 1 || operands.k % 128 != 0)
         throw std::invalid_argument("Q5 GEMV requires T=1 and K aligned to 128");
     if constexpr (Schedule::kStaticK > 0) {

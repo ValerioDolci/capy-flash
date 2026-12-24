@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <numbers>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -58,6 +59,60 @@ Coefficients coefficients(int input, int output) {
     }
     out.offsets[static_cast<std::size_t>(output)] = static_cast<int>(out.weights.size());
     return out;
+}
+
+// Pillow's lanczos_filter, support 3.
+double lanczos(double x) {
+    const auto sinc = [](double v) {
+        if (v == 0.0) { return 1.0; }
+        v *= std::numbers::pi;
+        return std::sin(v) / v;
+    };
+    return x >= -3.0 && x < 3.0 ? sinc(x) * sinc(x / 3.0) : 0.0;
+}
+
+constexpr int kFixedBits = 22;
+
+struct FixedCoefficients {
+    std::vector<int> starts;
+    std::vector<int> offsets;
+    std::vector<std::int32_t> weights;
+};
+
+// Pillow's precompute_coeffs and normalize_coeffs_8bpc for one axis.
+FixedCoefficients lanczos_coefficients(int input, int output) {
+    FixedCoefficients out;
+    out.starts.resize(static_cast<std::size_t>(output));
+    out.offsets.resize(static_cast<std::size_t>(output) + 1);
+    const double scale    = static_cast<double>(input) / output;
+    const double filter   = std::max(scale, 1.0);
+    const double support  = 3.0 * filter;
+    const double invscale = 1.0 / filter;
+    std::vector<double> weights;
+    for (int dst = 0; dst < output; ++dst) {
+        const double center = (dst + 0.5) * scale;
+        const int begin     = std::max(static_cast<int>(center - support + 0.5), 0);
+        const int size      = std::min(static_cast<int>(center + support + 0.5), input) - begin;
+        weights.clear();
+        double sum = 0.0;
+        for (int j = 0; j < size; ++j) {
+            weights.push_back(lanczos((j + begin - center + 0.5) * invscale));
+            sum += weights.back();
+        }
+        out.starts[static_cast<std::size_t>(dst)]  = begin;
+        out.offsets[static_cast<std::size_t>(dst)] = static_cast<int>(out.weights.size());
+        for (double weight : weights) {
+            if (sum != 0.0) { weight /= sum; }
+            out.weights.push_back(static_cast<std::int32_t>((weight < 0.0 ? -0.5 : 0.5) +
+                                                            weight * (1 << kFixedBits)));
+        }
+    }
+    out.offsets[static_cast<std::size_t>(output)] = static_cast<int>(out.weights.size());
+    return out;
+}
+
+std::uint8_t fixed_level(std::int32_t sum) {
+    return static_cast<std::uint8_t>(std::clamp(sum >> kFixedBits, 0, 255));
 }
 
 } // namespace
@@ -119,6 +174,53 @@ void resize_bicubic(media::decode::Image& input, int height, int width,
         }
     }
     input = std::move(out);
+}
+
+void resize_lanczos(media::decode::Image& input, int height, int width,
+                    const PreparationControl& control) {
+    constexpr std::int32_t kHalf = 1 << (kFixedBits - 1);
+    if (input.width != width) {
+        const FixedCoefficients c = lanczos_coefficients(input.width, width);
+        std::vector<std::uint8_t> rgb(static_cast<std::size_t>(input.height) * width * 3);
+        std::uint8_t* destination = rgb.data();
+        for (int y = 0; y < input.height; ++y) {
+            if (y % 16 == 0) { check_preparation_control(control); }
+            const std::uint8_t* row =
+                input.rgb.data() + static_cast<std::size_t>(y) * input.width * 3;
+            for (std::size_t x = 0; x < static_cast<std::size_t>(width); ++x) {
+                std::array<std::int32_t, 3> sum{kHalf, kHalf, kHalf};
+                const std::uint8_t* source = row + static_cast<std::size_t>(c.starts[x]) * 3;
+                for (int i = c.offsets[x]; i < c.offsets[x + 1]; ++i, source += 3) {
+                    const std::int32_t weight = c.weights[static_cast<std::size_t>(i)];
+                    sum[0] += weight * source[0];
+                    sum[1] += weight * source[1];
+                    sum[2] += weight * source[2];
+                }
+                for (const std::int32_t value : sum) { *destination++ = fixed_level(value); }
+            }
+        }
+        input.width = width;
+        input.rgb   = std::move(rgb);
+    }
+    if (input.height != height) {
+        const FixedCoefficients c = lanczos_coefficients(input.height, height);
+        const std::size_t stride  = static_cast<std::size_t>(width) * 3;
+        std::vector<std::uint8_t> rgb(static_cast<std::size_t>(height) * stride);
+        std::vector<std::int32_t> sums(stride);
+        for (std::size_t y = 0; y < static_cast<std::size_t>(height); ++y) {
+            if (y % 16 == 0) { check_preparation_control(control); }
+            std::fill(sums.begin(), sums.end(), kHalf);
+            const std::uint8_t* source =
+                input.rgb.data() + static_cast<std::size_t>(c.starts[y]) * stride;
+            for (int i = c.offsets[y]; i < c.offsets[y + 1]; ++i, source += stride) {
+                const std::int32_t weight = c.weights[static_cast<std::size_t>(i)];
+                for (std::size_t e = 0; e < stride; ++e) { sums[e] += weight * source[e]; }
+            }
+            for (std::size_t e = 0; e < stride; ++e) { rgb[y * stride + e] = fixed_level(sums[e]); }
+        }
+        input.height = height;
+        input.rgb    = std::move(rgb);
+    }
 }
 
 } // namespace ninfer::models::vision

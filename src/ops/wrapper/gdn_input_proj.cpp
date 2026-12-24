@@ -1054,6 +1054,30 @@ void gdn_projected_conv_record(const Tensor& conv_record, const Tensor& conv_wei
                                              initial_state_slots, query, key, value, stream);
 }
 
+void gdn_projection_conv_record(const Tensor& projection, const Tensor& conv_weight,
+                                const Tensor& conv_states, const Tensor& valid_columns,
+                                const Tensor& initial_state_slots, Tensor& conv_record,
+                                Tensor& query, Tensor& key, Tensor& value, Tensor& z,
+                                cudaStream_t stream) {
+    constexpr const char* kOp   = "gdn_projection_conv_record";
+    const std::int32_t channels = projected_conv_channels(query, key, value, kOp);
+    const ConvGeometry geometry = require_record_input(projection, channels + z.ne[0]);
+    require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots, channels,
+                            geometry);
+    require_conv_tensor(conv_record, channels, geometry.width, geometry.batch, kOp, "conv record");
+    require_conv_tensor(query, query.ne[0], geometry.width, geometry.batch, kOp, "query");
+    require_conv_tensor(key, key.ne[0], geometry.width, geometry.batch, kOp, "key");
+    require_conv_tensor(value, value.ne[0], geometry.width, geometry.batch, kOp, "value");
+    require_conv_tensor(z, value.ne[0], geometry.width, geometry.batch, kOp, "z");
+    require_projected_conv_nonoverlap({&projection, &conv_weight, &conv_states, &valid_columns,
+                                       &initial_state_slots, &conv_record, &query, &key, &value,
+                                       &z},
+                                      kOp);
+    detail::gdn_projection_conv_record_launch(projection, conv_weight, conv_states, valid_columns,
+                                              initial_state_slots, conv_record, query, key, value,
+                                              z, stream);
+}
+
 // Two-device (tp 2) forms of gdn_input_proj, declared in ninfer/ops/tp2/gdn_input_proj.h.
 
 namespace {

@@ -17,21 +17,6 @@ namespace ninfer::serve {
 // target frontend sees it.
 using MediaAcquirer = std::function<ninfer::OwnedMedia(const ContentPart&)>;
 
-// How a model family reads a reasoning effort.
-// - Qwen: the Qwen3.8 template knows low, medium and xhigh only, so the other names fold onto
-//   those tiers (Qwen3.6 ignores the effort); a number is rejected.
-// - Qwen4: its template knows low, high, xhigh and off (disabled thinking); the other names fold
-//   onto those tiers, off is none; a number is rejected.
-// - Inkling2: its template maps every name itself (minimal 0.1, low 0.2, medium 0.7, high 0.9,
-//   xhigh and max 0.99) and takes a number in [0, 0.99]; both pass through unchanged.
-// - Glimmer: its template knows low, medium, high and xhigh only; none, off and minimal fold to
-//   low, max to xhigh, adaptive leaves the template's default (xhigh); a number is rejected.
-// off is none for every family.
-enum class ReasoningEffortFamily : std::uint8_t { Qwen, Qwen4, Inkling2, Mistral5, Glimmer };
-
-// The family of a loaded model, from LoadSummary::chat_format.
-[[nodiscard]] ReasoningEffortFamily reasoning_effort_family(ninfer::ChatFormat format) noexcept;
-
 struct ResolvedPromptSemantics {
     std::optional<bool> enable_thinking;
     std::optional<ninfer::ReasoningEffort> reasoning_effort;
@@ -41,9 +26,11 @@ struct ResolvedPromptSemantics {
     std::string chat_template_kwargs_json;
 };
 
+// `efforts`: how the loaded model's template takes a reasoning effort
+// (LoadSummary::reasoning_efforts). A number is rejected unless the template takes one.
 ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& req,
                                                  const ServeOptions& server,
-                                                 ReasoningEffortFamily family);
+                                                 const ninfer::ReasoningEffortMap& efforts);
 
 // For a server without Vision: the request with every image and video part replaced by a line of
 // text for the model, so a conversation that holds one (a pasted screenshot, a picture a tool

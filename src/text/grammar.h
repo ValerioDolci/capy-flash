@@ -14,6 +14,26 @@ namespace ninfer::text {
 
 [[nodiscard]] RequestErrorKind constraint_error_kind(OutputConstraintKind kind);
 
+// The vocabulary entry of control token `index` (0 .. 253): two bytes no text has, so that text
+// spelling the token never passes for it. A vocabulary that uses it leaves the ordinary tokens with
+// the byte 0xFF out (constraint_vocabulary, models/output_constraint.h); valid UTF-8 has none.
+[[nodiscard]] std::string control_spelling(std::size_t index);
+
+// The form of the generated turn around its constrained content, in vocabulary bytes:
+//   (reasoning_open TEXT reasoning_close)* content_open CONTENT content_close
+// The reasoning TEXT is free, up to the first reasoning_close. Without a content_open the content
+// follows the first reasoning_close: at most one reasoning. The default is the content alone.
+struct TurnFrame {
+    std::string reasoning_open;  // empty: the model opens no reasoning message
+    std::string reasoning_close; // empty: the turn has no reasoning
+    std::string content_open;
+    std::string content_close;
+    // Where the prompt leaves the turn: inside a reasoning TEXT, or after the bytes `opened` of a
+    // message's opening.
+    bool in_reasoning = false;
+    std::string opened;
+};
+
 // One immutable vocabulary/compiler per model; one transactional matcher per request.
 class GrammarSession {
 public:
@@ -50,6 +70,13 @@ public:
     GrammarCompiler(std::vector<std::string> vocabulary, std::vector<std::int32_t> eos,
                     std::size_t cache_bytes, const OutputConstraintLimits& limits = {});
     ~GrammarCompiler();
+    // The matcher of a turn of the form `frame`, after `continuation`. A reasoning_close that
+    // begins with a control token is also legal between messages and inside an unfinished opening:
+    // a thinking budget may cut the turn there.
+    [[nodiscard]] std::unique_ptr<GrammarSession> compile_turn(const OutputConstraint& constraint,
+                                                               const TurnFrame& frame,
+                                                               std::string_view continuation);
+    // The frame of a prompt that leaves a reasoning text open (`reasoning_close`; empty: none).
     [[nodiscard]] std::unique_ptr<GrammarSession> compile(const OutputConstraint& constraint,
                                                           std::string_view reasoning_close,
                                                           std::string_view continuation);

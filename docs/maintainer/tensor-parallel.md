@@ -22,7 +22,7 @@ is its authority. Everything else in this document describes the Qwen families.
 
 The width is exactly 1 or 2 at every layer that accepts it: `product::parse_tp`
 ([`tensor_parallel_options.h`](../../src/product/tensor_parallel_options.h)),
-`runtime::normalize_engine_options` ([`model_instance.cpp`](../../src/runtime/engine/model_instance.cpp)),
+`runtime::normalize_engine_options` ([`engine_options.cpp`](../../src/runtime/engine/engine_options.cpp)),
 `execution::kTensorParallelWidth` and `artifact::kMaximumDevices`. `--devices A,B` names one CUDA
 device per rank, rank 0 first; `resolve_tensor_parallel_devices` makes `A` the Engine's `device` and
 rejects an explicit `--device` that differs. `ExecutionContext` ([`device.h`](../../src/core/device.h))
@@ -42,8 +42,8 @@ cross-device transfer is a stream-ordered `cudaMemcpyAsync(..., cudaMemcpyDevice
 unified virtual addresses: a direct PCIe copy with peer access, staged by the driver through host
 memory without it, as on the GeForce boards the mode was verified on. `cudaMemcpyPeerAsync` is not
 used because stream capture rejects it (`pull_peer` in
-[`allreduce.cu`](../../src/ops/common/allreduce.cu)). When the driver grants peer access,
-`Engine::Impl` turns the pinned-host mailbox off (§4): it was qualified only without P2P.
+[`allreduce.cu`](../../src/ops/common/allreduce.cu)). Peer access does not change the captured
+transport: the pinned-host mailbox (§4) is used with and without it.
 
 What the mode rejects, and where the first check sits:
 
@@ -163,14 +163,15 @@ without further exchange. One prefill chunk loop serves both widths (`TextContex
 over the ranks of the forward); at tp 2 a chunk overlaps its exchanges with compute (§4.3).
 
 **Logits are assembled on rank 0 only.** The final norm is replicated and each rank projects its
-vocabulary half. In `execution::output_logits_split_rank0` ([`tp.cpp`](../../src/models/qwen3_5/execution/tp.cpp))
+vocabulary half. `ops::concat_rows_rank0` ([`concat_rows_rank0.cpp`](../../src/ops/concat_rows/concat_rows_rank0.cpp))
+then interleaves both halves column by column into the `[V, C]` logits. In a captured round whose
+mailbox reserved the lanes (§4.2) rank 0 reads rank 1's half while rank 1 writes it. Otherwise
 rank 1 records `inputs_ready(1)`; rank 0 waits on it, pulls rank 1's contiguous `[V/2, C]` partial
-into rank-0 staging with one D2D copy, and `ops::detail::concat_rows_bf16_launch`
-([`concat_rows.cu`](../../src/ops/launcher/concat_rows.cu)) interleaves both halves column by column
-into the `[V, C]` logits; rank 1's stream waits on `pull_done(0)` before it may overwrite its
-partial. The interleave is a kernel, not two `cudaMemcpy2DAsync` copies, because a captured 2D
+into rank-0 staging with one D2D copy (an eager call with a `HostExchange` moves it through that),
+and a kernel interleaves the two: not two `cudaMemcpy2DAsync` copies, because a captured 2D
 memcpy node cannot be updated in place when its column count or buffers change between CUDA Graph
-profiles of one class (§5). The same gather serves prefill, ordinary
+profiles of one class (§5). Either way rank 1's stream waits on `pull_done(0)` before it may
+overwrite its partial. The same gather serves prefill, ordinary
 decode, verification, the MTP proposals, the zero-suffix head and the score tiles of causal
 scoring (`ProgramImpl::project_score_tile_split`); rank 1 keeps no logits.
 
@@ -178,7 +179,7 @@ scoring (`ProgramImpl::project_score_tile_split`); rank 1 keeps no logits.
 `ops::sample`, the scatter of the final hidden into the continuation store and the egress copy all
 run on rank 0's stream; rank 1's last work is its vocabulary half, and it idles until the next round
 uploads its ingress. Verification computes the target argmax and the acceptance on rank 0; rank 1
-receives the results by copy (§7) and selects and retains its own accepted hidden. MTP proposals
+receives the results in one message (§7) and selects and retains its own accepted hidden. MTP proposals
 take their argmax on rank 0 over the gathered logits (`TextContext::proposal_argmax_tp2`), or, with
 `--lm-head-draft`, through the vocabulary-split optimized proposal head (§7).
 
@@ -239,6 +240,19 @@ before. The pinned memory is 4 × each slot per set plus one 64-byte flag line p
 (1.25 MiB of wide slots for DFlash2 K=7 at C=4, 640 KiB for MTP3). The startup log names the
 widest slot (`captured all-reduces: mailbox | slot 320 KiB`).
 
+Two more transfers use the mailbox in a captured round, both one-sided for the data:
+
+- **Messages** (`ops::peer_send`): up to four ranges of together 1 KiB, such as accepted counts,
+  anchors or token ids, go from one rank to the other in a kernel of a few microseconds per device
+  where a copy takes ~15 µs whatever its size. The receiver publishes zeros, so a message is an
+  exchange like the others: it takes the next ordinary slot and keeps the slot-reuse argument. Outside
+  a capture, or on the copies, each range is one pull behind `inputs_ready(source)`.
+- **Gather lanes** (`ops::concat_rows_rank0`): rank 1's half of the logits. Every block of rank 1
+  publishes 16 KiB and their epoch; a block of rank 0 polls that epoch, reads the 16 KiB and writes
+  them at their place in the logits, while later blocks of rank 1 still publish. Rank 0 publishes nothing, so rank 1's stream waits
+  on `pull_done(0)` before the lanes are written again. The lanes are a pinned slab of their own, `V/2 × (K+1) × C`
+  BF16, that the Program reserves before the first capture (`PeerMailbox::reserve_gather`).
+
 An exchange goes through address translations that the hardware keeps for about a hundred pages, so
 the size of a slab decides the pages it needs. Median round times on two RTX 5070 Ti, by server start:
 
@@ -270,9 +284,9 @@ the step-down of §4.5.1.
 Without P2P, a staged all-reduce is two host-staged copies and an event chain, 128 times per token;
 the mailbox replaces that with one kernel per device. It cannot replace the copies everywhere: its
 exchange has no host reset point and no event ordering, so both halves must be nodes of one graph
-that every launch runs on both devices (an eager call would spin without a partner). Wider payloads
-and the one-sided pulls (logits, acceptance results, draft tokens, Vision embeddings) are copies by
-nature. With direct P2P the staged path is a direct copy, so the Engine keeps it there.
+that every launch runs on both devices (an eager call would spin without a partner). Wider payloads,
+DFlash2's draft tokens and distributions, and Vision embeddings are copies. With direct P2P the staged path is a direct copy, but it keeps its event chain, so the
+mailbox stays the captured transport there too.
 
 Eager calls (every prefill and warmup) are never captured, so `construct_tensor_parallel` gives
 them their own split transport for the prefill overlap, chosen once from peer access and
@@ -337,7 +351,7 @@ mailbox's addresses, and then takes one step down. The loop then captures everyt
 |---|---|---|
 | 1 | `mailbox` | the probe passed (or was skipped) |
 | 2 | `mailbox, MTP draft on copies` or `mailbox, DFlash2 draft on copies` | `--spec mtp` or `--spec dflash2`: a first launch hung at step 1 |
-| 3 | `copies` | a first launch hung at step 2, or at step 1 without speculative decoding; also `--no-tp-mailbox`, direct P2P, `--no-cuda-graph`, or a failed probe |
+| 3 | `copies` | a first launch hung at step 2, or at step 1 without speculative decoding; also `--no-tp-mailbox`, `--no-cuda-graph`, or a failed probe |
 
 Step 2 creates a **new** mailbox and sets `TpExecution::staged_draft_collectives`. The MTP or DFlash2
 round then opens a `PeerEvents::StagedScope` around its draft phase, so the verification's all-reduces
@@ -368,7 +382,7 @@ with a link-time wrapper around `PeerMailbox::hang_reported()` (no production ho
 
 ### 4.6 Reporting and the standalone probe
 
-`Program::tp_transport()` returns a `TpTransportStatus`, which `construct_model_on` copies into
+`Program::tp_transport()` returns a `TpTransportStatus`, which `construct_model` copies into
 `LoadSummary::tp_transport`, `tp_mailbox_probe_ms` and `tp_mailbox_fallback` (reasons joined by
 `"; then "`; [`types.h`](../../include/ninfer/types.h)). `ninfer-serve` logs a `tensor parallel`
 line with `p2p on` or `p2p off (host-staged copies)`, a `captured all-reduces: … | mailbox probe X ms`
@@ -404,7 +418,7 @@ Only figures already recorded, with their scope:
 
 A tensor-parallel decode program is **one** graph holding both devices' nodes: two live captures
 cannot be linked (a `cudaStreamWaitEvent` across them fails with `cudaErrorStreamCaptureMerge`).
-`capture_graph` ([`graph_execution.h`](../../src/models/qwen3_5/program/graph_execution.h)) forks
+`capture_graph` ([`graph_execution.h`](../../src/models/context/graph_execution.h)) forks
 rank 1's stream into rank 0's capture and joins it back before the capture ends, through
 `DecodeGraphPeerBridge` ([`decode_graph.h`](../../src/core/decode_graph.h)). The constraints
 qualified on CUDA 13.1 head [`decode_graph.cpp`](../../src/core/decode_graph.cpp): memcpy nodes name
@@ -423,9 +437,9 @@ could not overtake the graph's rank 1 nodes either.
 
 **Topology classes and profile swaps.** As on one device, a graph family keeps one executable per
 topology class and installs a class's other profiles with `DecodeGraphExecutable::update`
-(`cudaGraphExecUpdate`). At tp 2 the captured cross-device nodes are the 1D memcpy nodes of the
-staged pulls, whose parameters update freely, and the mailbox kernel nodes. The logits interleave
-is the `concat_rows` kernel: a 2D memcpy node, whose column count and buffers differ between
+(`cudaGraphExecUpdate`). At tp 2 the captured cross-device nodes are the mailbox's kernel nodes and
+the 1D memcpy nodes of the staged pulls, whose parameters update freely. The logits interleave
+is a kernel in either form: a 2D memcpy node, whose column count and buffers differ between
 profiles of one class, would fail the update with `ParametersChanged` only when a swap crossed such
 profiles, hence late and intermittently. Graph updates are never retried: a rejected update throws
 at both widths, and `update()` keeps a diagnostic that names the update result and the rejected
@@ -473,12 +487,12 @@ MTP draft phase on the copies first. The reason for that order is a **hypothesis
 on native Linux, although the comments on `PeerEvents::StagedScope` and in `graphs.cpp` state it as
 fact: under WSL2 a host-staged cross-device copy stalls while an exchange kernel spins on its source
 device, and the two ranks then wait on each other until the spin limit. The round's structure fits
-it. In plain decode the only cross-device copy is the logits pull, after the last exchange. In an
-MTP round, verification's 128 exchanges all precede the first copy (the pull of the accepted
-counts), while the draft phase interleaves copies with the MTP head's all-reduces: rank 1 pulls
-anchors, frontiers and licensed counts after `inputs_ready(0)`, and rank 0 pulls each full-head
-proposal's logits. Step 2 captures exactly those all-reduces on copies, at about 1% cost on native
-Linux (§4.7).
+it: a round whose logits, accepted counts and draft tokens travel as copies has all of
+verification's exchanges before its first copy, while its draft phase interleaves copies with the MTP
+head's all-reduces. With messages and gather lanes (§4.2) an MTP round on the mailbox holds no
+cross-device copy at all; whether that round still hangs under WSL2 has not been tried. The draft
+phase of step 2 makes copies of its all-reduces, messages and gathers alike, at about 1% cost on
+native Linux (§4.7).
 
 ## 6. State and KV at tp 2
 
@@ -487,7 +501,7 @@ Text KV page pool and execution tables, its MTP ones and its `StateImageDevicePo
 rank 0's. Every physical mutation rank 0 issues (page zero or copy, execution-row acquire, release
 and publication, StateImage slot zero or copy) is replayed at the same index on rank 1's stream
 ([`paged_kv_cache.cpp`](../../src/core/paged_kv_cache.cpp),
-[`state_image.h`](../../src/models/qwen3_5/state/state_image.h)); Host transfers are rejected once a
+[`state_image.h`](../../src/models/context/storage/state_image.h)); Host transfers are rejected once a
 mirror is attached. Both ranks' persistent and workspace arenas start zero-filled at tp 2
 (`tensor_parallel_zero_fill`). Rank 1's persistent layout (`SequencePlanImpl::peer_persistent`) is
 rank 0's without the masked drafter's state, with KV heads, GDN channels and value heads halved by
@@ -496,7 +510,7 @@ rank 0's without the masked drafter's state, with KV heads, GDN channels and val
 **Bound KV rows.** Prefill and forced-token continuation read the sequence's execution row from
 Program-wide scalars (`io.text_kv_table_row`, `io.backend_kv_table_row`, and rank 1's
 `TpExecution::text_kv_table_row`). `ProgramImpl::publish_kv_rows`
-([`context.cpp`](../../src/models/qwen3_5/program/storage/context.cpp)) writes both ranks'
+([`kv_binding.cpp`](../../src/models/qwen3_5/program/kv_binding.cpp)) writes both ranks'
 scalars, checking that rank 1's mirrored row index equals rank 0's, at every `bind_sequence_kv`,
 every staged prefill step and every forced-token prefill. Writing only at bind would let another
 lane's bind repoint the scalar, and forced tokens would prefill into the wrong lane's pages; the
@@ -535,12 +549,12 @@ prefix at tp 2 carries:
 - under DFlash2, the drafter's rings of each rank's KV heads in that rank's StateImages.
 
 No reuse plan is declined at tp 2, zero-suffix and speculative reuse included: a speculative
-checkpoint that cannot be materialized is a fault (a `logic_error` in `ProgramImpl::inspect_lane`,
-[`request_plan.cpp`](../../src/models/qwen3_5/program/planning/request_plan.cpp)), not a miss. Only
+checkpoint that cannot be materialized is a fault (a `logic_error` in `ContextStore::inspect_lane`,
+[`request_plan.cpp`](../../src/models/context/planning/request_plan.cpp)), not a miss. Only
 reuse that needs a Host replica is unavailable.
 
 **`--kv-capacity auto`.** Both ranks address the same pages, so they must agree on one page count.
-`construct_model_on` takes each rank's free memory (`rank_free_bytes`), credits a rank with the
+`construct_model` ([`instance.cpp`](../../src/models/qwen3_5/instance.cpp)) takes each rank's free memory (`rank_free_bytes`), credits a rank with the
 reservation part it does not allocate (`unallocated_reservation_bytes`: the Vision encode workspace
 of the rank without the tower, and the persistent bytes of the smaller rank layout, which both ranks
 are budgeted for: rank 1 omits the masked drafter's state, rank 0 the split draft shortlist rows),
@@ -580,11 +594,11 @@ split). One captured round
    [`target_verification.cpp`](../../src/models/qwen3_5/program/speculative/target_verification.cpp)),
    each recording ReplaySSM inputs for its own GDN heads; rank 0 gathers the logits and accepts
    (greedy or sparse).
-3. Rank 0 records `inputs_ready(0)`; rank 1 waits, pulls the accepted counts, and selects and
-   scatters its own accepted hidden into its continuation store.
-4. **Draft phase**, where the cross-device dependency sits in the middle of the graph and where
-   step 2 of §4.5 opens its `StagedScope`: rank 0 prepares the next round; rank 1 waits on
-   `inputs_ready(0)`, pulls anchors, frontiers and licensed counts, and prepares its copy.
+3. Rank 0 sends rank 1 the accepted counts, anchors, frontiers and licensed counts in one message
+   (`ops::peer_send`, §4.2); rank 1 selects and scatters its own accepted hidden into its
+   continuation store.
+4. **Draft phase**, where step 2 of §4.5 opens its `StagedScope`: each rank prepares its copy of the
+   next round from the same inputs, the alignment ids included.
 5. Both ranks run the split MTP head over the alignment columns and select the accepted hidden;
    each proposal step then gathers logits on rank 0 (full head) or exchanges the two argmax
    candidates (optimized head).
@@ -609,7 +623,7 @@ top sixteen of the whole head (`execution::dflash2_candidates_split`), which eac
 temperature and seed from its copy of the ingress record), rank 0 pulls the draft tokens and their
 distributions `proposal_q` after `inputs_ready(1)` (`dflash2_share_drafts_tp2`; with the selector on
 rank 0 rank 1 pulls the draft tokens after `inputs_ready(0)`), both verify, rank 0 accepts and rank 1
-pulls the accepted counts. The selector on rank 1 frees its 257 MB on rank 0: under the production
+receives the accepted counts in a message. The selector on rank 1 frees its 257 MB on rank 0: under the production
 options (Vision on rank 0, `--max-concurrency 4`, INT8 KV, `--device-state-slots 8`) the largest
 context grows from 233.3k to 248.5k tokens (260.0k with `--device-state-slots 6`; 262,144 stays
 35 MB short). Drafts, texts and acceptance are those of the selector on rank 0, bit for bit; the
@@ -642,9 +656,8 @@ docs recommend the GPU with more free memory as `--vision-device`.
 
 ## 9. tp 1 identity
 
-Nothing two-device is constructed at `--tp 1`.
-`construct_model_on` passes a null `ExecutionContext`, so loading, `materialize`, the sequence planner
-and `create_program` take their single-device overloads; the Binder has no shard resolver, so every
+Nothing two-device is constructed at `--tp 1`. In `construct_model` loading, `materialize`, the
+sequence planner and `create_program` take their single-device overloads; the Binder has no shard resolver, so every
 parent is Replicated. `TextContext` without a
 `TpExecution` runs the single-device forward, and no `PeerEvents`, `PeerMailbox` or
 `DecodeGraphPeerBridge` exists. Arenas are not zero-filled, graph allowances are the
@@ -714,8 +727,7 @@ short DFlash2 run. It is the gate of every change to the tp2 layer
 ## 11. Known limits and not-done items
 
 - **Two ranks, one verified pair.** Verified only on two RTX 5070 Ti 16 GB without P2P, Linux,
-  CUDA 13.1. P2P-capable pairs (which keep the copies as captured transport) and other boards are
-  untested.
+  CUDA 13.1. P2P-capable pairs and other boards are untested by the maintainers.
 - **Memory report.** `ProgramImpl::memory_summary` describes rank 0's device (weights, persistent,
   workspace), and `available_after_startup_bytes` is the bottleneck rank's free memory; rank 1 shows
   only in `LoadSummary::devices` and the per-rank graph observation.
@@ -758,7 +770,7 @@ The `tp2/` directories below hold only two-device code; the other files keep the
 |---|---|
 | `include/ninfer/types.h` | `EngineOptions::{tp,devices,vision_device,tp_mailbox}`, `LoadSummary::{devices,peer_access,tp_transport,…}`, graph observation |
 | `src/product/tensor_parallel_options.h`, `apps/cli/options.cpp`, `apps/perplexity/options.cpp`, `src/serve/serve_options.cpp` | `--tp`, `--devices`, `--no-tp-mailbox`, Host-tier defaults at tp 2 |
-| `src/runtime/engine/engine.cpp`, `model_instance.cpp`, `kv_capacity.*` | `ExecutionContext` and peer access, tp 2 checks and defaults, per-rank budgets, symmetric KV resolution, `LoadSummary` |
+| `src/runtime/engine/{engine,engine_options,model_startup}.cpp`, `kv_capacity.*`, `src/models/qwen3_5/instance.cpp` | `ExecutionContext` and peer access, tp 2 checks and defaults, per-rank budgets, symmetric KV resolution, `LoadSummary` |
 | `src/runtime/engine/engine_core.h`, `context_cache/resource_manager.h` | Host-less private-capture reclaim |
 | `src/core/device.h`, `src/core/tp2/{decode_graph_peer.h,decode_graph_tp2.inc,paged_kv_cache_tp2.cpp}` | `ExecutionContext`; two-device capture bridge, launch gate, update diagnostic; KV mirrors and mirror leases |
 | `src/core/tp2/device_tuning.h` | per-GPU values: graph allowances, attention SM count, shard tile bounds |
@@ -767,9 +779,9 @@ The `tp2/` directories below hold only two-device code; the other files keep the
 | `src/models/qwen3_5/execution/tp.*` | `TpExecution`, `shard_text_config`, rank-0 logits gather |
 | `src/models/qwen3_5/execution/tp2/` | TextContext's tp 2 bindings and split MTP head (`text_tp2.inc`, `text_context_{public,private}.inc`), the prefill overlap and slices plan (`prefill_slices.h`), split attention/GDN/FFN/MTP forms, the split DFlash2 drafter (`draft_split.{h,cpp}`, `draft_tp2.inc`), split projection helpers, tp2 workspace recipes |
 | `src/models/qwen3_5/execution/{draft,vision,parameters}.cpp` | DFlash2 and Vision two-device branches, `Parameters(model, rank)` |
-| `src/models/qwen3_5/state/state_image.h` | StateImage mirror |
+| `src/models/context/storage/state_image.h` | StateImage mirror |
 | `src/models/qwen3_5/program/tp2/` | `PeerRuntime`, mirrors, mailbox, probe, step-down (`program_impl_tp2.cpp`, `program_impl_{public,private}.inc`); tp2 workspace plan and rejections (`startup_tp2.inc`); MTP bridge, split verification, split prefill head |
-| `src/models/qwen3_5/program/{graphs,prefill,decode,storage/context,transactions/commit}.cpp`, `graph_execution.h`, `planning/startup.*`, `speculative/mtp.cpp` | two-device branches: capture and launch, row publication, rank 1 retained hidden, ingress upload, forced tokens, per-rank layouts, the MTP round |
+| `src/models/qwen3_5/program/{graphs,prefill,decode,kv_binding,forced_tokens,media}.cpp`, `src/models/context/graph_execution.h`, `planning/startup.*`, `speculative/mtp.cpp` | two-device branches: capture and launch, row publication, rank 1 retained hidden, ingress upload, forced tokens, per-rank layouts, the MTP round |
 | `include/ninfer/ops/tp2/`, the tp2 sections of `src/ops/wrapper/*.cpp` and `src/ops/linear/linear.cpp` | column/row-parallel Op forms (`linear`, `linear_add`, `linear_swiglu`, `attn_input_proj`, `gdn_input_proj`, `gdn_gating_proj`) and the split argmax |
 | `src/ops/{attn_input_proj,gdn_input_proj,linear_swiglu}/tp2/` | shard and half problems served by the parent Ops' launcher sources ([Two-GPU layer §2.4](two-gpu-layer.md#24-shards-compiled-from-the-parent-ops-own-sources-srcopstp2_shard_cu)) |
 | `include/ninfer/ops/allreduce.h`, `peer_mailbox.h`, `src/ops/common/{allreduce,peer_mailbox}.cu`, `src/ops/kernel/peer_exchange.cuh` | staged collectives, `PeerEvents`, mailbox and its exchange kernels (BF16 sum, FP32 partial sum) |

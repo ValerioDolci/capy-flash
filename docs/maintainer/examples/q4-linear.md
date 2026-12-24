@@ -86,7 +86,7 @@ corresponding to the `READ_%` accounting.
 
 ## Curve interpretation and verification
 
-The [shape implementation](../../../src/ops/linear/q4/shapes/n6144_k5120.cu) selects between GEMV,
+The [shape registration](../../../src/ops/linear/q4/q4_linear.cu) selects between GEMV,
 CTA-local sliced-K, and plain MMA; the source code is authoritative for the exact configuration.
 
 - T=1→2 rises from 15.648 to 21.792 µs (+39.26%), the largest adjacent increase in the hot

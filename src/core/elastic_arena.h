@@ -1,9 +1,9 @@
 #pragma once
 
-// ElasticArena: one device allocation whose physical backing can shrink and grow at runtime
+// ElasticArena: one allocation whose physical backing can shrink and grow at runtime
 // without moving any address (elastic KV <-> expert cache).
 //
-// The arena reserves one virtual address range on one device (CUDA virtual memory management:
+// The arena reserves one virtual address range (CUDA virtual memory management:
 // cuMemAddressReserve) and backs it with physical memory in granules (cuMemCreate, the device's
 // minimum allocation granularity, 2 MiB on sm_120). Most of the range is fixed: it is backed at
 // construction and stays backed. A few byte ranges are elastic: only a prefix of each, its
@@ -15,16 +15,17 @@
 // granule reads zero.
 //
 // Host memory (ElasticMemory::Host, active KV in RAM): the physical granules are page-locked memory
-// of the device's host NUMA node (CU_MEM_LOCATION_TYPE_HOST_NUMA), mapped for `device` and the CPU
-// at the same address, so kernels read it over PCIe exactly like cudaHostAlloc'd mapped memory and
-// the RAM it takes follows the mapped prefixes. Only the device given at construction may
-// dereference it. Newly backed granules are zeroed by a kernel (uva_fill_async): the runtime's
+// of the device's host NUMA node (CU_MEM_LOCATION_TYPE_HOST_NUMA), mapped for the arena's devices
+// and the CPU at the same address, so kernels read it over PCIe exactly like cudaHostAlloc'd mapped
+// memory and the RAM it takes follows the mapped prefixes. Only the devices given at construction
+// may dereference it: one, or the two ranks of tp 2 when both read and write a single copy of
+// identical K/V. Newly backed granules are zeroed by a kernel (uva_fill_async): the runtime's
 // memset rejects ranges that span several such allocations.
 //
 // The owner keeps every device access inside backed bytes: it shrinks a prefix only after the
 // device work that could touch the released bytes has completed, and grows it before handing the
-// bytes out. Not thread-safe; releasing granules drains device work; zeroing newly backed
-// granules completes on the supplied stream before set_mapped returns.
+// bytes out. Not thread-safe; releasing granules drains every device of the arena; zeroing newly
+// backed granules completes on the supplied stream (of the first device) before set_mapped returns.
 
 #include "core/arena.h"
 
@@ -39,7 +40,7 @@ namespace ninfer {
 
 enum class ElasticMemory : std::uint8_t {
     Device, // the device's own memory
-    Host,   // page-locked Host memory mapped for the device (and the CPU)
+    Host,   // page-locked Host memory mapped for the arena's devices (and the CPU)
 };
 
 struct ElasticRangeSpec {
@@ -54,6 +55,10 @@ public:
     // all `ranges`) or a range's initial prefix. Ranges must not overlap.
     ElasticArena(int device, std::size_t bytes, std::span<const ElasticRangeSpec> ranges,
                  ElasticMemory memory = ElasticMemory::Device);
+    // The same for `devices`: one, or with ElasticMemory::Host two distinct ones. The first gives
+    // the NUMA node and runs the zeroing.
+    ElasticArena(std::span<const int> devices, std::size_t bytes,
+                 std::span<const ElasticRangeSpec> ranges, ElasticMemory memory);
     ~ElasticArena();
 
     ElasticArena(const ElasticArena&)            = delete;
@@ -61,7 +66,7 @@ public:
 
     [[nodiscard]] DeviceSpan span() const noexcept { return {base_, bytes_}; }
 
-    [[nodiscard]] int device() const noexcept { return device_; }
+    [[nodiscard]] std::span<const int> devices() const noexcept { return devices_; }
 
     [[nodiscard]] ElasticMemory memory() const noexcept { return memory_; }
 
@@ -90,10 +95,11 @@ private:
     void back(std::size_t granule_index);
     void release(std::size_t granule_index) noexcept;
     void zero(std::size_t first_granule, std::size_t granules, cudaStream_t stream);
+    void synchronize_devices() const;
 
-    int device_           = 0;
+    std::vector<int> devices_;
     ElasticMemory memory_ = ElasticMemory::Device;
-    int host_node_        = 0; // ElasticMemory::Host: the device's host NUMA node
+    int host_node_        = 0; // ElasticMemory::Host: the first device's host NUMA node
     std::size_t bytes_    = 0;
     std::size_t granule_  = 0;
     std::byte* base_      = nullptr;

@@ -304,7 +304,7 @@ private:
                                   const Tensor& valid_columns, const Tensor& kv_table_rows,
                                   ops::CausalAttentionExecutionEnvelope envelope,
                                   Tensor& mtp_hidden);
-    void qwen4_mtp_forward_decode(const Tensor& ids, const RankTensors& hidden,
+    void qwen4_mtp_forward_decode(const RankTensors& ids, const RankTensors& hidden,
                                   const RankTensors& cache_positions,
                                   const RankTensors& rope_positions,
                                   const RankTensors& valid_columns,

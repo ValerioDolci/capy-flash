@@ -7,7 +7,8 @@
 //    small checkpoint.
 // 3. Rejections: unknown and missing members, foreign names, unsupported fixed values, layer
 //    lists that do not name every layer, two rotary bases, a geometry the Ops do not implement.
-// 4. The component is recognized by is_glimmer and parse_config, and refused by the Qwen path.
+// 4. The vision component: the released config, its schedule, the processor, and rejections.
+// 5. The component is recognized by is_glimmer and parse_config, and refused by the Qwen path.
 
 #include "artifact/fixture.h"
 #include "models/glimmer/config.h"
@@ -163,6 +164,78 @@ void rejections() {
                                               "component");
 }
 
+// The vision component as tools/convert/glimmer_vision.py writes it.
+Json vision_component() {
+    const auto source = checkpoint_config();
+    auto vision       = source.at("vision_config");
+    for (const char* name :
+         {"out_hidden_size", "projector_hidden_size", "projector_hidden_act", "image_token_id"}) {
+        vision[name] = source.at(name);
+    }
+    vision["text_hidden_size"] = source.at("text_config").at("hidden_size");
+    return vision;
+}
+
+constexpr const char* kProcessor = R"({
+  "image_processor": {
+    "do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true,
+    "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+    "image_processor_type": "MuseGlimmerImageProcessor", "max_image_tokens": 4096,
+    "merge_size": 2, "patch_size": 14, "resample": 1, "rescale_factor": 0.00392156862745098,
+    "temporal_patch_size": 2},
+  "processor_class": "MuseGlimmerProcessor",
+  "video_processor": {"fps": 2.0}})";
+
+void vision() {
+    const auto c = glimmer::parse_vision_config(vision_component());
+    require(c.head_dim() == 96 && c.patch_features() == 1176 && c.merged_features() == 6144 &&
+                c.cell() == 28 && c.text_hidden_size == 6656 && c.image_token_id == 200092,
+            "vision geometry");
+    std::uint32_t global = 0;
+    for (std::uint32_t layer = 0; layer < c.num_layers; ++layer) { global += c.global(layer); }
+    require(global == 13 && c.global(3) && c.global(47) && !c.global(48) && c.global(49),
+            "vision attention schedule");
+
+    const auto broken = [](auto edit, const char* message) {
+        auto value = vision_component();
+        edit(value);
+        rejects([&] { (void)glimmer::parse_vision_config(value); }, message);
+    };
+    broken([](Json& v) { v["use_ij_pos_encoding"] = false; }, "column-row positions accepted");
+    broken([](Json& v) { v.erase("use_ij_pos_encoding"); }, "unknown position order accepted");
+    broken([](Json& v) { v["layer_types"][48] = "full_attention"; }, "another schedule accepted");
+    broken([](Json& v) { v["layer_types"].erase(0); }, "a schedule missing a layer accepted");
+    broken([](Json& v) { v["hidden_size"] = 1152; }, "another tower width accepted");
+    broken([](Json& v) { v["projector_hidden_act"] = "gelu_pytorch_tanh"; }, "tanh GELU accepted");
+    broken([](Json& v) { v["deepstack"] = 1; }, "unknown vision member accepted");
+    broken([](Json& v) { v["rope_parameters"]["rope_theta"] = 100.0; }, "rotary base accepted");
+
+    glimmer::check_processor_config(kProcessor, c);
+    const auto refuse = [&](auto edit, const char* message) {
+        auto value = Json::parse(kProcessor);
+        edit(value["image_processor"]);
+        const auto text = value.dump();
+        rejects([&] { glimmer::check_processor_config(text, c); }, message);
+    };
+    refuse([](Json& v) { v["resample"] = 3; }, "bicubic resampling accepted");
+    refuse([](Json& v) { v["image_mean"][0] = 0.48; }, "another normalization accepted");
+    refuse([](Json& v) { v["patch_size"] = 16; }, "another patch accepted");
+    refuse([](Json& v) { v.erase("max_image_tokens"); }, "no image limit accepted");
+    refuse([](Json& v) { v["max_image_tokens"] = 1024; }, "another image limit accepted");
+
+    artifact::Directory directory;
+    directory.components["text"].config = component();
+    rejects([&] { (void)glimmer::parse_config(directory, {.vision = true}); },
+            "--vision without the component accepted");
+    directory.components["vision"].config = vision_component();
+    directory.components["vision"].target = "text";
+    require(glimmer::parse_config(directory, {.vision = true}).vision.has_value(), "vision parsed");
+    require(!glimmer::parse_config(directory, {}).vision, "the component is ignored without it");
+    directory.components["vision"].config["text_hidden_size"] = 4096;
+    rejects([&] { (void)glimmer::parse_config(directory, {.vision = true}); },
+            "a tower of another text width accepted");
+}
+
 } // namespace
 
 int main() {
@@ -170,6 +243,7 @@ int main() {
         released();
         synthetic();
         rejections();
+        vision();
         std::cout << "OK glimmer config\n";
         return 0;
     } catch (const std::exception& error) {

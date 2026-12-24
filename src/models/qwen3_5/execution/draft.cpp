@@ -1,4 +1,4 @@
-#include "models/qwen3_5/program/graph_execution.h"
+#include "models/context/graph_execution.h"
 #include "models/qwen3_5/execution/linear.h"
 #include <cmath>
 #include "models/qwen3_5/program/internal.h"
@@ -324,7 +324,8 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
 
 // One rank's exact-B verification window into its own DFlashDecodeState; both ranks are sliced by
 // the same function. Only the primary (rank 0) view carries the proposal distribution, the
-// sampling configs and the feature sink: the drafter and acceptance are rank 0's.
+// sampling configs, the feature sink and the anchors, frontiers and counts acceptance updates: the
+// drafter and acceptance are rank 0's, and rank 1 needs the accepted drafts alone.
 TargetVerifyFrameView dflash_verify_view(qwen3_5::DFlashDecodeState& frame, std::int32_t batch_size,
                                          const GdnReplayRecords* replay_records, bool primary,
                                          DFlashFeatureSink* sink) {
@@ -347,15 +348,15 @@ TargetVerifyFrameView dflash_verify_view(qwen3_5::DFlashDecodeState& frame, std:
         .proposal_q              = primary && frame.proposal_q.data != nullptr
                                        ? frame.proposal_q.slice(2, 0, batch_size)
                                        : Tensor{},
-        .frontiers               = frame.execution_frontiers.slice(0, 0, batch_size),
-        .anchors                 = frame.anchors.slice(0, 0, batch_size),
-        .licensed_tokens         = frame.licensed_tokens.slice(1, 0, batch_size),
-        .licensed_counts         = frame.licensed_counts.slice(0, 0, batch_size),
-        .accepted_drafts         = frame.accepted_drafts.slice(0, 0, batch_size),
-        .selected_hidden         = frame.target_continuation_hidden.slice(1, 0, batch_size),
-        .replay_records          = replay_records,
-        .sampling                = primary ? frame.sampling : nullptr,
-        .feature_sink            = sink,
+        .frontiers       = primary ? frame.execution_frontiers.slice(0, 0, batch_size) : Tensor{},
+        .anchors         = primary ? frame.anchors.slice(0, 0, batch_size) : Tensor{},
+        .licensed_tokens = frame.licensed_tokens.slice(1, 0, batch_size),
+        .licensed_counts = primary ? frame.licensed_counts.slice(0, 0, batch_size) : Tensor{},
+        .accepted_drafts = frame.accepted_drafts.slice(0, 0, batch_size),
+        .selected_hidden = frame.target_continuation_hidden.slice(1, 0, batch_size),
+        .replay_records  = replay_records,
+        .sampling        = primary ? frame.sampling : nullptr,
+        .feature_sink    = sink,
     };
 }
 

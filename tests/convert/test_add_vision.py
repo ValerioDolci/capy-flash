@@ -11,6 +11,7 @@ import sys
 
 import pytest
 
+from tests.convert import glimmer_vision_fixture
 from tests.convert.inkling2_vision_fixture import FILE, LAYERS, PROCESSOR, TEXT, VISION, raw, tower, write_checkpoint
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import ResourceSpec, TensorSpec
@@ -149,12 +150,12 @@ def inkling_text(path: Path, components=INKLING) -> Path:
     return write_artifact(path, components, objects, {"text/final_norm": {"object": "weight/000000"}}, name="inkling")
 
 
-def pins(checkpoint: Path) -> tuple[str, str]:
-    """SHA-256 of the safetensors header and of the bytes of its model.visual.* tensors."""
-    data = (checkpoint / FILE).read_bytes()
+def pins(checkpoint: Path, file: str = FILE, prefix: str = "model.visual.") -> tuple[str, str]:
+    """SHA-256 of the safetensors header and of the bytes of its tower's tensors."""
+    data = (checkpoint / file).read_bytes()
     length = struct.unpack("<Q", data[:8])[0]
     header = json.loads(data[8 : 8 + length])
-    spans = [item["data_offsets"] for name, item in header.items() if name.startswith("model.visual.")]
+    spans = [item["data_offsets"] for name, item in header.items() if name.startswith(prefix)]
     begin, end = min(span[0] for span in spans), max(span[1] for span in spans)
     base = 8 + length
     return hashlib.sha256(data[8:base]).hexdigest(), hashlib.sha256(data[base + begin : base + end]).hexdigest()
@@ -252,3 +253,66 @@ def test_inkling2_refuses_another_revision_or_text_artifact(tmp_path, monkeypatc
     text = inkling_text(tmp_path / "text3/inkling.ninfer", other)
     with pytest.raises(SystemExit, match="not the same model"):
         add_inkling(monkeypatch, text, checkpoint, tmp_path / "out")
+
+
+def add_glimmer(monkeypatch, tmp_path, text_config):
+    from tools.capy_flash import add_vision, glimmer_vision
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    tensors = glimmer_vision_fixture.write_checkpoint(checkpoint)
+    header, tower_bytes = pins(checkpoint, glimmer_vision_fixture.FILE, "model.vision_")
+    monkeypatch.setattr(glimmer_vision, "HEADER_SHA256", header)
+    monkeypatch.setattr(glimmer_vision, "TOWER_SHA256", tower_bytes)
+    components = {
+        "text": {"config": text_config, "resources": {"tokenizer.json": "resource/text/tokenizer.json"}},
+        "dflash2": {"config": {"architectures": ["DFlash2DraftModel"]}, "target": "text"},
+    }
+    objects = {"resource/text/tokenizer.json": b"{}", "weight/000000": ((4,), bytes(range(8)))}
+    text = write_artifact(
+        tmp_path / "text/glimmer.ninfer", components, objects, {"text/final_norm": {"object": "weight/000000"}}
+    )
+    out = tmp_path / "out"
+    add_vision.main(["--text", str(text), "--checkpoint", str(checkpoint), "--out", str(out)])
+    return tensors, contents(text), contents(out / "glimmer_vision.ninfer")
+
+
+GLIMMER_TEXT = {"architectures": ["MuseGlimmerForCausalLM"]} | glimmer_vision_fixture.CONFIG["text_config"]
+
+
+def test_glimmer_adds_the_tower_of_the_checkpoint(tmp_path, monkeypatch):
+    fixture = glimmer_vision_fixture
+    tensors, (original, original_data), (directory, data) = add_glimmer(monkeypatch, tmp_path, GLIMMER_TEXT)
+    assert all(data[key] == value for key, value in original_data.items())
+    assert directory.components == original.components | {
+        "vision": {
+            "config": fixture.COMPONENT,
+            "target": "text",
+            "resources": {"processor_config.json": "resource/vision/processor_config.json"},
+        }
+    }
+    assert data["resource/vision/processor_config.json"] == fixture.PROCESSOR
+    expected = fixture.tower()
+    assert len(expected) == 2 + 4 + 16 * fixture.LAYERS + 3
+    assert {name for name in directory.bindings if name.startswith("vision/")} == set(expected)
+    for name, (source, _) in expected.items():
+        want = tensors[source]
+        if name == "vision/adapter/fc1":  # the checkpoint's column d * 4 + k is the engine's k * H + d
+            columns = [d * 4 + k for k in range(4) for d in range(fixture.H)]
+            want = want[:, columns].contiguous()
+        assert stored(directory, data, name) == raw(want), name
+    for i in range(fixture.LAYERS):
+        a = f"vision/layers/{i}/attention/"
+        for suffix in ("", "_bias"):
+            parents = {
+                directory.bindings[a + role + suffix]["parts"][0]["object"] for role in ("query", "key", "value")
+            }
+            assert len(parents) == 1
+    linear = {name for name, (_, shape) in expected.items() if len(shape) == 2} - {"vision/position_embedding"}
+    assert {use["parameter"] for use in directory.uses} == linear
+    assert directory.provenance["vision"]["revision"] == "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+
+
+def test_glimmer_refuses_another_text_model(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit, match="not the same model"):
+        add_glimmer(monkeypatch, tmp_path, GLIMMER_TEXT | {"num_hidden_layers": 3})

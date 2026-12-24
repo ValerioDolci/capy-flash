@@ -7,6 +7,9 @@
 namespace ninfer::models::vision {
 namespace {
 
+// The word that announces an item in a prefix digest: above every token id.
+constexpr std::uint64_t kVisionItemWord = 0x766973696f6e0001ULL;
+
 bool same_grid(const Grid& left, const Grid& right) {
     return left.temporal == right.temporal && left.height == right.height &&
            left.width == right.width;
@@ -152,6 +155,39 @@ bool same_item(const Item& left, const Item& right) {
            left.patch_begin == right.patch_begin && left.patch_count == right.patch_count &&
            left.content_digest == right.content_digest && left.timestamps == right.timestamps &&
            same_spans(left.token_spans, right.token_spans);
+}
+
+bool same_covered_items(const std::vector<Item>& left, const std::vector<Item>& right,
+                        std::size_t frontier) {
+    const std::optional<std::size_t> count = covered_items(left, frontier);
+    if (!count || count != covered_items(right, frontier)) { return false; }
+    for (std::size_t i = 0; i < *count; ++i) {
+        if (!same_item(left[i], right[i])) { return false; }
+    }
+    return true;
+}
+
+std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens,
+                                         std::span<const Item> items) {
+    std::vector<PrefixDigest> out(tokens.size() + 1U);
+    PrefixDigest digest{0x6a09e667f3bcc909ULL, 0xbb67ae8584caa73bULL};
+    const auto mix = [&digest](std::uint64_t word) {
+        digest[0] = digest[0] * 0x100000001b3ULL + word + 1U;
+        digest[1] = (digest[1] ^ (word + 0x9e3779b97f4a7c15ULL)) * 0xff51afd7ed558ccdULL;
+    };
+    out[0]           = digest;
+    std::size_t item = 0;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        mix(static_cast<std::uint64_t>(static_cast<std::uint32_t>(tokens[i])));
+        for (; item < items.size() && !items[item].token_spans.empty() &&
+               items[item].token_spans.back().begin + items[item].token_spans.back().count == i + 1;
+             ++item) {
+            mix(kVisionItemWord);
+            for_each_identity_word(items[item], mix);
+        }
+        out[i + 1] = digest;
+    }
+    return out;
 }
 
 } // namespace ninfer::models::vision

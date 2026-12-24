@@ -22,7 +22,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/launcher/rmsnorm.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/rmsnorm_pack_tail.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/rope.cu"
-  "${CMAKE_CURRENT_LIST_DIR}/launcher/rope_axial_2d.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/launcher/rope_grid.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/sampling.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/scaled_residual_add.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/scalar.cu"

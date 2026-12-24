@@ -66,6 +66,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/glimmer/attention/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/glimmer/head/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/glimmer/norm/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/glimmer/argmax/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/top_candidates/sources.cmake")
 
 # GGUF routed-expert Op geometry helpers (the Op kernels: moe_slots_gguf/sources.cmake).
 target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/moe_slots_gguf/moe_gguf_format.cpp")

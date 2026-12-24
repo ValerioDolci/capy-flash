@@ -13,8 +13,8 @@
 
 namespace ninfer::models::glimmer::loading {
 
-// The Text component's frontend files.
-[[nodiscard]] Resources bind_resources(artifact::Binder& binder);
+// The Text component's frontend files; with a vision config, its image processor is checked.
+[[nodiscard]] Resources bind_resources(artifact::Binder& binder, const Config& config);
 
 struct PendingWeight {
     artifact::ParameterReference reference;
@@ -47,6 +47,7 @@ private:
 };
 
 [[nodiscard]] TextWeights bind_text(Bindings& bindings, const TextConfig& config);
+[[nodiscard]] VisionWeights bind_vision(Bindings& bindings, const VisionConfig& config);
 
 // The views of one device.
 [[nodiscard]] std::vector<BoundWeight>

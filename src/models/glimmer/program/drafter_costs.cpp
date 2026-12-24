@@ -60,12 +60,21 @@ double StepCosts::knot_scale(std::size_t kind, std::size_t knot) const noexcept 
     return 1.0;
 }
 
-double StepCosts::ms(StepKind kind, std::uint32_t position) const noexcept {
+double StepCosts::scale(StepKind kind, std::uint32_t position) const noexcept {
     const auto k        = static_cast<std::size_t>(kind);
     const std::size_t i = segment(position);
     const double t      = std::min(fraction(i, position), 1.0);
-    const double scale  = knot_scale(k, i) + (knot_scale(k, i + 1) - knot_scale(k, i)) * t;
-    return table(kind, position) * scale;
+    return knot_scale(k, i) + (knot_scale(k, i + 1) - knot_scale(k, i)) * t;
+}
+
+double StepCosts::ms(StepKind kind, std::uint32_t position) const noexcept {
+    return table(kind, position) * scale(kind, position);
+}
+
+double StepCosts::column_ms(std::uint32_t position) const noexcept {
+    const std::size_t i = segment(position);
+    const double a = tuning::kCosts[i].column, b = tuning::kCosts[i + 1].column;
+    return (a + (b - a) * fraction(i, position)) * scale(StepKind::Round, position);
 }
 
 void StepCosts::observe(StepKind kind, std::uint32_t position, double ms) noexcept {

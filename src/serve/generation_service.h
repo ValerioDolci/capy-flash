@@ -298,7 +298,7 @@ private:
     std::unique_ptr<ninfer::Engine> engine_;
     // How the served model reads a reasoning effort; set by the first load (the artifact does not
     // change across unload and load).
-    ReasoningEffortFamily effort_family_ = ReasoningEffortFamily::Qwen;
+    ninfer::ReasoningEffortMap reasoning_efforts_;
     // The summaries of the last Engine loaded, for the readers while it is unloaded.
     ninfer::LoadSummary load_summary_;
     ninfer::MemorySummary memory_summary_;

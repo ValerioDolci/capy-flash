@@ -24,7 +24,8 @@ namespace ninfer::models::glimmer::loading {
 //   Replicated  the token embedding and its global scale, the four norms of every layer and the
 //               final norm.
 //   HostMapped  with options.embedding_host, at tp 1 too: text/token_embedding and its global
-//               scale, one copy in mapped page-locked host memory that every rank reads in place.
+//               scale, one copy in mapped page-locked host memory that every rank reads in place;
+//               the vision tower, always: it streams from that copy (execution/vision.h).
 //
 // Every per-rank slice is a complete parent with the artifact's one NVFP4 divisor
 // (artifact/slices.h). Throws std::invalid_argument unless options.tp is 1 or 2, for a parameter
@@ -42,7 +43,8 @@ parent_placements(std::span<const PendingWeight> weights, std::size_t object_cou
                   const LoadOptions& options);
 
 // Installs the combined placements on a Binder planned for options.tp devices; no-op at tp 1
-// unless options.embedding_host, whose HostMapped parents need the resolver there too.
+// unless options.embedding_host or options.vision, whose HostMapped parents need the resolver
+// there too.
 void install_shard_resolver(artifact::Binder& binder, std::span<const PendingWeight> weights,
                             const TextConfig& config, const LoadOptions& options);
 

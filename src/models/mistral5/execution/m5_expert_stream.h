@@ -96,6 +96,13 @@ public:
     // layer's experts when `compute` reaches the plan: issue it after that layer's expert
     // kernels. No host share.
     void plan_ahead(std::int32_t layer, const std::int32_t* resident, cudaStream_t compute);
+
+    // Whether this window planned `layer` ahead: its tables then name every expert of the
+    // partition, so they serve any call of the layer until the next layer's plan reuses the ring.
+    [[nodiscard]] bool holds_partition(std::int32_t layer) const {
+        return whole_.at(static_cast<std::size_t>(layer)) != 0;
+    }
+
     // The compute stream waits for the copies of `group` of `layer` (after plan()).
     void acquire(std::int32_t layer, std::int32_t group, cudaStream_t compute);
     // Waits for every copy issued (window end or failure).
@@ -141,6 +148,7 @@ private:
     bool open_               = false;
     std::vector<std::uint8_t> planned_layers_; // [layers] planned in this window
     std::vector<std::uint8_t> ahead_;          // [layers] planned ahead, plan() not yet called
+    std::vector<std::uint8_t> whole_;          // [layers] planned ahead in this window
 
     void issue(std::int32_t layer, const Tensor& ids, const std::int32_t* resident,
                const ops::Relu2StreamCost* host_share, bool host_table, bool every,

@@ -4,7 +4,7 @@
 #include "models/qwen3_5/execution/tp2/linear_split.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/tp2/argmax.h"
-#include "ops/launcher/concat_rows.h"
+#include "ninfer/ops/tp2/concat_rows.h"
 
 #include <cuda_runtime.h>
 
@@ -128,56 +128,9 @@ void output_logits_split_rank0(const std::array<Tensor, 2>& hidden,
                                const Tensor& staging,
                                const std::array<WorkspaceArena*, 2>& workspace,
                                const ExecutionContext& execution, const ops::PeerEvents& events) {
-    const std::int32_t columns = hidden[0].ne[1];
-    const std::int32_t rows0   = partial[0].ne[0];
-    const std::int32_t rows1   = partial[1].ne[0];
-    for (std::size_t r = 0; r < 2; ++r) {
-        if (partial[r].dtype != DType::BF16 || partial[r].ne[1] != columns ||
-            !partial[r].is_contiguous()) {
-            throw std::invalid_argument("tensor-parallel logits: partial logits do not match");
-        }
-    }
-    if (logits.dtype != DType::BF16 || logits.ne[0] != rows0 + rows1 || logits.ne[1] != columns ||
-        logits.ne[2] != 1 || logits.ne[3] != 1 || !logits.is_contiguous() ||
-        staging.dtype != DType::BF16 || staging.ne[0] != rows1 || staging.ne[1] != columns ||
-        !staging.is_contiguous()) {
-        throw std::invalid_argument(
-            "tensor-parallel logits: gathered logits or staging do not match the vocabulary");
-    }
-    if (!events.live()) { throw std::invalid_argument("tensor-parallel logits: dead events"); }
     project_column_parallel(hidden, head, partial, workspace, execution);
-
-    const std::size_t bytes1   = static_cast<std::size_t>(rows1) * sizeof(std::uint16_t);
-    const auto height          = static_cast<std::size_t>(columns);
-    const DeviceContext& rank0 = *execution.dev[0];
-    const DeviceContext& rank1 = *execution.dev[1];
-    int previous               = 0;
-    CUDA_CHECK(cudaGetDevice(&previous));
-    CUDA_CHECK(cudaSetDevice(rank1.device));
-    CUDA_CHECK(cudaEventRecord(events.inputs_ready(1), rank1.stream));
-    CUDA_CHECK(cudaSetDevice(rank0.device));
-    CUDA_CHECK(cudaStreamWaitEvent(rank0.stream, events.inputs_ready(1), 0));
-    // The one cross-device transfer: a plain D2D cudaMemcpyAsync over UVA, the form the
-    // collectives use because it is capturable with and without peer access. Eagerly with a
-    // HostExchange attached it goes through pinned host memory instead (rank 1's half may
-    // sit in the elastic VMM pool lent to a prompt chunk, which rank 0 cannot address without P2P).
-    if (ops::HostExchange* exchange = ops::eager_exchange(execution, events)) {
-        exchange->copy(1, partial[1].data, staging.data, bytes1 * height, execution, events);
-        CUDA_CHECK(cudaSetDevice(rank0.device));
-    } else {
-        CUDA_CHECK(::ninfer::memcpy_device_async(staging.data, partial[1].data, bytes1 * height,
-                                                 rank0.stream));
-    }
-    CUDA_CHECK(cudaEventRecord(events.pull_done(0), rank0.stream));
-    // A kernel, not two pitched copies: the column count and the buffers differ between the CUDA
-    // Graph profiles of one class, and a captured 2D memcpy node cannot take such a change in
-    // place.
     Tensor gathered = logits;
-    ops::detail::concat_rows_bf16_launch(partial[0], staging, gathered, rank0.stream);
-    // Rank 1 may overwrite partial[1] only after rank 0's pull has read it.
-    CUDA_CHECK(cudaSetDevice(rank1.device));
-    CUDA_CHECK(cudaStreamWaitEvent(rank1.stream, events.pull_done(0), 0));
-    CUDA_CHECK(cudaSetDevice(previous));
+    ops::concat_rows_rank0(partial, staging, gathered, execution, events);
 }
 
 void proposal_argmax_split(const std::array<Tensor, 2>& hidden,

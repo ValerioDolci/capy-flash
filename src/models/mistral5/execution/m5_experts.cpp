@@ -7,7 +7,8 @@
 #include "core/device_scope.h"
 #include "core/settled_copy.h"
 #include "ninfer/ops/moe_relu2.h"
-#include "ops/host_relu2/host_relu2_mailbox.h"
+#include "ops/host_moe/host_moe_mailbox.h"
+#include "ops/host_relu2/host_relu2_service.h"
 
 #include <immintrin.h>
 
@@ -215,7 +216,9 @@ M5OffloadOptions::M5OffloadOptions(const RoutedExpertOptions& experts)
       stream_cpu_tail(experts.stream_cpu_tail && !engine_default_costs(experts)),
       stream_cpu_expert_us(experts.stream_cpu_expert_us),
       stream_cpu_token_us(experts.stream_cpu_token_us), stream_link_us(experts.stream_link_us),
-      stream_device_route_us(kM5StreamDeviceRouteUs), warm_start(experts.warm_start) {}
+      stream_device_route_us(kM5StreamDeviceRouteUs),
+      prompt_pass_chunks(static_cast<std::int32_t>(experts.prompt_pass_chunks)),
+      warm_start(experts.warm_start) {}
 
 bool staged_miss_split(const RoutedExpertOptions& experts) noexcept {
     return experts.miss_split.mode != MissSplitMode::Off;
@@ -515,7 +518,10 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
       text_layers_(options.text_layers > 0 ? options.text_layers
                                            : static_cast<std::int32_t>(banks.size())),
       log_tokens_(
-          std::max(options.prompt_tokens, ops::kMoeSlotsMaxTokens) +
+          std::max({options.prompt_tokens, ops::kMoeSlotsMaxTokens,
+                    options.prompt_workspace_steps.empty() || options.prompt_pass_chunks <= 1
+                        ? 0
+                        : options.prompt_pass_columns}) +
           (options.text_layers > 0 && options.text_layers < static_cast<std::int32_t>(banks.size())
                ? kExtraLayerLogTokens
                : 0)),
@@ -710,7 +716,7 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
     }
 
     const bool tracing = !options_.trace_path.empty();
-    ops::host::HostRelu2MailboxConfig config;
+    ops::host::HostMoeMailboxConfig config;
     config.device = device;
     config.layers = layers_;
     // Decode calls hand over <= 8 columns, prefill chunks their whole width in one call.
@@ -729,8 +735,8 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
         tracing ? static_cast<std::int64_t>(text_layers_) +
                       static_cast<std::int64_t>(layers_ - text_layers_) * kExtraLayerCalls
                 : 0;
-    mailbox_ =
-        std::make_unique<ops::host::HostRelu2Mailbox>(std::move(config), std::move(host_layers));
+    mailbox_ = std::make_unique<ops::host::HostMoeMailbox>(
+        std::move(config), ops::host::host_relu2_service(std::move(host_layers)));
     // The validation aid decides the residency by the prompt windows.
     if (options_.freeze_after_prompt) { options_.keep_decode_residency = false; }
     served_at_begin_.assign(static_cast<std::size_t>(layers_), 0);
@@ -754,7 +760,7 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
             ring_columns(options_.stream_ring_slots, layers_, options_.elastic_columns) > 0;
         if (options_.base_chunk > 0 && options_.prompt_workspace_bytes > 0) {
             // Per planned width, where its workspace fits (workspace_layers: the planner's rule).
-            for (const auto& [width, bytes] : options_.prompt_workspace_steps) {
+            for (const auto& [width, bytes, more] : options_.prompt_workspace_steps) {
                 const std::int64_t slots = (bytes + kLendSlotBytes - 1) / kLendSlotBytes;
                 const std::int32_t below = workspace_layers(layer_base_, text_layers_, lend_count_,
                                                             slots, partitions_, false);
@@ -1261,7 +1267,17 @@ void M5OffloadExperts::stream_call(int rank, std::int32_t layer, const M5ExpertB
     };
     const bool host_share   = options_.stream_cpu_tail;
     const bool host_experts = host_share && rank == 0; // this rank's partial takes the host's
-    s.plan(layer, ids, resident, host_share ? &cost : nullptr, host_experts, stream);
+    // The later chunks of a pass read the experts the first one's plan put in the ring, unless that
+    // plan followed the first chunk's routing (the first streamed layer): then each plans its own.
+    LayerCalls& calls =
+        pass_calls_[static_cast<std::size_t>(rank)][static_cast<std::size_t>(layer)];
+    const bool last_call = calls.calls + 1 >= pass_chunks_;
+    if (calls.calls == 0 || !s.holds_partition(layer)) {
+        s.plan(layer, ids, resident, host_share ? &cost : nullptr, host_experts, stream);
+    }
+    const std::int32_t log_at = pass_chunks_ > 1 ? calls.columns : log_offset(layer, T);
+    ++calls.calls;
+    calls.columns += T;
     if (rank == 0) {
         if (host_experts) {
             // The host computes the share of both GPUs' partitions while the experts copy; its
@@ -1269,11 +1285,11 @@ void M5OffloadExperts::stream_call(int rank, std::int32_t layer, const M5ExpertB
             mailbox_->publish_table(stream, layer, T, static_cast<const __nv_bfloat16*>(x.data),
                                     static_cast<const std::int32_t*>(ids.data),
                                     static_cast<const float*>(weights.data), s.host_table(layer),
-                                    kExperts, log_offset(layer, T));
+                                    kExperts, log_at);
         } else {
             // The routing still reaches the cache policy (the prompt warms the decode cache).
             mailbox_->log_routes(stream, layer, T, static_cast<const std::int32_t*>(ids.data),
-                                 log_offset(layer, T));
+                                 log_at);
         }
     }
     const ops::Relu2SlotPool pool =
@@ -1320,9 +1336,11 @@ void M5OffloadExperts::stream_call(int rank, std::int32_t layer, const M5ExpertB
     if (last > 0) { ops::moe_relu2_stream_merge(partial, part, stream); }
     if (host_experts) { mailbox_->accumulate(stream, layer, T, static_cast<float*>(partial.data)); }
     // The next layer's copies ahead (kM5StreamAheadColumns): after this layer's expert kernels on
-    // the same stream, so they overwrite no ring slot those kernels read.
+    // the same stream, so they overwrite no ring slot those kernels read. In a pass, after its
+    // last chunk's.
     const std::int32_t next = layer + 1;
-    if (T >= kM5StreamAheadColumns && !host_share && next < s.config().layers && s.streams(next)) {
+    if (last_call && T >= kM5StreamAheadColumns && !host_share && next < s.config().layers &&
+        s.streams(next)) {
         s.plan_ahead(next,
                      cache_->lent(next) ? nullptr
                                         : (rank == 0 ? memory_.table : peer_.table) +
@@ -1384,7 +1402,7 @@ std::int32_t M5OffloadExperts::log_offset(std::int32_t layer, std::int32_t token
 }
 
 void M5OffloadExperts::require_executor() const {
-    // A failed executor answers every doorbell with no partial (HostRelu2Mailbox), so every
+    // A failed executor answers every doorbell with no partial (HostMoeMailbox), so every
     // non-resident expert would silently contribute nothing: fail the execution instead.
     if (mailbox_->failed()) {
         throw std::runtime_error("Mistral 5 offload experts: the host expert executor failed: " +
@@ -1552,16 +1570,38 @@ M5OffloadExperts::layer_slot_profile(std::int32_t layers, std::int32_t text_laye
     return base;
 }
 
-std::int32_t M5OffloadExperts::workspace_layers_for(std::int32_t columns) const noexcept {
-    // Where the ring is now; 0 for a chunk wider than that placement lends (prompt_chunk_columns).
-    for (const auto& [width, bytes] : options_.prompt_workspace_steps) {
+std::int32_t M5OffloadExperts::workspace_layers_for(std::int32_t columns, std::int32_t chunks,
+                                                    bool column_ring) const noexcept {
+    // 0 for a chunk wider than that placement of the ring lends (prompt_chunk_columns).
+    for (const auto& [width, first, more] : options_.prompt_workspace_steps) {
         if (columns <= width) {
+            const std::int64_t bytes = first + (chunks - 1) * more;
             return workspace_layers(layer_base_, text_layers_, lend_count_,
                                     (bytes + kLendSlotBytes - 1) / kLendSlotBytes, partitions_,
-                                    ring_columns_ > 0);
+                                    column_ring);
         }
     }
     return 0;
+}
+
+std::int32_t M5OffloadExperts::prompt_pass_chunks(std::int32_t columns) const noexcept {
+    // Every chunk of a pass streams every Text layer without a host share, and the layers after
+    // the first are planned whole (kM5StreamAheadColumns), so one copy serves all the chunks. The
+    // chunks after the first are at least kM5StreamAheadColumns wide: with a higher streaming
+    // threshold one could take the slot path on lent layers.
+    if (stream_ == nullptr || options_.stream_cpu_tail || pageable_layers_ > 0 ||
+        columns <= prompt_arena_columns() || columns < kM5StreamAheadColumns ||
+        options_.stream_min_tokens > kM5StreamAheadColumns) {
+        return 1;
+    }
+    // The routing log of a layer holds the whole pass.
+    const std::int32_t most =
+        std::min(options_.prompt_pass_chunks, options_.prompt_pass_columns / columns);
+    std::int32_t chunks = 1;
+    while (chunks < most && workspace_layers_for(columns, chunks + 1, ring_columns_now() > 0) > 0) {
+        ++chunks;
+    }
+    return chunks;
 }
 
 std::int32_t M5OffloadExperts::ring_columns_now() const noexcept {
@@ -1654,6 +1694,8 @@ void M5OffloadExperts::save_residency(std::int32_t first, std::int32_t count) {
 void M5OffloadExperts::prepare_prompt(std::int32_t columns, std::int64_t begin,
                                       std::int64_t prompt_tokens) {
     prompt_columns_ = columns;
+    pass_chunks_    = 1;
+    pass_columns_   = columns;
     if (!text_prompt_seen_ || begin < prompt_next_begin_) {
         // The request's first text chunk (the first after a decode window, or one that
         // starts before the previous chunk ended: a request without a decode window came first)
@@ -1669,6 +1711,17 @@ void M5OffloadExperts::prepare_prompt(std::int32_t columns, std::int64_t begin,
         for (auto& c : pending_counts_) { std::fill(c.begin(), c.end(), 0); }
     }
     prompt_next_begin_ = begin + columns;
+}
+
+void M5OffloadExperts::prepare_pass(std::span<const std::int32_t> columns, std::int64_t begin,
+                                    std::int64_t prompt_tokens) {
+    if (columns.empty()) {
+        throw std::invalid_argument("Mistral 5 offload experts: a pass needs its chunks");
+    }
+    prepare_prompt(*std::max_element(columns.begin(), columns.end()), begin, prompt_tokens);
+    pass_chunks_       = static_cast<std::int32_t>(columns.size());
+    pass_columns_      = std::accumulate(columns.begin(), columns.end(), std::int32_t{0});
+    prompt_next_begin_ = begin + pass_columns_;
 }
 
 void M5OffloadExperts::apply_pending_prompt() {
@@ -1798,7 +1851,8 @@ void M5OffloadExperts::begin_window(cudaStream_t stream, M5Window kind) {
         // prompt has it, so a prompt of narrow chunks alone lends the last Text layers only.
         place_ring(wide || (streamed && ring_columns_ > 0) ? ring_columns_now() : 0);
         if (wide) {
-            chunk_workspace_layers_ = workspace_layers_for(prompt_columns_);
+            chunk_workspace_layers_ =
+                workspace_layers_for(prompt_columns_, pass_chunks_, ring_columns_ > 0);
             if (chunk_workspace_layers_ == 0) {
                 throw std::logic_error("Mistral 5 offload experts: a prompt chunk of " +
                                        std::to_string(prompt_columns_) +
@@ -1823,6 +1877,10 @@ void M5OffloadExperts::begin_window(cudaStream_t stream, M5Window kind) {
             lend_prompt_layers(lend_first_);
         }
     }
+    if (kind != M5Window::Prompt || prompt_columns_ == 0) { pass_chunks_ = 1; }
+    for (auto& calls : pass_calls_) {
+        calls.assign(static_cast<std::size_t>(text_layers_), LayerCalls{});
+    }
     prompt_columns_                                = 0;
     const expert_cache::CacheCounters before_begin = cache_->counters();
     cache_->begin_window(window_streams(stream));
@@ -1840,7 +1898,7 @@ void M5OffloadExperts::begin_window(cudaStream_t stream, M5Window kind) {
     open_                 = true;
     kind_                 = kind;
     observed_             = 0;
-    begin_ns_             = ops::host::HostRelu2Mailbox::now_ns();
+    begin_ns_             = ops::host::HostMoeMailbox::now_ns();
     host_served_at_begin_ = mailbox_->host_experts_served();
     // From before the cache's begin_window: its fills (and publication waits) count to this window.
     at_begin_               = before_begin;
@@ -1989,7 +2047,7 @@ void M5OffloadExperts::observe_window(cudaStream_t stream) {
             }
             _mm_pause();
         }
-        std::int64_t t0 = ops::host::HostRelu2Mailbox::now_ns();
+        std::int64_t t0 = ops::host::HostMoeMailbox::now_ns();
         if (trace_ != nullptr) { flag_seen_ns_[static_cast<std::size_t>(layer)] = t0; }
         if (layer > 0) {
             // The doorbell of this layer has rung: hold the copies until the host executor has
@@ -2005,13 +2063,19 @@ void M5OffloadExperts::observe_window(cudaStream_t stream) {
                 }
                 _mm_pause();
             }
-            t0 = ops::host::HostRelu2Mailbox::now_ns(); // observe_us: policy work only
+            t0 = ops::host::HostMoeMailbox::now_ns(); // observe_us: policy work only
             cache_->submit_fills_unfenced();
         }
         observe_layer(layer);
-        window_.observe_us +=
-            1e-3 * static_cast<double>(ops::host::HostRelu2Mailbox::now_ns() - t0);
+        window_.observe_us += 1e-3 * static_cast<double>(ops::host::HostMoeMailbox::now_ns() - t0);
     }
+}
+
+bool M5OffloadExperts::layer_logged(std::int32_t layer) const {
+    const ops::host::HostMoeRouteLog log = mailbox_->route_log(layer);
+    if (*log.published == 0) { return false; }
+    // The calls of a pass append to the layer's log, whose length each publishes after its rows.
+    return pass_chunks_ <= 1 || static_cast<std::int32_t>(*log.tokens) >= pass_columns_;
 }
 
 void M5OffloadExperts::observe_prompt_layers(cudaStream_t stream) {
@@ -2033,8 +2097,8 @@ void M5OffloadExperts::observe_prompt_layers(cudaStream_t stream) {
             if (status != cudaSuccess && status != cudaErrorNotReady) { CUDA_CHECK(status); }
             done = status == cudaSuccess;
         }
-        while (observed_ < text_layers_ && *mailbox_->route_log(observed_).published != 0) {
-            const std::int64_t t0 = ops::host::HostRelu2Mailbox::now_ns();
+        while (observed_ < text_layers_ && layer_logged(observed_)) {
+            const std::int64_t t0 = ops::host::HostMoeMailbox::now_ns();
             if (observed_ > 0) {
                 cache_->submit_fills_unfenced();
                 // keep_decode_residency: no prompt fills to rank; the queue holds the lent
@@ -2043,7 +2107,7 @@ void M5OffloadExperts::observe_prompt_layers(cudaStream_t stream) {
             }
             observe_layer(observed_);
             window_.observe_us +=
-                1e-3 * static_cast<double>(ops::host::HostRelu2Mailbox::now_ns() - t0);
+                1e-3 * static_cast<double>(ops::host::HostMoeMailbox::now_ns() - t0);
         }
         if (observe_all) {
             if (done) { return; } // every layer the chunk published has been observed
@@ -2080,15 +2144,14 @@ void M5OffloadExperts::end_window(cudaStream_t stream) {
     if (options_.sync_fills) {
         // The window's fills land before the next window begins (deterministic residency).
         // flush, not a poll() loop: with deterministic publication poll() does nothing.
-        const std::int64_t t0 = ops::host::HostRelu2Mailbox::now_ns();
+        const std::int64_t t0 = ops::host::HostMoeMailbox::now_ns();
         cache_->flush();
-        window_.fill_wait_us =
-            1e-3 * static_cast<double>(ops::host::HostRelu2Mailbox::now_ns() - t0);
+        window_.fill_wait_us = 1e-3 * static_cast<double>(ops::host::HostMoeMailbox::now_ns() - t0);
     }
 
-    const auto& c   = cache_->counters();
-    window_.wall_us = 1e-3 * static_cast<double>(ops::host::HostRelu2Mailbox::now_ns() - begin_ns_);
-    window_.accesses      = c.accesses - at_begin_.accesses;
+    const auto& c    = cache_->counters();
+    window_.wall_us  = 1e-3 * static_cast<double>(ops::host::HostMoeMailbox::now_ns() - begin_ns_);
+    window_.accesses = c.accesses - at_begin_.accesses;
     window_.device_hits   = c.device_hits - at_begin_.device_hits;
     window_.policy_hits   = c.policy_hits - at_begin_.policy_hits;
     window_.missing       = c.missing - at_begin_.missing;

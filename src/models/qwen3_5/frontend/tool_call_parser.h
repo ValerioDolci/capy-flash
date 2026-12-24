@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/context/prompt.h"
 #include "ninfer/types.h"
 
 #include <cstddef>
@@ -16,7 +17,7 @@ namespace ninfer::models::qwen3_5::frontend {
 // the supported top-level JSON Schema types needed to normalize that text. A type mismatch remains
 // a structured call for consumer validation; recursive validation is outside this non-strict
 // contract.
-struct ToolCallOutputContract {
+struct ToolCallOutputContract final : context::PromptFrontendState {
     enum class SchemaType : std::uint8_t {
         Null    = 1U << 0U,
         Boolean = 1U << 1U,

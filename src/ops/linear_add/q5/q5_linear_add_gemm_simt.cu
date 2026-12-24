@@ -2,7 +2,7 @@
 #include "ops/linear_add/q5/q5_linear_add_kernels.h"
 
 #include "core/device.h"
-#include "ops/linear/q5/q5_simt_launch.cuh"
+#include "ops/linear/q5/q5_direct_simt_launch.cuh"
 
 #include <cuda_bf16.h>
 
@@ -17,7 +17,7 @@ void launch_split2(const Tensor& x, const Weight& w, Tensor& residual_out, cudaS
     using Schedule    = Q5A16DirectSimtSchedule<1, Cols, 2, 8, 16, Stride, true>;
     auto* data        = static_cast<__nv_bfloat16*>(residual_out.data);
     const auto stride = std::int64_t(residual_out.nb[1] / sizeof(__nv_bfloat16));
-    launch_q5_a16_direct_simt<Schedule>(q5_linear_operands(x, w),
+    launch_q5_a16_direct_simt<Schedule>(rowsplit_linear_operands<Q5RowSplit>(x, w),
                                         LinearBf16StridedOutput{data, stride, 0},
                                         LinearResidualAddEpilogue{{data, stride, 0}}, stream);
 }

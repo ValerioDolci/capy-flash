@@ -12,12 +12,18 @@ The text artifact's family chooses where the tower comes from:
   the 127 GB artifact), checks that the text and MTP components are the same in both and copies the MTP draft shortlist.
   Needs about 110 GB free beside --out.
 - Inkling 2 Mini: the BF16 tower of thinkingmachines/Inkling-2-Mini (--checkpoint: a local copy, or by default the
-  pinned revision over HTTP). The tool checks the safetensors header, then reads the tower's 422 tensors as one range
-  of 636.5 MB (never the 19.5 GB file) and processor_config.json, checks their SHA-256 against the pinned revision and
-  builds the vision component with the converter (tools/convert/inkling2.py). Needs about 21 GB free beside --out.
+  pinned revision over HTTP). The tool reads the safetensors header and the tower's 422 tensors as one range of
+  636.5 MB (never the 19.5 GB file), checks the SHA-256 of both against the pinned revision, and builds the vision
+  component from them and processor_config.json with the converter (tools/convert/inkling2.py). Needs about 21 GB
+  free beside --out.
 - NemoChonk Nano: the BF16 Pixtral tower of mistralai/NemoChonk-Nano-95B-A7B-Preview (--checkpoint: a local copy of the
   checkpoint, or of its params.json and the tower's tensors in one safetensors file). The tool copies the MTP draft
   shortlist beside the new artifact. Needs about 69 GB free beside --out.
+- Muse Glimmer 1.5: the BF16 tower of meta-models/Muse-Glimmer-1.5-30B (--checkpoint: a local copy, or by default the
+  pinned revision over HTTP), added to the NVFP4 text artifact. The tool reads the safetensors header and
+  the tower's 809 tensors as one range of 3.84 GB (never the 61 GB checkpoint), checks the SHA-256 of both against the
+  pinned revision, and builds the vision component from them and processor_config.json
+  (tools/convert/glimmer_vision.py). Needs about 12 GB beside --out plus the size of the text artifact.
 
 Either way the new artifact holds every object of the text artifact byte for byte plus the tower's objects (tensors
 under vision/), the vision component, its bindings and uses; every object is verified by SHA-256 against its source.
@@ -57,6 +63,7 @@ DEFAULT_VISION = (
 # tools/convert/inkling2.py's TEXT_ARCHITECTURE, not imported: that module loads torch, which the Flash-Next path
 # does not need (tests/convert/test_add_vision.py writes its Inkling text component with the converter's name).
 INKLING2_ARCHITECTURE = "Inkling2LoopForCausalLM"
+GLIMMER_ARCHITECTURE = "MuseGlimmerForCausalLM"  # tools/convert/glimmer.py's TEXT_ARCHITECTURE
 
 
 def select(tdir, vdir):
@@ -159,7 +166,9 @@ def main(argv=None) -> None:
     ap.add_argument("--text", type=Path, required=True, help="the text artifact (directory or .ninfer entry)")
     ap.add_argument("--out", type=Path, required=True, help="output directory (created; must not hold an artifact)")
     ap.add_argument("--vision", help="Flash-Next: the Vision artifact (directory, .ninfer entry or URL)")
-    ap.add_argument("--checkpoint", type=Path, help="Inkling 2 or Mistral 5: a local copy of the checkpoint")
+    ap.add_argument(
+        "--checkpoint", type=Path, help="Inkling 2, Mistral 5 or Muse Glimmer: a local copy of the checkpoint"
+    )
     ap.add_argument("--name", help="output entry stem (default: the text entry's stem + _vision)")
     a = ap.parse_args(argv)
 
@@ -180,15 +189,20 @@ def main(argv=None) -> None:
 
             add_mistral5_tower(text, a.checkpoint, out_entry)
             copy_shortlist(text_entry, out_entry)
-        elif architectures == [INKLING2_ARCHITECTURE]:
+        elif architectures in ([INKLING2_ARCHITECTURE], [GLIMMER_ARCHITECTURE]):
             if a.vision:
-                die("--vision is for Flash-Next; an Inkling 2 tower comes from its checkpoint (--checkpoint)")
-            from tools.capy_flash.inkling2_vision import add_tower
+                die("--vision is for Flash-Next; this model's tower comes from its checkpoint (--checkpoint)")
+            if architectures == [INKLING2_ARCHITECTURE]:
+                from tools.capy_flash.inkling2_vision import add_tower
+            else:
+                from tools.capy_flash.glimmer_vision import add_tower
 
             add_tower(text, a.checkpoint, out_entry)
         else:
             if a.checkpoint:
-                die("--checkpoint is for Inkling 2; a Flash-Next tower comes from the Vision artifact (--vision)")
+                die(
+                    "--checkpoint names a model checkpoint; a Flash-Next tower comes from the Vision artifact (--vision)"
+                )
             flash_next(text, text_entry, a.vision or DEFAULT_VISION, out_entry)
 
 

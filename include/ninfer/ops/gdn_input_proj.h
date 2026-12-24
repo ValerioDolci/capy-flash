@@ -280,4 +280,20 @@ void gdn_projected_conv_record(const Tensor& conv_record, const Tensor& conv_wei
                                const Tensor& initial_state_slots, Tensor& query, Tensor& key,
                                Tensor& value, cudaStream_t stream);
 
+/**
+ * Op: gdn_projection_conv_record
+ *
+ * gdn_projected_conv_record for a projection that still holds its output gate: `projection` is
+ * contiguous BF16 [C+V,T,B], the query, key, value and z projection rows in that order (V value
+ * rows, V z rows). One launch copies z [V,T,B], writes the record's valid columns (conv_record
+ * [C,T,B]; the others keep their content, which no commit reads) and the query, key and value of
+ * gdn_projected_conv_record over that record, bit for bit. Same profiles and domain. Every tensor
+ * operand is mutually non-overlapping.
+ */
+void gdn_projection_conv_record(const Tensor& projection, const Tensor& conv_weight,
+                                const Tensor& conv_states, const Tensor& valid_columns,
+                                const Tensor& initial_state_slots, Tensor& conv_record,
+                                Tensor& query, Tensor& key, Tensor& value, Tensor& z,
+                                cudaStream_t stream);
+
 } // namespace ninfer::ops

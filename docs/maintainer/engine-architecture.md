@@ -59,9 +59,10 @@ low-concurrency model.
 Model code owns the mathematical formulas, call order, component handoffs and state transitions.
 Config provides instance parameters such as layer count, dimensions, Attention/GDN distribution and
 expert geometry. The current standard architecture entry points are `Qwen3_5ForCausalLM`,
-`Qwen4ExpForCausalLM` and `Inkling2LoopForConditionalGeneration` (its Text backbone; a family of its
-own under `src/models/inkling2/`, [Inkling 2 model](inkling2-model.md)); trained instances and physical weight assignment enter the corresponding
-implementation as data.
+`Qwen4ExpForCausalLM` ([Qwen3.5](qwen3_5-model.md), [Qwen4Exp](qwen4-exp-model.md)), and the Text
+backbones of Inkling 2 ([model](inkling2-model.md)), Mistral 5 ([model](mistral5-model.md)) and Muse
+Glimmer ([model](glimmer-model.md)), each a family of its own ([§3.6](#36-model-families)); trained
+instances and physical weight assignment enter the corresponding implementation as data.
 
 A V3 artifact stores the configuration, physical objects, the Binding of logical parameters, the Use
 at each use site, and Frontend resources. The Converter is responsible for source mapping, quantized
@@ -227,6 +228,18 @@ The real stores and allocators in Program are the sole authority on physical fac
 
 Program does not decide cache value based on session, FIFO position or user identity.
 
+The families whose Program keeps paged KV and StateImages (Qwen3.5, Mistral 5) share all of this in
+one class, [`ContextStore`](../../src/models/context/context_store.h): request plans, pressure
+planning, materialization, capture and commit transactions, the Host and disk tiers. The family's
+`ProgramImpl` derives from it and answers the hooks declared at the head of the class: install a
+request in its lane, one prefill step, one decode round, the settlement of its tokens, device
+synchronization, publication of the KV rows, prompt validation and the prefill of media. The few
+rules that differ are data (`FamilyTraits`), and `ContextStoreOptions` carries the numbers of the
+sequence plan. The constructor builds the decoder state and the StateImage pool, attaches the rank 1
+mirrors and calls `open_stores()`; a `StoreScope` member declared after them closes the stores first.
+The machinery of the decode graphs and the bookkeeping of a round sit beside the store
+(`decode_graphs.h`, `graph_execution.h`); what a graph captures is the family's.
+
 ### 3.4 Model instance and Engine lifetime
 
 Engine interprets the logical requirements of the selected features according to the standard
@@ -288,6 +301,49 @@ Mathematical formulas, weight representation values and implementation precision
 separately. Different quantization, prefill, batch or speculative paths may produce different results;
 numerical and state correctness are verified against the [Op contract](op-development.md) and the
 corresponding independent oracle.
+
+### 3.6 Model families
+
+A model family is one implementation of config, loading, forward, state, Program and Frontend under
+`src/models/<family>/`: `qwen3_5` (Qwen3.5 dense and Qwen4Exp), `inkling2`, `mistral5`, `glimmer`.
+The mathematics stays explicit in each family. How to write one is in
+[Adding a model](adding-a-model.md). What connects them to the rest of the engine is fixed in four
+places:
+
+- **The table** (`src/models/families.cpp`): one row per family, `recognizes` (a predicate on the
+  artifact's directory, i.e. its Text component) and `start`. Engine asks it once, at construction.
+  Nothing registers itself and nothing is discovered. An artifact no family recognizes goes to the
+  Qwen loader, which reports the unsupported architecture.
+- **The interface** (`src/runtime/engine/engine_family.h`): every public `ninfer::Engine` method
+  that reaches a model is one virtual call on `runtime::EngineFamily`, made per request or per
+  query, never per token. Option resolution, limits, the zero-output path and the handles stay in
+  Engine.
+- **The implementation** (`src/runtime/engine/family_engine.h`): `runtime::FamilyEngine<Instance>`
+  implements the interface once, over the family's `ModelInstance`: it owns the instance, builds
+  `EngineCore` or `CausalScoreCore` on it, and forwards to the family's Frontend. A family derives
+  from it only for what others lack (Qwen: the reasoning EOS guard and the host weights kept across
+  an unload).
+- **The startup** (`construct_model` in `src/models/<family>/instance.cpp`): the family's option and
+  artifact checks, load, capacity planning and Program construction, with the shared steps in
+  `src/runtime/engine/model_startup.h`. It fills the `LoadSummary`, the only place serving reads
+  family properties from: the chat format's name, the reasoning efforts the template takes
+  (`src/models/<family>/chat_format.h`), the default turn anchors.
+
+What several families do the same way comes from the shared directories:
+
+- `src/models/frontend/`: the output session over a family's reader of a generated turn (Inkling 2,
+  Mistral 5, Glimmer), and the chat frontend over the checkpoint's Jinja template (Inkling 2,
+  Glimmer), over a family's dialect;
+- `src/models/lanes/`: the Program contract, the startup and the option checks of the families whose
+  Program keeps one plain sequence state per request, on the device only (Inkling 2, Glimmer);
+- `src/models/context/`: the Program contract and the context store of the families with paged KV,
+  StateImages and Host and disk tiers (Qwen3.5, Mistral 5; [§3.3](#33-program-decides-only-whether-and-how-it-can-physically-execute));
+- `src/models/vision/`: media preparation and Vision prefill; `src/text/`: tokenizers, Jinja,
+  grammars.
+
+`ModelInstance` has the same members in every family (`model`, `parameters`, `peer_parameters`,
+`frontend`, `kv_capacity_resolution`, `prefill_chunk`, `capacity`, `program`) and names its Program
+contract in `ModelContract`, which the common cores instantiate over.
 
 ---
 
@@ -687,15 +743,18 @@ checkpoint catalog.
 | Public Engine facade | `include/ninfer/engine.h`, `src/runtime/engine/engine.cpp` |
 | Engine worker and request lifecycle | `src/runtime/engine/engine_core.h`, `src/runtime/engine/request_record.h` |
 | Scheduler | `src/runtime/engine/scheduler.h`, `admission_policy.*` |
-| Instance construction and lifetime | `src/runtime/engine/model_instance.*` |
+| Model family table; interface; common implementation | `src/models/families.*`; `src/runtime/engine/engine_family.h`; `src/runtime/engine/family_engine.h` |
+| Instance construction and lifetime | `src/models/<family>/instance.*`, `src/runtime/engine/model_startup.*`, `engine_options.*` |
 | ResourceManager and materialization planner | `src/runtime/engine/context_cache/` |
 | Request, execution, resource and timing contracts; the values, handles and prompt cache identity every model family's Program uses alike (`program_values.h`, `program_handles.h`, `prepared_context.h`) | `src/runtime/contract/` |
 | Model config, binding and read-only data | `src/models/qwen3_5/config.*`, `load/`, `model.*` |
 | Native parameters and fixed model calls | `src/models/qwen3_5/execution/` |
-| Program planning, storage and transactions | `src/models/qwen3_5/program/` |
+| Program: sequence plan, graphs, prefill, decode, two-device runtime | `src/models/qwen3_5/program/` |
 | Frontend and model state layout | `src/models/qwen3_5/frontend/`, `state/` |
+| Context store of the paged-KV families (Qwen3.5, Mistral 5): the Program contract types (`program.h`), request plans and pressure (`planning/`), context transactions (`transactions/`), logical KV pages and address spaces, Host extents, StateImage slots, disk tier (`storage/`), decode graph profiles and their executables (`decode_graphs.*`) | `src/models/context/` |
+| What families share above the Program: the output session and the Jinja chat frontend; the Program contract, startup and option checks of the lane families; tokenizers, Jinja and grammars | `src/models/frontend/`; `src/models/lanes/`; `src/text/` |
 | Vision layer of the families with a tower: the media items of a prepared prompt, the prepared-media cache, the preparation of a prompt's media, the Engine's Vision options, the prefill plan of the items and the prefill session that encodes them | `src/models/vision/` |
-| Inkling 2 family (config, loading, forward, state, Program, frontend, Engine family) | `src/models/inkling2/` ([Inkling 2 model](inkling2-model.md#where-things-are)) |
+| The other families, each with its config, loading, forward, state, Program, frontend and Engine start | `src/models/inkling2/` ([Inkling 2 model](inkling2-model.md#where-things-are)), `src/models/mistral5/` ([Mistral 5 model](mistral5-model.md#where-things-are)), `src/models/glimmer/` ([Glimmer model](glimmer-model.md#where-things-are)) |
 | device primitives, tensors/views, checked layouts, arenas, graph RAII, physical KV, raw transfers | `src/core/` |
 | generic `.ninfer` framing, descriptors, binding primitives, materialization | `src/artifact/` |
 | semantic Ops | `src/ops/`, `include/ninfer/ops/` |

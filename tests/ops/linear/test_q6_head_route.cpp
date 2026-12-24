@@ -3,8 +3,7 @@
 // and the reduction).
 #include "core/settled_copy.h"
 #include "ops/linear/linear_test_common.h"
-#include "ops/linear/q6/q6_launch.h"
-#include "ops/linear/q6/q6_shapes.h"
+#include "ops/linear/rowsplit/rowsplit_dispatch.h"
 
 #include "core/tensor.h"
 
@@ -45,11 +44,21 @@ int main() {
         v = static_cast<std::uint16_t>(bits >> 16);
     }
     ninfer::copy_to_device(x, xb.data(), xb.size() * 2);
-    int failures = 0;
+    const auto select = [&](std::int32_t t) {
+        return ops::detail::select_rowsplit_launch(QType::Q6_G64_FP16, N, K, t,
+                                                   ops::LinearPolicy::A16Only);
+    };
+    const ops::detail::RowSplitLaunch tile8  = select(8);
+    const ops::detail::RowSplitLaunch tile16 = select(16);
+    int failures                             = 0;
+    if (tile8 == tile16) {
+        std::printf("FAIL: T=8 is routed to the 32x16 tile\n");
+        ++failures;
+    }
     std::vector<std::uint16_t> a(std::size_t(N) * Tmax), b(std::size_t(N) * Tmax);
     for (std::int32_t t = 2; t <= Tmax; ++t) {
-        const ops::detail::Q6Launch route = ops::detail::select_q6_n124160_k2560(t);
-        if (route != ops::detail::launch_q6_a16_sliced_r32_t8_w4_s2) {
+        const ops::detail::RowSplitLaunch route = select(t);
+        if (route != tile8) {
             std::printf("FAIL: T=%d is not routed to the 32x8 tile\n", t);
             ++failures;
         }
@@ -58,7 +67,7 @@ int main() {
         Tensor o8(out8, DType::BF16, {N, t});
         cudaMemset(out16, 0x00, out_bytes);
         cudaMemset(out8, 0xff, out_bytes);
-        ops::detail::launch_q6_a16_sliced_r32_t16_w4_s2(xt, weight, o16, nullptr);
+        tile16(xt, weight, o16, nullptr);
         route(xt, weight, o8, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) {
             std::printf("FAIL: T=%d launch\n", t);

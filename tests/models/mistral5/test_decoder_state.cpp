@@ -104,14 +104,14 @@ void host_planes(const mistral5::TextConfig& c) {
                 layout.text_kv.payload_bytes() < 8 * 132 * page_tokens * pages + (1U << 20),
             "only the indexer planes in VRAM");
     require(layout.text_kv.staging && layout.mtp_kv->staging, "a staging region per pool");
-    const auto& text = *layout.text_kv.staging;
+    const auto& text = layout.text_kv.staging->state;
     require(text.layers == 8 && text.table_rows == 2 && text.overflow_blocks == 4 * 2 * 2048 &&
                 static_cast<std::uint64_t>(text.layers) * text.cache_blocks +
                         text.overflow_blocks >=
                     131072 / 4 &&
                 text.cache_blocks % 16 == 0,
             "the Main region holds one layer of the context");
-    const auto& mtp = *layout.mtp_kv->staging;
+    const auto& mtp = layout.mtp_kv->staging->state;
     require(mtp.layers == 1 && mtp.cache_blocks == 4096 && mtp.overflow_blocks == 4 * 2 * 2048,
             "the MTP region holds its cache and overflow");
     require(mistral5::active_kv_host_plane_bytes(spec) ==
@@ -122,10 +122,10 @@ void host_planes(const mistral5::TextConfig& c) {
     deep.kv_ram_active  = true;
     deep.staging_window = 4;
     LayoutBuilder other;
-    require(mistral5::plan_decoder_state(other, deep).text_kv.staging->cache_blocks == 15360,
+    require(mistral5::plan_decoder_state(other, deep).text_kv.staging->state.cache_blocks == 15360,
             "the region grows with the context");
     deep.staging_region_tokens = 65536;
-    require(mistral5::plan_decoder_state(other, deep).text_kv.staging->cache_blocks == 4096,
+    require(mistral5::plan_decoder_state(other, deep).text_kv.staging->state.cache_blocks == 4096,
             "the region cap");
 }
 

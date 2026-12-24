@@ -1,11 +1,9 @@
 #pragma once
 
 // Mistral 5's vision tower (Pixtral; component `vision`, VisionConfig): one image's patch rows to
-// its merged embeddings, on the rank that encodes. The weights stay in page-locked host memory and
-// stream through two slots of the encode workspace, one stage (the patch embedding; per block its
-// attention, its gate|up and its down; the merger; the adapter) at a time: a copy stream fills the
-// next stage's slot while the tower's stream computes the current one, so the tower holds no VRAM
-// between images.
+// its merged embeddings, on the rank that encodes. The weights stream from page-locked host memory
+// (vision/weight_stream.h). The stages: the patch embedding; per block its attention, its gate|up
+// and its down; the merger; the adapter. The blocks are encoder_block.h's.
 //
 // With P patches (rows r, columns c of the image's patch grid, in merge-block order: the 2x2 blocks
 // in raster order, inside a block (0,0),(0,1),(1,0),(1,1)), Hv the tower width, BF16 rounding at
@@ -28,6 +26,7 @@
 #include "core/tensor.h"
 #include "models/mistral5/vision_config.h"
 #include "models/vision/prefill_session.h"
+#include "models/vision/weight_stream.h"
 
 #include <cuda_runtime.h>
 
@@ -87,14 +86,10 @@ public:
                                                           std::size_t general_capacity_bytes,
                                                           std::uint32_t handoff_tokens = 0);
 
-// The encoder of one device: its copy stream and the slots' events. Not thread-safe; one image at
-// a time.
+// The encoder of one device. Not thread-safe; one image at a time.
 class VisionEncoder {
 public:
-    explicit VisionEncoder(int device);
-    ~VisionEncoder();
-    VisionEncoder(const VisionEncoder&)            = delete;
-    VisionEncoder& operator=(const VisionEncoder&) = delete;
+    explicit VisionEncoder(int device) : weights_(device) {}
 
     // Encodes one image of `rows` x `columns` patches: `patches` its BF16 rows [P, 3 p²] in
     // merge-block order (host memory the caller keeps until the stream passes the encode), `output`
@@ -107,10 +102,7 @@ public:
                       VisionTap* tap = nullptr);
 
 private:
-    int device_               = 0;
-    cudaStream_t copy_stream_ = nullptr;
-    cudaEvent_t copied_[2]    = {nullptr, nullptr};
-    cudaEvent_t released_[2]  = {nullptr, nullptr};
+    vision::WeightStream weights_;
 };
 
 } // namespace ninfer::models::mistral5::execution

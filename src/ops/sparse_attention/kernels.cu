@@ -14,6 +14,7 @@
 #include "ops/launcher/rope.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/pdl_launch.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
@@ -251,6 +252,7 @@ struct AppendArgs {
     std::int32_t kv_heads;
     std::int32_t width;
     std::int32_t lanes;
+    std::int32_t units; // rows written per column: the kv_heads K/V rows, then the index record
 };
 
 template <KvCacheStorage Storage>
@@ -262,20 +264,19 @@ template <KvCacheStorage Storage>
 using AppendScratch =
     float[kNvfp4Storage<Storage> ? kAppendThreads / 32 : 1][kNvfp4Storage<Storage> ? kHeadDim : 1];
 
-// One warp per (column, lane, kv head) plus one warp per (column, lane) for the index record of
-// an indexer of `Dim` features. The kernel passes its global and block thread indices, read where
-// its launch bounds limit their range.
+// One warp per (column, lane, unit): a KV head, or the index record of an indexer of `Dim`
+// features. The kernel passes its global and block thread indices, read where its launch bounds
+// limit their range.
 template <KvCacheStorage Storage, int Dim>
 __device__ __forceinline__ void append_warp(const AppendArgs& a, AppendScratch<Storage>& scratch,
                                             unsigned global_thread, unsigned thread) {
     constexpr bool kNvfp4 = kNvfp4Storage<Storage>;
     const int warp_global = static_cast<int>(global_thread >> 5);
     const int lane_id     = static_cast<int>(thread) & 31;
-    const int units       = a.width * a.lanes * (a.kv_heads + 1);
-    if (warp_global >= units) { return; }
-    const int head   = warp_global % (a.kv_heads + 1);
-    const int column = (warp_global / (a.kv_heads + 1)) % a.width;
-    const int lane   = warp_global / ((a.kv_heads + 1) * a.width);
+    if (warp_global >= a.width * a.lanes * a.units) { return; }
+    const int head   = warp_global % a.units;
+    const int column = (warp_global / a.units) % a.width;
+    const int lane   = warp_global / (a.units * a.width);
     if (column >= lane_valid(a.valid, lane, a.width)) { return; }
     const std::int64_t token    = static_cast<std::int64_t>(lane) * a.width + column;
     const std::int32_t position = a.cache[token];
@@ -335,12 +336,14 @@ __device__ __forceinline__ void append_warp(const AppendArgs& a, AppendScratch<S
 template <KvCacheStorage Storage>
 __global__ void __launch_bounds__(kAppendThreads) qsa_append_kernel(AppendArgs a) {
     __shared__ AppendScratch<Storage> scratch;
+    pdl_enter();
     append_warp<Storage, 128>(a, scratch, blockIdx.x * blockDim.x + threadIdx.x, threadIdx.x);
 }
 
 template <KvCacheStorage Storage>
 __global__ void __launch_bounds__(kAppendThreads) qsa_append_d256_kernel(AppendArgs a) {
     __shared__ AppendScratch<Storage> scratch;
+    pdl_enter();
     append_warp<Storage, 256>(a, scratch, blockIdx.x * blockDim.x + threadIdx.x, threadIdx.x);
 }
 
@@ -421,11 +424,13 @@ __device__ __forceinline__ void publish_block(const AppendArgs& a, const IndexGe
 
 template <bool Yarn>
 __global__ void __launch_bounds__(32) qsa_publish_block_kernel(AppendArgs a, IndexGeometry g) {
+    pdl_enter();
     publish_block<Yarn, 128>(a, g, threadIdx.x);
 }
 
 template <bool Yarn>
 __global__ void __launch_bounds__(32) qsa_publish_block_d256_kernel(AppendArgs a, IndexGeometry g) {
+    pdl_enter();
     publish_block<Yarn, 256>(a, g, threadIdx.x);
 }
 
@@ -727,6 +732,7 @@ __global__ void __launch_bounds__(kScoreThreads) qsa_score_kernel(SelectArgs a, 
     __shared__ __align__(16) std::uint32_t keys[2][S::kKeyWords];
     __shared__ __align__(16) std::uint32_t queries[kScoreRows * S::kRowWords];
     __shared__ std::int32_t block_count[S::kColumns];
+    pdl_enter();
     score_blocks<Yarn, 128, 4, false>(a, g, keys, queries, block_count, threadIdx.x);
 }
 
@@ -737,6 +743,7 @@ __global__ void __launch_bounds__(kScoreThreads)
     using S = ScoreShape<Dim, Heads>;
     __shared__ __align__(16) std::uint32_t keys[2][S::kKeyWords];
     __shared__ std::int32_t block_count[S::kColumns];
+    pdl_enter();
     score_blocks<Yarn, Dim, Heads, true>(a, g, keys, keys[1], block_count, threadIdx.x);
 }
 
@@ -824,6 +831,7 @@ __device__ __forceinline__ void radix_pass(SelectShared& sh, const std::uint32_t
 
 // One CTA per pass column.
 __global__ void __launch_bounds__(kSelectThreads) qsa_topk_kernel(SelectArgs a, IndexGeometry g) {
+    pdl_enter();
     extern __shared__ __align__(16) std::uint8_t raw_shared[];
     SelectShared& sh = *reinterpret_cast<SelectShared*>(raw_shared);
     auto* staged     = reinterpret_cast<std::uint32_t*>(raw_shared + sizeof(SelectShared));
@@ -1446,6 +1454,7 @@ __global__ void __launch_bounds__(mma_attention::kThreads)
         kQuantized && codecs.k == Codec::Int8G64 && codecs.v == Codec::Int8G64;
     extern __shared__ __align__(16) std::uint8_t raw_shared[];
     Shared<kQuantized>& sh = *reinterpret_cast<Shared<kQuantized>*>(raw_shared);
+    pdl_enter();
 
     const int tid            = static_cast<int>(threadIdx.x);
     const int warp           = tid >> 5;
@@ -1936,6 +1945,7 @@ __global__ void __launch_bounds__(256)
     qsa_attention_combine_kernel(const float* __restrict__ partial, std::int32_t splits,
                                  std::int32_t query_heads, std::int32_t kv_heads,
                                  __nv_bfloat16* __restrict__ out) {
+    pdl_enter();
     const int d       = static_cast<int>(threadIdx.x);
     const int kv_head = static_cast<int>(blockIdx.x) % kv_heads;
     const int column  = static_cast<int>(blockIdx.x) / kv_heads;
@@ -1992,51 +2002,107 @@ const std::int32_t* optional_i32(const Tensor& t) {
 
 } // namespace
 
+namespace {
+
+// The operands both halves of an append share.
+AppendArgs append_args(const Tensor& cache_positions, const Tensor& valid_columns,
+                       const Tensor& table_rows) {
+    AppendArgs args{};
+    args.cache      = static_cast<const std::int32_t*>(cache_positions.data);
+    args.valid      = optional_i32(valid_columns);
+    args.table_rows = static_cast<const std::int32_t*>(table_rows.data);
+    args.width      = cache_positions.ne[0];
+    args.lanes      = cache_positions.ne[1];
+    return args;
+}
+
+void set_kv(AppendArgs& args, const Tensor& k, const Tensor& v, const PagedKVBatchLayerView& kv) {
+    args.k               = static_cast<const __nv_bfloat16*>(k.data);
+    args.v               = static_cast<const __nv_bfloat16*>(v.data);
+    args.kv_tables       = static_cast<const std::int32_t*>(kv.block_tables.data);
+    args.kv_table_stride = kv.block_tables.ne[0];
+    args.k_pages         = kv.k_pages.data;
+    args.v_pages         = kv.v_pages.data;
+    args.k_scales        = kv.k_scale_pages.data;
+    args.v_scales        = kv.v_scale_pages.data;
+    args.kv_heads        = kv.num_kv_heads;
+}
+
+void set_index(AppendArgs& args, const Tensor& index_keys, const Tensor& rope_positions,
+               const Tensor& key_norm, const QsaIndexPlanes& index) {
+    args.index_keys         = static_cast<const __nv_bfloat16*>(index_keys.data);
+    args.rope_positions     = static_cast<const std::int32_t*>(rope_positions.data);
+    args.rope_axes          = rope_positions.ne[1];
+    args.index_tables       = static_cast<const std::int32_t*>(index.block_tables.data);
+    args.index_table_stride = index.block_tables.ne[0];
+    args.records            = static_cast<__nv_bfloat16*>(index.records.data);
+    args.block_keys         = static_cast<__nv_bfloat16*>(index.block_keys.data);
+    args.key_norm           = static_cast<const __nv_bfloat16*>(key_norm.data);
+}
+
+[[nodiscard]] bool append_dependent(const AppendArgs& args) {
+    return args.width * args.lanes <= kDependentLaunchMaxTokens;
+}
+
+// The rows of args.units units per column.
+void launch_append(const AppendArgs& args, KvCacheStorage storage, bool d256, cudaStream_t stream) {
+    const std::int64_t warps = static_cast<std::int64_t>(args.width) * args.lanes * args.units;
+    const int blocks         = static_cast<int>((warps * 32 + kAppendThreads - 1) / kAppendThreads);
+    dispatch_storage(storage, [&]<KvCacheStorage Storage>() {
+        auto* append = d256 ? qsa_append_d256_kernel<Storage> : qsa_append_kernel<Storage>;
+        launch_maybe_dependent(append_dependent(args), dim3(blocks), dim3(kAppendThreads), 0,
+                               stream, append, args);
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// The keys of the blocks the appended records complete.
+void launch_publish(const AppendArgs& args, const QsaGeometry& geometry, cudaStream_t stream) {
+    const TextRopeYarn* yarn = text_rope_yarn(geometry.rotary_dim, geometry.rope_theta);
+    auto* publish =
+        geometry.index_dim == 256
+            ? (yarn != nullptr ? qsa_publish_block_d256_kernel<true>
+                               : qsa_publish_block_d256_kernel<false>)
+            : (yarn != nullptr ? qsa_publish_block_kernel<true> : qsa_publish_block_kernel<false>);
+    launch_maybe_dependent(append_dependent(args), dim3(args.width * args.lanes), dim3(32), 0,
+                           stream, publish, args, index_geometry(geometry, yarn));
+}
+
+} // namespace
+
 void qsa_append_launch(const Tensor& k, const Tensor& v, const Tensor& index_keys,
                        const Tensor& rope_positions, const Tensor& cache_positions,
                        const Tensor& valid_columns, const Tensor& table_rows,
                        const Tensor& key_norm, const QsaGeometry& geometry,
                        const PagedKVBatchLayerView& kv, const QsaIndexPlanes& index,
                        cudaStream_t stream) {
-    AppendArgs args{};
-    args.k                  = static_cast<const __nv_bfloat16*>(k.data);
-    args.v                  = static_cast<const __nv_bfloat16*>(v.data);
-    args.index_keys         = static_cast<const __nv_bfloat16*>(index_keys.data);
-    args.rope_positions     = static_cast<const std::int32_t*>(rope_positions.data);
-    args.rope_axes          = rope_positions.ne[1];
-    args.cache              = static_cast<const std::int32_t*>(cache_positions.data);
-    args.valid              = optional_i32(valid_columns);
-    args.table_rows         = static_cast<const std::int32_t*>(table_rows.data);
-    args.kv_tables          = static_cast<const std::int32_t*>(kv.block_tables.data);
-    args.kv_table_stride    = kv.block_tables.ne[0];
-    args.index_tables       = static_cast<const std::int32_t*>(index.block_tables.data);
-    args.index_table_stride = index.block_tables.ne[0];
-    args.k_pages            = kv.k_pages.data;
-    args.v_pages            = kv.v_pages.data;
-    args.k_scales           = kv.k_scale_pages.data;
-    args.v_scales           = kv.v_scale_pages.data;
-    args.records            = static_cast<__nv_bfloat16*>(index.records.data);
-    args.block_keys         = static_cast<__nv_bfloat16*>(index.block_keys.data);
-    args.key_norm           = static_cast<const __nv_bfloat16*>(key_norm.data);
-    args.kv_heads           = kv.num_kv_heads;
-    args.width              = cache_positions.ne[0];
-    args.lanes              = cache_positions.ne[1];
-    const std::int64_t warps =
-        static_cast<std::int64_t>(args.width) * args.lanes * (args.kv_heads + 1);
-    const int blocks = static_cast<int>((warps * 32 + kAppendThreads - 1) / kAppendThreads);
-    const bool d256  = geometry.index_dim == 256;
-    dispatch_storage(kv.storage, [&]<KvCacheStorage Storage>() {
-        auto* append = d256 ? qsa_append_d256_kernel<Storage> : qsa_append_kernel<Storage>;
-        append<<<blocks, kAppendThreads, 0, stream>>>(args);
-    });
-    CUDA_CHECK(cudaGetLastError());
-    const TextRopeYarn* yarn = text_rope_yarn(geometry.rotary_dim, geometry.rope_theta);
-    auto* publish =
-        d256 ? (yarn != nullptr ? qsa_publish_block_d256_kernel<true>
-                                : qsa_publish_block_d256_kernel<false>)
-             : (yarn != nullptr ? qsa_publish_block_kernel<true> : qsa_publish_block_kernel<false>);
-    publish<<<args.width * args.lanes, 32, 0, stream>>>(args, index_geometry(geometry, yarn));
-    CUDA_CHECK(cudaGetLastError());
+    AppendArgs args = append_args(cache_positions, valid_columns, table_rows);
+    set_kv(args, k, v, kv);
+    set_index(args, index_keys, rope_positions, key_norm, index);
+    args.units = args.kv_heads + 1;
+    launch_append(args, kv.storage, geometry.index_dim == 256, stream);
+    launch_publish(args, geometry, stream);
+}
+
+void qsa_append_kv_launch(const Tensor& k, const Tensor& v, const Tensor& cache_positions,
+                          const Tensor& valid_columns, const Tensor& table_rows,
+                          const PagedKVBatchLayerView& kv, cudaStream_t stream) {
+    AppendArgs args = append_args(cache_positions, valid_columns, table_rows);
+    set_kv(args, k, v, kv);
+    args.units = args.kv_heads;
+    launch_append(args, kv.storage, false, stream); // no index unit: either Dim
+}
+
+void qsa_append_index_launch(const Tensor& index_keys, const Tensor& rope_positions,
+                             const Tensor& cache_positions, const Tensor& valid_columns,
+                             const Tensor& table_rows, const Tensor& key_norm,
+                             const QsaGeometry& geometry, const QsaIndexPlanes& index,
+                             cudaStream_t stream) {
+    AppendArgs args = append_args(cache_positions, valid_columns, table_rows);
+    set_index(args, index_keys, rope_positions, key_norm, index);
+    args.units = 1; // with no KV head, unit 0 is the record
+    launch_append(args, KvCacheStorage::BFloat16, geometry.index_dim == 256, stream);
+    launch_publish(args, geometry, stream);
 }
 
 // The top-k of one pass. When the pass may split (qsa_topk_split_pass: a few columns, an envelope
@@ -2060,9 +2126,9 @@ static void topk_stage(SelectArgs args, const IndexGeometry& g, const QsaSelectP
     const std::size_t staged = static_cast<std::size_t>(std::min(plan.max_blocks, kStagedBlocks));
     const std::size_t shared =
         sizeof(SelectShared) + (staged + staged / 32 + 1) * sizeof(std::uint32_t);
-    qsa_topk_kernel<<<static_cast<unsigned>(pass * kTileColumns), kSelectThreads, shared, stream>>>(
-        args, g);
-    CUDA_CHECK(cudaGetLastError());
+    launch_maybe_dependent(args.width * args.lanes <= kDependentLaunchMaxTokens,
+                           dim3(static_cast<unsigned>(pass * kTileColumns)), dim3(kSelectThreads),
+                           shared, stream, qsa_topk_kernel, args, g);
 }
 
 namespace {
@@ -2169,8 +2235,8 @@ void qsa_select_launch(const Tensor& index_query, const Tensor& query_rope_posit
         const std::int32_t chunks = (plan.max_blocks + args.chunk_blocks - 1) / args.chunk_blocks;
         const dim3 score_grid(static_cast<unsigned>(chunks), static_cast<unsigned>(pass),
                               static_cast<unsigned>(groups));
-        route.kernel<<<score_grid, kScoreThreads, 0, stream>>>(args, g);
-        CUDA_CHECK(cudaGetLastError());
+        launch_maybe_dependent(args.width * args.lanes <= kDependentLaunchMaxTokens, score_grid,
+                               dim3(kScoreThreads), 0, stream, route.kernel, args, g);
         topk_stage(args, g, plan, pass, scores, stream);
     }
 }
@@ -2222,8 +2288,9 @@ void qsa_attention_launch(const Tensor& q, const Tensor& selected, const Tensor&
     const int blocks         = args.width * lanes * args.kv_heads;
     const QsaAttentionSplit split =
         qsa_attention_split(split_columns, args.kv_heads, args.max_selected);
-    args.split_keys = split.split_keys;
-    args.partial    = split.splits == 1 ? nullptr : partial;
+    args.split_keys      = split.split_keys;
+    args.partial         = split.splits == 1 ? nullptr : partial;
+    const bool dependent = args.width * lanes <= kDependentLaunchMaxTokens;
     dispatch_storage(kv.storage, [&]<KvCacheStorage Storage>() {
         constexpr int kShared = sizeof(mma_attention::Shared<Storage != KvCacheStorage::BFloat16>);
         static FuncAttrPerDevice attribute, carveout;
@@ -2232,18 +2299,18 @@ void qsa_attention_launch(const Tensor& q, const Tensor& selected, const Tensor&
         carveout.ensure(qsa_attention_mma_kernel<Storage>,
                         cudaFuncAttributePreferredSharedMemoryCarveout,
                         cudaSharedmemCarveoutMaxShared);
-        qsa_attention_mma_kernel<Storage>
-            <<<dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(split.splits)),
-               mma_attention::kThreads, kShared, stream>>>(args);
+        launch_maybe_dependent(
+            dependent, dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(split.splits)),
+            dim3(mma_attention::kThreads), kShared, stream, qsa_attention_mma_kernel<Storage>,
+            args);
     });
-    CUDA_CHECK(cudaGetLastError());
     if (args.partial != nullptr) {
-        qsa_attention_combine_kernel<<<dim3(
-                                           static_cast<unsigned>(blocks),
-                                           static_cast<unsigned>(args.query_heads / args.kv_heads)),
-                                       256, 0, stream>>>(args.partial, split.splits,
-                                                         args.query_heads, args.kv_heads, args.out);
-        CUDA_CHECK(cudaGetLastError());
+        launch_maybe_dependent(dependent,
+                               dim3(static_cast<unsigned>(blocks),
+                                    static_cast<unsigned>(args.query_heads / args.kv_heads)),
+                               dim3(256), 0, stream, qsa_attention_combine_kernel,
+                               static_cast<const float*>(args.partial), split.splits,
+                               args.query_heads, args.kv_heads, args.out);
     }
 }
 

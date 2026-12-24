@@ -1,12 +1,13 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/elastic_arena.h"
 #include "core/gdn_replay_records.h"
+#include "core/kv_staging.h"
 #include "core/layout.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
 #include "models/mistral5/config.h"
-#include "models/mistral5/state/shared_host_arena.h"
 #include "ninfer/ops/dsa.h"
 #include "ninfer/ops/dsa_staging.h"
 
@@ -61,17 +62,7 @@ struct DsaStagingLayout {
     TensorRegion v_codes;
     std::optional<TensorRegion> k_scales;
     std::optional<TensorRegion> v_scales;
-    TensorRegion block_table; // identity I32 [pages, 1]
-    TensorRegion table_row;   // I32 [table_rows] = 0
-    TensorRegion tags;
-    TensorRegion claims;
-    TensorRegion counters;
-    TensorRegion row_starts;
-    TensorRegion stats;
-    std::int32_t layers          = 0;
-    std::int32_t table_rows      = 1;
-    std::int32_t cache_blocks    = 0;
-    std::int32_t overflow_blocks = 0;
+    KvStagingLayout state;
 };
 
 struct DsaKvCacheLayout {
@@ -94,17 +85,17 @@ struct DsaKvCacheLayout {
 //
 // Active KV in RAM: the K/V planes are bound to `host` (an arena of DsaHostKv). Exactly one pool
 // of the arena, rank 0's (`grows_host`), hands out the pages: it backs the Host planes' leading
-// pages before handing a page out (kActiveKvHostStepPages at a time, DeviceKVPagePool::set_backing)
-// and trim_host_backing() releases the RAM above the allocated extent. At tp 2 rank 1's pool
-// (a mirror) reads and writes the same bytes: both ranks write identical K/V at the same addresses
-// (appends, page copies and fills), each reads only after its own write in its stream order, and a
-// rank's later write of other values to the same bytes (a page reused, a copy-on-write) never
-// overtakes the peer's earlier one because the forward exchanges between the ranks before its
-// first attention block. Every write to the pool's pages or rebinding of a table row invalidates
-// the pool's staging region (the page pool's write listener).
+// pages before handing a page out (kActiveKvHostStepPages at a time) and trim_host_backing()
+// releases the RAM above the allocated extent (DeviceKVPagePool::set_host_backing). At tp 2 rank
+// 1's pool (a mirror) reads and writes the same bytes: both ranks write identical K/V at the same
+// addresses (appends, page copies and fills), each reads only after its own write in its stream
+// order, and a rank's later write of other values to the same bytes (a page reused, a
+// copy-on-write) never overtakes the peer's earlier one because the forward exchanges between the
+// ranks before its first attention block. Every write to the pool's pages or rebinding of a table
+// row invalidates the pool's staging region (the page pool's write listener).
 class DsaKvCache {
 public:
-    DsaKvCache(DeviceSpan backing, const DsaKvCacheLayout& layout, SharedHostArena* host = nullptr,
+    DsaKvCache(DeviceSpan backing, const DsaKvCacheLayout& layout, ElasticArena* host = nullptr,
                bool grows_host = false);
 
     DsaKvCache(const DsaKvCache&)            = delete;
@@ -139,25 +130,15 @@ public:
     // Active KV in RAM, the pool that grows the Host planes: releases the RAM of the pages above
     // the allocated extent (rounded up to kActiveKvHostStepPages) after draining the devices of
     // the arena, between windows; returns the pages released (0 for any other pool).
-    std::uint32_t trim_host_backing();
-
-    // Physical RAM of the arena behind the Host planes (0 without one).
-    [[nodiscard]] std::size_t host_physical_bytes() const noexcept;
+    std::uint32_t trim_host_backing() { return pages_.trim_host_backing(); }
 
 private:
-    void map_host_pages(std::uint32_t pages);
-    void grow_host_backing(std::uint32_t pages);
-
     DeviceKVPagePool pages_;
     KVExecutionTablePool execution_tables_;
     std::uint32_t layers_         = 0;
     std::uint32_t max_context_    = 0;
     ops::DsaKvProfile profile_    = ops::DsaKvProfile::Fp8E4M3G128;
     std::size_t planes_per_layer_ = 0;
-    SharedHostArena* host_        = nullptr;
-    bool grows_host_              = false;
-    std::vector<std::size_t> host_page_bytes_; // per arena range: one Host plane's page
-    std::vector<std::size_t> host_mapped_;
     std::optional<ops::DsaStagingRegion> staging_;
     int staging_device_ = -1;
 };
@@ -171,22 +152,20 @@ struct DecoderStateLayout {
     [[nodiscard]] std::size_t host_kv_bytes() const noexcept;
 };
 
-// Active KV in RAM: the Host K/V planes of both pools of a layout, one SharedHostArena per pool
+// Active KV in RAM: the Host K/V planes of both pools of a layout, one ElasticArena per pool
 // mapped for every rank's device (tp 2: the ranks share one copy in RAM), nothing backed yet.
 // Every rank's DecoderState holds it; rank 0's pools grow and trim it.
 class DsaHostKv {
 public:
     DsaHostKv(std::span<const int> devices, const DecoderStateLayout& layout);
 
-    [[nodiscard]] SharedHostArena* text() const noexcept { return text_.get(); }
+    [[nodiscard]] ElasticArena* text() const noexcept { return text_.get(); }
 
-    [[nodiscard]] SharedHostArena* mtp() const noexcept { return mtp_.get(); }
-
-    [[nodiscard]] std::size_t physical_bytes() const noexcept;
+    [[nodiscard]] ElasticArena* mtp() const noexcept { return mtp_.get(); }
 
 private:
-    std::unique_ptr<SharedHostArena> text_;
-    std::unique_ptr<SharedHostArena> mtp_;
+    std::unique_ptr<ElasticArena> text_;
+    std::unique_ptr<ElasticArena> mtp_;
 };
 
 // Bytes per token of one pool layer: 660 FP8, 1 156 BF16.

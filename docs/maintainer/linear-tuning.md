@@ -68,6 +68,12 @@ reserve, which depend on its row tiles. A Q8 Linear problem that inherits a sele
 its family's `select_q8_<family><Geometry>` from
 [q8_shape_families.cuh](../../src/ops/linear/q8/q8_shape_families.cuh) in its own shape file.
 
+Q4, Q5 and Q6 register their shapes as data, one source per format
+([q4_linear.cu](../../src/ops/linear/q4/q4_linear.cu) and its siblings): a shape is a
+`RowSplitRoute` table with the widest T of each instance, `kShapes` maps the problems to the tables,
+and [rowsplit_dispatch.h](../../src/ops/linear/rowsplit/rowsplit_dispatch.h) selects. A new shape is
+a table, or a line that reuses one; a new width range is a row with the schedule's parameters.
+
 CTA-local sliced-K reduces partial sums within a block. Cross-CTA split-K requires caller-owned
 workspace and a final reduction; apply the epilogue once, after the complete reduction.
 New configuration/epilogue combinations receive development qualification; permanent tests cover

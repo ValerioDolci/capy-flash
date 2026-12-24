@@ -1,6 +1,10 @@
+#include "models/inkling2/chat_format.h"
+#include "models/mistral5/chat_format.h"
+#include "models/qwen3_5/chat_format.h"
 #include "serve/generation_service.h"
 #include "serve/request_json.h"
 #include "serve/serve_options.h"
+#include "serve/serve_profiles.h"
 #include "serve/translate.h"
 
 #include <cstdio>
@@ -27,9 +31,9 @@ int check(bool condition, const char* message) {
 
 // The code of the ApiException that resolving the request throws, empty if none.
 std::string resolution_error(const GenerationRequest& request, const ServeOptions& server,
-                             ReasoningEffortFamily family) {
+                             const ninfer::ReasoningEffortMap& efforts) {
     try {
-        (void)resolve_prompt_semantics(request, server, family);
+        (void)resolve_prompt_semantics(request, server, efforts);
     } catch (const ApiException& error) { return error.error().code; }
     return {};
 }
@@ -377,19 +381,30 @@ int main() {
         failures += check(rejected, "--prompt-lookup without --spec mtp was accepted");
     }
 
-    // --adaptive-draft: MTP 1..7, DFlash2 1..15, never below --draft-tokens, no other backend.
+    // --adaptive-draft: MTP 1..7, DFlash2 and auto 1..15, never below --draft-tokens, no other
+    // backend.
     const ServeOptions adaptive_dflash =
         parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "7",
                "--lm-head-draft", "--adaptive-draft", "15"});
     failures += check(adaptive_dflash.speculative.adaptive_drafts == 15 &&
                           adaptive_dflash.speculative.draft_tokens == 7,
                       "--adaptive-draft with --spec dflash2 was not parsed");
+    const ServeOptions adaptive_auto = parse({"ninfer-serve", "model.ninfer", "--spec", "auto",
+                                              "--draft-tokens", "7", "--adaptive-draft", "15"});
+    failures += check(adaptive_auto.speculative.backend == ninfer::SpeculativeBackend::Auto &&
+                          adaptive_auto.speculative.adaptive_drafts == 15 &&
+                          adaptive_auto.speculative.draft_tokens == 7,
+                      "--adaptive-draft with --spec auto was not parsed");
     for (const std::vector<std::string>& args :
          {std::vector<std::string>{"ninfer-serve", "model.ninfer", "--adaptive-draft", "4"},
           std::vector<std::string>{"ninfer-serve", "model.ninfer", "--spec", "dflash2",
                                    "--draft-tokens", "7", "--adaptive-draft", "16"},
           std::vector<std::string>{"ninfer-serve", "model.ninfer", "--spec", "dflash2",
                                    "--draft-tokens", "7", "--adaptive-draft", "5"},
+          std::vector<std::string>{"ninfer-serve", "model.ninfer", "--spec", "auto",
+                                   "--draft-tokens", "7", "--adaptive-draft", "16"},
+          std::vector<std::string>{"ninfer-serve", "model.ninfer", "--spec", "auto",
+                                   "--draft-tokens", "7", "--adaptive-draft", "3"},
           std::vector<std::string>{"ninfer-serve", "model.ninfer", "--spec", "mtp",
                                    "--draft-tokens", "3", "--adaptive-draft", "8"}}) {
         bool rejected = false;
@@ -586,7 +601,8 @@ int main() {
 
     GenerationRequest request;
     request.max_tokens   = 1;
-    const auto semantics = resolve_prompt_semantics(request, defaults, ReasoningEffortFamily::Qwen);
+    const auto semantics = resolve_prompt_semantics(
+        request, defaults, ninfer::models::qwen3_5::kQwen3_5ReasoningEfforts);
     failures += check(!semantics.reasoning_effort && !semantics.enable_thinking &&
                           !semantics.reasoning_effort,
                       "omitted reasoning effort did not resolve to the template default");
@@ -611,8 +627,8 @@ int main() {
                 .execution.thinking.budget == 37,
         "thinking-enabled request did not inherit the server budget");
     request.enable_thinking = false;
-    const auto non_thinking =
-        resolve_prompt_semantics(request, thinking_budget, ReasoningEffortFamily::Qwen);
+    const auto non_thinking = resolve_prompt_semantics(
+        request, thinking_budget, ninfer::models::qwen3_5::kQwen3_5ReasoningEfforts);
     failures += check(!non_thinking.reasoning_effort,
                       "disabled thinking retained an effective reasoning effort");
     failures += check(!to_request_options(request, thinking_budget, non_thinking,
@@ -620,16 +636,16 @@ int main() {
                            .execution.thinking.budget,
                       "non-thinking request inherited the server thinking budget");
     request.enable_thinking.reset();
-    request.reasoning_effort = RequestedReasoningEffort::Low;
-    const auto explicit_effort =
-        resolve_prompt_semantics(request, defaults, ReasoningEffortFamily::Qwen);
+    request.reasoning_effort   = RequestedReasoningEffort::Low;
+    const auto explicit_effort = resolve_prompt_semantics(
+        request, defaults, ninfer::models::qwen3_5::kQwen3_5ReasoningEfforts);
     failures += check(explicit_effort.reasoning_effort == ninfer::ReasoningEffort::Low &&
                           explicit_effort.enable_thinking == true,
                       "explicit reasoning effort did not remain the effective effort");
     auto resolves_to = [&](RequestedReasoningEffort requested, ninfer::ReasoningEffort resolved) {
         request.reasoning_effort = requested;
-        const auto folded =
-            resolve_prompt_semantics(request, defaults, ReasoningEffortFamily::Qwen);
+        const auto folded        = resolve_prompt_semantics(
+            request, defaults, ninfer::models::qwen3_5::kQwen3_5ReasoningEfforts);
         return folded.reasoning_effort == resolved && folded.enable_thinking == true;
     };
     failures +=
@@ -645,20 +661,16 @@ int main() {
               "template-native efforts did not pass through unchanged");
     request.reasoning_effort.reset();
     request.chat_template_kwargs_json = R"({"reasoning_effort":"high"})";
-    failures += check(
-        resolve_prompt_semantics(request, defaults, ReasoningEffortFamily::Qwen).reasoning_effort ==
-            ninfer::ReasoningEffort::XHigh,
-        "nested reasoning_effort alias did not fold onto the template's xhigh tier");
+    failures += check(resolve_prompt_semantics(request, defaults,
+                                               ninfer::models::qwen3_5::kQwen3_5ReasoningEfforts)
+                              .reasoning_effort == ninfer::ReasoningEffort::XHigh,
+                      "nested reasoning_effort alias did not fold onto the template's xhigh tier");
     request.chat_template_kwargs_json.clear();
 
     // Qwen takes names only; Inkling 2 gets every name as is and a number in [0, 0.99].
-    constexpr auto qwen    = ReasoningEffortFamily::Qwen;
-    constexpr auto qwen4   = ReasoningEffortFamily::Qwen4;
-    constexpr auto inkling = ReasoningEffortFamily::Inkling2;
-    failures += check(reasoning_effort_family(ninfer::ChatFormat::Inkling2) == inkling &&
-                          reasoning_effort_family(ninfer::ChatFormat::Qwen4) == qwen4 &&
-                          reasoning_effort_family(ninfer::ChatFormat::Qwen3_5) == qwen,
-                      "the effort family does not follow the chat format");
+    constexpr const auto& qwen    = ninfer::models::qwen3_5::kQwen3_5ReasoningEfforts;
+    constexpr const auto& qwen4   = ninfer::models::qwen3_5::kQwen4ReasoningEfforts;
+    constexpr const auto& inkling = ninfer::models::inkling2::kReasoningEfforts;
     // Qwen4: the template's low, high, xhigh and off; the other names fold upward, off is none.
     bool qwen4_folds = true;
     for (const auto [requested, resolved] :
@@ -679,11 +691,31 @@ int main() {
                       folded.enable_thinking == thinking;
     }
     failures += check(qwen4_folds, "Qwen4 did not fold the efforts onto its template's tiers");
+    // Mistral 5: the template's low, high and max; adaptive leaves it to the template's default.
+    bool mistral_folds = true;
+    for (const auto [requested, resolved] :
+         {std::pair{RequestedReasoningEffort::None, std::optional(ninfer::ReasoningEffort::Low)},
+          std::pair{RequestedReasoningEffort::Minimal, std::optional(ninfer::ReasoningEffort::Low)},
+          std::pair{RequestedReasoningEffort::Low, std::optional(ninfer::ReasoningEffort::Low)},
+          std::pair{RequestedReasoningEffort::Medium, std::optional(ninfer::ReasoningEffort::High)},
+          std::pair{RequestedReasoningEffort::High, std::optional(ninfer::ReasoningEffort::High)},
+          std::pair{RequestedReasoningEffort::XHigh, std::optional(ninfer::ReasoningEffort::Max)},
+          std::pair{RequestedReasoningEffort::Max, std::optional(ninfer::ReasoningEffort::Max)},
+          std::pair{RequestedReasoningEffort::Adaptive,
+                    std::optional<ninfer::ReasoningEffort>()}}) {
+        request.reasoning_effort = requested;
+        mistral_folds =
+            mistral_folds &&
+            resolve_prompt_semantics(request, defaults, ninfer::models::mistral5::kReasoningEfforts)
+                    .reasoning_effort == resolved;
+    }
+    failures +=
+        check(mistral_folds, "Mistral 5 did not fold the efforts onto its template's tiers");
     request.reasoning_effort.reset();
     request.chat_template_kwargs_json = R"({"reasoning_effort":"off"})";
     bool off_is_none                  = true;
-    for (const auto family : {qwen, qwen4, inkling}) {
-        const auto off = resolve_prompt_semantics(request, defaults, family);
+    for (const auto* efforts : {&qwen, &qwen4, &inkling}) {
+        const auto off = resolve_prompt_semantics(request, defaults, *efforts);
         off_is_none    = off_is_none && off.reasoning_effort == ninfer::ReasoningEffort::None &&
                       off.enable_thinking == false;
     }
@@ -844,11 +876,13 @@ int main() {
             requested_reasoning_effort_name(RequestedReasoningEffort::Off) == "off" &&
             !parse_requested_reasoning_effort("ultra"),
         "adaptive or off is not a wire effort value, or an unknown effort was accepted");
-    failures += check(resolve_prompt_semantics(request, configured, ReasoningEffortFamily::Qwen)
+    failures += check(resolve_prompt_semantics(request, configured,
+                                               ninfer::models::qwen3_5::kQwen3_5ReasoningEfforts)
                               .preserve_thinking == true,
                       "server preserve-thinking default was not resolved");
     request.preserve_thinking = false;
-    failures += check(resolve_prompt_semantics(request, configured, ReasoningEffortFamily::Qwen)
+    failures += check(resolve_prompt_semantics(request, configured,
+                                               ninfer::models::qwen3_5::kQwen3_5ReasoningEfforts)
                               .preserve_thinking == false,
                       "request preserve-thinking override did not win");
 
@@ -1363,14 +1397,14 @@ int main() {
             moe35.speculative.draft_tokens == 3 && moe35.speculative.round_columns == 8,
         "--profile 35b-a3b does not apply the Qwen4-35B-A3B configuration");
     // --profile muse-glimmer: no drafter without the artifact's DFlash2 component ("model.ninfer"
-    // does not exist); with one, --spec auto with 7 drafts and the full proposal head.
+    // does not exist); with one, --spec auto with 7 or 15 drafts and the full proposal head.
     const ServeOptions glimmer =
         parse({"ninfer-serve", "model.ninfer", "--profile", "muse-glimmer"});
     failures += check(
         glimmer.tp == 2 && glimmer.devices == std::vector<int>{0, 1} &&
             glimmer.kv_cache == ninfer::KvCacheStorage::BFloat16 && glimmer.max_context == 786432 &&
             glimmer.kv_capacity.explicit_tokens == 786432 && glimmer.max_concurrency == 1 &&
-            glimmer.embedding_host && glimmer.prefill_chunk == 2048 && !glimmer.enable_vision &&
+            glimmer.embedding_host && glimmer.prefill_chunk == 4096 && !glimmer.enable_vision &&
             glimmer.context_cache.host_state_slots == 0 &&
             glimmer.context_cache.host_kv_capacity_bytes == 0 &&
             glimmer.speculative.backend == ninfer::SpeculativeBackend::None,
@@ -1384,10 +1418,11 @@ int main() {
         const ServeOptions drafted = parse(args);
         failures += check(drafted.speculative.backend == ninfer::SpeculativeBackend::Auto &&
                               drafted.speculative.draft_tokens == 7 &&
+                              drafted.speculative.adaptive_drafts == 15 &&
                               drafted.speculative.proposal_head == ninfer::ProposalHead::Full &&
                               drafted.max_context == 786432 && drafted.embedding_host,
-                          "--profile muse-glimmer with a DFlash2 drafter is not --spec auto K=7 "
-                          "with the full head and the rest of the profile");
+                          "--profile muse-glimmer with a DFlash2 drafter is not --spec auto with 7 "
+                          "or 15 drafts, the full head and the rest of the profile");
     }
     {
         const auto glimmer_spec = [](std::vector<std::string> own) {

@@ -1,4 +1,5 @@
 #pragma once
+#include "models/context/decode_graphs.h"
 #include "models/qwen3_5/program/program.h"
 
 namespace ninfer::models::qwen3_5::detail {

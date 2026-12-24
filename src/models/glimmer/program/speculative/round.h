@@ -30,6 +30,11 @@
 // at its position, bit for bit: the forward's Ops give each column the same bits up to 16 columns,
 // whatever the other columns are (kMaxWidth, B (K + 1) at most).
 //
+// A round of one row can also run in two halves with a graph each, so that the host chooses how
+// many drafts are verified once it knows how sure the drafter is of them: DraftRound is step 2 and
+// returns the drafts with their leads, then a VerifyRound of the chosen width that takes its drafts
+// from the ingress record is the rest.
+//
 // The round owns its device buffers, records and graph; the caller owns the forward's operands
 // (Parameters, state, workspace, streams), the logits, the transport (PeerEvents, the mailbox wide
 // enough for the round's exchanges, the bridge), and launches only after the streams are idle.
@@ -49,6 +54,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 namespace ninfer::models::glimmer::speculative {
@@ -89,18 +95,84 @@ struct RoundRank {
     const KvState* state                    = nullptr;
 };
 
+// A body of work over the ranks' streams, run eagerly or replayed from one CUDA Graph that spans
+// both devices, captured on first use.
+class RankGraph {
+public:
+    RankGraph(std::array<RoundRank, 2> ranks, int width, const DecodeGraphPeerBridge* bridge)
+        : ranks_(ranks), width_(width), bridge_(bridge) {}
+
+    // Runs the body after the streams' earlier work and waits for it.
+    void run(const std::function<void()>& body, bool graph);
+    // Nodes of the captured graph over both devices (0 before the first capture).
+    [[nodiscard]] std::size_t nodes() const;
+
+private:
+    void synchronize() const;
+
+    std::array<RoundRank, 2> ranks_;
+    int width_;
+    const DecodeGraphPeerBridge* bridge_;
+    DecodeGraphDefinition definition_;
+    DecodeGraphExecutable graph_;
+};
+
+// Device-to-host record of a DraftRound (rank 0).
+struct DraftEgress {
+    std::array<TokenId, kMaxWidth> drafts{};
+    // How far the drafter's draw of each draft lies above its best rival (DFlash2Round::leads).
+    std::array<float, kMaxWidth> leads{};
+};
+
+// The drafter's half of a round of one row: the ingress record (without drafts) to every rank, the
+// row's pending features into context, one block of `drafts` proposals, and the egress record. It
+// takes up to `pending` pending columns, so it follows a verification of any width up to that.
+class DraftRound {
+public:
+    DraftRound(std::array<RoundRank, 2> ranks, int width, const DecodeGraphPeerBridge* bridge,
+               std::uint32_t drafts, std::uint32_t pending, draft::DFlash2Drafter& drafter);
+    ~DraftRound();
+
+    DraftRound(const DraftRound&)            = delete;
+    DraftRound& operator=(const DraftRound&) = delete;
+
+    [[nodiscard]] std::uint32_t drafts() const noexcept { return drafts_; }
+
+    [[nodiscard]] VerifyIngress& ingress() noexcept;
+    [[nodiscard]] const DraftEgress& egress() const noexcept;
+    void launch(bool graph);
+
+    [[nodiscard]] std::size_t graph_nodes() const { return graph_.nodes(); }
+
+private:
+    void body();
+
+    std::array<RoundRank, 2> ranks_;
+    int width_;
+    std::uint32_t drafts_, pending_;
+    draft::DFlash2Drafter& drafter_;
+    std::array<std::unique_ptr<DeviceBuffer>, 2> record_;
+    std::unique_ptr<DeviceBuffer> egress_;
+    std::unique_ptr<PinnedHostBuffer> host_;
+    RankGraph graph_;
+};
+
+// Where a VerifyRound's drafts come from: its drafter in the round, or the ingress record.
+enum class Drafts : std::uint8_t { Proposed, Given };
+
 class VerifyRound {
 public:
     // A round of `rows` (1 .. kMaxRows) rows of `drafts` (1 .. kMaxDrafts) each, rows (drafts + 1)
     // at most kMaxWidth, over `width` ranks. `bounds` are the bounds the ranks' workspace was
     // planned for (forward_workspace_bytes): calls of at least that many columns and logit columns.
     // `logits`: rank 0's FP32 memory of at least that many columns of the padded vocabulary. At tp
-    // 2 `bridge` orders the launches of the two-device graph. `drafter` (optional) proposes the
-    // drafts in the round.
+    // 2 `bridge` orders the launches of the two-device graph. `drafter` (optional) takes the
+    // forward's features and, with Drafts::Proposed, proposes the drafts in the round.
     VerifyRound(const TextConfig& config, std::array<RoundRank, 2> ranks, int width,
                 execution::ForwardCollectives collectives, const DecodeGraphPeerBridge* bridge,
                 std::uint32_t rows, std::uint32_t drafts, execution::ForwardBounds bounds,
-                void* logits, draft::DFlash2Drafter* drafter = nullptr);
+                void* logits, draft::DFlash2Drafter* drafter = nullptr,
+                Drafts source = Drafts::Proposed);
     ~VerifyRound();
 
     VerifyRound(const VerifyRound&)            = delete;
@@ -125,14 +197,12 @@ public:
     void launch(bool graph);
 
     // Nodes of the captured graph over both devices (0 before the first capture).
-    [[nodiscard]] std::size_t graph_nodes() const;
+    [[nodiscard]] std::size_t graph_nodes() const { return graph_.nodes(); }
 
 private:
     struct Rank;
 
     void body();
-    void capture();
-    void synchronize() const;
 
     [[nodiscard]] cudaStream_t stream(int r) const { return ranks_[std::size_t(r)].stream; }
 
@@ -140,17 +210,16 @@ private:
     std::array<RoundRank, 2> ranks_;
     int width_;
     execution::ForwardCollectives collectives_;
-    const DecodeGraphPeerBridge* bridge_;
     std::uint32_t rows_;
     std::uint32_t drafts_;
     execution::ForwardBounds bounds_;
     draft::DFlash2Drafter* drafter_;
+    Drafts source_;
     std::array<std::unique_ptr<Rank>, 2> rank_;
     std::unique_ptr<PinnedHostBuffer> host_;
     std::unique_ptr<WorkspaceArena> accept_work_;
     Tensor logits_;
-    DecodeGraphDefinition definition_;
-    DecodeGraphExecutable graph_;
+    RankGraph graph_;
 };
 
 } // namespace ninfer::models::glimmer::speculative

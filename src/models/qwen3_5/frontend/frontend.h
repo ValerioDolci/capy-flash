@@ -1,7 +1,9 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "models/qwen3_5/chat_format.h"
 #include "models/qwen3_5/frontend/output_session.h"
+#include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "runtime/contract/request.h"
 
 #include <array>
@@ -33,42 +35,14 @@ struct FrontendOptions {
     // split there, no frontier makes a resumed request run the passes of its cold prefill, so a
     // private anchor before a later message keeps its message boundary.
     bool prefill_splits_at_rewrite_frontiers = true;
-    // Structured output: byte budget of the compiled-grammar cache (frontend/output_constraint.h;
-    // upstream 256 MiB, smaller here for the 64 GB Flash-Next profile whose RAM is mostly pinned).
-    std::size_t grammar_cache_bytes = 64ULL * 1024 * 1024;
-    // Compilation deadline/concurrency, matcher budgets and input limits.
+    // Structured output (models/output_constraint.h): the grammar cache and the input, compilation
+    // and matcher limits.
     OutputConstraintLimits constraint_limits;
 };
 
 struct FrontendResources;
-struct PreparedPromptData;
 class Frontend;
 class FrontendTestAccess;
-class PreparedPromptAccess;
-
-class PreparedPrompt {
-public:
-    PreparedPrompt() noexcept;
-    ~PreparedPrompt();
-    PreparedPrompt(PreparedPrompt&&) noexcept;
-    PreparedPrompt& operator=(PreparedPrompt&&) noexcept;
-
-    PreparedPrompt(const PreparedPrompt&)            = delete;
-    PreparedPrompt& operator=(const PreparedPrompt&) = delete;
-
-    [[nodiscard]] PromptSummary summary() const;
-    [[nodiscard]] PromptPreparationStats preparation_stats() const noexcept;
-    [[nodiscard]] std::span<const TokenId> token_ids() const noexcept;
-    [[nodiscard]] explicit operator bool() const noexcept;
-
-private:
-    explicit PreparedPrompt(std::unique_ptr<PreparedPromptData> data) noexcept;
-    std::unique_ptr<PreparedPromptData> data_;
-
-    friend class Frontend;
-    friend class FrontendTestAccess;
-    friend class PreparedPromptAccess;
-};
 
 class Frontend {
 public:

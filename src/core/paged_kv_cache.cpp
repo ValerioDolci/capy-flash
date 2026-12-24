@@ -220,9 +220,29 @@ void DeviceKVPageReservation::release() noexcept {
     pages_ = 0;
 }
 
+std::unique_ptr<ElasticArena> make_host_kv_arena(std::span<const int> devices,
+                                                 const DeviceKVPagePoolLayout& layout,
+                                                 std::size_t host_bytes) {
+    if (host_bytes == 0) { return nullptr; }
+    std::vector<ElasticRangeSpec> ranges;
+    for (const DeviceKVPlaneLayout& plane : layout.planes) {
+        if (!plane.geometry.host) { continue; }
+        ranges.push_back(ElasticRangeSpec{.offset = plane.storage.region.offset,
+                                          .bytes  = plane.storage.region.bytes,
+                                          .mapped = 0});
+    }
+    try {
+        return std::make_unique<ElasticArena>(devices, host_bytes, ranges, ElasticMemory::Host);
+    } catch (const std::exception& error) {
+        throw std::runtime_error(std::string("active KV in RAM: reserving the Host KV planes "
+                                             "failed (") +
+                                 error.what() + ")");
+    }
+}
+
 DeviceKVPagePool::DeviceKVPagePool(DeviceSpan backing, const DeviceKVPagePoolLayout& layout,
                                    DeviceSpan host)
-    : spec_(layout.spec) {
+    : spec_(layout.spec), host_base_(host.data) {
     validate_geometry(spec_.geometry);
     if (layout.planes.size() != spec_.geometry.planes.size() || layout.planes.empty()) {
         throw std::invalid_argument("Paged KV device layout plane inventory is inconsistent");
@@ -403,7 +423,7 @@ void DeviceKVPagePool::map_host_pages(std::uint32_t pages) const {
     }
     try {
         // Newly backed granules are zeroed and complete before this returns; released ones wait
-        // for the device to drain (ElasticArena::set_mapped).
+        // for every device of the arena to drain (ElasticArena::set_mapped).
         host_arena_->set_mapped(host_mapped_, nullptr);
     } catch (const std::exception& error) {
         for (std::size_t r = 0; r < host_mapped_.size(); ++r) {
@@ -414,14 +434,16 @@ void DeviceKVPagePool::map_host_pages(std::uint32_t pages) const {
                       static_cast<double>(host_physical_bytes()) / 1048576.0, pages);
         throw std::runtime_error(std::string("active KV in RAM: backing the Host KV planes (") +
                                  what + ") failed: " + error.what() +
-                                 "; lower --kv-capacity or free RAM");
+                                 "; lower --max-context or --kv-capacity, or free RAM");
     }
     host_backed_pages_ = pages;
 }
 
 void DeviceKVPagePool::resize_host_backing(std::uint32_t pages) {
     const std::uint32_t before = host_backed_pages_;
-    if (mirror_ != nullptr) {
+    // A mirror whose Host planes are these same bytes has nothing of its own to resize.
+    const bool shared = mirror_ != nullptr && mirror_->host_base_ == host_base_;
+    if (mirror_ != nullptr && !shared) {
         // Both ranks hand out the same physical pages: the mirror's planes follow first, so a
         // failure leaves this pool's (larger or equal) backing as it was.
         mirror_->map_host_pages(pages);
@@ -429,10 +451,11 @@ void DeviceKVPagePool::resize_host_backing(std::uint32_t pages) {
     map_host_pages(pages);
     std::fprintf(stderr,
                  "active KV in RAM: Host KV planes (%zu) %u -> %u pages (%u tokens), %.1f MiB of "
-                 "RAM per rank\n",
+                 "RAM%s\n",
                  host_page_bytes_.size(), before, pages,
                  pages * static_cast<std::uint32_t>(kPagedKVPageSize),
-                 static_cast<double>(host_physical_bytes()) / 1048576.0);
+                 static_cast<double>(host_physical_bytes()) / 1048576.0,
+                 shared ? " shared by both ranks" : " per rank");
 }
 
 std::uint32_t DeviceKVPagePool::trim_host_backing() {

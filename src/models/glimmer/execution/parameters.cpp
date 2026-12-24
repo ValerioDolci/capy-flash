@@ -45,7 +45,56 @@ public:
         return out;
     }
 
+    // The parents are HostMapped: the views' data are the page-locked host copy.
+    VisionHostWeights vision(const VisionWeights& w) const {
+        const auto words = [&](WeightId id) { return linear(id).weight.qdata; };
+        const auto pair  = [&](WeightId weight, WeightId bias) {
+            return VisionHostPair{tensor(weight).data, tensor(bias).data};
+        };
+        const auto projection = [&](WeightId weight, WeightId bias) {
+            return VisionHostPair{words(weight), tensor(bias).data};
+        };
+        VisionHostWeights out;
+        out.patch_embedding    = words(w.patch_embedding);
+        out.position_embedding = tensor(w.position_embedding).data;
+        out.pre_norm           = pair(w.pre_norm_weight, w.pre_norm_bias);
+        out.layers.reserve(w.layers.size());
+        for (const VisionLayerWeights& l : w.layers) {
+            VisionHostLayer layer;
+            layer.norm1  = pair(l.norm1_weight, l.norm1_bias);
+            layer.qkv    = {stacked({l.query, l.key, l.value}).weight.qdata,
+                            joined({l.query_bias, l.key_bias, l.value_bias})};
+            layer.output = projection(l.output, l.output_bias);
+            layer.norm2  = pair(l.norm2_weight, l.norm2_bias);
+            layer.fc1    = projection(l.fc1, l.fc1_bias);
+            layer.fc2    = projection(l.fc2, l.fc2_bias);
+            out.layers.push_back(layer);
+        }
+        out.post_norm   = pair(w.post_norm_weight, w.post_norm_bias);
+        out.adapter_fc1 = words(w.adapter_fc1);
+        out.adapter_fc2 = words(w.adapter_fc2);
+        out.projection  = words(w.projection);
+        return out;
+    }
+
 private:
+    // The first word of BF16 vectors stored one after the other in one parent (throws otherwise).
+    const void* joined(std::initializer_list<WeightId> ids) const {
+        const std::byte* first = nullptr;
+        const std::byte* next  = nullptr;
+        for (const WeightId id : ids) {
+            const Tensor part = tensor(id);
+            const auto* data  = static_cast<const std::byte*>(part.data);
+            if (first == nullptr) { first = data; }
+            if (next != nullptr && data != next) {
+                throw std::invalid_argument(model_.weight(id, device_).name +
+                                            ": not stored after the previous vector");
+            }
+            next = data + part.bytes();
+        }
+        return first;
+    }
+
     // A contiguous BF16/FP32 parameter as a Tensor with ne = the logical shape reversed.
     Tensor tensor(WeightId id) const {
         const auto& bound = model_.weight(id, device_);
@@ -131,6 +180,9 @@ std::vector<float> rotary_inverse_frequencies(const TextConfig& config) {
 
 Parameters::Parameters(const Model& source, int device)
     : model(source), device(device), text(Prepare(source, device).text()) {
+    if (source.weights().vision) {
+        vision = Prepare(source, device).vision(*source.weights().vision);
+    }
     const std::vector<float> table = rotary_inverse_frequencies(source.config().text);
     if (table.empty()) { return; }
     // The table lives on the device of the rank's weights.

@@ -116,11 +116,14 @@ struct SpeculativeOptions {
     // verify a window of up to 8 tokens copied from an earlier repeat of its own text instead
     // of the MTP's drafts, when the measured acceptance and round costs say it pays.
     bool prompt_lookup = false;
-    // MTP only: adaptive draft window, 0 = off. The MTP layer drafts this
-    // many tokens (1..7) every round, and a one-row round verifies the window of 2..N+1 tokens
-    // with the most expected committed tokens per measured millisecond, from each draft's stated
-    // probability. Rounds the policy does not decide (several rows, validation) verify
-    // draft_tokens + 1, which must not exceed N + 1.
+    // Adaptive draft window, 0 = off; rounds of several rows verify draft_tokens. DFlash2: a
+    // one-row round verifies up to this many tokens (1..15): Qwen3.8 drafts and verifies as many
+    // as the row's recent acceptance favours; Muse Glimmer (also with Auto) drafts draft_tokens or
+    // this many by the row's recent acceptance and verifies as many of them as their scores favour
+    // at the measured round costs. MTP: the layer drafts this many tokens (1..7) every round, and a
+    // one-row round verifies the window of 2..N+1 tokens with the most expected committed tokens
+    // per measured millisecond, from each draft's stated probability. Rounds the policy does not
+    // decide (several rows, validation) verify draft_tokens + 1, which must not exceed N + 1.
     std::uint32_t adaptive_drafts = 0;
     // MTP only: column budget of a round of several rows, 0 = off. A round whose rows' base
     // windows (draft_tokens + 1 each) would verify more columns verifies the widest window that
@@ -396,6 +399,11 @@ struct RoutedExpertOptions {
     // A wider chunk spreads the per-chunk expert copies and dequantization over more tokens and
     // does not change the bits; where 32768 does not fit, the planner falls back to 16384, 8192...
     std::uint32_t prompt_chunk = 32768;
+    // Mistral 5: at most this many consecutive prompt chunks on the lent workspace run as one pass,
+    // layer by layer, so a layer's experts are copied once for all of them; at most two at tp 2 and
+    // 32768 columns together, fewer when the expert slots cannot lend their residual streams. The
+    // chunks and their results do not change. 1: every chunk alone.
+    std::uint32_t prompt_pass_chunks = 4;
     // Elastic expert columns per GPU (see ElasticKvOptions): resolved by the Engine when
     // ElasticKvOptions::enabled and slots_per_layer is 0; set by hand only with both explicit.
     std::uint32_t elastic_columns = 0;
@@ -537,11 +545,11 @@ struct EngineOptions {
     // copy of each item's merged embeddings and holds neither the tower nor its encode workspace.
     std::optional<int> vision_device;
     // Merged-token ceiling of one image or video item, in [kMinimumMaxVisionTokens,
-    // kMaximumMaxVisionTokens]; empty keeps the model's default (the maximum; 4,096 for Inkling 2).
-    // Larger images and videos are resized to at most N tokens (one token per 32x32 pixels of an
-    // image or of two video frames; per 40x40 pixels of an Inkling 2 image), a video too long for
-    // N tokens is rejected, and the Vision encode workspace is planned for N tokens. Requires
-    // `enable_vision`.
+    // kMaximumMaxVisionTokens]; empty keeps the model's default (the maximum; 4,096 for Inkling 2
+    // and Muse Glimmer). Larger images and videos are resized to at most N tokens (one token per
+    // 32x32 pixels of an image or of two video frames; per 40x40 pixels of an Inkling 2 image,
+    // 28x28 of a Muse Glimmer one), a video too long for N tokens is rejected, and the Vision
+    // encode workspace is planned for N tokens. Requires `enable_vision`.
     std::optional<std::uint32_t> max_vision_tokens;
     // Merged-token ceiling of all images and videos of one prompt, at least the one-item ceiling
     // (`max_vision_tokens`); empty keeps kDefaultMaxPromptVisionTokens. A prompt over it is
@@ -549,10 +557,10 @@ struct EngineOptions {
     // patches of one prompt at the ceiling must fit `media_live_bytes`. Requires `enable_vision`.
     std::optional<std::uint32_t> max_prompt_vision_tokens;
     bool use_cuda_graph = true;
-    // At tp 2 with CUDA Graphs and GPUs without peer access, the captured decode all-reduces
-    // exchange through pinned host memory (ops::PeerMailbox) instead of event-ordered
-    // cross-device copies; false keeps the copies, and so does direct P2P. Both transports
-    // produce identical results. Unused at tp 1.
+    // At tp 2 with CUDA Graphs, the captured decode all-reduces exchange through pinned host
+    // memory (ops::PeerMailbox) instead of event-ordered cross-device copies, with or without
+    // peer access; false keeps the copies. Both transports produce identical results. Unused at
+    // tp 1.
     bool tp_mailbox = true;
     // Keep the text token embedding table in one copy in mapped page-locked host memory that the
     // gather kernels of every rank read in place over PCIe, instead of one copy in each rank's
@@ -676,7 +684,7 @@ struct ThinkingControlOptions {
     // Omitted means unlimited. Injected target-control tokens consume the total output budget but
     // not this model-origin budget.
     std::optional<std::uint32_t> budget;
-    // With no budget: output tokens kept for the answer of a reply that starts in thinking. Its
+    // With no budget: output tokens kept for the answer of a reply that may think. Its
     // thinking gets the budget answer_reserve_budget(L, answer_reserve), where L is the smaller of
     // the requested output and the context left after the prompt. Omitted: no automatic budget.
     std::optional<std::uint32_t> answer_reserve;
@@ -876,40 +884,21 @@ enum class ReasoningEffort : std::uint8_t {
     return {};
 }
 
-// How the loaded model's chat template serializes a conversation. A Qwen artifact does not record
-// it: the frontend recognizes it from the template it renders with.
-enum class ChatFormat : std::uint8_t {
-    // "<think>\n" + reasoning + "\n</think>\n\n" + content; tool results inside user turns
-    // (Qwen3.5, Qwen3.6, Qwen3.8).
-    Qwen3_5,
-    // "<think>" + reasoning + "</think>" + content; tool results in their own "tool" turn; efforts
-    // xhigh, high, low and off.
-    Qwen4,
-    Inkling2,
-    // "[THINK]" + reasoning + "[/THINK]" + content; tool calls "[TOOL_CALLS]name[ARGS]{json}"
-    // (Mistral 5, template v15); efforts low, high and max.
-    Mistral5,
-    // Messages "<|start|>assistant to=RECIPIENT<|message|>" + body + "<|eom|>" or "<|eot|>":
-    // reasoning to=self, tool calls "<atem:invoke>" to the tool, the answer to=user (Muse
-    // Glimmer); efforts low, medium, high and xhigh.
-    Glimmer,
+// What the loaded model's chat template renders for each reasoning effort name of the serving
+// protocols ("off" is none). No value: the effort is left to the template's default, with thinking
+// on. The defaults are a template with a level for every name but adaptive.
+struct ReasoningEffortMap {
+    std::optional<ReasoningEffort> none    = ReasoningEffort::None;
+    std::optional<ReasoningEffort> minimal = ReasoningEffort::Minimal;
+    std::optional<ReasoningEffort> low     = ReasoningEffort::Low;
+    std::optional<ReasoningEffort> medium  = ReasoningEffort::Medium;
+    std::optional<ReasoningEffort> high    = ReasoningEffort::High;
+    std::optional<ReasoningEffort> xhigh   = ReasoningEffort::XHigh;
+    std::optional<ReasoningEffort> max     = ReasoningEffort::Max;
+    std::optional<ReasoningEffort> adaptive;
+    // The template also takes a number in [0, 0.99].
+    bool takes_number = false;
 };
-
-[[nodiscard]] constexpr std::string_view chat_format_name(ChatFormat format) noexcept {
-    switch (format) {
-    case ChatFormat::Qwen3_5:
-        return "qwen3.5";
-    case ChatFormat::Qwen4:
-        return "qwen4";
-    case ChatFormat::Inkling2:
-        return "inkling2";
-    case ChatFormat::Mistral5:
-        return "mistral5";
-    case ChatFormat::Glimmer:
-        return "glimmer";
-    }
-    return {};
-}
 
 enum class PromptContinuationMode : std::uint8_t {
     NewAssistantTurn,
@@ -1079,6 +1068,13 @@ struct PromptSummary {
     bool starts_in_reasoning    = false;
     std::uint32_t prompt_tokens = 0;
     bool has_media              = false;
+    // The reply does not start in reasoning, but the model may open one itself (Mistral 5).
+    bool may_open_reasoning = false;
+
+    // Whether thinking budgets and the answer reserve apply to the reply.
+    [[nodiscard]] constexpr bool may_reason() const noexcept {
+        return starts_in_reasoning || may_open_reasoning;
+    }
 };
 
 struct PromptPreparationStats {
@@ -1783,7 +1779,10 @@ struct LoadDeviceSummary {
 struct LoadSummary {
     std::string architecture;
     std::string model_name;
-    ChatFormat chat_format = ChatFormat::Qwen3_5;
+    // The chat template's format, by the family's own name for it (models/*/chat_format.h), and the
+    // reasoning efforts it takes.
+    std::string chat_format;
+    ReasoningEffortMap reasoning_efforts;
     // The model's default private long-anchor count at tp 1 (serving's --turn-anchors); every
     // model serves 0 at tp 2.
     std::uint32_t turn_anchors = 1;
@@ -1819,8 +1818,8 @@ struct LoadSummary {
     // tp 2 with CUDA Graphs: the transport of the captured all-reduces once startup is done.
     // "mailbox" (the pinned-host mailbox passed its startup probe), "mailbox, MTP draft on copies"
     // (a full MTP round hung in its first launch), "copies"
-    // (cross-device copies: --no-tp-mailbox, direct peer access, no CUDA Graphs, the probe
-    // failed, or a round hung with the draft phase on copies too), empty at tp 1.
+    // (cross-device copies: --no-tp-mailbox, no CUDA Graphs, the probe failed, or a round hung
+    // with the draft phase on copies too), empty at tp 1.
     std::string tp_transport;
     // Round trip of the startup probe exchange in milliseconds; 0 when no probe ran.
     double tp_mailbox_probe_ms = 0.0;

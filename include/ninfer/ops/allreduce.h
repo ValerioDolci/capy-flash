@@ -87,6 +87,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace ninfer::ops {
@@ -239,8 +240,14 @@ public:
         std::array<std::size_t, kSumLanes> lane_bytes{};
     };
 
+    static constexpr std::size_t kChunkBytes = 8u << 20;
+
+    // `read_by_kernel`, for a Program that uploads weights while it exchanges: on a pair without
+    // peer access the host-to-device leg of the one-call exchanges and of the lanes is read by a
+    // kernel, as begin_sum_f32's is, instead of queueing on the device's copy engine behind the
+    // uploads (NINFER_TP_XIN_KERNEL=0 keeps the copies). The bytes moved are the same.
     HostExchange(const ExecutionContext& ec, const Capacity& capacity,
-                 std::size_t chunk_bytes = 8u << 20);
+                 std::size_t chunk_bytes = kChunkBytes, bool read_by_kernel = false);
     ~HostExchange();
     HostExchange(const HostExchange&)            = delete;
     HostExchange& operator=(const HostExchange&) = delete;
@@ -368,6 +375,11 @@ public:
         return lane >= 0 && lane < kSumLanes && lanes_[static_cast<std::size_t>(lane)].active;
     }
 
+    // Page-locked bytes per rank of a lane (Capacity::lane_bytes).
+    [[nodiscard]] std::size_t lane_capacity(int lane) const noexcept {
+        return lane >= 0 && lane < kSumLanes ? lanes_[static_cast<std::size_t>(lane)].capacity : 0;
+    }
+
 private:
     // An exchange of `bytes` in `chunks` chunks through the one-call buffers: std::logic_error past
     // the capacity, otherwise the chunk events it needs.
@@ -399,8 +411,10 @@ private:
     Pending pending_;
     std::array<cudaStream_t, 2> receive_{nullptr, nullptr};
     // On a pair without peer access (unless NINFER_TP_XIN_KERNEL=0): the prefill exchange's receive
-    // leg is read by a kernel.
+    // leg is read by a kernel; calls_by_kernel_: so are those of pull() and the lanes.
     bool receive_by_kernel_ = false;
+    bool calls_by_kernel_   = false;
+    std::array<cudaEvent_t, 2> pulled_{nullptr, nullptr}; // pull()'s receive leg on receive_[r]
     std::array<cudaEvent_t, 2> begun_{nullptr, nullptr};
     std::array<cudaEvent_t, 2> received_{nullptr, nullptr};
     std::array<std::vector<cudaEvent_t>, 2> group_ready_, pipe_chunk_;
@@ -571,6 +585,52 @@ void allreduce_sum_f32(const std::array<Tensor, 2>& partial, const std::array<Te
                        const std::array<Tensor, 2>* bf16_out, const ExecutionContext& ec,
                        const PeerEvents& events);
 
+/**
+ * Split-phase allreduce_sum_f32() without `bf16_out`, on `lane`: the FP32 form of
+ * allreduce_sum_begin() / allreduce_sum_finish(), under the same rules
+ * (allreduce_sum_split_available(), the lanes and their buffers are the same). finish takes the
+ * call's tensors again and leaves the sum in partial[r], the bits of the one-call form.
+ */
+void allreduce_sum_f32_begin(const std::array<Tensor, 2>& partial,
+                             const std::array<Tensor, 2>& staging, const ExecutionContext& ec,
+                             const PeerEvents& events, int lane);
+void allreduce_sum_f32_finish(const std::array<Tensor, 2>& partial,
+                              const std::array<Tensor, 2>& staging, const ExecutionContext& ec,
+                              const PeerEvents& events, int lane);
+
+/**
+ * Two-device exchange of column halves, in place. `buffer[r]` is a contiguous tensor of one dtype
+ * and shape [rows, 2n] on `ec.dev[r]` whose columns [r n, (r + 1) n) rank r has written; after the
+ * call both ranks hold all 2n columns, byte for byte. For work whose columns are independent and
+ * that each rank computes for its half. Eager: the pinned HostExchange attached to `events` when
+ * there is one (its one-call buffer holds a half), otherwise the staged copies of
+ * allreduce_sum(), with the same ordering and post-condition.
+ */
+void allgather_halves(const std::array<Tensor, 2>& buffer, const ExecutionContext& ec,
+                      const PeerEvents& events);
+
+// One range peer_send() carries: whole 4-byte words from the sending rank's `source` to the other
+// rank's `destination`.
+struct PeerCopy {
+    const void* source = nullptr;
+    void* destination  = nullptr;
+    std::size_t bytes  = 0;
+};
+
+/**
+ * Copies small ranges (token ids, counters) of rank `source_rank`'s memory to the other rank, on
+ * both ranks' streams: whatever follows the call on the receiver's stream reads them.
+ *
+ * With a captured mailbox (CAPTURED MAILBOX above) up to PeerMailbox::kMessageRanges ranges of
+ * together at most PeerMailbox::kMessageBytes travel in one message, a kernel of a few
+ * microseconds per device. Otherwise each range is one driver copy on the receiver's stream behind
+ * inputs_ready(source_rank) -- captured without peer access a device-to-host and a host-to-device
+ * node, ~15 us whatever the size. In that form the sources must keep their values until the
+ * receiver's stream has passed the call.
+ */
+void peer_send(int source_rank, std::span<const PeerCopy> ranges, const ExecutionContext& ec,
+               const PeerEvents& events);
+
 namespace detail {
 // The mailbox attached to `events` when a captured exchange of `bytes` would take it: a mailbox
 // that serves `ec` is attached, no StagedScope is open, `bytes` is whole 16-byte vectors within one
@@ -579,6 +639,8 @@ namespace detail {
 // allreduce would take (the L2 prefetch hints of the next exchange).
 [[nodiscard]] PeerMailbox* captured_mailbox_for(std::size_t bytes, const ExecutionContext& ec,
                                                 const PeerEvents& events);
+// The same conditions without a payload's: the mailbox a captured transfer may use at all.
+[[nodiscard]] PeerMailbox* capturing_mailbox(const ExecutionContext& ec, const PeerEvents& events);
 
 // allreduce_sum()'s argument checks alone; allreduce_sum() runs them itself. A row-parallel form
 // calls this before issuing either rank's partial, so a call rejected for its all-reduce

@@ -100,13 +100,14 @@ def vision_tensors(config: Mapping) -> dict[str, tuple[int, ...]]:
     return {source: (checkpoint or shape) for _, source, shape, _, checkpoint in _tower(config)}
 
 
-def _merger_source(base: LogicalSource, hv: int) -> LogicalSource:
+def merger_source(base: LogicalSource, hv: int, patches: int = 4) -> LogicalSource:
+    """[out, hv * patches] with input index d * patches + k moved to k * hv + d."""
     cache: list[torch.Tensor] = []
 
     def read(begin: int, end: int) -> torch.Tensor:
         if not cache:
-            w = base.values().reshape(hv, hv, 4)  # [out, d, k]: input index d * 4 + k
-            cache.append(w.permute(0, 2, 1).contiguous().reshape(-1))  # input index k * hv + d
+            w = base.values().reshape(-1, hv, patches)  # [out, d, k]
+            cache.append(w.permute(0, 2, 1).contiguous().reshape(-1))
         return cache[0][begin:end]
 
     return LogicalSource(base.shape, f"block_rows({base.label})", read)
@@ -129,5 +130,5 @@ def add_vision(model: Model, store, config: Mapping) -> None:
             raise ValueError(f"{source}: expected BF16{checkpoint or shape}, got {info.dtype}{tuple(info.shape)}")
         logical = tensor_source(store, source, shape, source_shape=checkpoint)
         if name == "vision/merger":
-            logical = _merger_source(logical, config["hidden_size"])
+            logical = merger_source(logical, config["hidden_size"])
         model.add(Parameter(name, shape, logical, None, inputs, "bf16", "vision"))

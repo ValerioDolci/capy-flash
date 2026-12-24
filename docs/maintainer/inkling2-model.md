@@ -28,14 +28,15 @@ The upstream authority is the Transformers implementation `models/inkling2_loop`
 | Speculative decoding (off by default in the server; `capy-serve-inkling2-mini.sh` passes `--spec auto --draft-tokens 3`) with the checkpoint's DSpark drafter (artifact component `mtp`): `--spec mtp --draft-tokens K`, or with a DFlash2 drafter (component `dflash2`): `--spec dflash2 --draft-tokens K`, or with both and the one that proposes (or none) chosen every round: `--spec auto --draft-tokens K`; on greedy and sampled rows | `--lm-head-draft`, `--adaptive-draft` |
 | One request at a time by default (`--max-concurrency 1`); `--max-concurrency 2` to `16` with `--no-prefix-reuse` decodes the active requests together ([Several requests](#several-requests)) | More than 16 requests at a time; the context cache with more than one |
 | Prefix reuse at `--max-concurrency 1`: the finished sequence's endpoint and its prompt-end anchor, device only | Shared prefixes, several catalogued conversations, `Retain` sources, Host and disk tiers (`--disk-cache-dir` is refused) |
-| Greedy decoding and host sampling (temperature, top-k up to 20, top-p, min-p, presence and frequency penalties) | Structured output and grammars |
-| Tool calls (JSON), thinking budget, stop tokens and strings | `tool_choice` other than automatic (`required`, allowed names, `parallel=false`, strict constraints) |
+| Greedy decoding and host sampling (temperature, top-k up to 20, top-p, min-p, presence and frequency penalties) | |
+| Tool calls (JSON), thinking budget, stop tokens and strings, structured output ([frontend](#frontend)) | `tool_choice` other than automatic (`required`, allowed names, `parallel=false`, strict constraints) |
 | Decode replayed from CUDA Graphs captured at startup, one more per batch width above one lane (`--no-cuda-graph` keeps it eager) | Continuation of a final assistant message |
 | `--embedding-host`: the token embedding in one mapped page-locked host copy ([Embedding in host memory](embedding-host.md)) | |
 | Loop contrast (LoopCD, `--loopcd`, off by default): [below](#loop-contrast-loopcd) | Guidance limited to the answer or to some tokens (other implementations: [differences](#loop-contrast-loopcd)) |
 
 The refusals live in `parse_config` ([`config.cpp`](../../src/models/inkling2/config.cpp)),
-`validate_options` ([`instance.cpp`](../../src/models/inkling2/instance.cpp)) and the frontend.
+`Startup::validate` ([`instance.cpp`](../../src/models/inkling2/instance.cpp)), the checks every lane
+family shares ([`lanes/options.cpp`](../../src/models/lanes/options.cpp)) and the frontend.
 The Program accepts K from 1 to 7 (the drafter's block of 8 holds the anchor and 7 proposals);
 the server's command line accepts 1 to 5 for `--spec mtp`, as for the Qwen models, 1 to 15 for
 `--spec dflash2` and 1 to 7 for `--spec auto`
@@ -769,9 +770,13 @@ round. By K, measured earlier the same day on the code before the faster Ops (sh
 K = 1 133.0, K = 3 148.8, K = 5 134.7, K = 7 119.0 tok/s.
 
 A greedy row without penalties reads the argmax of the BF16 logits (the soft cap is monotone).
-Any other row copies the capped FP32 logits of the last column to the host and samples: penalties,
-the top-k best (k ≤ 20; 0 means 20), temperature, min-p, top-p, one draw from a counter keyed by
-(seed, position). Scoring runs blocks of at most 64 columns with `capped` and a host FP32
+Any other row is chosen by the host sampler from the capped FP32 logits of the last column
+([`core/host_sampler.h`](../../src/core/host_sampler.h)): penalties, the top-k best (k ≤ 20; 0 means
+20), temperature, min-p, top-p, one draw from a counter keyed by (seed, position)
+(`HostDraw::InverseCdf`: another draw would be another text of the same seed). Without penalties
+and token mask the host reads only the column's best tokens, which the device finds
+([`lanes/logit_columns.h`](../../src/models/lanes/logit_columns.h), common with
+[Muse Glimmer](glimmer-model.md)); otherwise it copies the column. Scoring runs blocks of at most 64 columns with `capped` and a host FP32
 log-softmax.
 
 ### Loop contrast (LoopCD)
@@ -839,9 +844,11 @@ reasoning and control tokens included.
 
 ### The contract
 
-[`program/program.h`](../../src/models/inkling2/program/program.h) declares the types the common
-cores instantiate (`RuntimeTypes`, [`program/runtime_types.h`](../../src/models/inkling2/program/runtime_types.h)),
-naming the values and handles every family uses alike from
+[`lanes/program.h`](../../src/models/lanes/program.h) declares the types the common cores
+instantiate, for every family whose Program runs lanes, over the family's traits (`ProgramFamily`,
+[`program/program.h`](../../src/models/inkling2/program/program.h)); `RuntimeTypes`
+([`program/runtime_types.h`](../../src/models/inkling2/program/runtime_types.h)) adds the frontend's.
+The values and handles every family uses alike come from
 [`program_values.h`](../../src/runtime/contract/program_values.h) and [`program_handles.h`](../../src/runtime/contract/program_handles.h);
 `ProgramImpl` ([`program/program_impl.cpp`](../../src/models/inkling2/program/program_impl.cpp))
 implements them over 1 to 16 lanes (`--max-concurrency`) and `ProgramExecution` drives the forward.
@@ -849,29 +856,25 @@ implements them over 1 to 16 lanes (`--max-concurrency`) and `ProgramExecution` 
 | | Methods |
 |---|---|
 | Implemented | `plan_request`, `causal_score`, `inspect_admission` (root, resident endpoint, prompt anchor), `seal_identity`, `begin_pressure_planning` with `root_maximal_target`/`assess`/`seal` only, `checkpoint_recovery_work` (continuation), `release_continuation`, `start_resource_transaction`, `progress_context_transaction`, `finalize_context_transaction`, `has_context_transaction`, `advance_prefill`, `decode`, `append_forced_tokens`, `commit`, `abort_pending`, `finish`, `finish_cancelled` (= `finish`), `abort`, `fail_all_cleanup`, `isolated_request_feasible`, `resource_revision`, `physical_usage`, `memory_summary`, `reset_memory_peaks`, `tp_transport`, `device_kv_available_pages`, `shared_capture_split_prefill_work` without frontiers, `RequestBasePlan::prefix_shortlist_key` |
-| Fixed empty answers | `disk_resume_tokens` 0; `prove_persistent_backfill`, `device_kv_lease_settlement_tokens`, `device_kv_lease_shortfall`, `demote_retained_*`, `idle_device_kv_host_bytes`, `drop_continuation_anchor`, `shared_candidate_rebuild_work`: none; `resume_device_kv_lease` true; `retained_device_kv_pages`, `compact_device_kv`, `release_shared_prefix`, `releasable_device_kv_pages` of empty lists: empty; `sampling_bypass_hooks`, `shared_capture_matches`, `idle_device_kv_offload`, `peer_exchange_timed_out`, `disk_cache_enabled`: false; `host_kv_free_bytes` 0; the other `disk_cache_*` inactive |
-| `std::logic_error` (not supported) | every other `PressurePlanningSession` method and `seal_capture`; every `CapturePressurePlanningSession` method; `inspect_capture`, `begin_capture_pressure_planning`, `skip_capture`, `reserve_active_capture(_with_pressure)`, `checkpoint_recovery_work` of a shared prefix, `idle_device_kv_pages`, `releasable_device_kv_pages` of non-empty lists, `recover_peer_transport` |
+| Fixed empty answers | `disk_resume_tokens` 0; `prove_persistent_backfill`, `device_kv_lease_settlement_tokens`, `device_kv_lease_shortfall`, `demote_retained_*`, `idle_device_kv_host_bytes`, `drop_continuation_anchor`, `shared_candidate_rebuild_work`: none; `resume_device_kv_lease` true; `retained_device_kv_pages`, `idle_device_kv_pages`, `compact_device_kv`, `release_shared_prefix`, `releasable_device_kv_pages` of empty lists: empty; `sampling_bypass_hooks`, `shared_capture_matches`, `idle_device_kv_offload`, `peer_exchange_timed_out`, `disk_cache_enabled`: false; `host_kv_free_bytes` 0; the other `disk_cache_*` inactive |
+| `std::logic_error` (not supported) | every other `PressurePlanningSession` method and `seal_capture`; every `CapturePressurePlanningSession` method; `inspect_capture`, `begin_capture_pressure_planning`, `skip_capture`, `reserve_active_capture(_with_pressure)`, `checkpoint_recovery_work` of a shared prefix, `releasable_device_kv_pages` of non-empty lists, `recover_peer_transport` |
 
-A constrained output row raises `RequestError(UnsupportedOutputCombination)` in `advance_prefill`
-and `decode`. `advance_prefill` runs the prompt in chunks of `--prefill-chunk` tokens and chooses
+A constrained row gets its masks after the forward, one per position once the drafts are known
+(`runtime::RowConstraint`, [`row_constraint.h`](../../src/runtime/contract/row_constraint.h)): tokens
+the GPU chose stay when the masks admit them, otherwise the row's logits come to the Host and the
+choice is made there among the admitted tokens; a draft the mask forbids is rejected. A row without
+an admitted token fails alone. `advance_prefill` runs the prompt in chunks of `--prefill-chunk` tokens and chooses
 the first token on the last chunk; `decode` runs `tokens[executed..)`, i.e. the last committed
 token, or after a thinking-budget control also the three forced tokens, in one call.
 
 ### Engine hooks
 
-`Engine::Impl` ([`engine.cpp`](../../src/runtime/engine/engine.cpp)) asks
-`inkling2::is_inkling2_artifact` before `runtime::construct_model`: it opens the artifact's
-`Reader` and compares the Text component's `architectures` and `model_type` exactly. A path that
-does not open, or another family, returns false and continues on the Qwen path, which reports its
-own errors. For an Inkling 2 artifact `EngineFamily::start`
-([`engine_family.h`](../../src/models/inkling2/engine_family.h)) constructs the instance and the
-common `EngineCore` or `CausalScoreCore` over `inkling2::ModelInstance`; every public method that
-reaches the frontend or the core then begins with `if (impl_->inkling2)`: `prepare`,
-`prepare_tokens`, `prepare_continuation`, `reasoning_guard_tokens`,
-`configure_reasoning_eos_guard`, `tokenize_text`, `detokenize_text`, `score_tokens`,
-`count_tokens`, `submit`, `memory_summary`, `media_cache_summary`, `runtime_stats`,
-`is_available`, `reset_memory_peaks`, and `PreparedPrompt::token_ids`. Engine keeps option
-resolution, the zero-output path and the handles.
+The Engine reaches the family through its row in
+[`families.cpp`](../../src/models/families.cpp) ([Engine architecture §3.6](engine-architecture.md#36-model-families)):
+`is_inkling2` compares the Text component's `architectures` and `model_type` exactly, and
+`start_engine` ([`instance.cpp`](../../src/models/inkling2/instance.cpp)) constructs the instance
+(`lanes::construct_model`, [`lanes/instance.h`](../../src/models/lanes/instance.h)) and the common
+cores over `inkling2::ModelInstance`.
 
 ### Prefix reuse
 
@@ -888,11 +891,16 @@ continuation with two checkpoints:
   since positions at or after the anchor are rewritten before they are read.
 
 `inspect_admission` accepts the resident sequence as source only after an exact token comparison
-up to the frontier and a frontier shorter than the prompt; the source is consumed
-(`ConsumeToActive`). A root admission is feasible only while no continuation holds the state; the
-pressure session's one target evicts it, every checkpoint reported lost with a prefill from the
-root as its recovery. One image costs the rings plus the tails, about 92 MiB per rank at tp 2,
-independent of the conversation's length.
+up to the frontier, and the frontier must be shorter than the prompt or be the whole prompt of the
+resident sequence: the same prompt asked again. For that case the sequence keeps on the Host the
+argmax and the soft-capped FP32 logits that followed its prompt's last token
+([`prompt_end.h`](../../src/models/prompt_end.h), about 0.8 MB): the state at the prompt's end is
+restored and the first token chosen from them without a forward, so the answer has the bits of the
+first time whatever the chunks; the reuse it reports is every prompt token but the last. The source
+is consumed (`ConsumeToActive`). A root admission is feasible only while no continuation holds the
+state; the pressure session's one target evicts it, every checkpoint reported lost with a prefill
+from the root as its recovery. One image costs the rings plus the tails, about 92 MiB per rank at
+tp 2, independent of the conversation's length.
 
 With [images](#images) a frontier's digests also hold every image whose rows end at or before it,
 mixed after its last row (modality, grid, patches, the SHA-256 of its encoded bytes and its span:
@@ -922,10 +930,10 @@ A prompt over `max_context` is refused in preparation with `ContextLengthExceede
 [`frontend/`](../../src/models/inkling2/frontend/) is the library `ninfer_inkling2_frontend`
 behind the Engine's frontend contract.
 
-- **Tokenizer**: byte-level BPE from `tokenizer.json` over the o200k pre-tokenization, no
-  normalizer, whole pre-tokenized words found in the vocabulary emitted directly, special tokens
-  split out first. The loader requires the expected pre-tokenizer text and added-token flags. No
-  BOS is added.
+- **Tokenizer** ([`text/o200k_tokenizer.h`](../../src/text/o200k_tokenizer.h)): byte-level BPE
+  from `tokenizer.json` over the o200k pre-tokenization, no normalizer, whole pre-tokenized
+  words found in the vocabulary emitted directly, special tokens split out first. The loader
+  requires the expected pre-tokenizer text and added-token flags. No BOS is added.
 - **Template**: the checkpoint's `chat_template.jinja` (or `--chat-template`) rendered by the
   engine's Jinja interpreter. It has no generation prompt: the rendering ends with the last
   message's `<|end_message|>` and the model writes its own `<|message_model|>` header. The
@@ -954,6 +962,12 @@ behind the Engine's frontend contract.
   budget closes the open thinking message with the three control tokens
   `<|end_message|><|message_model|><|content_text|>`; the Program executes them with the next
   decode step (`append_forced_tokens`).
+- **Structured output** ([`models/output_constraint.h`](../../src/models/output_constraint.h),
+  [client contract](../serving/structured-output.md)): the turn is a `text::TurnFrame` of
+  `<|message_model|><|content_thinking|>…<|end_message|>` messages, any number, then one
+  `<|message_model|><|content_text|>` message with the constrained content; after a token prompt,
+  the content alone. The control tokens are in the grammar's vocabulary under a private spelling
+  that no UTF-8 text contains, so an answer that spells `<|end_message|>` stays text.
 - **Prompt layout** ([`prompt_layout.h`](../../src/models/inkling2/frontend/prompt_layout.h)):
   the token frontiers where a shorter conversation's prompt ends.
 - **Sampling defaults** from `generation_config.json`, one preset for thinking and non-thinking;
@@ -1025,10 +1039,10 @@ reference at visit 0.
    --impl native`; the first divergence must satisfy (c). A divergence beyond it is investigated
    by teacher forcing with the greedy's own structure (`--first-block`, `--dump-step`): if those
    logits equal the greedy's, the cause is route noise, not state.
-6. **Engine**: `ninfer_inkling2_prefix_reuse_test` (endpoint and anchor resumes against the same
-   requests from the root, and an eviction, on the real artifact at tp 2), the same with the
-   drafter (`ninfer_inkling2_prefix_reuse_spec_test`, `--prefill-chunk 1 --spec 3`) and the
-   frontend tests.
+6. **Engine**: `ninfer_inkling2_prefix_reuse_test` (endpoint and anchor resumes and the same prompt
+   asked again against the same requests from the root, and an eviction, on the real artifact at
+   tp 2), the same with the drafter (`ninfer_inkling2_prefix_reuse_spec_test`,
+   `--prefill-chunk 1 --spec 3`) and the frontend tests.
 7. **Speculative decoding** (synthetic artifact with an `mtp` component from
    `tools/ref_ink/synthetic_mtp.py`): `ninfer_inkling2_speculative_round{,_tp2}_test` (fake
    drafts, K = 1, 3, 5, 7), `ninfer_inkling2_features_tp2_test` (the feature sink) and
@@ -1055,8 +1069,9 @@ reference at visit 0.
    Through the Engine, `ninfer_inkling2_engine_vision{,_tp1}_test` on the synthetic artifact
    (`--part`): the prompt ceiling against the item default, determinism and an image that reaches
    the output, images that add prefill chunks, four lanes with images against each alone, and
-   prefix reuse around images (same image resumed, another image of the same grid, a frontier
-   inside an image and raw placeholder tokens not resumed) against the same prompts from the root.
+   prefix reuse around images (same turn again, same image resumed, another image of the same
+   grid, a frontier inside an image and raw placeholder tokens not resumed) against the same
+   prompts from the root.
    On the released model, `ninfer_inkling2_engine_vision_tp2_real_test` runs the greedy cases of
    `engine_greedy_fixture.json` (`tools/ref_ink/greedy.py --impl native` with the tower, written
    by `tools/ref_ink/engine_greedy_fixture.py`) under rule (c) and the words the answer must hold:
@@ -1088,7 +1103,7 @@ A change whose produced values are bit-identical, proven by exact comparison of 
 | `program/execution.{h,cpp}` | forward calls, Vision prefill sessions, decode graph, anchor image, sampling, scoring, startup layout |
 | `program/speculative/round.{h,cpp}`, `state/conv_record.{h,cpp}` | the speculative verification round and its convolution record |
 | `draft/config.{h,cpp}`, `draft/parameters.{h,cpp}`, `draft/draft.{h,cpp}`, `load/draft.cpp` | the DSpark drafter: config, per-rank operands, context and proposals, bindings |
-| `instance.{h,cpp}`, `engine_family.{h,cpp}` | model instance, startup checks, KV capacity, Engine family |
+| `instance.{h,cpp}`, `chat_format.h` | model instance, startup checks, KV capacity, Engine start; the chat format and reasoning efforts serving reads |
 | `frontend/` | tokenizer, chat template, image processor, prompt layout, output parser and session |
 | `include/ninfer/ops/{relative_sink_attention,moe_sigmoid_route,moe_bank,short_conv,short_conv_record,depth_attention,message_gate,residual_mix,rmsnorm_f32,residual_f32,softcap,dspark_draft,loop_contrast}.h`, `tp2/concat_rows.h` | the Op contracts this family added; implementations in `src/ops/<family>/` |
 | `src/ops/linear/bf16/shapes/inkling2.cu` | the family's BF16 shard shapes (generic route's bits) |
@@ -1099,23 +1114,6 @@ A change whose produced values are bit-identical, proven by exact comparison of 
 
 ## Adding a model family
 
-A family lives under `src/models/<family>/` with its own config, weights, loading, Parameters,
-forward, state, Program and frontend; it instantiates the common Engine cores and adds no base
-class or registry. What this family needed outside its directory:
-
-- **Build**: `src/models/CMakeLists.txt` includes the family's source lists (loading and runtime
-  sources join `ninfer_model_loading`/`ninfer_model_runtime`; the frontend is its own library);
-  `src/runtime/CMakeLists.txt` includes the Program/instance/family list after defining
-  `ninfer_engine`, whose common cores it instantiates.
-- **Tests**: `tests/CMakeLists.txt` includes the family's `tests.cmake`; tests that need no GPU go
-  into the CPU list of `tests/cmake/TestLabels.cmake`; artifact paths are cache variables and the
-  tests skip (77) without them.
-- **Ops**: one `include(...)` per new Op family in `src/ops/CMakeLists.txt`, its tests in
-  `tests/ops/tests.cmake`, its benchmark in `bench/ops/benchmarks.cmake`.
-- **Engine**: the family check in `Engine::Impl`'s constructor before `runtime::construct_model`,
-  and one delegation per public method that reaches the frontend or the core.
-- **Converter**: the family's adapter selected in `tools/convert/__main__.py` before the Qwen
-  branches.
-
-Two-device execution follows [two-GPU layer §6](two-gpu-layer.md#6-adding-a-new-model-to-tp2):
+[Adding a model](adding-a-model.md) has the steps and the files to touch outside the family's
+directory. Two-device execution follows [two-GPU layer §6](two-gpu-layer.md#6-adding-a-new-model-to-tp2):
 placement rules with a shard-map test, a config split, and a tp 2 check against tp 1.

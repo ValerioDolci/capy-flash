@@ -12,15 +12,17 @@ inline constexpr std::int32_t kColumnStableTokens = 16;
 
 using OneColumn = nvfp4_column_stable::Generic<8, 8, 2>;
 
-template <int Tokens, int MinBlocksPerSm, int RowTiles>
-using Sliced = nvfp4_column_stable::Schedule<8, Tokens, MinBlocksPerSm, RowTiles>;
+template <int Tokens, int MinBlocksPerSm, int RowTiles, int StageTokens = Tokens>
+using Sliced = nvfp4_column_stable::Schedule<8, Tokens, MinBlocksPerSm, RowTiles, StageTokens>;
 
 // launch.template operator()<Schedule>() for a call over `tokens` columns (1..16): one column with
-// 16-row CTAs, 2..16 columns 32-row CTAs.
+// 16-row CTAs, 2..8 columns 32-row CTAs, 9..15 the same with 15 staged rows, 16 columns one-stage
+// CTAs (nvfp4_column_stable.cuh).
 template <class Launch>
 decltype(auto) with_schedule(std::int32_t tokens, Launch&& launch) {
     if (tokens == 1) return launch.template operator()<OneColumn>();
     if (tokens <= 8) return launch.template operator()<Sliced<8, 2, 2>>();
-    return launch.template operator()<Sliced<16, 1, 2>>();
+    if (tokens <= 15) return launch.template operator()<Sliced<16, 2, 2, 15>>();
+    return launch.template operator()<nvfp4_column_stable::OneStage<8, 16, 2, 2>>();
 }
 } // namespace ninfer::ops::detail::nvfp4_gate_up_6656

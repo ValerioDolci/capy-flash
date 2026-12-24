@@ -48,6 +48,8 @@ set(NINFER_CPU_TESTS
   ninfer_glimmer_kv_state_test
   ninfer_glimmer_rotary_test
   ninfer_glimmer_shard_map_test
+  ninfer_glimmer_vision_layout_test
+  ninfer_glimmer_vision_processor_test
   ninfer_inkling2_config_test
   ninfer_inkling2_shard_map_test
   ninfer_inkling2_frontend_contract_test
@@ -102,6 +104,7 @@ set(NINFER_CPU_TESTS
   ninfer_suffix_drafter_test
   ninfer_tensor_test
   ninfer_tool_call_parser_test
+  ninfer_tool_names_test
   ninfer_tp2_eager_transport_test
   ninfer_tp2_prefill_slices_test
   ninfer_turn_anchors_test

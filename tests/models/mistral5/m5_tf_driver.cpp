@@ -19,6 +19,16 @@
 //             streams shows in some passes only. --taps-blocks also writes those blocks'
 //             intermediates in each pass; with --deferred-taps they are copied on the stream that
 //             wrote them and written after the call, so that the taps do not serialize the streams.
+//   pass      the same ids scored one block of --block columns per call and --chunks blocks per
+//             call (Forward::run_pass), --repeat times, at tp 2 again with overlapped exchanges:
+//             every file of the two directories (--out/chunks, --out/pass) byte-identical.
+//   tail      a prompt of --block + 4100 columns (the ids, repeated) through
+//             TextContext::prefill_chunk on a lent workspace, its two chunks one per call and as
+//             one pass: the last column that the call leaves in the carried hidden columns, where
+//             the Program's tail copy reads it (carried_last_column), byte-identical on every rank,
+//             with carried columns wider and narrower than the last chunk. With --misplaced-tail,
+//             for a library whose passes leave that column at the end of the carried columns: exit
+//             0 only if the wider ones hold it there and nothing where the tail copy reads.
 // --serial runs the routed work on M (no R stream); --embedding-host keeps the token embedding in
 // one mapped page-locked host copy; --taps-blocks B,B,... (score) also writes the intermediates
 // of those blocks under taps/ (precision diagnostics, execution/m5_tfdump.h); --rows (score)
@@ -36,8 +46,11 @@
 #include "models/mistral5/execution/forward.h"
 #include "models/mistral5/execution/m5_tfdump.h"
 #include "models/mistral5/execution/parameters.h"
+#include "models/mistral5/execution/program_parameters.h"
+#include "models/mistral5/execution/text_context.h"
 #include "models/mistral5/execution/tp.h"
 #include "models/mistral5/load.h"
+#include "models/mistral5/program/round_buffers.h"
 #include "models/mistral5/state/decoder_state.h"
 #include "ninfer/ops/m5_head.h"
 #include "ninfer/ops/linear.h"
@@ -79,8 +92,10 @@ struct Options {
     bool embedding_host = false;
     std::vector<int> taps_blocks; // --taps-blocks: blocks whose intermediates are written
     std::string rows = "all";     // --rows: positions with logits and hidden in the dump
-    int repeat       = 1;         // two-stream: passes of the two streams
+    int repeat       = 1;         // two-stream, pass: runs compared with the reference
+    int chunks       = 1;         // --chunks: blocks one prefill call may run as a pass
     bool deferred    = false;     // --deferred-taps: intermediates copied without synchronizing
+    bool misplaced   = false;     // --misplaced-tail: the tail of a pass is expected out of place
 };
 
 // --rows as a reference dump selects them: "all", "default" (the last 512 positions plus one every
@@ -202,6 +217,54 @@ private:
     std::vector<Pending> pending_;
 };
 
+// The stored experts, all on the device, behind the interface of a backend that lends a prompt
+// workspace: a chunk wider than `base` columns runs on `spans`, up to `chunks` chunks in one pass.
+class LendingExperts final : public exec::M5RoutedExperts {
+public:
+    LendingExperts(const exec::Parameters& parameters, std::int32_t base, std::int32_t chunks,
+                   std::array<DeviceSpan, 2> spans)
+        : base_(base), chunks_(chunks), spans_(spans) {
+        for (const auto& block : parameters.text.blocks) {
+            if (!block.moe) { continue; }
+            const auto layer = static_cast<std::size_t>(block.moe->moe_layer);
+            banks_.resize(std::max(banks_.size(), layer + 1));
+            banks_[layer] = &block.moe->bank;
+        }
+        unused_.resize(banks_.size());
+    }
+
+    void run(std::int32_t layer, const exec::M5ExpertBank&, const Tensor& x, const Tensor& ids,
+             const Tensor& weights, Tensor& partial, WorkspaceArena& work,
+             cudaStream_t stream) override {
+        const auto& stored = *banks_.at(static_cast<std::size_t>(layer));
+        const ops::MoeBankRelu2 bank{stored.up, stored.down, stored.first_expert};
+        ops::moe_bank_relu2(x, ids, weights, bank, ops::MoeBankOutput::Store, partial, work,
+                            stream);
+    }
+
+    [[nodiscard]] bool graph_capturable() const noexcept override { return false; }
+
+    [[nodiscard]] std::int32_t prompt_pass_chunks(std::int32_t) const noexcept override {
+        return chunks_;
+    }
+
+    [[nodiscard]] std::int32_t prompt_arena_columns() const noexcept override { return base_; }
+
+    [[nodiscard]] std::array<DeviceSpan, 2>
+    prompt_workspace(std::span<const cudaStream_t>) override {
+        return spans_;
+    }
+
+    // What ForwardState::expert_banks indexes by layer; run() reads the stored banks instead.
+    [[nodiscard]] std::span<const exec::M5ExpertBank> banks() const { return unused_; }
+
+private:
+    std::int32_t base_, chunks_;
+    std::array<DeviceSpan, 2> spans_;
+    std::vector<const exec::RoutedBankParameters*> banks_;
+    std::vector<exec::M5ExpertBank> unused_;
+};
+
 // One rank's sequence state, workspaces and streams.
 struct RankState {
     int device = 0;
@@ -212,12 +275,14 @@ struct RankState {
     std::unique_ptr<DeviceArena> work, routed_work;
     cudaStream_t routed        = nullptr;
     cudaEvent_t shortcut_ready = nullptr, routed_ready = nullptr;
+    std::array<cudaEvent_t, exec::kPassOverlapChunks> pass_ready{};
     std::optional<DeviceKVPageReservation> reservation;
     std::vector<DeviceKVPageLease> pages;
     KVExecutionRowLease row;
-    // Per-call I32 operands: ids [block], positions [block], table row [1], slot selectors [2].
+    // Per-call I32 operands: ids and positions [block x chunks], table row [1], slot selectors
+    // [chunks] each.
     Tensor ids, positions, table_row, source_slot, destination_slot;
-    Tensor x_final; // BF16 [H, block]
+    Tensor x_final; // BF16 [H, block x chunks]
     Tensor logits;  // FP32 [V/tp, block]
 };
 
@@ -235,6 +300,14 @@ public:
         if (options.tp == 2) {
             (void)ops::enable_peer_access(execution_);
             events_.emplace(execution_);
+            if (options.chunks > 1) {
+                const auto columns = static_cast<std::size_t>(options.block);
+                ops::HostExchange::Capacity pinned;
+                pinned.call_bytes = columns * std::max(2 * std::size_t(config_.hidden_size),
+                                                       4 * std::size_t(config_.expert_latent));
+                pinned.lane_bytes.fill(pinned.call_bytes);
+                exchange_.emplace(execution_, pinned);
+            }
         }
         if (!options.out.empty()) {
             dump_ = std::make_unique<exec::M5TfDump>(options.out,
@@ -279,25 +352,31 @@ public:
                 DeviceSpan{s.gdp_backing.p, s.gdp_backing.bytes}, gdp_layout);
             s.gdp->zero_all(execution_.dev[at(r)]->stream);
             // Small persistent operands.
-            s.scratch_backing = DeviceBuffer(
-                std::size_t(4) * (2 * T + 4) + 2 * std::size_t(config_.hidden_size) * T +
-                4 * std::size_t(config_.vocab_size / options.tp) * T + 8 * 256);
+            const std::int32_t P = options.chunks;
+            const std::int32_t L = options.mode == "tail" ? 1 : T; // tail computes no logits
+            s.scratch_backing =
+                DeviceBuffer(std::size_t(4) * (2 * T * P + 2 * P + 2) +
+                             2 * std::size_t(config_.hidden_size) * T * P +
+                             4 * std::size_t(config_.vocab_size / options.tp) * L + 8 * 256);
             DeviceArena scratch(DeviceSpan{s.scratch_backing.p, s.scratch_backing.bytes});
-            s.ids              = scratch.alloc(DType::I32, {T});
-            s.positions        = scratch.alloc(DType::I32, {T});
+            s.ids              = scratch.alloc(DType::I32, {T * P});
+            s.positions        = scratch.alloc(DType::I32, {T * P});
             s.table_row        = scratch.alloc(DType::I32, {1});
-            s.source_slot      = scratch.alloc(DType::I32, {1});
-            s.destination_slot = scratch.alloc(DType::I32, {1});
-            s.x_final          = scratch.alloc(DType::BF16, {dimension(config_.hidden_size), T});
-            s.logits           = scratch.alloc(
+            s.source_slot      = scratch.alloc(DType::I32, {P});
+            s.destination_slot = scratch.alloc(DType::I32, {P});
+            s.x_final = scratch.alloc(DType::BF16, {dimension(config_.hidden_size), T * P});
+            s.logits  = scratch.alloc(
                 DType::FP32,
-                {dimension(config_.vocab_size / static_cast<std::uint32_t>(options.tp)), T});
+                {dimension(config_.vocab_size / static_cast<std::uint32_t>(options.tp)), L});
             const std::int32_t row = s.row.row_index();
             CUDA_CHECK(ninfer::try_copy_to_device(s.table_row.data, &row, sizeof(row)));
             if (!options.serial) {
                 CUDA_CHECK(cudaStreamCreateWithFlags(&s.routed, cudaStreamNonBlocking));
                 CUDA_CHECK(cudaEventCreateWithFlags(&s.shortcut_ready, cudaEventDisableTiming));
                 CUDA_CHECK(cudaEventCreateWithFlags(&s.routed_ready, cudaEventDisableTiming));
+                for (cudaEvent_t& ready : s.pass_ready) {
+                    CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+                }
             }
         }
         plan_workspaces(capacity);
@@ -315,11 +394,18 @@ public:
                 (void)cudaStreamDestroy(s.routed);
                 (void)cudaEventDestroy(s.shortcut_ready);
                 (void)cudaEventDestroy(s.routed_ready);
+                for (const cudaEvent_t ready : s.pass_ready) { (void)cudaEventDestroy(ready); }
             }
         }
     }
 
     [[nodiscard]] const m5::TextConfig& config() const { return config_; }
+
+    // tp 2 with --chunks: the collectives through a HostExchange, whose lanes the exchanges of a
+    // pass overlap on, or as the driver's peer copies.
+    [[nodiscard]] bool has_exchange() const { return exchange_.has_value(); }
+
+    void use_exchange(bool on) { events_->attach_host_exchange(on ? &*exchange_ : nullptr); }
 
     [[nodiscard]] exec::M5TfDump* dump() const { return dump_.get(); }
 
@@ -344,87 +430,207 @@ public:
         slot_ = 0;
     }
 
-    // Runs `ids` at positions [first, first + n) (n <= block) and returns their logits FP32
-    // [n][V] (rank blocks concatenated).
+    // Runs `ids` at positions [first, first + n) and returns their logits FP32 [n][V] (rank blocks
+    // concatenated). Prefill: n <= block x chunks, more than a block as one pass of blocks.
     std::vector<std::vector<float>> step(const std::int32_t* ids, std::int32_t n,
                                          std::int32_t first, bool prefill) {
-        const int tp = options_.tp;
+        const int tp             = options_.tp;
+        const std::int32_t block = options_.block;
+        const std::int32_t count = (n + block - 1) / block;
+        if (count < 1 || count > options_.chunks || (count > 1 && !prefill)) {
+            throw std::invalid_argument("a step's columns do not fit its operands");
+        }
         std::array<exec::ForwardRank<WorkspaceArena>, 2> ranks{};
-        std::array<Tensor, 2> ids_t, x_t;
+        std::vector<exec::PassChunk> pass(static_cast<std::size_t>(count));
+        views_.assign(static_cast<std::size_t>(count), {});
         std::vector<std::int32_t> positions(static_cast<std::size_t>(n));
         for (std::int32_t i = 0; i < n; ++i) { positions[static_cast<std::size_t>(i)] = first + i; }
-        const std::int32_t source = slot_, destination = prefill ? 1 - slot_ : slot_;
+        const std::int32_t destination = prefill ? 1 - slot_ : slot_;
+        // The first chunk advances the state from its slot into the other one, the later ones
+        // advance that one in place.
+        std::vector<std::int32_t> sources(static_cast<std::size_t>(count), destination);
+        sources[0] = slot_;
+        const std::vector<std::int32_t> destinations(static_cast<std::size_t>(count), destination);
         for (int r = 0; r < tp; ++r) {
             auto& s = ranks_[static_cast<std::size_t>(r)];
             const ScopedCurrentDevice device(r);
             CUDA_CHECK(ninfer::try_copy_to_device(s.ids.data, ids, sizeof(std::int32_t) * n));
             CUDA_CHECK(ninfer::try_copy_to_device(s.positions.data, positions.data(),
                                                   sizeof(std::int32_t) * n));
-            CUDA_CHECK(ninfer::try_copy_to_device(s.source_slot.data, &source, 4));
-            CUDA_CHECK(ninfer::try_copy_to_device(s.destination_slot.data, &destination, 4));
-            positions_view_[at(r)] = s.positions.slice(0, 0, n).view({n, 1});
-            source_view_[at(r)]    = s.source_slot;
-            dest_view_[at(r)]      = s.destination_slot;
-            auto& rank             = ranks[at(r)];
-            rank.config            = &rank_config_;
-            rank.parameters        = &s.parameters;
-            rank.work              = s.work.get();
-            rank.routed_work       = s.routed_work.get();
-            rank.stream            = execution_.dev[at(r)]->stream;
-            if (s.routed != nullptr && !serial_) {
-                rank.routed = exec::RoutedStream{s.routed, s.shortcut_ready, s.routed_ready};
+            CUDA_CHECK(ninfer::try_copy_to_device(s.source_slot.data, sources.data(),
+                                                  sizeof(std::int32_t) * sources.size()));
+            CUDA_CHECK(ninfer::try_copy_to_device(s.destination_slot.data, destinations.data(),
+                                                  sizeof(std::int32_t) * destinations.size()));
+            for (std::int32_t i = 0; i < count; ++i) {
+                const std::int32_t begin = i * block;
+                const std::int32_t width = std::min(block, n - begin);
+                auto& chunk              = pass[static_cast<std::size_t>(i)];
+                auto& view               = views_[static_cast<std::size_t>(i)][at(r)];
+                view                     = {s.positions.slice(0, begin, width).view({width, 1}),
+                                            s.source_slot.slice(0, i, 1), s.destination_slot.slice(0, i, 1)};
+                auto& c                  = chunk.columns[at(r)];
+                c.width                  = width;
+                c.batch                  = 1;
+                c.cache_positions        = &view[0];
+                c.table_rows             = &s.table_row;
+                c.max_visible            = static_cast<std::uint32_t>(first + begin + width);
+                c.prefill                = prefill;
+                c.source_slot            = sources[static_cast<std::size_t>(i)];
+                c.destination_slot       = destination;
+                c.source_slots           = &view[1];
+                c.destination_slots      = &view[2];
+                c.first_position         = first + begin;
+                chunk.ids[at(r)]         = s.ids.slice(0, begin, width);
+                chunk.x_final[at(r)]     = s.x_final.slice(1, begin, width);
             }
-            rank.execution      = execution_.dev[at(r)]->execution_view();
-            rank.device         = r;
-            auto& c             = rank.columns;
-            c.width             = n;
-            c.batch             = 1;
-            c.cache_positions   = &positions_view_[at(r)];
-            c.table_rows        = &s.table_row;
-            c.max_visible       = static_cast<std::uint32_t>(first + n);
-            c.prefill           = prefill;
-            c.source_slot       = source;
-            c.destination_slot  = destination;
-            c.source_slots      = &source_view_[at(r)];
-            c.destination_slots = &dest_view_[at(r)];
-            c.first_position    = first;
-            rank.state.kv       = s.kv.get();
-            rank.state.linear   = s.gdp.get();
-            rank.state.taps     = r != 0      ? nullptr
-                                  : deferred_ ? static_cast<exec::ForwardTaps*>(deferred_.get())
-                                              : dump_.get();
-            ids_t[at(r)]        = s.ids.slice(0, 0, n);
-            x_t[at(r)]          = s.x_final.slice(1, 0, n);
+            auto& rank       = ranks[at(r)];
+            rank.config      = &rank_config_;
+            rank.parameters  = &s.parameters;
+            rank.work        = s.work.get();
+            rank.routed_work = s.routed_work.get();
+            rank.stream      = execution_.dev[at(r)]->stream;
+            if (s.routed != nullptr && !serial_) {
+                rank.routed =
+                    exec::RoutedStream{s.routed, s.shortcut_ready, s.routed_ready, s.pass_ready};
+            }
+            rank.execution    = execution_.dev[at(r)]->execution_view();
+            rank.device       = r;
+            rank.columns      = pass[0].columns[at(r)];
+            rank.state.kv     = s.kv.get();
+            rank.state.linear = s.gdp.get();
+            rank.state.taps   = r != 0      ? nullptr
+                                : deferred_ ? static_cast<exec::ForwardTaps*>(deferred_.get())
+                                            : dump_.get();
         }
         exec::ForwardCollectives collectives;
         if (tp == 2) { collectives = {&execution_, &*events_}; }
-        exec::Forward<WorkspaceArena> forward(config_, ranks, tp, collectives, 1, options_.block);
-        forward.run(ids_t, x_t);
+        exec::Forward<WorkspaceArena> forward(config_, ranks, tp, collectives, 1, block);
+        if (count == 1) {
+            forward.run(pass[0].ids, pass[0].x_final);
+        } else {
+            forward.run_pass(pass);
+        }
         slot_ = destination;
         const auto rows =
             static_cast<std::size_t>(config_.vocab_size / static_cast<std::uint32_t>(tp));
         std::vector<std::vector<float>> out(
             static_cast<std::size_t>(n), std::vector<float>(rows * static_cast<std::size_t>(tp)));
-        std::vector<float> host(rows * static_cast<std::size_t>(n));
-        for (int r = 0; r < tp; ++r) {
-            auto& s = ranks_[static_cast<std::size_t>(r)];
-            const ScopedCurrentDevice device(r);
-            const Weight& head = s.parameters.text.output_head.weight;
-            if (head.qtype != QType::BF16 || head.n != static_cast<std::int32_t>(rows) ||
-                head.payload_bytes != std::uint64_t(2) * rows * std::uint64_t(head.k)) {
-                throw std::runtime_error("the output head is not a contiguous BF16 [V/tp, H]");
-            }
-            Tensor logits(s.logits.data, DType::FP32, {head.n, n});
-            ops::head_f32(head, x_t[at(r)], logits, execution_.dev[at(r)]->stream);
-            CUDA_CHECK(cudaStreamSynchronize(execution_.dev[at(r)]->stream));
-            CUDA_CHECK(cudaMemcpy(host.data(), s.logits.data, host.size() * sizeof(float),
-                                  cudaMemcpyDeviceToHost));
-            for (std::size_t c = 0; c < static_cast<std::size_t>(n); ++c) {
-                std::copy_n(host.data() + c * rows, rows,
-                            out[c].data() + static_cast<std::size_t>(r) * rows);
+        for (std::int32_t i = 0; i < count; ++i) {
+            const auto begin         = static_cast<std::size_t>(i * block);
+            const std::int32_t width = pass[static_cast<std::size_t>(i)].columns[0].width;
+            std::vector<float> host(rows * static_cast<std::size_t>(width));
+            for (int r = 0; r < tp; ++r) {
+                auto& s = ranks_[static_cast<std::size_t>(r)];
+                const ScopedCurrentDevice device(r);
+                const Weight& head = s.parameters.text.output_head.weight;
+                if (head.qtype != QType::BF16 || head.n != static_cast<std::int32_t>(rows) ||
+                    head.payload_bytes != std::uint64_t(2) * rows * std::uint64_t(head.k)) {
+                    throw std::runtime_error("the output head is not a contiguous BF16 [V/tp, H]");
+                }
+                Tensor logits(s.logits.data, DType::FP32, {head.n, width});
+                ops::head_f32(head, pass[static_cast<std::size_t>(i)].x_final[at(r)], logits,
+                              execution_.dev[at(r)]->stream);
+                CUDA_CHECK(cudaStreamSynchronize(execution_.dev[at(r)]->stream));
+                CUDA_CHECK(cudaMemcpy(host.data(), s.logits.data, host.size() * sizeof(float),
+                                      cudaMemcpyDeviceToHost));
+                for (std::size_t c = 0; c < static_cast<std::size_t>(width); ++c) {
+                    std::copy_n(host.data() + c * rows, rows,
+                                out[begin + c].data() + static_cast<std::size_t>(r) * rows);
+                }
             }
         }
         if (deferred_) { deferred_->flush(execution_.dev[0]->stream); }
+        return out;
+    }
+
+    struct PromptTail {
+        std::vector<std::uint32_t> calls; // columns of each call
+        std::uint32_t last_chunk = 0;     // columns of the last chunk
+        // Per rank, BF16 [H]: the column the tail copy reads, and the last of the carried ones.
+        std::vector<std::vector<std::uint16_t>> read, end;
+    };
+
+    // The prompt `ids` from position 0 through TextContext::prefill_chunk, chunks of up to --block
+    // columns and up to `chunks` of them per pass, wider ones than `base` on a lent workspace (the
+    // session's own, which the calls leave unused then). The carried hidden columns are `base` wide
+    // and start as NaN.
+    PromptTail prompt_tail(const std::vector<std::int32_t>& ids, std::int32_t base,
+                           std::int32_t chunks) {
+        reset();
+        const int tp         = options_.tp;
+        const std::int32_t H = dimension(config_.hidden_size);
+        std::array<std::unique_ptr<exec::ProgramParameters>, 2> parameters;
+        std::array<DeviceBuffer, 2> backing;
+        std::array<Tensor, 2> carried;
+        std::array<DeviceSpan, 2> lent{};
+        exec::PromptWorkspacePlan plan{.base_chunk = base, .steps = {}};
+        plan.steps.push_back({.columns = options_.block});
+        for (int r = 0; r < tp; ++r) {
+            const ScopedCurrentDevice device(r);
+            auto& s             = ranks_[at(r)];
+            parameters[at(r)]   = std::make_unique<exec::ProgramParameters>(*model_, r);
+            carried[at(r)]      = Tensor(nullptr, DType::BF16, {H, base});
+            backing[at(r)]      = DeviceBuffer(carried[at(r)].bytes());
+            carried[at(r)].data = backing[at(r)].p;
+            CUDA_CHECK(cudaMemset(backing[at(r)].p, 0xFF, backing[at(r)].bytes));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            lent[at(r)] = DeviceSpan{s.work_backing.p, s.work_backing.bytes};
+        }
+        std::array<std::optional<LendingExperts>, 2> experts;
+        std::array<exec::RankExperts, 2> rank_experts;
+        for (int r = 0; r < tp; ++r) {
+            experts[at(r)].emplace(*parameters[at(r)], base, chunks, lent);
+            rank_experts[at(r)] = {&*experts[at(r)], experts[at(r)]->banks(),
+                                   r == 0 ? &plan : nullptr};
+        }
+        m5::RoundState io;
+        io.text_kv_table_row = ranks_[0].table_row;
+        std::optional<exec::TpExecution> peer;
+        if (tp == 2) {
+            auto& s = ranks_[1];
+            peer.emplace(exec::TpExecution{.execution         = &execution_,
+                                           .events            = &*events_,
+                                           .parameters        = parameters[1].get(),
+                                           .work              = s.work.get(),
+                                           .linear_attention  = s.gdp.get(),
+                                           .text_cache        = &s.kv->text_kv,
+                                           .text_kv_table_row = s.table_row,
+                                           .prefill_hidden    = carried[1],
+                                           .decoder           = s.kv.get(),
+                                           .experts           = &rank_experts[1]});
+        }
+        PromptTail out;
+        const std::vector<int> prompt(ids.begin(), ids.end());
+        for (std::uint32_t begin = 0; begin < prompt.size();) {
+            auto& s = ranks_[0];
+            exec::TextContext context(*execution_.dev[0], *parameters[0], *s.work,
+                                      {s.kv->text_kv, s.row.row_index()}, *s.gdp, io, carried[0],
+                                      static_cast<std::uint32_t>(options_.block), begin, {},
+                                      s.kv.get(), peer ? &*peer : nullptr);
+            context.set_experts(&rank_experts[0]);
+            context.set_linear_state_slots(slot_, 1 - slot_);
+            const auto result = context.prefill_chunk(
+                prompt, begin, static_cast<std::uint32_t>(prompt.size()) - begin, false);
+            if (result.processed_tokens == 0) { throw std::runtime_error("a call ran no column"); }
+            slot_ = 1 - slot_;
+            begin += result.processed_tokens;
+            out.calls.push_back(result.processed_tokens);
+            out.last_chunk = result.last_chunk_tokens;
+        }
+        for (int r = 0; r < tp; ++r) {
+            const ScopedCurrentDevice device(r);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const auto column = [&](std::int32_t index) {
+                std::vector<std::uint16_t> host(static_cast<std::size_t>(H));
+                const Tensor source = carried[at(r)].slice(1, index, 1);
+                CUDA_CHECK(
+                    cudaMemcpy(host.data(), source.data, source.bytes(), cudaMemcpyDeviceToHost));
+                return host;
+            };
+            out.read.push_back(
+                column(exec::carried_last_column(static_cast<std::int32_t>(out.last_chunk), base)));
+            out.end.push_back(column(base - 1));
+        }
         return out;
     }
 
@@ -473,7 +679,15 @@ private:
         for (int r = 0; r < options_.tp; ++r) {
             const ScopedCurrentDevice device(r);
             auto& s        = ranks_[at(r)];
-            s.work_backing = DeviceBuffer(m_bytes[at(r)] + (1U << 20));
+            s.work_backing = DeviceBuffer(
+                m_bytes[at(r)] + (1U << 20) +
+                static_cast<std::size_t>(options_.chunks - 1) *
+                    exec::prompt_pass_chunk_bytes(config_, options_.block, options_.tp) +
+                // tail: the first chunk's ids, positions and x_final too (prefill_chunk).
+                (options_.mode == "tail" ? (2 * std::size_t(config_.hidden_size) + 8) *
+                                                   static_cast<std::size_t>(options_.block) +
+                                               (1U << 20)
+                                         : 0));
             s.work =
                 std::make_unique<DeviceArena>(DeviceSpan{s.work_backing.p, s.work_backing.bytes});
             s.routed_backing = DeviceBuffer(r_bytes[at(r)] + (1U << 20));
@@ -489,11 +703,13 @@ private:
     std::unique_ptr<m5::Model> model_;
     m5::TextConfig config_, rank_config_;
     std::optional<ops::PeerEvents> events_;
+    std::optional<ops::HostExchange> exchange_;
     std::unique_ptr<exec::M5TfDump> dump_;
     std::unique_ptr<DeferredTaps> deferred_;
     bool serial_ = false;
     std::array<RankState, 2> ranks_;
-    std::array<Tensor, 2> positions_view_, source_view_, dest_view_;
+    // [chunk][rank]: the last step's positions, source and destination selectors.
+    std::vector<std::array<std::array<Tensor, 3>, 2>> views_;
     std::int32_t slot_ = 0;
 };
 
@@ -584,6 +800,97 @@ int two_stream(const Options& options) {
     }
     std::printf("two streams against the serial order at tp %d: %d/%d passes differ\n", options.tp,
                 failed, options.repeat);
+    return failed == 0 ? 0 : 1;
+}
+
+// The same ids block by block and in passes of --chunks blocks (Forward::run_pass): every tap and
+// every logit bit-identical; a pass continues the K/V and the GDP state of the one before it.
+int pass(const Options& options) {
+    if (options.out.empty() || options.chunks < 2) {
+        throw std::invalid_argument("pass needs --out and --chunks 2 or more");
+    }
+    const auto tokens = scored_tokens(options);
+    Options quiet     = options;
+    quiet.out.clear();
+    Session session(quiet, static_cast<std::uint32_t>(tokens.size()));
+    const auto into = [&](int columns, const std::filesystem::path& directory) {
+        session.reset();
+        session.set_dump(std::make_unique<exec::M5TfDump>(
+            directory, std::vector<bool>(session.config().num_blocks(), true)));
+        score_into(session, tokens, columns);
+        session.set_dump(nullptr);
+    };
+    into(options.block, options.out / "chunks");
+    int failed = 0;
+    for (const bool overlap : {false, true}) {
+        if (overlap) {
+            if (!session.has_exchange() ||
+                static_cast<std::size_t>(options.chunks) > exec::kPassOverlapChunks) {
+                break;
+            }
+            session.use_exchange(true);
+        }
+        for (int run = 0; run < options.repeat; ++run) {
+            into(options.block * options.chunks, options.out / "pass");
+            std::size_t files = 0;
+            const auto differ = compare_trees(options.out / "chunks", options.out / "pass", files);
+            std::printf("passes of %d blocks%s against single blocks at tp %d, run %d/%d: %zu "
+                        "files, %zu differ\n",
+                        options.chunks, overlap ? " with overlapped exchanges" : "", options.tp,
+                        run + 1, options.repeat, files, differ);
+            failed += differ != 0 || files == 0 ? 1 : 0;
+        }
+    }
+    return failed == 0 ? 0 : 1;
+}
+
+// A prompt whose last chunk is narrower than the first (--block columns), its chunks one per call
+// and in one pass: the carried hidden columns hold the same last column where the tail copy reads.
+int tail(const Options& options) {
+    constexpr std::int32_t kLast = 4100;                        // wide enough to join a pass
+    constexpr std::array<std::int32_t, 2> kCarried{4224, 4096}; // wider and narrower than kLast
+    static_assert(kLast >= exec::kM5StreamAheadColumns && kCarried[0] > kLast &&
+                  kCarried[1] < kLast);
+    if (options.chunks != 2 || options.block <= kCarried[0]) {
+        throw std::invalid_argument("tail needs --chunks 2 and --block above 4224");
+    }
+    const auto ids = scored_tokens(options);
+    if (ids.empty()) { throw std::invalid_argument("tail needs ids"); }
+    std::vector<std::int32_t> prompt(static_cast<std::size_t>(options.block + kLast));
+    for (std::size_t i = 0; i < prompt.size(); ++i) { prompt[i] = ids[i % ids.size()]; }
+    Session session(options, static_cast<std::uint32_t>(prompt.size()));
+    if (session.has_exchange()) { session.use_exchange(true); }
+    const std::vector<std::uint32_t> one_by_one{static_cast<std::uint32_t>(options.block), kLast};
+    const std::vector<std::uint32_t> together{static_cast<std::uint32_t>(options.block + kLast)};
+    // Whether every rank's column still holds the NaN the carried columns start with, or none does.
+    const auto untouched = [](const std::vector<std::vector<std::uint16_t>>& ranks, bool every) {
+        return std::all_of(ranks.begin(), ranks.end(), [&](const auto& column) {
+            return every == std::all_of(column.begin(), column.end(),
+                                        [](std::uint16_t x) { return x == 0xFFFF; });
+        });
+    };
+    int failed = 0;
+    for (const std::int32_t base : kCarried) {
+        const auto chunks = session.prompt_tail(prompt, base, 1);
+        const auto pass   = session.prompt_tail(prompt, base, 2);
+        // One call of all the columns is one pass: a chunk has at most --block of them.
+        const bool shape = chunks.calls == one_by_one && pass.calls == together &&
+                           chunks.last_chunk == kLast && pass.last_chunk == kLast;
+        const bool written   = untouched(chunks.read, false);
+        const bool same      = chunks.read == pass.read;
+        const bool misplaced = untouched(pass.read, true) && chunks.read == pass.end;
+        const bool expected  = options.misplaced && base > kLast ? misplaced : same;
+        std::printf("last column of a %d + %d prompt at tp %d, %d carried columns, %zu calls "
+                    "against %zu: %s%s\n",
+                    options.block, kLast, options.tp, base, chunks.calls.size(), pass.calls.size(),
+                    !shape      ? "not the expected chunks"
+                    : !written  ? "not written"
+                    : same      ? "identical"
+                    : misplaced ? "left at the end by the pass, not where the tail copy reads"
+                                : "different",
+                    shape && written && expected ? "" : " FAIL");
+        failed += shape && written && expected ? 0 : 1;
+    }
     return failed == 0 ? 0 : 1;
 }
 
@@ -727,8 +1034,12 @@ int main(int argc, char** argv) {
                 options.rows = value();
             } else if (arg == "--repeat") {
                 options.repeat = std::max(1, std::stoi(value()));
+            } else if (arg == "--chunks") {
+                options.chunks = std::max(1, std::stoi(value()));
             } else if (arg == "--deferred-taps") {
                 options.deferred = true;
+            } else if (arg == "--misplaced-tail") {
+                options.misplaced = true;
             } else if (arg == "--taps-blocks") {
                 std::stringstream list(value());
                 for (std::string item; std::getline(list, item, ',');) {
@@ -739,7 +1050,8 @@ int main(int argc, char** argv) {
                     << "usage: --artifact PATH --ids FILE [--mode score|generate] [--out DIR] "
                        "[--reference JSON] [--margin M] [--tp 1|2] [--block N] [--max-new N] "
                        "[--serial] [--embedding-host] [--taps-blocks B,B,...] "
-                       "[--rows all|default|last:N] [--repeat N] [--deferred-taps]\n";
+                       "[--rows all|default|last:N] [--repeat N] [--deferred-taps] "
+                       "[--misplaced-tail]\n";
                 return 2;
             }
         }
@@ -750,6 +1062,8 @@ int main(int argc, char** argv) {
         if (options.mode == "score") { return score(options); }
         if (options.mode == "generate") { return generate(options); }
         if (options.mode == "two-stream") { return two_stream(options); }
+        if (options.mode == "pass") { return pass(options); }
+        if (options.mode == "tail") { return tail(options); }
         std::cerr << "unknown mode " << options.mode << '\n';
         return 2;
     } catch (const std::exception& error) {

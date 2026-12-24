@@ -2,6 +2,7 @@
 
 #include "models/vision/sha256.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <exception>
@@ -257,6 +258,87 @@ PreparedMediaSet prepare_media(std::span<const MediaInput> inputs, const MediaGe
     stats.reused_patch_bytes            = cache_stats.reused_patch_bytes;
     stats.media_preprocess_work_seconds = cache_stats.build_seconds;
     return out;
+}
+
+std::vector<MediaInput> message_media(std::vector<ChatMessage>& messages,
+                                      std::span<const ChatRole> roles, std::string_view model,
+                                      const MediaLimits* limits) {
+    std::vector<MediaInput> inputs;
+    for (ChatMessage& message : messages) {
+        for (MessagePart& part : message.parts) {
+            if (part.kind != MessagePartKind::Media) { continue; }
+            if (limits == nullptr) {
+                throw std::invalid_argument("Vision is disabled for this Engine");
+            }
+            if (std::find(roles.begin(), roles.end(), message.role) == roles.end()) {
+                const bool tool =
+                    std::find(roles.begin(), roles.end(), ChatRole::Tool) != roles.end();
+                throw std::invalid_argument(std::string(model) + " takes images in user " +
+                                            (tool ? "and tool " : "") + "messages only");
+            }
+            inputs.push_back(MediaInput{
+                .modality = part.media.kind == MediaKind::Image ? Modality::Image : Modality::Video,
+                .bytes    = &part.media.bytes,
+                .resize_policy = part.media.image_resize_policy,
+            });
+        }
+    }
+    if (!inputs.empty()) {
+        try {
+            check_media_inputs(inputs, *limits);
+        } catch (const MediaError& error) { throw_request_error(error); }
+    }
+    return inputs;
+}
+
+std::vector<TokenId> expand_images(std::span<const TokenId> ids, TokenId placeholder,
+                                   std::span<Item> items, const MediaGeometry& geometry,
+                                   std::optional<TokenId> open, std::optional<TokenId> close) {
+    const auto placeholders = std::count(ids.begin(), ids.end(), placeholder);
+    if (std::cmp_not_equal(placeholders, items.size())) {
+        throw std::invalid_argument("the chat template renders " + std::to_string(placeholders) +
+                                    " image placeholders for " + std::to_string(items.size()) +
+                                    " images");
+    }
+    const auto merged_tokens = [&](const Item& item) {
+        return static_cast<std::size_t>(item.grid.temporal) * item.grid.height * item.grid.width /
+               patches_per_token(geometry);
+    };
+    std::size_t total = ids.size() + items.size() * ((open ? 1 : 0) + (close ? 1 : 0));
+    for (const Item& item : items) { total += merged_tokens(item) - 1; }
+    std::vector<TokenId> out;
+    out.reserve(total);
+    std::size_t next = 0;
+    for (const TokenId id : ids) {
+        if (id != placeholder) {
+            out.push_back(id);
+            continue;
+        }
+        Item& item              = items[next++];
+        const std::size_t count = merged_tokens(item);
+        if (open) { out.push_back(*open); }
+        item.token_spans = {{.begin = out.size(), .count = count}};
+        out.insert(out.end(), count, placeholder);
+        if (close) { out.push_back(*close); }
+    }
+    return out;
+}
+
+PromptPreparationStats preparation_stats(const MediaStats& media) noexcept {
+    return PromptPreparationStats{
+        .media_preprocess_seconds      = media.media_preprocess_seconds,
+        .media_preprocess_work_seconds = media.media_preprocess_work_seconds,
+        .media_items                   = media.media_items,
+        .media_bytes                   = media.media_bytes,
+        .raw_patches                   = media.raw_patches,
+        .vision_tokens                 = media.vision_tokens,
+        .patch_bytes                   = media.patch_bytes,
+        .media_cache_hits              = media.media_cache_hits,
+        .media_cache_misses            = media.media_cache_misses,
+        .media_singleflight_waits      = media.media_singleflight_waits,
+        .built_patch_bytes             = media.built_patch_bytes,
+        .reused_patch_bytes            = media.reused_patch_bytes,
+    };
 }
 
 std::size_t require_live_capacity(const MediaGeometry& geometry, std::uint64_t prompt_tokens,

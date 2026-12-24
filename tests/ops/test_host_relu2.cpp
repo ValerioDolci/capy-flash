@@ -17,9 +17,9 @@ using namespace ninfer;
 using namespace ninfer::test;
 using namespace ninfer::test::relu2;
 using ninfer::ops::host::HostCpuPool;
+using ninfer::ops::host::HostMoeJob;
 using ninfer::ops::host::HostRelu2Executor;
 using ninfer::ops::host::HostRelu2Isa;
-using ninfer::ops::host::HostRelu2Job;
 using ninfer::ops::host::HostRelu2Layer;
 
 namespace {
@@ -64,7 +64,7 @@ std::vector<float> run(HostRelu2Isa isa, int members, const HostBank& bank, cons
     std::vector<std::uint16_t> x(r.x.size());
     for (std::size_t i = 0; i < x.size(); ++i) { x[i] = f32_to_bf16(r.x[i]); }
     std::vector<float> out(static_cast<std::size_t>(tokens) * H, -7.0F);
-    const HostRelu2Job job{tokens, K, x.data(), host_ids.data(), r.weights.data(), out.data()};
+    const HostMoeJob job{tokens, K, x.data(), host_ids.data(), r.weights.data(), out.data()};
     executor.run(bank.layer, job);
     return out;
 }

@@ -1,7 +1,9 @@
 #pragma once
 
+#include "models/prompt_end.h"
 #include "models/vision/prefill_session.h"
 #include "ninfer/types.h"
+#include "runtime/contract/row_constraint.h"
 
 #include <array>
 #include <cstdint>
@@ -14,9 +16,13 @@ namespace ninfer {
 struct ExecutionContext;
 }
 
+namespace ninfer::models::lanes {
+struct TpTransportStatus;
+}
+
 namespace ninfer::models::inkling2 {
 
-struct TpTransportStatus;
+using lanes::TpTransportStatus;
 
 namespace execution {
 class Parameters;
@@ -57,12 +63,14 @@ public:
     [[nodiscard]] virtual bool drafts(std::uint32_t lane) const noexcept = 0;
     // One ordinary decode step of every row in one forward: row b runs tokens[b] at positions[b]
     // on lane lanes[b] (distinct lanes, each with its last committed token not yet executed) and
-    // returns the token chosen from its logits with select[b] and the penalty history generated[b].
+    // returns the token chosen from its logits with select[b] and the penalty history generated[b],
+    // among those constraints[b] admits (null, or no constraints at all: every token).
     [[nodiscard]] virtual std::vector<TokenId>
     decode_rows(std::span<const std::uint32_t> lanes, std::span<const TokenId> tokens,
                 std::span<const std::uint32_t> positions,
                 std::span<const ResolvedSamplingParameters* const> select,
-                std::span<const std::span<const TokenId>> generated) = 0;
+                std::span<const std::span<const TokenId>> generated,
+                std::span<runtime::RowConstraint* const> constraints = {}) = 0;
     // The anchor image of lane `lane`: the state that a position-ordered resume cannot rebuild
     // from the global K/V (the local rings and the convolution tails), copied on every rank.
     // restore_image puts it back; the global K/V stay where they are, since positions at or after
@@ -70,12 +78,19 @@ public:
     virtual void save_image(std::uint32_t lane)    = 0;
     virtual void restore_image(std::uint32_t lane) = 0;
     // Runs tokens [position, position + tokens.size()) of the lane through the forward. With
-    // `select`, returns the token chosen from the logits of the last one. With `vision`, the
+    // `select`, returns the token chosen from the logits of the last one, among those `constraint`
+    // (optional) admits, and with `end` also leaves there what those logits are. With `vision`, the
     // tokens' Vision chunk (PrefillSession::prepare_chunk), the rows of its item among the tokens
     // take the item's merged embeddings.
     [[nodiscard]] virtual std::optional<TokenId>
     prefill(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
-            const ResolvedSamplingParameters* select, const vision::Chunk* vision = nullptr) = 0;
+            const ResolvedSamplingParameters* select, const vision::Chunk* vision = nullptr,
+            runtime::RowConstraint* constraint = nullptr, PromptEnd* end = nullptr) = 0;
+    // The token prefill() returns, with `select` and `constraint`, after the prompt that left
+    // `end`. No lane changes.
+    [[nodiscard]] virtual TokenId choose(const PromptEnd& end,
+                                         const ResolvedSamplingParameters& select,
+                                         runtime::RowConstraint* constraint) = 0;
     // With the Vision tower (SequenceLayout::vision): the Vision prefill of a prompt of
     // `prompt_tokens` tokens whose items are `items` with their `payloads` (both kept by the
     // caller while the session lives) and whose prefill reads the items of `uses`. The tower
@@ -87,11 +102,13 @@ public:
                  std::size_t prompt_tokens, std::vector<vision::UseSpan> uses) = 0;
     // Runs the lane's committed tokens not yet executed (the last generated one, after forced
     // control tokens all of them) from `position` and returns the token chosen from the logits of
-    // the last; `generated` are the lane's committed output tokens (the penalties' counts).
+    // the last, among those `constraint` (optional) admits; `generated` are the lane's committed
+    // output tokens (the penalties' counts).
     [[nodiscard]] virtual TokenId decode(std::uint32_t lane, std::span<const TokenId> tokens,
                                          std::uint32_t position,
                                          const ResolvedSamplingParameters& select,
-                                         std::span<const TokenId> generated) = 0;
+                                         std::span<const TokenId> generated,
+                                         runtime::RowConstraint* constraint = nullptr) = 0;
     // The drafts per speculative round, 0 without a drafter.
     [[nodiscard]] virtual std::uint32_t draft_tokens() const noexcept = 0;
     // Whether the execution holds both of the artifact's drafters (--spec auto): speculate() then
@@ -103,7 +120,8 @@ public:
     // `frontier` and `extent` (0 .. draft_tokens()) of the drafter's proposals verified in one
     // call; returns the licensed tokens (accepted proposals, then the correction or bonus), all
     // executed except the last, which is the next anchor. The drafter's context follows. A greedy
-    // `select` accepts on the device (the argmax prefix); otherwise every column j in turn takes
+    // `select` accepts on the device (the argmax prefix) unless `constraint` (optional) refuses
+    // one of its tokens; otherwise every column j in turn takes
     // the token the decode step's Host sampler draws at position frontier + j, with `generated`
     // and the tokens taken before it as the penalties' history, and the round stops at the first
     // token that is not the column's proposal: each token is the one an ordinary decode step
@@ -112,7 +130,7 @@ public:
     [[nodiscard]] virtual std::vector<TokenId>
     speculate(std::uint32_t lane, TokenId anchor, std::uint32_t frontier, std::uint32_t extent,
               const ResolvedSamplingParameters& select, std::span<const TokenId> generated,
-              SpeculativeBackend drafter) = 0;
+              SpeculativeBackend drafter, runtime::RowConstraint* constraint = nullptr) = 0;
     // After speculate(), when only the first `committed` licensed tokens are kept: the state
     // holds frontier + committed positions instead.
     virtual void settle(std::uint32_t lane, std::uint32_t committed) = 0;

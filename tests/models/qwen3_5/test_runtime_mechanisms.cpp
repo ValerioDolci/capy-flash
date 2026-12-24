@@ -4,10 +4,10 @@
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/program/vision_control.h"
 
-#include "models/qwen3_5/program/prefix_identity.h"
-#include "models/qwen3_5/program/planning/prompt_steps.h"
-#include "models/qwen3_5/program/planning/rebuild_work.h"
-#include "models/qwen3_5/program/context_work.h"
+#include "models/context/storage/prefix_identity.h"
+#include "models/context/planning/prompt_steps.h"
+#include "models/context/planning/rebuild_work.h"
+#include "models/context/planning/context_work.h"
 
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/gdn_gating_proj.h"
@@ -30,8 +30,9 @@
 
 namespace {
 
-namespace q36    = ninfer::models::qwen3_5;
-namespace vision = ninfer::models::vision;
+namespace q36     = ninfer::models::qwen3_5;
+namespace context = ninfer::models::context;
+namespace vision  = ninfer::models::vision;
 
 int failures = 0;
 
@@ -304,6 +305,7 @@ void test_vision_control() {
 
 q36::PreparedPromptData identity_prompt(std::uint8_t digest_byte = 1) {
     q36::PreparedPromptData prompt;
+    prompt.geometry    = context::PromptGeometry::MRoPE;
     prompt.token_ids   = {10, 248056, 248056, 11};
     prompt.token_types = {0, static_cast<std::uint8_t>(vision::Modality::Image),
                           static_cast<std::uint8_t>(vision::Modality::Image), 0};
@@ -338,54 +340,54 @@ void append_text_token(q36::PreparedPromptData& prompt, ninfer::TokenId token,
 void test_prefix_identity() {
     q36::PreparedPromptData original    = identity_prompt();
     std::vector<ninfer::TokenId> ledger = original.token_ids;
-    q36::detail::ResidentPrefixIdentity resident;
-    q36::detail::PrefixShortlistDigests digests;
-    resident.reserve(16);
+    context::ResidentPrefixIdentity resident;
+    context::PrefixShortlistDigests digests;
+    resident.reserve(16, context::PromptGeometry::MRoPE);
     resident.assign(original);
     digests.reserve(16);
     digests.assign(original);
 
-    expect(q36::detail::prefix_matches(original, ledger, resident, original.token_ids.size()),
+    expect(context::prefix_matches(original, ledger, resident, original.token_ids.size()),
            "identical multimodal prefix identity");
 
     q36::PreparedPromptData changed_media = identity_prompt(2);
-    expect(!q36::detail::prefix_matches(changed_media, ledger, resident,
-                                        changed_media.token_ids.size()),
-           "different media content must not reuse placeholder tokens");
-    expect(q36::detail::prefix_matches(changed_media, ledger, resident, 1),
+    expect(
+        !context::prefix_matches(changed_media, ledger, resident, changed_media.token_ids.size()),
+        "different media content must not reuse placeholder tokens");
+    expect(context::prefix_matches(changed_media, ledger, resident, 1),
            "media wholly after the frontier does not affect prefix identity");
-    expect(!q36::detail::prefix_matches(original, ledger, resident, 2),
+    expect(!context::prefix_matches(original, ledger, resident, 2),
            "frontier must not divide one Vision item");
 
     q36::PreparedPromptData changed_position = identity_prompt();
     changed_position.positions[0] += 1;
-    expect(!q36::detail::prefix_matches(changed_position, ledger, resident,
-                                        changed_position.token_ids.size()),
+    expect(!context::prefix_matches(changed_position, ledger, resident,
+                                    changed_position.token_ids.size()),
            "different MRoPE positions must not reuse resident state");
 
     q36::PreparedPromptData changed_decomposition              = identity_prompt();
     changed_decomposition.identity.rewrite_execution_frontiers = {1};
-    expect(!q36::detail::prefix_matches(changed_decomposition, ledger, resident,
-                                        changed_decomposition.token_ids.size()),
+    expect(!context::prefix_matches(changed_decomposition, ledger, resident,
+                                    changed_decomposition.token_ids.size()),
            "different GDN execution decomposition must not reuse resident state");
     changed_decomposition.identity.rewrite_execution_frontiers = {4};
-    expect(q36::detail::prefix_matches(changed_decomposition, ledger, resident, 3),
+    expect(context::prefix_matches(changed_decomposition, ledger, resident, 3),
            "execution decomposition wholly after the frontier changed prefix identity");
 
     q36::PreparedPromptData resident_future              = identity_prompt();
     resident_future.identity.rewrite_execution_frontiers = {1, 4};
-    q36::detail::ResidentPrefixIdentity resident_with_future;
+    context::ResidentPrefixIdentity resident_with_future;
     resident_with_future.assign(resident_future);
     q36::PreparedPromptData incoming_future              = identity_prompt();
     incoming_future.identity.rewrite_execution_frontiers = {1, 3};
-    expect(q36::detail::prefix_matches(incoming_future, ledger, resident_with_future, 1),
+    expect(context::prefix_matches(incoming_future, ledger, resident_with_future, 1),
            "resident execution decomposition after the frontier changed prefix identity");
-    expect(!q36::detail::prefix_matches(incoming_future, ledger, resident_with_future, 3),
+    expect(!context::prefix_matches(incoming_future, ledger, resident_with_future, 3),
            "different execution decomposition inside the frontier reused resident state");
 
-    q36::detail::PrefixShortlistDigests future_digest;
+    context::PrefixShortlistDigests future_digest;
     future_digest.assign(resident_future);
-    q36::detail::PrefixShortlistDigests incoming_digest;
+    context::PrefixShortlistDigests incoming_digest;
     incoming_digest.assign(incoming_future);
     expect(future_digest.at(1) == incoming_digest.at(1),
            "future execution boundaries changed an earlier content shortlist");
@@ -397,11 +399,11 @@ void test_prefix_identity() {
     const std::array<ninfer::TokenId, 1> generated{12};
     digests.append_generated(generated, original.rope_delta);
     append_text_token(original, 12, 4);
-    q36::detail::PrefixShortlistDigests rebuilt;
+    context::PrefixShortlistDigests rebuilt;
     rebuilt.assign(original);
     expect(digests.at(ledger.size()) == rebuilt.at(ledger.size()),
            "incremental generated-token shortlist diverged from a full rebuild");
-    expect(q36::detail::prefix_matches(original, ledger, resident, ledger.size()),
+    expect(context::prefix_matches(original, ledger, resident, ledger.size()),
            "generated multimodal continuation identity");
 
     q36::PreparedPromptData accepted_rebuild = identity_prompt();
@@ -409,8 +411,8 @@ void test_prefix_identity() {
     const std::span<const ninfer::TokenId> accepted(proposed.data(), 2);
     std::vector<ninfer::TokenId> accepted_ledger = accepted_rebuild.token_ids;
     accepted_ledger.insert(accepted_ledger.end(), accepted.begin(), accepted.end());
-    q36::detail::ResidentPrefixIdentity accepted_resident;
-    q36::detail::PrefixShortlistDigests accepted_digests;
+    context::ResidentPrefixIdentity accepted_resident;
+    context::PrefixShortlistDigests accepted_digests;
     accepted_resident.assign(accepted_rebuild);
     accepted_digests.assign(accepted_rebuild);
     accepted_resident.append_generated(accepted.size(), accepted_rebuild.rope_delta, 1);
@@ -418,10 +420,10 @@ void test_prefix_identity() {
     append_text_token(accepted_rebuild, accepted[0], 4);
     append_text_token(accepted_rebuild, accepted[1], 5);
     accepted_rebuild.identity.rewrite_execution_frontiers = {5};
-    q36::detail::PrefixShortlistDigests rebuilt_accepted_digests;
+    context::PrefixShortlistDigests rebuilt_accepted_digests;
     rebuilt_accepted_digests.assign(accepted_rebuild);
-    expect(q36::detail::prefix_matches(accepted_rebuild, accepted_ledger, accepted_resident,
-                                       accepted_ledger.size()) &&
+    expect(context::prefix_matches(accepted_rebuild, accepted_ledger, accepted_resident,
+                                   accepted_ledger.size()) &&
                accepted_digests.at(accepted_ledger.size()) ==
                    rebuilt_accepted_digests.at(accepted_ledger.size()),
            "accepted generated prefix and rebuilt history formed different cache identities");
@@ -430,11 +432,11 @@ void test_prefix_identity() {
     resident.truncate(prompt_only.token_ids.size());
     digests.truncate(prompt_only.token_ids.size());
     ledger.resize(prompt_only.token_ids.size());
-    q36::detail::PrefixShortlistDigests prompt_digest;
+    context::PrefixShortlistDigests prompt_digest;
     prompt_digest.assign(prompt_only);
     expect(digests.at(ledger.size()) == prompt_digest.at(ledger.size()),
            "truncated shortlist did not restore the original frontier digest");
-    expect(q36::detail::prefix_matches(prompt_only, ledger, resident, ledger.size()),
+    expect(context::prefix_matches(prompt_only, ledger, resident, ledger.size()),
            "truncated multimodal continuation identity");
 }
 
@@ -442,14 +444,14 @@ void test_rebuild_work_prompt_frontier_boundary() {
     constexpr std::uint32_t prompt_tokens = 100;
     constexpr std::uint32_t prefill_chunk = 2048;
     std::uint32_t tail_begin              = 0;
-    q36::runtime_support::include_rebuild_boundary(tail_begin, prompt_tokens, prompt_tokens);
+    context::include_rebuild_boundary(tail_begin, prompt_tokens, prompt_tokens);
     expect(tail_begin == prompt_tokens,
            "prompt-frontier rebuild boundary was not retained for continuation growth");
 
     ninfer::runtime::PrefillWork work =
         ninfer::runtime::make_prefill_work(0, prompt_tokens, 0, 0, prefill_chunk);
-    q36::runtime_support::advance_segmented_rebuild_work(work, tail_begin, prompt_tokens,
-                                                         prompt_tokens + 1, prefill_chunk);
+    context::advance_segmented_rebuild_work(work, tail_begin, prompt_tokens, prompt_tokens + 1,
+                                            prefill_chunk);
     const ninfer::runtime::PrefillWork exact =
         ninfer::runtime::make_prefill_work(0, prompt_tokens + 1, 0, 0, prefill_chunk);
     expect(work.chunks == 2 && work.tokens == exact.tokens &&
@@ -472,7 +474,7 @@ std::uint32_t prompt_steps(std::uint32_t prompt_tokens, const std::vector<std::u
         const std::uint32_t segment = end - cursor;
         const bool equal_widths     = routed && lent(steps) >= prefill_chunk;
         const std::uint32_t tokens =
-            q36::runtime_support::prompt_step_tokens(segment, prefill_chunk, equal_widths);
+            context::prompt_step_tokens(segment, prefill_chunk, equal_widths);
         if (tokens == 0 || tokens > segment || tokens > prefill_chunk) {
             expect(false, "a prompt step is empty, crosses a capture or exceeds a chunk");
             return 0;
@@ -549,22 +551,21 @@ void test_prompt_steps_within_service_projection() {
 
 // An underflow report names the accounting step and the dimension that disagreed.
 void test_resource_difference_names_the_failing_ledger() {
-    q36::detail::PhysicalResources held;
+    context::PhysicalResources held;
     held.device.main_kv_pages = 513;
     held.device.state_slots   = 2;
-    q36::detail::PhysicalResources taken;
+    context::PhysicalResources taken;
     taken.device.main_kv_pages = 1730;
     std::string message;
     try {
-        (void)q36::detail::checked_resource_difference(held, taken, "capture active entitlement");
+        (void)context::checked_resource_difference(held, taken, "capture active entitlement");
     } catch (const std::logic_error& error) { message = error.what(); }
-    expect(message ==
-               "Qwen3.5 resource subtraction underflow in capture active entitlement (Main KV "
-               "pages 513 - 1730)",
+    expect(message == "resource subtraction underflow in capture active entitlement (Main KV "
+                      "pages 513 - 1730)",
            "resource underflow names its ledger and dimension");
     taken.device.main_kv_pages = 500;
-    const q36::detail::PhysicalResources remaining =
-        q36::detail::checked_resource_difference(held, taken, "capture active entitlement");
+    const context::PhysicalResources remaining =
+        context::checked_resource_difference(held, taken, "capture active entitlement");
     expect(remaining.device.main_kv_pages == 13 && remaining.device.state_slots == 2,
            "covered resource difference is exact");
 }

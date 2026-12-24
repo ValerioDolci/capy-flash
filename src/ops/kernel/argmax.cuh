@@ -6,6 +6,8 @@
 // Algorithm assumptions: one CTA reduces each blockDim.x-row tile and an atomic
 // winner selects the exact value/lower-id maximum per column.
 
+#include "ops/common/pdl_launch.cuh"
+
 #include <cuda_bf16.h>
 #include <cstdint>
 #include <climits>
@@ -90,6 +92,17 @@ __launch_bounds__(kArgmaxBlock) __global__
     }
 
     if (threadIdx.x == 0) { out[t] = indices[0]; }
+}
+
+// The tiled reduction's starting winners: row 0 of each column. A kernel rather than a memset,
+// whose graph node costs the stream several microseconds between two kernels.
+__global__ void argmax_clear_kernel(std::int32_t* out, std::int32_t count) {
+    detail::pdl_enter();
+    const auto stride = static_cast<std::int32_t>(gridDim.x * blockDim.x);
+    for (auto t = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x); t < count;
+         t += stride) {
+        out[t] = 0;
+    }
 }
 
 __launch_bounds__(kArgmaxBlock) __global__

@@ -58,7 +58,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--rope-original-max-position N` | the native window YaRN scales from (Hugging Face `original_max_position_embeddings`), used only when `--rope-yarn-factor` > 1 | `262144` |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--prompt-lookup` | with `--spec mtp`: prompt lookup ([below](#prompt-lookup)). A one-request round may verify up to 8 tokens copied from an earlier repeat of the request's own text instead of the MTP's drafts | off |
-| `--adaptive-draft N` | with `--spec mtp` or `--spec dflash2`: adaptive draft window ([below](#adaptive-draft-window)). MTP: the MTP drafts up to N (1..7) tokens and a one-request round verifies the window its drafts' probabilities and the measured round costs favour. DFlash2: a one-request round drafts and verifies up to N (1..15) tokens, as many as the row's recent acceptance and the measured round costs favour. `--draft-tokens` stays the window of the other rounds | off |
+| `--adaptive-draft N` | with `--spec mtp` or `--spec dflash2`, or `auto` on Muse Glimmer: adaptive draft window ([below](#adaptive-draft-window)). MTP: the MTP drafts up to N (1..7) tokens and a one-request round verifies the window its drafts' probabilities and the measured round costs favour. DFlash2: a one-request round drafts and verifies up to N (1..15) tokens, as many as the row's recent acceptance (on Muse Glimmer also the drafts' scores) and the measured round costs favour. `--draft-tokens` stays the window of the other rounds | off |
 | `--round-columns N` | with `--spec mtp`: column budget of a round of several requests (1..64). When `--draft-tokens` + 1 columns each would pass N, every request in the round verifies the widest window that fits (N / requests columns, never below one draft) and the MTP drafts only what that window verifies; one-request rounds are unchanged. Each narrower width has CUDA Graphs of its own for the batch sizes that use it (more startup time and graph memory). A narrower window is a different verifier batch, so greedy text can differ from a run without it. `--profile 35b-a3b` sets 8 | `0` (off) |
 | `--loopcd off\|hidden\|logits\|adaptive` | Inkling 2 only ([LoopCD](capy-flash.md#on-inkling-2-mini)): contrastive decoding against the state after an earlier pass of the looped core. `adaptive` (the recommended mode): a second coda (its own K/V) and head read the state after pass B, and the soft-capped logits become c + W (1 - (p1 - p2)) (c - c_B), with p1, p2 each step's two largest probabilities, for greedy, sampling and the drafter's verification; it costs 6 visits of 48, a second output head and the K/V of one more global layer. For experiments only, not validated: `logits` (the same with a fixed W) and `hidden` (before the coda, the last pass's output and core block states s become s + W (s - s_B)) | off |
 | `--loopcd-omega W` | strength W of `--loopcd` (`0..4`; the largest with `adaptive`); 0 is off. `hidden` and `logits` need it | `0.5` with `adaptive` |
@@ -70,10 +70,10 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--vision` | enable media input and load Vision GPU allocations | off |
 | `--no-vision` | turn Vision off, also dropping a profile's `--vision-device`, `--max-vision-tokens` and `--max-prompt-vision-tokens` (the 27B profiles turn Vision on) | Vision off unless `--vision` |
 | `--vision-device N` | CUDA device that holds the Vision tower and encodes; one of `--devices` at `--tp 2`; see [Two GPUs](#two-gpus) | `--device` |
-| `--max-vision-tokens N` | merged Vision tokens of one image or video item (`64..16384`); larger media are resized and the encode workspace is planned for `N` | `16384`; Inkling 2 `4096` |
-| `--max-prompt-vision-tokens N` | merged Vision tokens of all images and videos in one prompt, at least `--max-vision-tokens`; a prompt over it gets HTTP 400 `media_budget_exceeded` (an agent that resends a screenshot every turn reaches the default in a long session). One prompt at `N` holds `N` x 12 KiB of prepared patches (Inkling 2: `N` x 9,600 bytes), which `--media-live-mib` must fit (checked at startup; the default 2,048 MiB holds 174,762, for Inkling 2 223,696), and a higher `N` lets fewer prompts prepare media at the same time | `32768` |
+| `--max-vision-tokens N` | merged Vision tokens of one image or video item (`64..16384`); larger media are resized and the encode workspace is planned for `N` | `16384`; Inkling 2 and Muse Glimmer `4096` |
+| `--max-prompt-vision-tokens N` | merged Vision tokens of all images and videos in one prompt, at least `--max-vision-tokens`; a prompt over it gets HTTP 400 `media_budget_exceeded` (an agent that resends a screenshot every turn reaches the default in a long session). One prompt at `N` holds `N` x 12 KiB of prepared patches (Inkling 2: `N` x 9,600 bytes, Muse Glimmer: `N` x 9,408), which `--media-live-mib` must fit (checked at startup; the default 2,048 MiB holds 174,762, for Inkling 2 223,696, for Muse Glimmer 228,261), and a higher `N` lets fewer prompts prepare media at the same time | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
-| `--no-tp-mailbox` | keep the captured `--tp 2` all-reduces on cross-device copies; see [Two GPUs](#two-gpus) | mailbox on without P2P |
+| `--no-tp-mailbox` | keep the captured `--tp 2` all-reduces on cross-device copies; see [Two GPUs](#two-gpus) | mailbox on |
 | `--embedding-host` | keep the token embedding table in one copy in pinned host memory that every GPU reads in place over PCIe, instead of one copy per GPU: frees its VRAM (1.18 GiB per GPU for Qwen3.8-27B, 0.86 GiB for Inkling 2 Mini, and 0.19 GiB more for the codebooks of Inkling's DFlash2 drafter, which go there too) for the KV pool, identical results; see [Two GPUs](#two-gpus) | off |
 | `--host-pinned-max-gib G` | keep at most `G` GiB of the host-mapped weights (Flash-Next expert banks) page-locked; the banks of the least used layers beyond it stay in pageable RAM (CPU reads them in place, GPU copies go through a pinned staging ring, no prefill streaming for them); slower where pageable, and on long prompts the tokens can differ from a fully pinned run (the CPU computes those layers' experts instead of streaming them). Unset: the whole page-locked allocation is tried first and the fallback starts only if the driver refuses it (Windows WDDM / WSL2). With `--kv-ram-active` its Host KV planes count in the limit (the weights keep the rest page-locked). `NINFER_HOST_PINNED_MAX_GIB` also sets it | no limit |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
@@ -311,8 +311,7 @@ have no peer access. In CUDA Graph decode, an all-reduce of one request's activa
 state across the verified columns) instead runs one kernel per GPU that exchanges the two halves
 through a small pinned host mailbox, which costs far less than the staged copies' event chain;
 wider multi-request payloads keep the copies. Both transports give identical results.
-The mailbox is used only when the two GPUs have no peer access (the P2P line of the startup log
-says which); with direct P2P the copies stay the transport. `--no-tp-mailbox` keeps every
+The mailbox is used with or without direct P2P between the two GPUs. `--no-tp-mailbox` keeps every
 all-reduce on the copies, for comparison. If a mailbox exchange ever waits too long for the other
 GPU (under WSL2 it occasionally does while serving), the two ranks' results have diverged: the
 requests that were running fail with HTTP 503 (`service_unavailable`, an error event on a stream
@@ -482,6 +481,10 @@ without `--prompt-lookup`; the windows follow measured round times, so two runs 
 The lookup widths have their own one-request CUDA Graphs (more startup time and graph memory).
 
 ## Adaptive draft window
+
+On Muse Glimmer (`--spec dflash2` or `auto`, N in 1..15) the width never changes the text: see
+[Choosing the width](../maintainer/glimmer-model.md#choosing-the-width---adaptive-draft-n). The rest of this section is
+about the other models.
 
 `--adaptive-draft N` (with `--spec mtp`, N in 1..7 and at least `--draft-tokens`): the MTP layer states each draft's probability; for a one-request round
 the policy verifies the window of `--draft-tokens`+1..N+1 tokens with the most expected committed

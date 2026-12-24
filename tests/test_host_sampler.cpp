@@ -2,11 +2,15 @@
 //   - the noise follows the standard Gumbel distribution;
 //   - over many positions, and over many seeds, the drawn tokens follow the distribution the
 //     contract defines (an FP64 oracle written here) and no token outside the filters is drawn; so
-//     do the tokens of the sampler with one uniform per position against the cumulative
-//     distribution (cumulative_sampler, the draw of Inkling 2's Host sampler), and the two samples
-//     do not differ from each other;
+//     do the tokens drawn with one uniform per position against the cumulative distribution
+//     (HostDraw::InverseCdf), and the two samples do not differ from each other;
+//   - the tokens of HostDraw::InverseCdf are those of cumulative_sampler, token by token, with
+//     penalties, masks and ties;
 //   - tokens of consecutive positions are independent;
 //   - temperature 0 is the best token after the penalties, the lowest id on ties;
+//   - an allowed mask is the same choice as forbidding the other tokens' logits;
+//   - candidates that hold the best tokens, in any order, are the same choice as the whole column,
+//     with either draw;
 //   - two score sets with the same noise agree as often as the closed form says.
 
 #include "core/gumbel_noise.h"
@@ -38,7 +42,8 @@ void check(bool ok, const std::string& what) {
     }
 }
 
-// The same filters with one uniform per position against the cumulative distribution.
+// The contract of HostDraw::InverseCdf written apart: the same filters, and one uniform per
+// position against the cumulative distribution.
 TokenId cumulative_sampler(std::span<const float> logits,
                            const ResolvedSamplingParameters& sampling,
                            std::span<const TokenId> generated, std::uint32_t position, int cap) {
@@ -246,20 +251,23 @@ void frequencies() {
         const auto expected = distribution(logits, c, kCap);
         const auto drawn    = check_frequencies(
             c.name + ", positions", expected,
-            [&](std::uint32_t i) { return sample_host(logits, c.sampling, c.generated, i, kCap); },
+            [&](std::uint32_t i) {
+                return sample_host(logits, c.sampling, c.generated, i, {kCap});
+            },
             kDraws);
         check_frequencies(
             c.name + ", seeds", expected,
             [&](std::uint32_t i) {
                 ResolvedSamplingParameters sampling = c.sampling;
                 sampling.seed                       = i;
-                return sample_host(logits, sampling, c.generated, 1234, kCap);
+                return sample_host(logits, sampling, c.generated, 1234, {kCap});
             },
             kDraws);
         const auto cumulative = check_frequencies(
             c.name + ", cumulative", expected,
             [&](std::uint32_t i) {
-                return cumulative_sampler(logits, c.sampling, c.generated, i, kCap);
+                return sample_host(logits, c.sampling, c.generated, i,
+                                   {kCap, HostDraw::InverseCdf});
             },
             kDraws);
         check_same(c.name + ", both", drawn, cumulative);
@@ -278,8 +286,8 @@ void consecutive_positions() {
     check_frequencies(
         "consecutive positions", pairs,
         [&](std::uint32_t i) {
-            return sample_host(logits, c.sampling, {}, 2 * i, 64) * 4 +
-                   sample_host(logits, c.sampling, {}, 2 * i + 1, 64);
+            return sample_host(logits, c.sampling, {}, 2 * i, {64}) * 4 +
+                   sample_host(logits, c.sampling, {}, 2 * i + 1, {64});
         },
         200000);
 }
@@ -309,9 +317,120 @@ void temperature_zero() {
                 best       = TokenId(v);
             }
         }
-        check(sample_host(logits, sampling, generated, std::uint32_t(round), 64) == best,
+        check(sample_host(logits, sampling, generated, std::uint32_t(round), {64}) == best,
               "temperature 0 is not the best token");
     }
+}
+
+void allowed_tokens() {
+    std::mt19937 engine(6);
+    for (int round = 0; round < 600; ++round) {
+        // 397: the mask's last word is partly outside the vocabulary.
+        std::vector<float> logits = make_logits(engine(), 397, 6.0F);
+        std::vector<TokenId> generated;
+        for (int i = 0; i < 40; ++i) { generated.push_back(TokenId(engine() % logits.size())); }
+        ResolvedSamplingParameters sampling{.temperature      = round % 3 == 0 ? 0.0F : 0.9F,
+                                            .top_k            = int(engine() % 65),
+                                            .top_p            = round % 2 == 0 ? 0.9F : 1.0F,
+                                            .min_p            = 0.02F,
+                                            .presence_penalty = 0.5F,
+                                            .seed             = engine()};
+        const unsigned share = round % 5 == 0 ? 64U : 2U;
+        std::vector<std::uint32_t> mask((logits.size() + 31U) / 32U, 0U);
+        mask.back()                  = ~0U << (logits.size() % 32U); // bits of no token
+        std::vector<float> forbidden = logits;
+        const std::size_t kept       = engine() % logits.size();
+        for (std::size_t v = 0; v < logits.size(); ++v) {
+            if (v == kept || engine() % share == 0U) {
+                mask[v / 32U] |= 1U << (v % 32U);
+            } else {
+                forbidden[v] = -INFINITY;
+            }
+        }
+        check(sample_host(logits, sampling, generated, std::uint32_t(round), {64}, mask) ==
+                  sample_host(forbidden, sampling, generated, std::uint32_t(round), {64}),
+              "the allowed mask is not the same choice as forbidden logits");
+    }
+}
+
+void cumulative_draws() {
+    std::mt19937 engine(8);
+    int differ_from_gumbel = 0;
+    for (int round = 0; round < 3000; ++round) {
+        std::vector<float> logits = make_logits(engine(), 397, 6.0F);
+        if (round % 2 == 0) { // many ties, also across the ranking's end
+            for (float& value : logits) { value = std::round(value * 8) / 8; }
+        }
+        std::vector<TokenId> generated;
+        for (int i = 0; i < 40; ++i) { generated.push_back(TokenId(engine() % logits.size())); }
+        const ResolvedSamplingParameters sampling{
+            .temperature       = round % 11 == 0 ? 0.0F : 0.3F * float(1 + round % 5),
+            .top_k             = int(engine() % 25),
+            .top_p             = round % 3 == 0 ? 1.0F : 0.9F,
+            .min_p             = round % 4 == 0 ? 0.05F : 0.0F,
+            .presence_penalty  = round % 5 < 2 ? 0.5F : 0.0F,
+            .frequency_penalty = round % 5 == 1 ? 0.25F : 0.0F,
+            .seed              = (std::uint64_t(engine()) << 32U) | engine()};
+        std::vector<std::uint32_t> mask;
+        std::vector<float> admitted = logits;
+        if (round % 3 == 1) {
+            mask.assign((logits.size() + 31U) / 32U, 0U);
+            const std::size_t kept = engine() % logits.size();
+            for (std::size_t v = 0; v < logits.size(); ++v) {
+                if (v == kept || engine() % 4U == 0U) {
+                    mask[v / 32U] |= 1U << (v % 32U);
+                } else {
+                    admitted[v] = -INFINITY;
+                }
+            }
+        }
+        const auto position = std::uint32_t(engine() % 100000);
+        const HostSamplerRule rule{20, HostDraw::InverseCdf};
+        const TokenId token  = sample_host(logits, sampling, generated, position, rule, mask);
+        const TokenId wanted = sampling.temperature > 0.0F
+                                   ? cumulative_sampler(admitted, sampling, generated, position, 20)
+                                   : sample_host(logits, sampling, generated, position, {20}, mask);
+        check(token == wanted, "round " + std::to_string(round) +
+                                   ": the cumulative draw is another token than its contract's");
+        differ_from_gumbel +=
+            token != sample_host(logits, sampling, generated, position, {20}, mask);
+    }
+    check(differ_from_gumbel > 300, "the two draws give the same tokens");
+}
+
+void candidates() {
+    std::mt19937 engine(7);
+    for (int round = 0; round < 600; ++round) {
+        std::vector<float> logits = make_logits(engine(), 500, 6.0F);
+        if (round % 2 == 0) { // many ties, also across the ranking's end
+            for (float& value : logits) { value = std::round(value * 8) / 8; }
+        }
+        for (std::size_t v = round % 7; v < logits.size(); v += 7) { logits[v] = -INFINITY; }
+        // The two rules in use.
+        const HostSamplerRule rule = round % 4 < 2 ? HostSamplerRule{64, HostDraw::Gumbel}
+                                                   : HostSamplerRule{20, HostDraw::InverseCdf};
+        const int cap              = rule.max_candidates;
+        const ResolvedSamplingParameters sampling{.temperature = round % 3 == 0 ? 0.0F : 0.9F,
+                                                  .top_k       = int(engine() % 80),
+                                                  .top_p       = round % 8 < 4 ? 0.9F : 1.0F,
+                                                  .min_p       = 0.02F,
+                                                  .seed        = engine()};
+        std::vector<float> order = logits;
+        std::sort(order.begin(), order.end(), std::greater<>());
+        const float threshold = order[std::size_t(cap - 1 + round % 40)];
+        std::vector<std::pair<TokenId, float>> kept;
+        for (std::size_t v = 0; v < logits.size(); ++v) {
+            if (logits[v] >= threshold) { kept.emplace_back(TokenId(v), logits[v]); }
+        }
+        std::shuffle(kept.begin(), kept.end(), engine);
+        check(samples_from_candidates(sampling) &&
+                  sample_host_candidates(kept, sampling, std::uint32_t(round), rule) ==
+                      sample_host(logits, sampling, {}, std::uint32_t(round), rule),
+              "the candidates are not the same choice as the whole column");
+    }
+    check(!samples_from_candidates({.presence_penalty = 0.5F}) &&
+              !samples_from_candidates({.frequency_penalty = 0.5F}),
+          "penalties need the whole column");
 }
 
 // Two score sets p, q drawn with the same noise agree on token y with probability
@@ -336,7 +455,7 @@ void shared_draws() {
     constexpr std::uint32_t kDraws = 200000;
     std::uint32_t agreed           = 0;
     for (std::uint32_t i = 0; i < kDraws; ++i) {
-        agreed += sample_host(p, sampling, {}, i, 64) == sample_host(q, sampling, {}, i, 64);
+        agreed += sample_host(p, sampling, {}, i, {64}) == sample_host(q, sampling, {}, i, {64});
     }
     const double rate = double(agreed) / kDraws;
     std::printf("  same noise: agree %.4f (closed form %.4f); the most likely token %.4f\n", rate,
@@ -352,6 +471,9 @@ int main() {
     frequencies();
     consecutive_positions();
     temperature_zero();
+    allowed_tokens();
+    cumulative_draws();
+    candidates();
     shared_draws();
     std::printf("%s host sampler\n", failures == 0 ? "OK" : "FAIL");
     return failures == 0 ? 0 : 1;

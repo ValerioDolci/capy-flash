@@ -1,5 +1,5 @@
 #include "core/layout.h"
-#include "models/qwen3_5/state/state_image.h"
+#include "models/context/storage/state_image.h"
 
 #include <cstdint>
 #include <iostream>
@@ -7,7 +7,7 @@
 
 namespace {
 
-namespace q36 = ninfer::models::qwen3_5;
+namespace context = ninfer::models::context;
 
 int failures = 0;
 
@@ -17,8 +17,8 @@ void expect(bool condition, std::string_view message) {
     std::cerr << "FAIL: " << message << '\n';
 }
 
-q36::StateImageDeviceLayout plan(bool dflash) {
-    q36::StateImageSpec spec{
+context::StateImageDeviceLayout plan(bool dflash) {
+    context::StateImageSpec spec{
         .linear =
             {
                 .layers         = 2,
@@ -33,18 +33,18 @@ q36::StateImageDeviceLayout plan(bool dflash) {
         .hidden = 7,
     };
     if (dflash) {
-        spec.dflash_local =
-            q36::DFlashLocalStateSpec{.layers = 2, .capacity = 17, .kv_heads = 2, .head_dim = 4};
+        spec.dflash_local = context::DFlashLocalStateSpec{
+            .layers = 2, .capacity = 17, .kv_heads = 2, .head_dim = 4};
     }
     ninfer::LayoutBuilder builder;
-    return q36::plan_state_image_device_pool(builder, spec);
+    return context::plan_state_image_device_pool(builder, spec);
 }
 
 } // namespace
 
 int main() {
-    const q36::StateImageDeviceLayout common = plan(false);
-    const auto common_work                   = q36::state_image_transfer_work(common.host);
+    const context::StateImageDeviceLayout common = plan(false);
+    const auto common_work                       = context::state_image_transfer_work(common.host);
     expect(common_work.payload_bytes == common.host.linear_conv.bytes +
                                             common.host.linear_recurrent.bytes +
                                             common.host.continuation_hidden.bytes,
@@ -52,9 +52,9 @@ int main() {
     expect(common_work.copy_operations == 2 * common.host.spec.linear.layers + 1,
            "common StateImage work does not match physical CUDA copies");
 
-    const q36::StateImageDeviceLayout dflash = plan(true);
-    const auto full_work                     = q36::state_image_transfer_work(dflash.host);
-    const auto local_work                    = q36::dflash_local_transfer_work(dflash.host);
+    const context::StateImageDeviceLayout dflash = plan(true);
+    const auto full_work                         = context::state_image_transfer_work(dflash.host);
+    const auto local_work                        = context::dflash_local_transfer_work(dflash.host);
     const std::uint64_t local_bytes =
         2ULL * dflash.host.dflash_local_layer_bytes * dflash.host.spec.dflash_local->layers;
     expect(local_work.payload_bytes == local_bytes &&

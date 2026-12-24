@@ -17,5 +17,9 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/tp.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/tp2/exchange_prefetch.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/state/decoder_state.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/state/shared_host_arena.cpp"
 )
+
+include("${CMAKE_CURRENT_LIST_DIR}/frontend_sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/experts_sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/program_sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/engine_sources.cmake")

@@ -208,6 +208,30 @@ std::string smaller_request_hint(std::uint32_t max_concurrency, std::uint32_t ma
     return hint;
 }
 
+std::string kv_capacity_hint(
+    const KvCapacityPolicy& policy, const SequenceCapacityCurve& curve,
+    std::span<const std::size_t> available_runtime_bytes_per_rank, std::uint32_t max_concurrency,
+    std::uint32_t max_context,
+    const std::function<void(const KvCapacityPolicy&, std::uint32_t, std::uint32_t)>& resolve) {
+    std::string hint = smaller_capacity_hint(policy, curve, available_runtime_bytes_per_rank);
+    if (!hint.empty()) { return hint; }
+    const bool explicit_capacity = policy.mode == KvCapacityMode::Explicit;
+    const auto fits              = [&](std::uint32_t lanes, std::uint32_t context) {
+        try {
+            resolve(explicit_capacity ? KvCapacityPolicy::explicit_capacity(context) : policy,
+                    lanes, context);
+            return true;
+        } catch (const std::exception&) { return false; }
+    };
+    // An explicit capacity refused for another reason than the memory of its context.
+    if (fits(max_concurrency, max_context)) { return {}; }
+    hint = smaller_request_hint(max_concurrency, max_context, curve.main_page_tokens, fits);
+    if (explicit_capacity && !hint.empty()) {
+        hint += ", with --kv-capacity equal to --max-context";
+    }
+    return hint;
+}
+
 std::uint32_t widest_fitting(std::span<const std::uint32_t> candidates, std::uint32_t max_context,
                              const std::function<bool(std::uint32_t)>& fits) {
     if (candidates.empty()) { throw std::invalid_argument("no prefill chunk to choose from"); }

@@ -1,9 +1,9 @@
 #include "models/mistral5/frontend/tokenizer.h"
 
-#include "text/unicode.h"
+#include "text/utf8_stream.h"
+#include "text/word_split.h"
 
 #include <nlohmann/json.hpp>
-#include <utf8proc/utf8proc.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -18,13 +18,7 @@
 namespace ninfer::models::mistral5::frontend {
 namespace {
 
-using Json    = nlohmann::json;
-namespace uni = ninfer::text::unicode_internal;
-
-// The tekken pre-tokenization of tekken.json (config.pattern); tekken_word_end below is this
-// expression written out, and the loader requires the exact text.
-constexpr std::string_view kTekkenSplitPattern =
-    R"tekken([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)tekken";
+using Json = nlohmann::json;
 
 // The chat template and the output parser are those of tokenizer version v15.
 constexpr std::string_view kTekkenVersion = "v15";
@@ -80,148 +74,6 @@ std::string base64_decode(std::string_view text) {
     return out;
 }
 
-// Character classes of the tekken expression, one bit each.
-enum CharClass : std::uint8_t {
-    kLetter  = 1U << 0U, // \p{L}
-    kNumber  = 1U << 1U, // \p{N}
-    kUpper   = 1U << 2U, // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
-    kLower   = 1U << 3U, // [\p{Ll}\p{Lm}\p{Lo}\p{M}]
-    kSpace   = 1U << 4U, // \s: the Unicode White_Space property
-    kNewline = 1U << 5U, // [\r\n]
-};
-
-bool is_white_space(std::int32_t cp) noexcept {
-    return (cp >= 0x09 && cp <= 0x0d) || cp == 0x20 || cp == 0x85 || cp == 0xa0 || cp == 0x1680 ||
-           (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f ||
-           cp == 0x205f || cp == 0x3000;
-}
-
-std::uint8_t char_class(std::int32_t cp) noexcept {
-    std::uint8_t bits = 0;
-    switch (utf8proc_category(cp)) {
-    case UTF8PROC_CATEGORY_LU:
-    case UTF8PROC_CATEGORY_LT:
-        bits = kLetter | kUpper;
-        break;
-    case UTF8PROC_CATEGORY_LL:
-        bits = kLetter | kLower;
-        break;
-    case UTF8PROC_CATEGORY_LM:
-    case UTF8PROC_CATEGORY_LO:
-        bits = kLetter | kUpper | kLower;
-        break;
-    case UTF8PROC_CATEGORY_MN:
-    case UTF8PROC_CATEGORY_MC:
-    case UTF8PROC_CATEGORY_ME:
-        bits = kUpper | kLower;
-        break;
-    case UTF8PROC_CATEGORY_ND:
-    case UTF8PROC_CATEGORY_NL:
-    case UTF8PROC_CATEGORY_NO:
-        bits = kNumber;
-        break;
-    default:
-        break;
-    }
-    if (is_white_space(cp)) { bits |= kSpace; }
-    if (cp == '\r' || cp == '\n') { bits |= kNewline; }
-    return bits;
-}
-
-struct ClassifiedText {
-    std::vector<std::size_t> offsets; // byte offset of each codepoint, plus text.size()
-    std::vector<std::uint8_t> classes;
-    std::vector<std::int32_t> values;
-
-    explicit ClassifiedText(std::string_view input) {
-        for (std::size_t offset = 0; offset < input.size();) {
-            const uni::CodepointSpan cp =
-                uni::utf8_codepoint_at(input, offset, "Tokenizer::encode input");
-            offsets.push_back(offset);
-            classes.push_back(char_class(cp.value));
-            values.push_back(cp.value);
-            offset += cp.length;
-        }
-        offsets.push_back(input.size());
-    }
-
-    [[nodiscard]] std::size_t size() const noexcept { return classes.size(); }
-
-    [[nodiscard]] bool has(std::size_t i, std::uint8_t bits) const noexcept {
-        return i < classes.size() && (classes[i] & bits) != 0;
-    }
-
-    [[nodiscard]] std::size_t run(std::size_t i, std::uint8_t bits) const noexcept {
-        while (has(i, bits)) { ++i; }
-        return i;
-    }
-};
-
-// [^\r\n\p{L}\p{N}]
-bool prefix_class(const ClassifiedText& t, std::size_t i) noexcept {
-    return i < t.size() && !t.has(i, kNewline | kLetter | kNumber);
-}
-
-// [^\s\p{L}\p{N}]
-bool punctuation_class(const ClassifiedText& t, std::size_t i) noexcept {
-    return i < t.size() && !t.has(i, kSpace | kLetter | kNumber);
-}
-
-// Codepoint index after the tekken match starting at codepoint `begin`. The alternatives are tried
-// in order, each with the backtracking of the leftmost-first regex engine resolved in closed form.
-std::size_t tekken_word_end(const ClassifiedText& t, std::size_t begin) {
-    const std::size_t prefixed = begin + 1;
-    // 1: P? [Lu Lt Lm Lo M]* [Ll Lm Lo M]+
-    for (const bool use_prefix : {true, false}) {
-        if (use_prefix && !prefix_class(t, begin)) { continue; }
-        const std::size_t start = use_prefix ? prefixed : begin;
-        const std::size_t upper = t.run(start, kUpper);
-        if (t.has(upper, kLower)) { return t.run(upper, kLower); }
-        for (std::size_t k = upper; k > start; --k) {
-            if (t.has(k - 1, kLower)) { return k; }
-        }
-    }
-    // 2: P? [Lu Lt Lm Lo M]+ [Ll Lm Lo M]*
-    for (const bool use_prefix : {true, false}) {
-        if (use_prefix && !prefix_class(t, begin)) { continue; }
-        const std::size_t start = use_prefix ? prefixed : begin;
-        const std::size_t upper = t.run(start, kUpper);
-        if (upper > start) { return t.run(upper, kLower); }
-    }
-    // 3: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})): the run of digits splits in threes from its end,
-    // the first group taking the remainder (4: \p{N}{1,2} is never reached).
-    if (t.has(begin, kNumber)) {
-        const std::size_t digits = t.run(begin, kNumber) - begin;
-        return begin + (digits - 1) % 3 + 1;
-    }
-    // 5: ' '? [^\s\p{L}\p{N}]+ [\r\n/]*
-    {
-        std::size_t start = begin;
-        if (t.values[begin] == ' ' && punctuation_class(t, prefixed)) { start = prefixed; }
-        if (punctuation_class(t, start)) {
-            std::size_t end = start;
-            while (punctuation_class(t, end)) { ++end; }
-            while (end < t.size() && (t.has(end, kNewline) || t.values[end] == '/')) { ++end; }
-            return end;
-        }
-    }
-    // 6: \s*[\r\n]+   7: \s+(?!\S)   8: \s+
-    if (t.has(begin, kSpace)) {
-        const std::size_t end = t.run(begin, kSpace);
-        for (std::size_t k = end; k > begin; --k) {
-            if (t.has(k - 1, kNewline)) { return k; }
-        }
-        if (end == t.size() || end - begin == 1) { return end; }
-        return end - 1;
-    }
-    // Every codepoint matches one alternative; kept for a character outside all classes.
-    return prefixed;
-}
-
-bool is_stop_token_id(std::span<const int> stop_token_ids, int id) {
-    return std::find(stop_token_ids.begin(), stop_token_ids.end(), id) != stop_token_ids.end();
-}
-
 ReasoningEffortSettings parse_reasoning_effort(const Json& root) {
     ReasoningEffortSettings settings;
     if (!root.contains("model_settings_builder") || root["model_settings_builder"].is_null()) {
@@ -264,7 +116,8 @@ Tokenizer::Tokenizer(std::string_view tekken_json) {
     }
     if (!root.is_object()) { reject("the document must be an object"); }
     const Json& config = field(root, "config", Json::value_t::object);
-    if (field(config, "pattern", Json::value_t::string).get<std::string>() != kTekkenSplitPattern) {
+    if (field(config, "pattern", Json::value_t::string).get<std::string>() !=
+        text::kTekkenWords.pattern) {
         reject("config.pattern is not the tekken pre-tokenization this tokenizer implements");
     }
     version_ = field(config, "version", Json::value_t::string).get<std::string>();
@@ -420,20 +273,15 @@ void Tokenizer::append_piece(std::vector<int>& out, std::string_view piece) cons
 
 bool Tokenizer::append_ordinary(std::vector<int>& ids, std::string_view text,
                                 std::size_t max_tokens) const {
-    if (text.empty()) { return ids.size() < max_tokens; }
-    const ClassifiedText classified(text);
+    text::WordSplitter words(text, text::kTekkenWords);
     std::vector<int> word_tokens;
-    for (std::size_t begin = 0; begin < classified.size();) {
-        const std::size_t end       = tekken_word_end(classified, begin);
-        const std::string_view word = text.substr(
-            classified.offsets[begin], classified.offsets[end] - classified.offsets[begin]);
+    for (std::string_view word = words.next(); !word.empty(); word = words.next()) {
         word_tokens.clear();
         append_piece(word_tokens, word);
         for (const int token : word_tokens) {
             if (ids.size() >= max_tokens) { return false; }
             ids.push_back(token);
         }
-        begin = end;
     }
     return ids.size() < max_tokens;
 }
@@ -478,32 +326,24 @@ std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options)
     return ids;
 }
 
-std::string Tokenizer::decode(std::span<const int> ids, DecodeOptions options) const {
-    std::string text;
-    const std::size_t terminal_stop_index =
-        (!ids.empty() && is_stop_token_id(options.stop_token_ids, ids.back())) ? ids.size() - 1
-                                                                               : ids.size();
-    for (std::size_t i = 0; i < ids.size(); ++i) {
-        if (i == terminal_stop_index) { continue; }
-        text += decode_token_bytes(ids[i], options.skip_special_tokens);
-    }
+std::string Tokenizer::decode(std::span<const int> ids, text::DecodeOptions options) const {
     text::Utf8Stream utf8;
-    std::string valid = utf8.push(text);
+    std::string valid = utf8.push(text::decoded_bytes(*this, ids, options));
     valid += utf8.finish();
     return valid;
 }
 
-DecodedTokenView Tokenizer::decoded_token(int id) const {
+text::DecodedTokenView Tokenizer::decoded_token(int id) const {
     if (!is_valid_token(id)) {
         throw std::out_of_range("Tokenizer::decode token id " + std::to_string(id) +
                                 " is outside loaded vocabulary");
     }
-    return DecodedTokenView{.bytes   = decoded_token_bytes_[static_cast<std::size_t>(id)],
-                            .special = is_special_token(id)};
+    return text::DecodedTokenView{.bytes   = decoded_token_bytes_[static_cast<std::size_t>(id)],
+                                  .special = is_special_token(id)};
 }
 
 std::string_view Tokenizer::decode_token_bytes(int id, bool skip_special_tokens) const {
-    const DecodedTokenView token = decoded_token(id);
+    const text::DecodedTokenView token = decoded_token(id);
     return skip_special_tokens && token.special ? std::string_view{} : token.bytes;
 }
 
@@ -534,13 +374,5 @@ bool Tokenizer::is_valid_token(int id) const noexcept {
 bool Tokenizer::has_exact_token_domain(std::size_t size) const noexcept {
     return decoded_token_bytes_.size() == size;
 }
-
-std::string TokenStreamDecoder::push(int id, bool skip_special_tokens) {
-    return push_bytes(tokenizer_->decode_token_bytes(id, skip_special_tokens));
-}
-
-std::string TokenStreamDecoder::push_bytes(std::string_view bytes) { return utf8_.push(bytes); }
-
-std::string TokenStreamDecoder::finish() { return utf8_.finish(); }
 
 } // namespace ninfer::models::mistral5::frontend

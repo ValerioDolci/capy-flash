@@ -436,8 +436,28 @@ std::int64_t HostMoeMailbox::now_ns() noexcept {
     return static_cast<std::int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
 }
 
-HostMoeMailbox::HostMoeMailbox(HostMoeMailboxConfig config, std::vector<HostExpertLayer> layers)
-    : config_(std::move(config)), layers_(std::move(layers)) {
+HostExpertService host_moe_service(std::vector<HostExpertLayer> layers) {
+    HostExpertService service;
+    service.layers = static_cast<std::int32_t>(layers.size());
+    service.start =
+        [layers = std::move(layers)](HostCpuPool& pool,
+                                     const HostMoeMailboxConfig& c) -> HostExpertService::Run {
+        HostMoeExecutor::Options options = c.executor;
+        options.gguf_only = std::all_of(layers.begin(), layers.end(), [](const HostExpertLayer& l) {
+            return l.format == HostExpertFormat::Gguf;
+        });
+        auto executor     = std::make_shared<HostMoeExecutor>(pool, c.hidden, c.intermediate,
+                                                              c.max_tokens, c.top_k, options);
+        return
+            [&layers, executor = std::move(executor)](std::int32_t layer, const HostMoeJob& job) {
+                return executor->run(layers[static_cast<std::size_t>(layer)], job);
+            };
+    };
+    return service;
+}
+
+HostMoeMailbox::HostMoeMailbox(HostMoeMailboxConfig config, HostExpertService experts)
+    : config_(std::move(config)), experts_(std::move(experts)) {
     if (const char* v = std::getenv("NINFER_HOST_GGUF_BIG_GATHER"); v != nullptr && *v != 0) {
         config_.executor.gguf_big_gather = std::atoi(v) != 0; // hybrid Intel, AVX2
     }
@@ -464,8 +484,8 @@ HostMoeMailbox::HostMoeMailbox(HostMoeMailboxConfig config, std::vector<HostExpe
         }
     }
     const auto& c = config_;
-    if (c.layers <= 0 || static_cast<std::size_t>(c.layers) != layers_.size() || c.max_tokens < 1 ||
-        c.top_k < 1 || c.top_k > 16 || c.hidden <= 0 || c.hidden % 8 || c.cpus.empty()) {
+    if (c.layers <= 0 || c.layers != experts_.layers || c.max_tokens < 1 || c.top_k < 1 ||
+        c.top_k > 16 || c.hidden <= 0 || c.hidden % 8 || c.cpus.empty()) {
         throw std::invalid_argument("host MoE mailbox: invalid configuration");
     }
     const auto T = static_cast<std::size_t>(c.max_tokens);
@@ -971,7 +991,7 @@ std::int64_t HostMoeMailbox::calibrate_clock(cudaStream_t stream, int rounds) co
     return best;
 }
 
-void HostMoeMailbox::serve(HostMoeExecutor& executor, std::int32_t layer) {
+void HostMoeMailbox::serve(const HostExpertService::Run& run, std::int32_t layer) {
     const SlotView v = slot(layer);
     HostMoeTraceRecord r;
     r.seen_ns = now_ns();
@@ -986,7 +1006,7 @@ void HostMoeMailbox::serve(HostMoeExecutor& executor, std::int32_t layer) {
     HostMoeCallStats st;
     if (any) {
         const HostMoeJob job{r.tokens, config_.top_k, v.x, v.ids, v.alpha, v.out};
-        st        = executor.run(layers_[static_cast<std::size_t>(layer)], job);
+        st        = run(layer, job);
         r.experts = st.experts;
         r.pairs   = st.pairs;
         served_experts_.fetch_add(st.experts, std::memory_order_relaxed);
@@ -1099,13 +1119,7 @@ void HostMoeMailbox::service() {
     std::int32_t layer = 0;
     try {
         HostCpuPool pool(config_.cpus);
-        HostMoeExecutor::Options executor_options = config_.executor;
-        executor_options.gguf_only =
-            std::all_of(layers_.begin(), layers_.end(), [](const HostExpertLayer& l) {
-                return l.format == HostExpertFormat::Gguf;
-            });
-        HostMoeExecutor executor(pool, config_.hidden, config_.intermediate, config_.max_tokens,
-                                 config_.top_k, executor_options);
+        const HostExpertService::Run run = experts_.start(pool, config_);
         started_.store(1, std::memory_order_release);
         using clock         = std::chrono::steady_clock;
         auto last           = clock::now();
@@ -1145,7 +1159,7 @@ void HostMoeMailbox::service() {
                 }
                 continue;
             }
-            serve(executor, found);
+            serve(run, found);
             served   = found;
             layer    = (found + 1) % config_.layers;
             last     = clock::now();

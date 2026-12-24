@@ -57,7 +57,8 @@ order differs between the two.
 
 Mistral 5 (NemoChonk Nano) reads none of these variables: its validation knobs are
 `EngineOptions::validation` ([Mistral 5 model](../maintainer/mistral5-model.md#validating-a-change)), and the
-`NINFER_TP_*` and `NINFER_HOST_TIER_RAM_GUARD` switches below apply to the Qwen models.
+`NINFER_TP_*` switches below apply to the Qwen models. `NINFER_HOST_TIER_RAM_GUARD` and `NINFER_LEASE_DEBUG`
+belong to the context store both families use.
 
 ## 3. Performance switches (adopted defaults; unset = production behaviour)
 
@@ -78,7 +79,7 @@ CPU expert executor (all bit-identical by construction):
 | `NINFER_QWEN4_FILL_SM` | thread blocks (unset = off) | Expert cache fills are copied by a kernel of N blocks that reads the host bank in place, instead of the copy engine; bounds the reads in flight so small PCIe reads (TP exchange, CPU partials) do not wait behind a fill. | performance | same bits |
 | `NINFER_QWEN4_FILL_PUBLISH_LAG` | `-1` (default), `1`, `2`, `3` | When an expert cache copy is published. `-1`: at the first window after the copy completed, so which experts the GPU holds, and which ones the CPU computes with another rounding, follows copy speed. `1`: at the window fixed when the copy was issued (the next one for a copy issued inside a window, the one after for a copy issued between windows), which waits for it if needed, so the residency, and the greedy text, depend on the routing alone; `2`, `3` publish one or two windows later. With `1`..`3` the server's start-up warm-up request is greedy too, and the early reclaim of lent layers waits for its refill. | performance | residency (tokens may change) |
 | `NINFER_TP_EXCHANGE_PREFETCH_KIB` | KiB (12288), `0` = off | `--tp 2`: prefetch window of the decode exchange buffers. In the Qwen4Exp hyper-connection block the next layer's mixer prefetch takes up to half the L2 whatever the value; there the value bounds only the router and shared-expert prefetch, and `0` switches the block's prefetch off. | performance | same bits |
-| `NINFER_TP_XIN_KERNEL` | unset / `1` (on, default), `0` (off: the copy engine) | `--tp 2` on a pair without peer access: the receive leg of the prefill exchange (MoE output and mixer output projection) is read from the peer's pinned buffer by a 16-block kernel on a stream of the device's greatest priority instead of a host-to-device copy, so it does not queue behind streamed expert weights on the copy engine. Pieces that are not 16-byte aligned keep the copy; a pair with peer access keeps the copy. | performance | same bits |
+| `NINFER_TP_XIN_KERNEL` | unset / `1` (on, default), `0` (off: the copy engine) | `--tp 2` on a pair without peer access: the receive leg of the prefill exchange (MoE output and mixer output projection; NemoChonk: every eager exchange while its prefill streams experts) is read from the peer's pinned buffer by a 16-block kernel on a stream of the device's greatest priority instead of a host-to-device copy, so it does not queue behind streamed expert weights on the copy engine. Pieces that are not 16-byte aligned keep the copy; a pair with peer access keeps the copy. | performance | same bits |
 
 ### Opt-in, off by default
 

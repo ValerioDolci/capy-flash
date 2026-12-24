@@ -23,8 +23,9 @@
 // expects next and of the layer it served last (a layer called in several slices of <= max_tokens
 // positions publishes several times; all slots after a quiet millisecond, so an aborted window
 // cannot desynchronize it), clears it,
-// runs HostMoeExecutor on the slot, writes active[l] and its FP32 partial, then done[l] = 1. It
-// spins while requests are recent and backs off to 50 us sleeps after `idle_ms` without one.
+// runs the expert service on the slot (HostExpertService: the executor of the layer's weight
+// format), writes active[l] and its FP32 partial, then done[l] = 1. It spins while requests are
+// recent and backs off to 50 us sleeps after `idle_ms` without one.
 //
 // Flags are binary and reset by the GPU before every doorbell (FreeToken's protocol,
 // cpu_moe_ext.cpp
@@ -44,6 +45,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -133,7 +135,7 @@ struct HostMoeMailboxConfig {
     // Sets executor.gguf_fine when the pool, once NINFER_HOST_MOE_CPUS is applied, holds both
     // big and small cores of a hybrid CPU (tp 2: HostMoeExecutor::Options::gguf_fine).
     bool gguf_fine_on_hybrid = false;
-    HostMoeExecutor::Options executor;
+    HostMoeExecutor::Options executor; // read by host_moe_service only
     double idle_ms              = 200.0;
     std::int64_t trace_capacity = 0; // timing records kept (0 = no trace)
     // Routing log for the owner's cache policy (publish_table): per layer the full routed ids of
@@ -142,6 +144,21 @@ struct HostMoeMailboxConfig {
     // %globaltimer stamps per layer (publish_table, stamp, accumulate), for timing breakdowns.
     bool gpu_stamps = false;
 };
+
+// The host computation behind the doorbells: everything of the mailbox that depends on the experts'
+// weight format. `start` runs once, on the service thread, with the pinned pool and the mailbox's
+// final configuration, and returns the call that computes one job of `layer` (0 <= layer < layers)
+// on that thread. It is called only for jobs with at least one host route and must fill experts,
+// pairs and end_ns of the stats.
+struct HostExpertService {
+    using Run = std::function<HostMoeCallStats(std::int32_t layer, const HostMoeJob& job)>;
+    std::int32_t layers = 0;
+    std::function<Run(HostCpuPool& pool, const HostMoeMailboxConfig& config)> start;
+};
+
+// SwiGLU experts (HostMoeExecutor, config.executor): `layers[l]` = host banks of MoE layer l; they
+// must outlive the mailbox.
+[[nodiscard]] HostExpertService host_moe_service(std::vector<HostExpertLayer> layers);
 
 // One layer's routing log in mapped host memory, written by publish_table. `published` is set to
 // 1 by every publish of the layer after its ids are visible (the owner clears it before a window);
@@ -218,8 +235,7 @@ class HostMoeMailbox {
 public:
     static constexpr std::uint32_t kReleased = 0x7fffffffU;
 
-    // `layers[l]` = host banks of MoE layer l; they must outlive the mailbox.
-    HostMoeMailbox(HostMoeMailboxConfig config, std::vector<HostExpertLayer> layers);
+    HostMoeMailbox(HostMoeMailboxConfig config, HostExpertService experts);
     ~HostMoeMailbox();
     HostMoeMailbox(const HostMoeMailbox&)            = delete;
     HostMoeMailbox& operator=(const HostMoeMailbox&) = delete;
@@ -319,10 +335,10 @@ private:
                       const HostMoeResidency& resident, std::int32_t log_offset) const;
     [[nodiscard]] unsigned long long* accumulate_stamp(std::int32_t layer) const noexcept;
     void service();
-    void serve(HostMoeExecutor& executor, std::int32_t layer);
+    void serve(const HostExpertService::Run& run, std::int32_t layer);
 
     HostMoeMailboxConfig config_;
-    std::vector<HostExpertLayer> layers_;
+    HostExpertService experts_;
     std::size_t ids_off_ = 0, alpha_off_ = 0, x_off_ = 0, out_off_ = 0;
     std::size_t log_off_ = 0, log_stride_ = 0, stamp_off_ = 0, clock_off_ = 0;
     std::byte* host_   = nullptr; // mapped allocation (same address on the device: UVA)

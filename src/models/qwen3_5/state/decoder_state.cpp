@@ -1,7 +1,6 @@
 #include "models/qwen3_5/state/decoder_state.h"
 
 #include "core/device_scope.h"
-#include "core/settled_copy.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -20,93 +19,45 @@ std::uint32_t page_count(std::uint32_t capacity) {
     return kv_pages_for_tokens(capacity);
 }
 
-std::int32_t checked_region_pages(std::uint64_t pages) {
-    if (pages == 0 ||
-        pages > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
-        throw std::overflow_error("QSA staging region page count is invalid");
-    }
-    return static_cast<std::int32_t>(pages);
-}
-
-constexpr std::uint32_t kStagingDefaultCacheBlocks = 4096; // 16k tokens per attention layer
 // The region holds one layer of the visible context up to this many tokens (prefill stages the
 // visible pages); longer contexts stage the union of each chunk's selections.
 constexpr std::uint32_t kStagingDefaultRegionTokens = 262144;
-constexpr std::int32_t kStagingBlocksPerPage        = kPagedKVPageSize / 4;
 
-std::int32_t round_up_blocks(std::uint64_t blocks) {
-    const std::uint64_t rounded = (blocks + kStagingBlocksPerPage - 1) / kStagingBlocksPerPage *
-                                  static_cast<std::uint64_t>(kStagingBlocksPerPage);
-    if (rounded > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
-        throw std::overflow_error("QSA staging region exceeds int32 blocks");
-    }
-    return static_cast<std::int32_t>(rounded);
-}
-
-// The QSA staging region of active KV in RAM: cache slots of every attention layer, the overflow
-// area, then the identity table and the cache metadata, all in the main persistent layout.
+// The QSA staging region of active KV in RAM, in the main persistent layout.
 QsaStagingLayout plan_qsa_staging(LayoutBuilder& builder, std::uint32_t layers,
                                   std::uint32_t capacity, std::int32_t kv_heads,
                                   const PagedKVStorageLayout& storage,
                                   const DecoderStateSpec& spec) {
-    if (spec.staging_window <= 0 || spec.staging_selection_groups <= 0) {
-        throw std::invalid_argument("QSA staging region needs the decode window and selection");
-    }
-    if (spec.kv_table_rows <= 0) {
-        throw std::invalid_argument("QSA staging region needs the KV table rows");
-    }
     QsaStagingLayout out;
-    out.layers     = static_cast<std::int32_t>(layers);
-    out.table_rows = spec.kv_table_rows;
-    // Every lane of a decode/verify call may overflow its whole window.
-    out.overflow_blocks =
-        round_up_blocks(static_cast<std::uint64_t>(spec.staging_window) *
-                        static_cast<std::uint64_t>(spec.kv_table_rows) *
-                        static_cast<std::uint64_t>(spec.staging_selection_groups));
-    // Prefill stages one layer of the whole visible context into the region, up to the region cap.
-    const std::uint32_t region_tokens =
-        std::min(capacity, spec.staging_region_tokens != 0 ? spec.staging_region_tokens
-                                                           : kStagingDefaultRegionTokens);
-    const std::uint64_t capacity_blocks = (static_cast<std::uint64_t>(region_tokens) + 3U) / 4U;
-    const std::uint64_t needed =
-        capacity_blocks > static_cast<std::uint64_t>(out.overflow_blocks)
-            ? (capacity_blocks - static_cast<std::uint64_t>(out.overflow_blocks) + layers - 1U) /
-                  layers
-            : 1U;
-    out.cache_blocks           = round_up_blocks(std::max<std::uint64_t>(
-        needed,
-        spec.staging_cache_blocks != 0 ? spec.staging_cache_blocks : kStagingDefaultCacheBlocks));
-    const std::uint64_t blocks = static_cast<std::uint64_t>(out.layers) * out.cache_blocks +
-                                 static_cast<std::uint64_t>(out.overflow_blocks);
-    const std::int32_t pages =
-        checked_region_pages(blocks / static_cast<std::uint64_t>(kStagingBlocksPerPage));
-    const auto plane = [&](DType dtype, std::int32_t leading, const char* label) {
-        return builder.add_tensor(dtype, {leading, kPagedKVPageSize, kv_heads, pages}, 256, label);
+    const auto add_planes = [&](std::int32_t pages) {
+        const auto plane = [&](DType dtype, std::int32_t leading, const char* label) {
+            return builder.add_tensor(dtype, {leading, kPagedKVPageSize, kv_heads, pages}, 256,
+                                      label);
+        };
+        const auto& key   = storage.key;
+        const auto& value = storage.value;
+        out.k_pages       = plane(key.data_dtype, key.data_leading_extent, "QSA staging region K");
+        out.v_pages = plane(value.data_dtype, value.data_leading_extent, "QSA staging region V");
+        if (key.has_scale()) {
+            out.k_scale_pages =
+                plane(key.scale_dtype, key.scale_leading_extent, "QSA staging region K scales");
+        }
+        if (value.has_scale()) {
+            out.v_scale_pages =
+                plane(value.scale_dtype, value.scale_leading_extent, "QSA staging region V scales");
+        }
     };
-    out.k_pages =
-        plane(storage.key.data_dtype, storage.key.data_leading_extent, "QSA staging region K");
-    out.v_pages =
-        plane(storage.value.data_dtype, storage.value.data_leading_extent, "QSA staging region V");
-    if (storage.key.has_scale()) {
-        out.k_scale_pages = plane(storage.key.scale_dtype, storage.key.scale_leading_extent,
-                                  "QSA staging region K scales");
-    }
-    if (storage.value.has_scale()) {
-        out.v_scale_pages = plane(storage.value.scale_dtype, storage.value.scale_leading_extent,
-                                  "QSA staging region V scales");
-    }
-    const std::int32_t slots = out.layers * out.cache_blocks;
-    out.block_table = builder.add_tensor(DType::I32, {pages, 1}, 256, "QSA staging identity table");
-    out.table_row =
-        builder.add_tensor(DType::I32, {out.table_rows}, 256, "QSA staging identity rows");
-    out.tags     = builder.add_tensor(DType::I64, {slots}, 256, "QSA staging tags");
-    out.claims   = builder.add_tensor(DType::I64, {slots}, 256, "QSA staging claims");
-    out.counters = builder.add_tensor(DType::I32, {out.layers * ops::kQsaStagingCounterWords}, 256,
-                                      "QSA staging counters");
-    out.row_starts = builder.add_tensor(DType::I32, {out.layers * out.table_rows}, 256,
-                                        "QSA staging row starts");
-    out.stats      = builder.add_tensor(DType::I64, {out.layers * ops::kQsaStagingStatCount}, 256,
-                                        "QSA staging statistics");
+    const std::uint32_t region_tokens =
+        spec.staging_region_tokens != 0 ? spec.staging_region_tokens : kStagingDefaultRegionTokens;
+    out.state = plan_kv_staging(builder,
+                                {.layers        = layers,
+                                 .table_rows    = spec.kv_table_rows,
+                                 .window        = spec.staging_window,
+                                 .column_blocks = spec.staging_selection_groups,
+                                 .cache_blocks  = spec.staging_cache_blocks,
+                                 .region_tokens = std::min(capacity, region_tokens),
+                                 .statistics    = ops::kQsaStagingStatCount},
+                                add_planes);
     return out;
 }
 
@@ -188,48 +139,18 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
 
 ops::QsaStagingRegion bind_qsa_staging(const QsaStagingLayout& layout, DeviceSpan backing,
                                        std::int32_t kv_heads, const PagedKVStorageLayout& storage) {
-    ops::QsaStagingRegion region;
+    ops::QsaStagingRegion region{layout.state.bind(backing), {}};
     region.pages = PagedKVBatchLayerView{
         .k_pages       = layout.k_pages.bind(backing),
         .v_pages       = layout.v_pages.bind(backing),
         .k_scale_pages = layout.k_scale_pages ? layout.k_scale_pages->bind(backing) : Tensor(),
         .v_scale_pages = layout.v_scale_pages ? layout.v_scale_pages->bind(backing) : Tensor(),
-        .block_tables  = layout.block_table.bind(backing),
+        .block_tables  = layout.state.block_table.bind(backing),
         .head_dim      = storage.head_dim,
         .num_kv_heads  = kv_heads,
         .storage       = storage.storage,
     };
-    region.table_row       = layout.table_row.bind(backing);
-    region.tags            = layout.tags.bind(backing);
-    region.claims          = layout.claims.bind(backing);
-    region.counters        = layout.counters.bind(backing);
-    region.row_starts      = layout.row_starts.bind(backing);
-    region.stats           = layout.stats.bind(backing);
-    region.layers          = layout.layers;
-    region.table_rows      = layout.table_rows;
-    region.cache_blocks    = layout.cache_blocks;
-    region.overflow_blocks = layout.overflow_blocks;
     return region;
-}
-
-// The Host planes' arena: one elastic range per Host plane (pages outermost), nothing backed yet.
-std::unique_ptr<ElasticArena> make_host_arena(int device, const PagedKVCacheLayout& layout) {
-    if (layout.host_bytes == 0) { return nullptr; }
-    std::vector<ElasticRangeSpec> ranges;
-    for (const DeviceKVPlaneLayout& plane : layout.pages.planes) {
-        if (!plane.geometry.host) { continue; }
-        ranges.push_back(ElasticRangeSpec{.offset = plane.storage.region.offset,
-                                          .bytes  = plane.storage.region.bytes,
-                                          .mapped = 0});
-    }
-    try {
-        return std::make_unique<ElasticArena>(device, layout.host_bytes, ranges,
-                                              ElasticMemory::Host);
-    } catch (const std::exception& error) {
-        throw std::runtime_error(std::string("active KV in RAM: reserving the Host KV planes "
-                                             "failed (") +
-                                 error.what() + ")");
-    }
 }
 
 } // namespace
@@ -264,7 +185,7 @@ std::size_t active_kv_host_plane_bytes(const DecoderStateSpec& spec) {
 
 PagedKVCache::PagedKVCache(int device, DeviceSpan backing, const PagedKVCacheLayout& layout,
                            DeviceSpan elastic)
-    : host_(make_host_arena(device, layout)),
+    : host_(make_host_kv_arena(std::span<const int>(&device, 1), layout.pages, layout.host_bytes)),
       pages_(layout.elastic_pages ? elastic : backing, layout.pages,
              host_ ? host_->span() : DeviceSpan{}),
       execution_tables_(backing, layout.execution_tables, pages_), layers_(layout.layers),
@@ -281,24 +202,7 @@ PagedKVCache::PagedKVCache(int device, DeviceSpan backing, const PagedKVCacheLay
     // The region's device (rank 1 builds its cache with rank 0's device current).
     staging_device_ = device;
     const ScopedCurrentDevice scope(staging_device_);
-    const std::int32_t pages = staging_->total_pages();
-    std::vector<std::int32_t> identity(static_cast<std::size_t>(pages));
-    for (std::int32_t i = 0; i < pages; ++i) { identity[static_cast<std::size_t>(i)] = i; }
-    copy_to_device(staging_->pages.block_tables.data, identity.data(),
-                   identity.size() * sizeof(std::int32_t));
-    CUDA_CHECK(cudaMemset(staging_->table_row.data, 0, staging_->table_row.bytes()));
-    CUDA_CHECK(cudaMemset(staging_->tags.data, 0xFF, staging_->tags.bytes()));
-    CUDA_CHECK(cudaMemset(staging_->claims.data, 0, staging_->claims.bytes()));
-    CUDA_CHECK(cudaMemset(staging_->row_starts.data, 0, staging_->row_starts.bytes()));
-    CUDA_CHECK(cudaMemset(staging_->stats.data, 0, staging_->stats.bytes()));
-    std::vector<std::int32_t> counters(
-        static_cast<std::size_t>(staging_->layers) * ops::kQsaStagingCounterWords, 0);
-    for (std::int32_t layer = 0; layer < staging_->layers; ++layer) {
-        // Epoch 1: zeroed claims never match.
-        counters[static_cast<std::size_t>(layer) * ops::kQsaStagingCounterWords] = 1;
-    }
-    copy_to_device(staging_->counters.data, counters.data(),
-                   counters.size() * sizeof(std::int32_t));
+    initialize_kv_staging(*staging_, staging_->pages.block_tables);
     // Every rewrite of committed page bytes or of a row's binding forgets the cached blocks.
     pages_.set_write_listener([this](cudaStream_t stream) {
         const ScopedCurrentDevice region_device(staging_device_);

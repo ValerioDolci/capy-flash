@@ -1,8 +1,9 @@
 #include <string_view>
 #include "models/mistral5/program/program_impl.h"
-#include "models/mistral5/program/context_work.h"
+#include "models/context/planning/context_work.h"
+#include "models/mistral5/program/attention_envelopes.h"
 #include "models/mistral5/program/context.h"
-#include "models/mistral5/program/graph_execution.h"
+#include "models/context/graph_execution.h"
 #include "models/mistral5/program/planning/graph_profiles.h"
 #include "core/nvtx.h"
 #include "core/device.h"
@@ -101,151 +102,6 @@ void ordinary_decode_batch(OrdinaryBatchContext& state, std::int32_t batch_size,
 
 namespace ninfer::models::mistral5::detail {
 
-void install_graph_definition(DecodeGraphFamily& family, DecodeGraphTopology& topology,
-                              std::size_t profile_index) {
-    const DecodeGraphProfile& profile = family.profiles[profile_index];
-    if (topology.installed_profile) {
-        topology.executable.update(profile.definition);
-    } else {
-        topology.executable.instantiate(profile.definition);
-    }
-    topology.installed_profile = profile_index;
-}
-
-namespace {
-
-DecodeGraphProfile& select_graph_profile(DecodeGraphFamily& family, std::uint32_t batch_size,
-                                         std::uint32_t frontier, const char* label);
-
-DecodeGraphTopology& select_graph_topology(DecodeGraphFamily& family, std::uint32_t topology_class,
-                                           const char* label);
-
-DecodeGraphExecutable& install_graph_profile(DecodeGraphFamily& family, DecodeGraphProfile& profile,
-                                             const char* label);
-
-DecodeGraphProfile& select_graph_profile(DecodeGraphFamily& family, std::uint32_t batch_size,
-                                         std::uint32_t frontier, const char* label) {
-    const auto it = std::find_if(
-        family.profiles.begin(), family.profiles.end(), [&](const DecodeGraphProfile& profile) {
-            return profile.batch_size == batch_size && profile.min_execution_frontier <= frontier &&
-                   frontier <= profile.max_execution_frontier;
-        });
-    if (it == family.profiles.end()) {
-        throw std::logic_error(std::string(label) + " CUDA Graph coverage is incomplete");
-    }
-    return *it;
-}
-
-DecodeGraphTopology& select_graph_topology(DecodeGraphFamily& family, std::uint32_t topology_class,
-                                           const char* label) {
-    const auto it = std::find_if(family.topologies.begin(), family.topologies.end(),
-                                 [topology_class](const DecodeGraphTopology& topology) {
-                                     return topology.topology_class == topology_class;
-                                 });
-    if (it == family.topologies.end()) {
-        throw std::logic_error(std::string(label) + " CUDA Graph topology is unavailable");
-    }
-    return *it;
-}
-
-DecodeGraphExecutable& install_graph_profile(DecodeGraphFamily& family, DecodeGraphProfile& profile,
-                                             const char* label) {
-    DecodeGraphTopology& topology   = select_graph_topology(family, profile.topology_class, label);
-    const std::size_t profile_index = static_cast<std::size_t>(&profile - family.profiles.data());
-    if (topology.installed_profile != profile_index) {
-        install_graph_definition(family, topology, profile_index);
-    }
-    return topology.executable;
-}
-
-struct RoundGraph {
-    DecodeGraphProfile& profile;
-    DecodeGraphExecutable* executable;
-};
-
-// The CUDA Graph profile that covers a round of `batch_size` rows up to `frontier`, installed in
-// its topology's executable.
-RoundGraph select_round_graph(DecodeGraphFamily& family, std::size_t batch_size,
-                              std::uint32_t frontier, const char* label) {
-    DecodeGraphProfile& profile =
-        select_graph_profile(family, static_cast<std::uint32_t>(batch_size), frontier, label);
-    return {profile, &install_graph_profile(family, profile, label)};
-}
-
-// Membership common to every decode round: at least one row, no more rows than lanes, one budget
-// per row.
-void require_round_membership(std::span<const std::uint32_t> lanes,
-                              std::span<const runtime::RoundBudget> budgets,
-                              std::uint32_t max_concurrency, const char* label) {
-    if (lanes.empty() || lanes.size() > max_concurrency || budgets.size() != lanes.size()) {
-        throw std::invalid_argument(std::string(label) + " membership is invalid");
-    }
-}
-
-// The lane of `row` exists and does not repeat an earlier row's lane.
-void require_round_lane(std::span<const std::uint32_t> lanes, std::size_t row,
-                        std::uint32_t max_concurrency, const char* label) {
-    const std::uint32_t lane = lanes[row];
-    if (lane >= max_concurrency ||
-        std::find(lanes.begin(), lanes.begin() + static_cast<std::ptrdiff_t>(row), lane) !=
-            lanes.begin() + static_cast<std::ptrdiff_t>(row)) {
-        throw std::invalid_argument(std::string(label) + " contains an invalid or duplicate lane");
-    }
-}
-
-// Between rounds the ledger holds the executed tokens plus the one the next round executes, and
-// the prefix identity and digests cover the whole ledger.
-bool ledger_at_decode_frontier(const SequenceState& sequence) {
-    return sequence.ledger_frontier == sequence.execution_frontier + 1 &&
-           sequence.ledger.size() == sequence.ledger_frontier &&
-           sequence.prefix_identity.size() == sequence.ledger_frontier &&
-           sequence.prefix_digests.size() == sequence.ledger_frontier;
-}
-
-// Drafts the row's budget leaves room for: every verified row also commits its bonus token.
-std::uint32_t drafts_within_budget(const runtime::RoundBudget& budget) noexcept {
-    return budget.generated_tokens_remaining > 1 ? budget.generated_tokens_remaining - 1U : 0U;
-}
-
-// Observation only: the entry is appended within the capacity reserved by install_sampling.
-void record_accepted_length(RequestControl& request, std::uint8_t length) noexcept {
-    std::vector<std::uint8_t>& lengths = request.speculative_stats.accepted_lengths;
-    if (lengths.size() < request.accepted_length_steps) { lengths.push_back(length); }
-}
-
-// Speculative statistics of one verified row: `extent` drafts verified, `accepted` of them taken.
-// A row verified without drafts is a fallback step. `totals` sums them over every request.
-void record_speculative_row(RequestControl& request, SpeculativeTotals& totals,
-                            std::uint32_t extent, std::int32_t accepted) {
-    if (extent == 0) {
-        request.speculative_stats.fallback_steps += 1;
-        totals.fallback_steps += 1;
-    } else {
-        request.speculative_stats.rounds += 1;
-        request.speculative_stats.drafted_tokens += extent;
-        request.speculative_stats.accepted_tokens += static_cast<std::uint32_t>(accepted);
-        totals.record(extent, static_cast<std::uint32_t>(accepted));
-        for (std::int32_t i = 0; i < accepted; ++i) {
-            request.speculative_stats.accepted_per_position[static_cast<std::size_t>(i)] += 1;
-        }
-    }
-    if (request.accepted_length_steps != 0) {
-        record_accepted_length(request, extent == 0 ? kSpeculativeFallbackStep
-                                                    : static_cast<std::uint8_t>(accepted));
-    }
-}
-
-// The row's round is executed and awaits resolution: `produced` tokens past `base_S`.
-void set_round_pending(RequestControl& request, PendingKind kind, std::uint32_t base_E,
-                       std::uint32_t base_S, std::uint32_t produced, double seconds) {
-    request.pending = PendingCandidate{
-        .kind = kind, .base_E = base_E, .base_S = base_S, .prompt_tokens = 0, .produced = produced};
-    request.lifecycle = Lifecycle::Pending;
-    request.timings.decode_seconds += seconds;
-}
-
-} // namespace
-
 void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& request,
                                    const ops::SamplingConfig& config,
                                    std::uint32_t accepted_length_steps,
@@ -254,8 +110,8 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
                         .view({dimension(parameters.model.config().text.vocab_size)});
     request.sampling_host = config;
     // The first token is sampled with the lane's config: the script mask, if any; a constrained
-    // request binds its own mask over it (bind_prefill_grammar_mask).
-    request.sampling_host.mask = script_sampling_mask();
+    // request binds its own mask over it (GrammarMasks::bind_prefill).
+    request.sampling_host.mask = grammar_masks.script();
     request.speculative_stats  = SpeculativeStats{
          .backend               = speculative_backend,
          .enabled               = speculative_backend != SpeculativeBackend::None,
@@ -282,14 +138,13 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
 }
 
 void ProgramImpl::copy_tail(SequenceState& sequence, std::int32_t column) {
-    // A chunk wider than prefill_hidden left its last column in prefill_hidden's last column
-    // (TextContext::prefill_chunk).
-    if (column >= prefill_hidden.ne[1] && column < static_cast<std::int32_t>(prefill_chunk)) {
-        column = prefill_hidden.ne[1] - 1;
-    }
-    if (column < 0 || column >= prefill_hidden.ne[1] || sequence.tail_hidden.data == nullptr) {
+    // `column` is the last one of a prompt chunk of at most prefill_chunk columns.
+    if (column < 0 ||
+        column >= std::max(prefill_hidden.ne[1], static_cast<std::int32_t>(prefill_chunk)) ||
+        sequence.tail_hidden.data == nullptr) {
         throw std::logic_error("target tail hidden column is invalid");
     }
+    column              = execution::carried_last_column(column + 1, prefill_hidden.ne[1]);
     const Tensor source = prefill_hidden.slice(1, column, 1);
     CUDA_CHECK(::ninfer::memcpy_device_async(sequence.tail_hidden.data, source.data,
                                              sequence.tail_hidden.bytes(), device.stream));
@@ -378,7 +233,7 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             ordinary_host_ingress->state_destination_slots[row] = selectors.destination;
             ordinary_host_ingress->sampling[row]                = request.sampling_host;
             // Structured output: the row's mask, uploaded before the launch.
-            ordinary_host_ingress->sampling[row].mask = fill_grammar_mask(row, lanes[row], {});
+            ordinary_host_ingress->sampling[row].mask = grammar_masks.fill(row, lanes[row], {});
             ensure_sequence_kv_mapped(sequence, frontier + 1, 0);
         }
 
@@ -430,8 +285,8 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             commit_sequence_kv(sequence, sequence.text_kv_valid, 0);
             sequence.tail_hidden_valid = true;
             sequence.ledger.push_back(token);
-            sequence.prefix_identity.append_generated(1);
-            sequence.prefix_digests.append_generated(std::span<const TokenId>(&token, 1));
+            sequence.prefix_identity.append_generated(1, 0);
+            sequence.prefix_digests.append_generated(std::span<const TokenId>(&token, 1), 0);
             set_round_pending(request, PendingKind::Ordinary, base_E, base_S, 1, seconds);
         }
         return runtime::BatchedGeneratedRound{
@@ -499,9 +354,10 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
     std::array<float, kMtpDecodeMaximumDrafts> chance{};
     bool chances = false;
     // The rounds the policy learns from: one unconstrained row, no validation hooks.
-    const bool policy_on    = lookup_enabled || adaptive_enabled;
-    const bool policy_round = policy_on && lanes.size() == 1 && !validation && !row_constrained(0);
-    const auto round_start  = std::chrono::steady_clock::now();
+    const bool policy_on = lookup_enabled || adaptive_enabled;
+    const bool policy_round =
+        policy_on && lanes.size() == 1 && !validation && !grammar_masks.constrained(0);
+    const auto round_start = std::chrono::steady_clock::now();
     // Drafting more follows the same request's previous one-row round only: a request's first
     // round, a round of another request or of several rows drafts the base drafts and spends no
     // probe of DraftPolicy::draft_more.
@@ -696,7 +552,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             // Structured output: masks of the K+1 verified columns from the host drafts of this
             // round (lookahead, matcher unchanged); columns past an illegal draft carry a safe
             // nonempty mask. Uploaded before the launch.
-            mtp_host_ingress->sampling[row].mask = fill_grammar_mask(
+            mtp_host_ingress->sampling[row].mask = grammar_masks.fill(
                 row, lanes[row],
                 std::span<const TokenId>(&mtp_host_ingress->current_drafts[row * drafts_in_window],
                                          extent));
@@ -830,68 +686,5 @@ ProgramImpl::decode_raw(std::span<const std::uint32_t> lanes,
     }
     return decode_mtp_batch(lanes, budgets, failed_timing);
 }
-
-runtime::ExecutionTiming ProgramImpl::resolve_non_speculative_pending(
-    SequenceState& sequence, RequestControl& request, std::uint32_t accepted_tokens, bool terminal,
-    std::optional<std::uint32_t> prefix_execution_split_after,
-    runtime::ExecutionTiming* failed_timing) {
-    runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Post, failed_timing);
-    if (request.lifecycle != Lifecycle::Pending) {
-        throw std::logic_error("pending resolution requires a pending generated round");
-    }
-    if ((request.pending.kind != PendingKind::Begin &&
-         request.pending.kind != PendingKind::Ordinary) ||
-        request.pending.produced != 1 || accepted_tokens != 1) {
-        throw std::logic_error("non-speculative pending round must commit its single token");
-    }
-
-    const std::uint32_t base_ledger_frontier = request.pending.kind == PendingKind::Begin
-                                                   ? request.pending.prompt_tokens
-                                                   : request.pending.base_S;
-    commit_generated_prefix_identity(
-        sequence, base_ledger_frontier,
-        std::span<const TokenId>(sequence.ledger).subspan(base_ledger_frontier, accepted_tokens),
-        prefix_execution_split_after);
-
-    switch (request.pending.kind) {
-    case PendingKind::Begin:
-        sequence.execution_frontier = request.pending.prompt_tokens;
-        sequence.ledger_frontier    = request.pending.prompt_tokens + 1;
-        break;
-    case PendingKind::Ordinary:
-        advance_rebuild_work(sequence, request.pending.base_E + request.pending.produced,
-                             prefill_chunk);
-        sequence.execution_frontier = request.pending.base_E + request.pending.produced;
-        sequence.ledger_frontier    = request.pending.base_S + request.pending.produced;
-        break;
-    case PendingKind::Speculative:
-    case PendingKind::None:
-        throw std::logic_error("non-speculative pending round has an invalid kind");
-    }
-    if (!ledger_at_decode_frontier(sequence)) {
-        throw std::logic_error("resolved round did not establish a valid frontier");
-    }
-    // Begin publishes a sampled token but does not execute it through the target. An exact-hit
-    // Fork therefore still names an immutable read source and an unwritten destination here; the
-    // first state-mutating decode commit closes it. A suffix prefill already closed its Fork at
-    // the committed prefill frontier.
-    if (request.pending.kind == PendingKind::Begin && terminal && sequence.state.fork_pending) {
-        const StateImageSelectors selectors = state_selectors(sequence);
-        timing.resume_submit();
-        state_images->copy_slot(selectors.source, selectors.destination, device.stream);
-        timing.begin_wait();
-        device.synchronize();
-        timing.end_wait();
-        settle_state_fork(sequence);
-    } else if (request.pending.kind == PendingKind::Ordinary) {
-        settle_state_fork(sequence);
-    }
-    trim_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
-    if (terminal) { sequence.mtp_draft_count = 0; }
-    request.lifecycle = terminal ? Lifecycle::Finishable : Lifecycle::Active;
-    request.pending   = {};
-    return timing.finish();
-}
-
 
 } // namespace ninfer::models::mistral5::detail

@@ -104,34 +104,78 @@ QsaGeometry qwen3_8_flash_next_qsa_geometry() {
     return g;
 }
 
+namespace {
+
+// The column operands of an append: positions, valid counts and table rows.
+void require_append_columns(const Tensor& cache_positions, const Tensor& valid_columns,
+                            const Tensor& table_rows, const char* op) {
+    require_dense(cache_positions, DType::I32, op, "cache positions");
+    const std::int64_t lanes = cache_positions.ne[1];
+    require_dense(table_rows, DType::I32, op, "table rows");
+    require(table_rows.numel() == lanes, op, "one table row per lane");
+    require_optional_lanes(valid_columns, lanes, op, "valid columns");
+}
+
+void require_append_kv(const Tensor& k, const Tensor& v, const Tensor& cache_positions,
+                       const PagedKVBatchLayerView& kv, const char* op) {
+    require_storage(kv, op);
+    require_dense(k, DType::BF16, op, "k");
+    require_dense(v, DType::BF16, op, "v");
+    require(k.ne[0] == 256 && k.ne[1] == kv.num_kv_heads && k.ne[2] == cache_positions.ne[0] &&
+                k.ne[3] == cache_positions.ne[1] && v.numel() == k.numel(),
+            op, "k/v must be [256,kv_heads,W,B]");
+}
+
+void require_append_index(const Tensor& index_keys, const Tensor& rope_positions,
+                          const Tensor& cache_positions, const Tensor& key_norm,
+                          const QsaGeometry& geometry, const QsaIndexPlanes& index,
+                          const char* op) {
+    require_index_geometry(geometry, op);
+    require_index(index, geometry, op);
+    const std::int64_t tokens = cache_positions.numel();
+    require_dense(index_keys, DType::BF16, op, "index keys");
+    require(index_keys.numel() == tokens * geometry.index_dim, op,
+            "index keys must be [index_dim,W,B]");
+    require_positions(rope_positions, tokens, op);
+    require_dense(key_norm, DType::BF16, op, "key norm");
+    require(key_norm.numel() == geometry.index_dim, op, "key norm must be BF16 [index_dim]");
+}
+
+} // namespace
+
 void qsa_append(const Tensor& k, const Tensor& v, const Tensor& index_keys,
                 const Tensor& rope_positions, const Tensor& cache_positions,
                 const Tensor& valid_columns, const Tensor& table_rows, const Tensor& key_norm,
                 const QsaGeometry& geometry, const PagedKVBatchLayerView& kv,
                 const QsaIndexPlanes& index, cudaStream_t stream) {
     constexpr const char* op = "qsa_append";
-    require_storage(kv, op);
-    require_index_geometry(geometry, op);
-    require_index(index, geometry, op);
-    require_dense(cache_positions, DType::I32, op, "cache positions");
-    const std::int64_t tokens = cache_positions.numel();
-    const std::int64_t lanes  = cache_positions.ne[1];
-    require_dense(k, DType::BF16, op, "k");
-    require_dense(v, DType::BF16, op, "v");
-    require(k.ne[0] == 256 && k.ne[1] == kv.num_kv_heads && k.ne[2] == cache_positions.ne[0] &&
-                k.ne[3] == lanes && v.numel() == k.numel(),
-            op, "k/v must be [256,kv_heads,W,B]");
-    require_dense(index_keys, DType::BF16, op, "index keys");
-    require(index_keys.numel() == tokens * geometry.index_dim, op,
-            "index keys must be [index_dim,W,B]");
-    require_positions(rope_positions, tokens, op);
-    require_dense(table_rows, DType::I32, op, "table rows");
-    require(table_rows.numel() == lanes, op, "one table row per lane");
-    require_optional_lanes(valid_columns, lanes, op, "valid columns");
-    require_dense(key_norm, DType::BF16, op, "key norm");
-    require(key_norm.numel() == geometry.index_dim, op, "key norm must be BF16 [index_dim]");
+    require_append_columns(cache_positions, valid_columns, table_rows, op);
+    require_append_kv(k, v, cache_positions, kv, op);
+    require_append_index(index_keys, rope_positions, cache_positions, key_norm, geometry, index,
+                         op);
     detail::qsa_append_launch(k, v, index_keys, rope_positions, cache_positions, valid_columns,
                               table_rows, key_norm, geometry, kv, index, stream);
+}
+
+void qsa_append_kv(const Tensor& k, const Tensor& v, const Tensor& cache_positions,
+                   const Tensor& valid_columns, const Tensor& table_rows,
+                   const PagedKVBatchLayerView& kv, cudaStream_t stream) {
+    constexpr const char* op = "qsa_append_kv";
+    require_append_columns(cache_positions, valid_columns, table_rows, op);
+    require_append_kv(k, v, cache_positions, kv, op);
+    detail::qsa_append_kv_launch(k, v, cache_positions, valid_columns, table_rows, kv, stream);
+}
+
+void qsa_append_index(const Tensor& index_keys, const Tensor& rope_positions,
+                      const Tensor& cache_positions, const Tensor& valid_columns,
+                      const Tensor& table_rows, const Tensor& key_norm, const QsaGeometry& geometry,
+                      const QsaIndexPlanes& index, cudaStream_t stream) {
+    constexpr const char* op = "qsa_append_index";
+    require_append_columns(cache_positions, valid_columns, table_rows, op);
+    require_append_index(index_keys, rope_positions, cache_positions, key_norm, geometry, index,
+                         op);
+    detail::qsa_append_index_launch(index_keys, rope_positions, cache_positions, valid_columns,
+                                    table_rows, key_norm, geometry, index, stream);
 }
 
 std::size_t qsa_select_workspace_bytes(const QsaGeometry& geometry, std::uint32_t max_visible_keys,

@@ -3,6 +3,7 @@
 #include "ops/common/math.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/softmax_attention/dense/packed/profile.h"
 
 #include <cuda_bf16.h>
 #include <math_constants.h>
@@ -10,12 +11,6 @@
 #include <cstdint>
 
 namespace ninfer::ops {
-
-inline constexpr int kPackedAttentionHeadDim = 72;
-inline constexpr int kPackedAttentionHeads   = 16;
-inline constexpr int kPackedAttentionPaddedD = 128;
-// Pixtral's tower (Mistral 5): D = 128 fills the padded row exactly.
-inline constexpr int kPackedAttentionD128 = 128;
 
 // One query tile: rows [q0, q0 + Br) of the segment [begin, end).
 struct PackedAttentionTile {
@@ -40,37 +35,22 @@ __device__ __forceinline__ unsigned packed_attention_swz_addr(unsigned lane_base
     return lane_base + ((ck | as) ^ r);
 }
 
-template <int D, int Br, int Threads>
-__device__ __forceinline__ void
-packed_attention_stage_q(__nv_bfloat16* dst, const __nv_bfloat16* q, int q0, int end, int head,
-                         int tid, std::int64_t stride_d, std::int64_t stride_h,
-                         std::int64_t stride_t) {
-    constexpr int VecsPerRow = kPackedAttentionPaddedD / 8;
-    for (int chunk = tid; chunk < Br * VecsPerRow; chunk += Threads) {
+// Rows [row0, row0 + Rows) of one head of q, k or v into swizzled shared rows.
+template <int D, int Rows, int Threads>
+__device__ __forceinline__ void packed_attention_stage(__nv_bfloat16* dst, const __nv_bfloat16* src,
+                                                       int row0, int end, int head, int tid,
+                                                       std::int64_t stride_d, std::int64_t stride_h,
+                                                       std::int64_t stride_t) {
+    constexpr int Row        = PackedAttentionHead<D>::kRow;
+    constexpr int VecsPerRow = Row / 8;
+    for (int chunk = tid; chunk < Rows * VecsPerRow; chunk += Threads) {
         const int row       = chunk / VecsPerRow;
         const int d         = (chunk % VecsPerRow) * 8;
-        const bool in_range = q0 + row < end && d < D;
-        __nv_bfloat16* smem = &dst[row * kPackedAttentionPaddedD + packed_attention_swz(row, d)];
-        const __nv_bfloat16* global = packed_attention_ptr(
-            q, stride_d, stride_h, stride_t, in_range ? d : 0, head, in_range ? q0 + row : q0);
-        cp_async_zfill<16, Cache::cg>(smem, global, in_range ? 16 : 0);
-    }
-}
-
-template <int D, int Bc, int Threads>
-__device__ __forceinline__ void
-packed_attention_stage_kv(__nv_bfloat16* dst, const __nv_bfloat16* src, int key0, int end, int head,
-                          int tid, std::int64_t stride_d, std::int64_t stride_h,
-                          std::int64_t stride_t) {
-    constexpr int VecsPerRow = kPackedAttentionPaddedD / 8;
-    for (int chunk = tid; chunk < Bc * VecsPerRow; chunk += Threads) {
-        const int row       = chunk / VecsPerRow;
-        const int d         = (chunk % VecsPerRow) * 8;
-        const bool in_range = key0 + row < end && d < D;
-        __nv_bfloat16* smem = &dst[row * kPackedAttentionPaddedD + packed_attention_swz(row, d)];
+        const bool in_range = row0 + row < end && d < D;
+        __nv_bfloat16* smem = &dst[row * Row + packed_attention_swz(row, d)];
         const __nv_bfloat16* global =
             packed_attention_ptr(src, stride_d, stride_h, stride_t, in_range ? d : 0, head,
-                                 in_range ? key0 + row : key0);
+                                 in_range ? row0 + row : row0);
         cp_async_zfill<16, Cache::cg>(smem, global, in_range ? 16 : 0);
     }
 }
@@ -88,17 +68,14 @@ __launch_bounds__(Br * 2, 128 / Br) __global__
                                        std::int64_t v_stride_t) {
     static_assert(Br == 16 || Br == 32 || Br == 64);
     static_assert(Bc == 16 || Bc == 32 || Bc == 64);
-    static_assert(D == kPackedAttentionHeadDim || D == kPackedAttentionD128);
-    constexpr int Dp       = kPackedAttentionPaddedD;
-    constexpr int Threads  = Br * 2;
-    constexpr int QKNt     = Bc / 8;
-    constexpr int QKKs     = (D + 15) / 16; // 5 for D=72, 8 for D=128
-    constexpr int PVNt     = D / 8;
-    constexpr int PVKs     = Bc / 16;
-    constexpr int RowBytes = Dp * static_cast<int>(sizeof(__nv_bfloat16));
-    constexpr float ScaleLog2E =
-        (D == kPackedAttentionD128 ? 0.08838834764831844055f : 0.11785113019775792073f) *
-        1.4426950408889634074f;
+    constexpr int Dp            = PackedAttentionHead<D>::kRow;
+    constexpr int Threads       = Br * 2;
+    constexpr int QKNt          = Bc / 8;
+    constexpr int QKKs          = (D + 15) / 16;
+    constexpr int PVNt          = D / 8;
+    constexpr int PVKs          = Bc / 16;
+    constexpr int RowBytes      = Dp * static_cast<int>(sizeof(__nv_bfloat16));
+    constexpr float ScaleLog2E  = PackedAttentionHead<D>::kScale * 1.4426950408889634074f;
     constexpr unsigned FullMask = 0xffffffffu;
 
     const int tiles_per_segment    = (segment_length + Br - 1) / Br;
@@ -140,8 +117,8 @@ __launch_bounds__(Br * 2, 128 / Br) __global__
     const unsigned v_as = static_cast<unsigned>((lane >> 4) << 4);
     const unsigned v_r  = static_cast<unsigned>(b_rin << 4);
 
-    packed_attention_stage_q<D, Br, Threads>(q_s, q, tile.q0, tile.end, head, tid, q_stride_d,
-                                             q_stride_h, q_stride_t);
+    packed_attention_stage<D, Br, Threads>(q_s, q, tile.q0, tile.end, head, tid, q_stride_d,
+                                           q_stride_h, q_stride_t);
 
     float acc[PVNt][4];
 #pragma unroll
@@ -155,8 +132,8 @@ __launch_bounds__(Br * 2, 128 / Br) __global__
     float l1 = 0.0f;
 
     cp_commit();
-    packed_attention_stage_kv<D, Bc, Threads>(k_s, k, tile.begin, tile.end, head, tid, k_stride_d,
-                                              k_stride_h, k_stride_t);
+    packed_attention_stage<D, Bc, Threads>(k_s, k, tile.begin, tile.end, head, tid, k_stride_d,
+                                           k_stride_h, k_stride_t);
     cp_commit();
 
     const int key_blocks = (tile.end - tile.begin + Bc - 1) / Bc;
@@ -165,8 +142,8 @@ __launch_bounds__(Br * 2, 128 / Br) __global__
         cp_wait<0>();
         __syncthreads();
 
-        packed_attention_stage_kv<D, Bc, Threads>(v_s, v, key0, tile.end, head, tid, v_stride_d,
-                                                  v_stride_h, v_stride_t);
+        packed_attention_stage<D, Bc, Threads>(v_s, v, key0, tile.end, head, tid, v_stride_d,
+                                               v_stride_h, v_stride_t);
         cp_commit();
 
         float score[QKNt][4];
@@ -289,8 +266,8 @@ __launch_bounds__(Br * 2, 128 / Br) __global__
         cp_wait<0>();
         __syncthreads();
         if (kb + 1 < key_blocks) {
-            packed_attention_stage_kv<D, Bc, Threads>(k_s, k, key0 + Bc, tile.end, head, tid,
-                                                      k_stride_d, k_stride_h, k_stride_t);
+            packed_attention_stage<D, Bc, Threads>(k_s, k, key0 + Bc, tile.end, head, tid,
+                                                   k_stride_d, k_stride_h, k_stride_t);
             cp_commit();
         }
 

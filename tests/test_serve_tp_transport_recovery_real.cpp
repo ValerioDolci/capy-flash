@@ -44,16 +44,16 @@ std::atomic<int> g_step_downs_failed{0};
 
 extern "C" {
 bool __real__ZNK6ninfer3ops11PeerMailbox13hang_reportedEv(const ninfer::ops::PeerMailbox* self);
-// std::string ninfer::models::qwen3_5::Program::recover_peer_transport() (Itanium ABI: the
+// std::string ninfer::models::context::Program::recover_peer_transport() (Itanium ABI: the
 // returned string's address, then `this`, as for a free function of `this`).
-std::string __real__ZN6ninfer6models7qwen3_57Program22recover_peer_transportB5cxx11Ev(void* self);
+std::string __real__ZN6ninfer6models7context7Program22recover_peer_transportB5cxx11Ev(void* self);
 
-std::string __wrap__ZN6ninfer6models7qwen3_57Program22recover_peer_transportB5cxx11Ev(void* self) {
+std::string __wrap__ZN6ninfer6models7context7Program22recover_peer_transportB5cxx11Ev(void* self) {
     if (g_fail_step_down.exchange(false)) {
         g_step_downs_failed.fetch_add(1);
         throw std::runtime_error("injected: the transport could not step down");
     }
-    return __real__ZN6ninfer6models7qwen3_57Program22recover_peer_transportB5cxx11Ev(self);
+    return __real__ZN6ninfer6models7context7Program22recover_peer_transportB5cxx11Ev(self);
 }
 
 // ninfer::ops::PeerMailbox::hang_reported() const

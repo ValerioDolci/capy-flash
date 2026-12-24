@@ -1,9 +1,11 @@
 #pragma once
 
 #include "artifact/schema.h"
+#include "models/glimmer/vision_config.h"
 #include "models/load_options.h"
 
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -74,6 +76,8 @@ struct TextConfig {
 
 struct Config {
     TextConfig text;
+    // The `vision` component (the image tower), parsed with options.vision.
+    std::optional<VisionConfig> vision;
 };
 
 // The Text component config: the checkpoint's text_config verbatim plus `architectures`
@@ -81,7 +85,16 @@ struct Config {
 // supports; an unknown member is an error.
 [[nodiscard]] TextConfig parse_text_config(const artifact::Json& value);
 
-// The text component of a Glimmer artifact for `options` (Generation or CausalScoring).
+// The `vision` component config (tools/convert/glimmer_vision.py: the checkpoint's vision_config
+// plus its output members): every member is checked against VisionConfig's released geometry.
+[[nodiscard]] VisionConfig parse_vision_config(const artifact::Json& value);
+
+// Checks the `vision` component's processor_config.json: the image processor must be the one of
+// frontend/processor.h, every member at its supported value. artifact::ArtifactError otherwise.
+void check_processor_config(std::string_view json, const VisionConfig& vision);
+
+// The text component of a Glimmer artifact for `options` (Generation or CausalScoring), and its
+// vision component with options.vision.
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);
 
 // Whether the artifact's Text component names this implementation (architecture and model_type).

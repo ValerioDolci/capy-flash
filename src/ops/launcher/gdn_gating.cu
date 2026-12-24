@@ -17,12 +17,12 @@ void gdn_gating_launch(const Tensor& a, const Tensor& b, const Tensor& A_log, co
     const int grid =
         static_cast<int>(std::max<std::int64_t>(1, div_up(n, static_cast<std::int64_t>(kBlock))));
 
-    gdn_gating_kernel<<<grid, kBlock, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(a.data), static_cast<const __nv_bfloat16*>(b.data),
-        static_cast<const float*>(A_log.data), static_cast<const float*>(dt_bias.data),
-        static_cast<float*>(g.data), static_cast<float*>(beta.data), n, g.ne[0], a.nb[1] / 2,
-        b.nb[1] / 2);
-    CUDA_CHECK(cudaGetLastError());
+    launch_maybe_dependent(g.ne[1] <= kDependentLaunchMaxTokens, dim3(grid), dim3(kBlock), 0,
+                           stream, gdn_gating_kernel, static_cast<const __nv_bfloat16*>(a.data),
+                           static_cast<const __nv_bfloat16*>(b.data),
+                           static_cast<const float*>(A_log.data),
+                           static_cast<const float*>(dt_bias.data), static_cast<float*>(g.data),
+                           static_cast<float*>(beta.data), n, g.ne[0], a.nb[1] / 2, b.nb[1] / 2);
 }
 
 } // namespace ninfer::ops::detail

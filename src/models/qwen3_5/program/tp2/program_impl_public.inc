@@ -72,9 +72,8 @@ const execution::Parameters* peer_parameters = nullptr;
 std::unique_ptr<PeerRuntime> peer;
 // Host tier at tp 2: rank 1's half of every context transfer runs on its transfer stream.
 // peer_transfer_order_ orders each one after rank 1's compute stream (the mirrored pools
-// record and wait it); peer_context_completion_ is context_completion_'s rank 1 twin.
+// record and wait it).
 std::optional<CudaCompletionEvent> peer_transfer_order_;
-std::optional<CudaCompletionEvent> peer_context_completion_;
 // The captured all-reduces' pinned-host transport (tp 2 with CUDA Graphs, unless disabled),
 // attached to peer_events. Declared before peer_events, which points to it, and before the
 // graph families, whose kernels address its slab: both are destroyed first.
@@ -111,10 +110,6 @@ void probe_peer_mailbox();
 // hung one's words have diverged.
 bool degrade_peer_mailbox(std::string_view when);
 
-// Program::recover_peer_transport: steps down after an exchange timed out while serving and
-// captures the graphs again, as at startup. Requires an empty Program.
-std::string recover_peer_transport();
-
 [[nodiscard]] bool tensor_parallel() const noexcept { return peer != nullptr; }
 
 // The Parameters that hold the Vision tower: rank 1's when it holds the tower, else rank 0's.
@@ -134,10 +129,6 @@ std::string recover_peer_transport();
 // width 1.
 [[nodiscard]] std::optional<execution::TpExecution>
 prefill_tp_binding(const SequenceState& sequence) const;
-
-// Waits for rank 1 and then rank 0; at width 1 only rank 0. Throws std::runtime_error when a
-// captured mailbox exchange of the retired work timed out: the two ranks' results diverged.
-void synchronize_devices() const;
 
 // MemorySummary::cuda_graph_observed_bytes, measured once by prepare_graphs().
 std::array<std::size_t, 2> graph_observed_bytes{};

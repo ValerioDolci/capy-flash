@@ -23,6 +23,7 @@ struct DeviceArgs {
     std::int32_t* drafts;
     float* q;
     int steps;
+    float* leads; // read by the shared draw only; null: not asked for
 };
 
 struct alignas(16) SelectorShared {
@@ -50,24 +51,34 @@ __device__ int draw_categorical(float probability, unsigned long long seed, int 
     return hits ? __ffs(hits) - 1 : kCandidates - 1;
 }
 
+// By how much the score of lane `selected` exceeds the best other lane's, written once.
+__device__ __forceinline__ void write_lead(float score, int selected, float* lead) {
+    const int lane     = threadIdx.x & 31;
+    const float others = warp_max(lane == selected || lane >= kCandidates ? -CUDART_INF_F : score);
+    if (lane == selected) *lead = score - others;
+}
+
 // The lowest rank attaining the maximum of `score` (edge / temperature up to a constant of the
 // column) plus the target's noise of its token at this position.
 __device__ int draw_shared(float score, unsigned long long seed, int position,
-                           const std::int32_t* ids) {
+                           const std::int32_t* ids, float* lead) {
     const int lane = threadIdx.x & 31;
     score = lane < kCandidates ? score + gumbel_noise(seed, static_cast<std::uint32_t>(position),
                                                       static_cast<std::uint32_t>(ids[lane]))
                                : -CUDART_INF_F;
     const float best       = warp_max(score);
     const unsigned winners = __ballot_sync(kFullWarpMask, lane < kCandidates && score == best);
-    return winners == 0 ? 0 : __ffs(winners) - 1;
+    const int selected     = winners == 0 ? 0 : __ffs(winners) - 1;
+    if (lead != nullptr) write_lead(score, selected, lead);
+    return selected;
 }
 
 // The probabilities written here are the same FP32 values consumed by the categorical draw. `ids`
-// are the column's candidate ids, read by the draw with the target's noise.
+// are the column's candidate ids, read by the draw with the target's noise, which also writes the
+// draw's `lead` when it is asked for.
 template <CandidateDraw Draw>
 __device__ int draw_rank(float edge, float temperature, unsigned long long seed, int position,
-                         const std::int32_t* ids, float* q) {
+                         const std::int32_t* ids, float* q, float* lead) {
     const int lane      = threadIdx.x & 31;
     const float maximum = warp_max(edge);
     if (temperature <= 0.0F) {
@@ -75,13 +86,16 @@ __device__ int draw_rank(float edge, float temperature, unsigned long long seed,
             __ballot_sync(kFullWarpMask, lane < kCandidates && edge == maximum);
         const int selected = winners == 0 ? 0 : __ffs(winners) - 1;
         if (lane < kCandidates) q[lane] = lane == selected ? 1.0F : 0.0F;
+        if constexpr (Draw == CandidateDraw::SharedGumbel) {
+            if (lead != nullptr) write_lead(edge, selected, lead);
+        }
         return selected;
     }
     const float weight      = lane < kCandidates ? __expf((edge - maximum) / temperature) : 0.0F;
     const float probability = weight / warp_sum(weight);
     if (lane < kCandidates) q[lane] = probability;
     if constexpr (Draw == CandidateDraw::SharedGumbel) {
-        return draw_shared((edge - maximum) / temperature, seed, position, ids);
+        return draw_shared((edge - maximum) / temperature, seed, position, ids, lead);
     } else {
         return draw_categorical(probability, seed, position);
     }
@@ -133,7 +147,8 @@ __global__ __launch_bounds__(512, 1) void selector_walk_kernel(DeviceArgs a) {
             const float edge = lane < kCandidates ? shared.edge[lane] : -CUDART_INF_F;
             const int selected =
                 draw_rank<Draw>(edge, shared.temperature, shared.seed, shared.base_position + step,
-                                a.ids + column * kCandidates, a.q + column * kCandidates);
+                                a.ids + column * kCandidates, a.q + column * kCandidates,
+                                a.leads != nullptr ? a.leads + column : nullptr);
             if (lane == 0) {
                 shared.predecessor = a.ids[column * kCandidates + selected];
                 a.drafts[column]   = shared.predecessor;
@@ -173,7 +188,8 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(DeviceArgs a,
                         lane]
                 : -CUDART_INF_F;
         int selected     = draw_rank<Draw>(edge, temperature, seed, position + step,
-                                           a.ids + column * kCandidates, a.q + column * kCandidates);
+                                           a.ids + column * kCandidates, a.q + column * kCandidates,
+                                       a.leads != nullptr ? a.leads + column : nullptr);
         predecessor_rank = selected;
         if (lane == 0) a.drafts[column] = a.ids[column * kCandidates + selected];
     }
@@ -186,7 +202,7 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                                     const Tensor& anchors, const Tensor& predecessor_codebook,
                                     const Tensor& successor_codebook, const Tensor& base_positions,
                                     const SamplingConfig* configs, CandidateDraw draw,
-                                    Tensor& drafts, Tensor& proposal_q,
+                                    Tensor& drafts, Tensor& proposal_q, float* leads,
                                     const SelectorWorkspace& workspace, cudaStream_t stream) {
     const DeviceArgs args{static_cast<const std::int32_t*>(candidate_ids.data),
                           static_cast<const float*>(unary_scores.data),
@@ -198,7 +214,8 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                           configs,
                           static_cast<std::int32_t*>(drafts.data),
                           static_cast<float*>(proposal_q.data),
-                          candidate_ids.ne[1]};
+                          candidate_ids.ne[1],
+                          leads};
     const bool shared = draw == CandidateDraw::SharedGumbel;
     if (route == SelectorRoute::Direct) {
         const auto walk = shared ? selector_walk_kernel<CandidateDraw::SharedGumbel>

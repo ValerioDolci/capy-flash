@@ -3,6 +3,7 @@
 // ninfer::ops - RMSNorm kernels over contiguous BF16 rows.
 
 #include "ops/common/math.cuh"
+#include "ops/common/pdl_launch.cuh"
 #include "ops/common/warp.cuh"
 
 #include <cuda_bf16.h>
@@ -39,6 +40,7 @@ __launch_bounds__(Block) __global__
     void rmsnorm_warp_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
                                     const __nv_bfloat162* z, __nv_bfloat162* out,
                                     std::int32_t input_d, std::int64_t rows, float eps) {
+    detail::pdl_enter();
     const int d = FixedD ? FixedD : input_d;
     static_assert(Block % kWarpSize == 0);
     constexpr int kWarpsPerBlock   = Block / kWarpSize;

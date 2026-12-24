@@ -34,7 +34,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     const auto* __restrict__ weight_scales = operands.scales;
     const int kHidden                      = Schedule::kStaticK ? Schedule::kStaticK : operands.k;
     constexpr int ActiveTokens =
-        Schedule::kTokenCapacity ? Schedule::kTokenCapacity : Schedule::kBlockTokens;
+        Schedule::kTokenCapacity ? Schedule::kTokenCapacity : Schedule::kStageTokens;
     constexpr bool MaskedColumns = !Schedule::kExactTokens;
     constexpr int kTileK         = Schedule::kTileKPerWarp;
     constexpr int kWarps         = Schedule::kKWarps;

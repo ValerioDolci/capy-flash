@@ -26,18 +26,6 @@
 
 namespace ninfer::models::qwen3_5::execution {
 
-template <class Arena>
-void TextForward<Arena>::gdn_join_gating() {
-    if constexpr (kExecute) {
-        if (gating_fork_ == nullptr) { return; }
-        for (int r = 0; r < width_; ++r) {
-            const ScopedCurrentDevice scope(r_[at(r)].device);
-            CUDA_CHECK(cudaStreamWaitEvent(s(r), gating_fork_->join[at(r)], 0));
-        }
-        gating_fork_ = nullptr;
-    }
-}
-
 // The one parent of a GDN projection that the generic chain runs (a paired projection has fused
 // routes only).
 [[nodiscard]] inline const LinearParameters& generic_projection(const ops::ProjectionWeights& w) {
@@ -74,10 +62,12 @@ void TextForward<Arena>::gdn(std::size_t layer, const RankTensors& in, RankTenso
     RankTensors vc       = alloc(DType::BF16, {vw, T});
     RankTensors o        = alloc(DType::BF16, {dv, heads, T});
     RankTensors on       = alloc(DType::BF16, {dv, heads, T});
+    RankTensors control;
+    if (!block(0, layer).fused.gdn_gating) { control = alloc(DType::BF16, {2 * heads, T}); }
     // The z the output norm reads: `z`, or (generic, one column) a view of the projection.
     RankTensors zs = z;
 
-    gdn_controls(layer, in, h, decay, beta);
+    gdn_controls(layer, in, h, control, decay, beta);
 
     // The input projection and the causal convolution (q, k, v; z bypasses it).
     if (block(0, layer).fused.gdn_input) {
@@ -86,7 +76,7 @@ void TextForward<Arena>::gdn(std::size_t layer, const RankTensors& in, RankTenso
         generic_gdn_input(layer, x, gl, gidx, z, zs, qc, kc, vc);
     }
 
-    gdn_join_gating();
+    for (int r = 0; r < width_; ++r) { join_branch(r); }
     gdn_recurrence(layer, gl, gidx, qc, kc, vc, decay, beta, zs, o, on);
     const RankTensors flat{on[0].view({vw, T}), width_ == 2 ? on[1].view({vw, T}) : Tensor{}};
     close(flat, {&p(0).output, width_ == 2 ? &p(1).output : nullptr}, y, staging,
@@ -95,7 +85,7 @@ void TextForward<Arena>::gdn(std::size_t layer, const RankTensors& in, RankTenso
 
 template <class Arena>
 void TextForward<Arena>::gdn_controls(std::size_t layer, const RankTensors& in, RankTensors& h,
-                                      RankTensors& decay, RankTensors& beta) {
+                                      RankTensors& control, RankTensors& decay, RankTensors& beta) {
     const std::int32_t T          = columns();
     const auto& g                 = *rc().gdn;
     const auto heads              = dimension(g.linear_num_value_heads);
@@ -124,20 +114,9 @@ void TextForward<Arena>::gdn_controls(std::size_t layer, const RankTensors& in, 
                 } else {
                     const std::array<WorkspaceArena*, 2> ws{&work(0), &work(1)};
                     if (plain && T <= 32 && tp_.gating != nullptr) {
-                        GdnGatingOverlap& overlap = *tp_.gating;
-                        for (std::size_t r = 0; r < 2; ++r) {
-                            const ScopedCurrentDevice scope(tp_.execution->dev[r]->device);
-                            CUDA_CHECK(cudaEventRecord(overlap.fork[r], s(static_cast<int>(r))));
-                            CUDA_CHECK(cudaStreamWaitEvent(overlap.side.dev[r]->stream,
-                                                           overlap.fork[r], 0));
-                        }
-                        gdn_control_split(x, {&p(0), &p(1)}, decay, beta, ws, overlap.side);
-                        for (std::size_t r = 0; r < 2; ++r) {
-                            const ScopedCurrentDevice scope(tp_.execution->dev[r]->device);
-                            CUDA_CHECK(
-                                cudaEventRecord(overlap.join[r], overlap.side.dev[r]->stream));
-                        }
-                        gating_fork_ = &overlap;
+                        for (int r = 0; r < 2; ++r) { (void)fork_branch(r); }
+                        gdn_control_split(x, {&p(0), &p(1)}, decay, beta, ws, tp_.gating->side);
+                        for (int r = 0; r < 2; ++r) { close_branch(r); }
                     } else {
                         gdn_control_split(x, {&p(0), &p(1)}, decay, beta, ws, *tp_.execution);
                     }
@@ -149,16 +128,18 @@ void TextForward<Arena>::gdn_controls(std::size_t layer, const RankTensors& in, 
                             : gdn_control_split_workspace_bytes(g, hidden(), first_, last_));
             }
         } else {
-            auto control_scope  = scopes();
-            RankTensors control = alloc(DType::BF16, {2 * heads, T});
             each([&](int r) {
-                linear(r, x[at(r)], generic_projection(p(r).control), control[at(r)]);
+                const LinearParameters& projection = generic_projection(p(r).control);
+                const bool branch                  = can_branch({&projection});
+                const cudaStream_t stream          = branch ? fork_branch(r) : s(r);
+                linear(r, x[at(r)], projection, control[at(r)], stream);
                 if constexpr (kExecute) {
                     // a|b read in place from the projection (no row-split copies).
                     ops::gdn_gating(control[at(r)].slice(0, 0, heads),
                                     control[at(r)].slice(0, heads, heads), p(r).a_log, p(r).dt_bias,
-                                    decay[at(r)], beta[at(r)], s(r));
+                                    decay[at(r)], beta[at(r)], stream);
                 }
+                if (branch) { close_branch(r); }
             });
         }
     }
@@ -181,6 +162,7 @@ void TextForward<Arena>::generic_gdn_input(std::size_t layer, const RankTensors&
     RankTensors qkv        = alloc(DType::BF16, {conv, T});
     each([&](int r) {
         linear(r, x[at(r)], generic_projection(p(r).projection), projection[at(r)]);
+        preload(r, p(r).output);
     });
     if constexpr (kExecute) {
         each([&](int r) {
@@ -189,9 +171,9 @@ void TextForward<Arena>::generic_gdn_input(std::size_t layer, const RankTensors&
             const ForwardColumns& col      = c(r);
             LinearAttentionStatePool& pool = *state(r).linear;
             cudaStream_t stream            = s(r);
-            zs[i]                          = split_rows(r, projection[i], conv, vw, z[i]);
             if (col.prefill) {
-                const Tensor qkvs = split_rows(r, projection[i], 0, conv, qkv[i]);
+                zs[i]             = split_rows(projection[i], conv, vw, z[i], stream);
+                const Tensor qkvs = split_rows(projection[i], 0, conv, qkv[i], stream);
                 Tensor conv_in    = pool.conv_slot(gl, col.source_slot);
                 Tensor conv_out   = pool.conv_slot(gl, col.destination_slot);
                 ops::causal_conv1d_silu_split(qkvs, gp.convolution, conv_in, conv_out, qc[i], kc[i],
@@ -205,16 +187,18 @@ void TextForward<Arena>::generic_gdn_input(std::size_t layer, const RankTensors&
             Tensor k3          = kc[i].view({kw, W, B});
             Tensor v3          = vc[i].view({vw, W, B});
             if (col.replay_records != nullptr) {
-                // ReplaySSM verification: the projected conv inputs are the record itself.
+                // ReplaySSM verification: the record and z come from the convolution's launch.
                 GdnReplayRecordLayer records = col.replay_records->layer(gidx, B);
                 if (records.conv.ne[1] != W) {
                     throw std::logic_error("Text forward ReplaySSM record width is not the window");
                 }
-                copy_rows(r, projection[i], 0, conv, records.conv.view({conv, T}));
-                ops::gdn_projected_conv_record(records.conv, gp.convolution, conv_states, valid,
-                                               *col.source_slots, q3, k3, v3, stream);
+                Tensor z3 = z[i].view({vw, W, B});
+                ops::gdn_projection_conv_record(
+                    projection[i].view({conv + vw, W, B}), gp.convolution, conv_states, valid,
+                    *col.source_slots, records.conv, q3, k3, v3, z3, stream);
             } else {
-                const Tensor qkvs = split_rows(r, projection[i], 0, conv, qkv[i]);
+                zs[i]             = split_rows(projection[i], conv, vw, z[i], stream);
+                const Tensor qkvs = split_rows(projection[i], 0, conv, qkv[i], stream);
                 ops::gdn_projected_conv_snapshot(qkvs.view({conv, W, B}), gp.convolution,
                                                  conv_states, valid, *col.source_slots,
                                                  *col.destination_slots, q3, k3, v3, stream);

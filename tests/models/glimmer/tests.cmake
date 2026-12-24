@@ -66,8 +66,9 @@ set_tests_properties(
 # greedy generation by hand, and registered checks on the synthetic artifact with the reference's
 # ids (NINFER_TEST_GLIMMER_SYNTH_IDS): prefill blocks of 1, 7 and 16 against token-by-token decode
 # and four rows decoded together against each alone, bit for bit, at tp 2 (the two-device NVFP4
-# shapes keep one arithmetic per column up to 16 columns; the one-device shapes do not); the decode
-# graph against eager. Without the artifact they skip (77).
+# shapes keep one arithmetic per column up to 16 columns; the one-device shapes do not); wide prompt
+# calls, cut in slices, against calls that run whole, bit for bit; the decode graph against eager.
+# Without the artifact they skip (77).
 set(NINFER_TEST_GLIMMER_SYNTH_IDS "" CACHE FILEPATH
   "Token ids (text or reference JSON) for the forward tests on the synthetic Glimmer artifact")
 ninfer_add_test(ninfer_glimmer_tf_driver
@@ -89,12 +90,16 @@ add_test(NAME ninfer_glimmer_forward_tp2_test
 add_test(NAME ninfer_glimmer_forward_blocks_tp2_test
   COMMAND ninfer_glimmer_tf_driver ${glimmer_forward_args} --mode blocks --tp 2 --block 1,7,16
   --lanes 4)
+add_test(NAME ninfer_glimmer_forward_chunks_tp2_test
+  COMMAND ninfer_glimmer_tf_driver ${glimmer_forward_args} --mode chunks --tp 2 --length 9100
+  --block 768,1500,2048,2900,4096)
 add_test(NAME ninfer_glimmer_forward_graph_tp2_test
   COMMAND ninfer_glimmer_tf_driver ${glimmer_forward_args} --mode generate --tp 2 --block 16
   --max-new 32 --graph-check)
 set_tests_properties(
   ninfer_glimmer_forward_tp2_test
   ninfer_glimmer_forward_blocks_tp2_test
+  ninfer_glimmer_forward_chunks_tp2_test
   ninfer_glimmer_forward_graph_tp2_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
@@ -120,12 +125,13 @@ set_tests_properties(
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # Prefix reuse through the public Engine on the real artifact at tp 2 (test_prefix_reuse.cpp):
-# endpoint and prompt-anchor resumes against the same requests from the root, two conversations that
-# alternate, an eviction, an answer that outgrows the free pages and conversations that share their
-# system message; blocks of 16 make the resumed and the cold runs compare bit for bit. Then the same
-# with the drafter, and both on three lanes, where conversations also resume while the other lanes
-# write. The shared system message once more with wide blocks, where only a prefill that always
-# stops at its end gives the cold run's bits. Without the artifact they skip (77).
+# endpoint and prompt-anchor resumes against the same requests from the root, the same prompt asked
+# again, two conversations that alternate, an eviction, an answer that outgrows the free pages and
+# conversations that share their system message; blocks of 16 make the resumed and the cold runs
+# compare bit for bit. Then the same with the drafter, and both on three lanes, where conversations
+# also resume while the other lanes write. The shared system message once more with wide blocks,
+# where only a prefill that always stops at its end gives the cold run's bits. Without the artifact
+# they skip (77).
 ninfer_add_test(ninfer_glimmer_prefix_reuse_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_reuse.cpp"
   LIBRARIES ninfer_engine
@@ -148,12 +154,63 @@ set_tests_properties(ninfer_glimmer_prefix_reuse_test ninfer_glimmer_prefix_reus
 
 # The context cache of the Program (test_context_cache.cpp): the real Program and ResourceManager
 # over a model of the execution whose every value depends on all the state visible at its position,
-# against the same requests from the root: conversations that alternate, anchors, evictions, lease
-# growth, shared leading blocks, cancellations, failures and a random mix, on one lane and on
-# several (CPU only, no artifact).
+# against the same requests from the root: conversations that alternate, anchors, prompts asked
+# again, evictions, lease growth, shared leading blocks, cancellations, failures and a random mix,
+# on one lane and on several (CPU only, no artifact).
 ninfer_add_test(ninfer_glimmer_context_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_context_cache.cpp"
   LIBRARIES ninfer_engine ninfer_model_runtime)
+
+# How a prompt is cut into calls and a call into slices, over every length (CPU only).
+ninfer_add_test(ninfer_glimmer_prefill_slices_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_slices.cpp"
+  LIBRARIES ninfer_model_runtime)
+
+# The image tower's patch order and control tables against the reference's own functions (CPU
+# only).
+ninfer_add_test(ninfer_glimmer_vision_layout_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_layout.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_loading ninfer_vision_frontend)
+
+# The image tower below the Engine (glimmer_vision_driver.cpp): its stages on images' patch rows,
+# compared off line with the reference's (tools/ref_gl/vision_ref.py), and the encode time.
+ninfer_add_test(ninfer_glimmer_vision_driver
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/glimmer_vision_driver.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_glimmer_vision_driver PROPERTIES DISABLED TRUE)
+
+# Images through the public Engine (tests/models/vision/test_engine_vision.cpp) on the synthetic
+# artifact with the tower added (tools/capy_flash/add_vision.py) at tp 2, the tower on rank 1: the
+# prompt ceiling, determinism, chunks cut by images, four lanes against each alone, prefix reuse
+# around images; and, on the released model with its tower, conversations that share their system
+# message with other images, with the drafter. Without the artifacts they skip (77).
+set(NINFER_TEST_GLIMMER_SYNTH_VISION_ARTIFACT "" CACHE FILEPATH
+  "Synthetic Glimmer artifact with the vision component for ninfer_glimmer_engine_vision_test")
+set(NINFER_TEST_GLIMMER_VISION_ARTIFACT "" CACHE FILEPATH
+  "Muse Glimmer 1.5 artifact with the vision component for ninfer_glimmer_engine_vision_real_test")
+set(glimmer_synth_vision_args)
+if(NINFER_TEST_GLIMMER_SYNTH_VISION_ARTIFACT)
+  set(glimmer_synth_vision_args --artifact "${NINFER_TEST_GLIMMER_SYNTH_VISION_ARTIFACT}")
+endif()
+set(glimmer_real_vision_args)
+if(NINFER_TEST_GLIMMER_VISION_ARTIFACT)
+  set(glimmer_real_vision_args --artifact "${NINFER_TEST_GLIMMER_VISION_ARTIFACT}")
+endif()
+# The tower's parents in one mapped page-locked host copy each, beside the token embedding's.
+add_test(NAME ninfer_glimmer_loading_vision_tp2_test
+  COMMAND ninfer_glimmer_loading_tp2_test ${glimmer_synth_vision_args} --tp 2 --vision
+  --embedding-host)
+ninfer_add_test(ninfer_glimmer_engine_vision_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../vision/test_engine_vision.cpp"
+  LIBRARIES ninfer_engine ninfer::json
+  ARGS ${glimmer_synth_vision_args} --tp 2 --vision-device 1)
+add_test(NAME ninfer_glimmer_engine_vision_real_test
+  COMMAND ninfer_glimmer_engine_vision_test ${glimmer_real_vision_args} --tp 2 --vision-device 1
+  --draft-tokens 7 --part kept)
+set_tests_properties(ninfer_glimmer_loading_vision_tp2_test
+  ninfer_glimmer_engine_vision_test ninfer_glimmer_engine_vision_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # The frontend's tests and the drafter's join with their own fragments.
 include(${CMAKE_CURRENT_LIST_DIR}/frontend_tests.cmake OPTIONAL)

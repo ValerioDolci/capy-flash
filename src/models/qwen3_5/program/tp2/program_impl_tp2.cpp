@@ -307,6 +307,11 @@ void ProgramImpl::construct_tensor_parallel(const SequencePlanImpl& plan,
                     // the dense text forward names them). NINFER_TP_EXCHANGE_PREFETCH_KIB sets
                     // the bytes per exchange, 0 turns it off; timings only, never a result bit.
                     peer_mailbox->set_l2_prefetch_budget(tp2_exchange_prefetch_bytes());
+                    // Rank 1's half of a round's logits, streamed to rank 0.
+                    peer_mailbox->reserve_gather(
+                        static_cast<std::size_t>(peer_parameters->text.output_head.weight.n) *
+                        max_concurrency * (static_cast<std::size_t>(draft_window) + 1U) *
+                        sizeof(std::uint16_t));
                     peer_events->attach_mailbox(&*peer_mailbox);
                     tp_transport_status.slot_bytes = peer_mailbox->max_bytes();
                     probe_peer_mailbox();
@@ -383,7 +388,6 @@ void ProgramImpl::attach_tensor_parallel_mirrors() {
     {
         const ScopedCurrentDevice scope(rank1.device);
         peer_transfer_order_.emplace(rank1);
-        peer_context_completion_.emplace(rank1);
     }
     const DeviceKVMirror where{.device          = rank1.device,
                                .stream          = rank1.stream,
@@ -402,30 +406,6 @@ void ProgramImpl::attach_tensor_parallel_mirrors() {
     }
     state_images->attach_mirror(*peer->state_images, rank1.device, rank1.stream,
                                 rank1.transfer_stream, &*peer_transfer_order_);
-}
-
-void ProgramImpl::record_context_completion() {
-    context_completion_.record(device.transfer_stream);
-    if (peer_context_completion_) {
-        peer_context_completion_->record(peer->device.transfer_stream);
-    }
-}
-
-bool ProgramImpl::context_completion_ready() const {
-    return context_completion_.ready() &&
-           (!peer_context_completion_ || peer_context_completion_->ready());
-}
-
-void ProgramImpl::synchronize_context_completion() const {
-    context_completion_.synchronize();
-    if (peer_context_completion_) { peer_context_completion_->synchronize(); }
-}
-
-void ProgramImpl::synchronize_context_transfer_streams() const {
-    if (device.transfer_stream != nullptr) { (void)cudaStreamSynchronize(device.transfer_stream); }
-    if (peer && peer->device.transfer_stream != nullptr) {
-        (void)cudaStreamSynchronize(peer->device.transfer_stream);
-    }
 }
 
 std::optional<execution::TpExecution>
@@ -579,6 +559,7 @@ bool ProgramImpl::degrade_peer_mailbox(std::string_view when) {
     const std::size_t wide_slot_bytes = peer_mailbox->wide_slot_bytes();
     const bool release_dependents     = peer_mailbox->release_dependents();
     const std::size_t prefetch_budget = peer_mailbox->l2_prefetch_budget();
+    const std::size_t gather_bytes    = peer_mailbox->gather_bytes();
     peer_events->attach_mailbox(nullptr);
     peer_mailbox.reset();
     const std::string previous = tp_transport_status.transport;
@@ -592,6 +573,7 @@ bool ProgramImpl::degrade_peer_mailbox(std::string_view when) {
         peer_mailbox.emplace(*execution_context, slot_bytes, 2, wide_slot_bytes);
         peer_mailbox->set_release_dependents(release_dependents);
         peer_mailbox->set_l2_prefetch_budget(prefetch_budget);
+        peer_mailbox->reserve_gather(gather_bytes);
         peer_events->attach_mailbox(&*peer_mailbox);
         tp_transport_status.transport = speculative_backend == SpeculativeBackend::Mtp
                                             ? "mailbox, MTP draft on copies"

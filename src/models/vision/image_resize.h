@@ -11,4 +11,11 @@ namespace ninfer::models::vision {
 void resize_bicubic(media::decode::Image& input, int height, int width,
                     const PreparationControl& control);
 
+// Resizes `input` to `height` x `width` pixels with Pillow's antialiased Lanczos filter of an 8-bit
+// image, byte for byte: along the rows first, then along the columns, each only when that side
+// changes, with 22-bit fixed-point weights, rounded and clamped to 0-255 after each pass. Checks
+// `control` every 16 rows.
+void resize_lanczos(media::decode::Image& input, int height, int width,
+                    const PreparationControl& control);
+
 } // namespace ninfer::models::vision

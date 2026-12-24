@@ -1,0 +1,3 @@
+# family_include: a model family is reached through its row in src/models/families.cpp; what families share is not in one's directory.
+# <count> <path>; counts may only go down (tools/check_ratchets.py).
+1 src/models/mistral5/execution/draft_shortlist.cpp

@@ -19,6 +19,9 @@ namespace ninfer::ops::detail {
 // Widest call launched as a dependent (decode and verification widths).
 inline constexpr std::int64_t kDependentLaunchMaxTokens = 16;
 
+// Largest operand (elements) of an elementwise Op launched as a dependent: 16 columns of 8192 rows.
+inline constexpr std::int64_t kDependentLaunchMaxElements = kDependentLaunchMaxTokens * 8192;
+
 // Waits for the stream's previous kernel (complete, its writes visible), then lets the next
 // kernel of the stream launch.
 __device__ __forceinline__ void pdl_enter() {

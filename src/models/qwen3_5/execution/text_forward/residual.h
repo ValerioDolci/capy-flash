@@ -87,6 +87,7 @@ void TextForward<Arena>::run(const RankTensors& ids, const RankTensors* ple_embe
         }
     }
     hc_commit(st);
+    join_preloads();
     if constexpr (kExecute) {
         if (Qwen4Taps* taps = prompt_taps(-1)) {
             auto tap_scope = scopes();
@@ -171,10 +172,10 @@ void TextForward<Arena>::hc_block(std::size_t layer, const RankTensors* ple_embe
 }
 
 // The hyper-connection block's decode prefetch (graph decode at tp 2 through the mailbox; eager
-// rounds, staged exchanges and NINFER_TP_EXCHANGE_PREFETCH_KIB=0 leave all of it off). Rank 1
-// spins in the MoE exchange and rank 0 waits there for the host's experts; each prefetches the
-// next layer's HC mixer and mixer input meanwhile, up to half its L2 (rank 0's join waits for
-// the rest of the prefetch only when the host is quicker).
+// rounds, staged exchanges and NINFER_TP_EXCHANGE_PREFETCH_KIB=0 leave all of it off). Each rank
+// prefetches the next layer's HC mixer and mixer input during the MoE exchange, up to half its L2;
+// a rank 0 that waits for the host's experts does it in that wait (its join waits for the rest of
+// the prefetch only when the host is quicker).
 inline std::size_t hc_half_l2(int device) {
     static std::array<std::atomic<std::size_t>, 16> cached{};
     if (device < 0 || device >= static_cast<int>(cached.size())) { return 0; }
@@ -263,8 +264,13 @@ std::array<ExchangePrefetch, 2> TextForward<Arena>::hc_next_hint(std::size_t lay
     std::array<ExchangePrefetch, 2> hint;
     if (layer + 1 >= config_.layer_types.size()) { return hint; }
     for (int r = 0; r < width_; ++r) {
-        // Rank 0's own wait covers its part (stage_wait_prefetch).
-        append_hc_next(r, layer + 1, r == 0 ? 0 : hc_half_l2(r_[at(r)].device), hint[at(r)]);
+        // Rank 0 prefetches while it waits for the host's experts, if it does
+        // (stage_wait_prefetch), not here.
+        bool own_wait = false;
+        if constexpr (kExecute) {
+            own_wait = r == 0 && moe_ffn() && routed_experts(r, layer)->waits_for_host();
+        }
+        append_hc_next(r, layer + 1, own_wait ? 0 : hc_half_l2(r_[at(r)].device), hint[at(r)]);
     }
     return hint;
 }

@@ -115,11 +115,11 @@ void launch_fixed_block(const Tensor& positions, Tensor* q, Tensor* k, int block
     if constexpr (Mode == RopeKernelMode::Text1D || Mode == RopeKernelMode::TextMrope) {
         if (yarn) { kernel = rope_fixed_kernel<Mode, QHeads, KHeads, true>; }
     }
-    kernel<<<tokens, block, 0, stream>>>(
-        static_cast<const std::int32_t*>(positions.data),
-        q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
-        k == nullptr ? nullptr : static_cast<__nv_bfloat16*>(k->data), tokens, token_stride(q),
-        token_stride(k));
+    launch_maybe_dependent(tokens <= kDependentLaunchMaxTokens, dim3(tokens), dim3(block), 0,
+                           stream, kernel, static_cast<const std::int32_t*>(positions.data),
+                           q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
+                           k == nullptr ? nullptr : static_cast<__nv_bfloat16*>(k->data), tokens,
+                           token_stride(q), token_stride(k));
 }
 
 template <RopeKernelMode Mode, int QHeads, int KHeads>
@@ -197,6 +197,10 @@ bool launch_fixed_pair(const Tensor& positions, int rotary_dim, float theta, Ten
         launch_fixed<RopeKernelMode::Vision2D, 16, 16>(positions, &q, &k, false, stream);
         return true;
     }
+    if (axes == 2 && rotary_dim == 96) { // its whole domain (wrapper/rope.cpp)
+        launch_fixed<RopeKernelMode::Vision2D96, 16, 16>(positions, &q, &k, false, stream);
+        return true;
+    }
     return false;
 }
 
@@ -255,12 +259,13 @@ void launch_generic(const Tensor& positions, int rotary_dim, float theta, Tensor
     Tensor& sample      = q != nullptr ? *q : *k;
     const int tokens    = sample.ne[2];
     auto* kernel        = yarn ? rope_generic_kernel<true> : rope_generic_kernel<false>;
-    kernel<<<tokens, block, 0, stream>>>(
-        static_cast<const std::int32_t*>(positions.data), positions.ne[1],
-        q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
-        k == nullptr ? nullptr : static_cast<__nv_bfloat16*>(k->data), sample.ne[0], rotary_dim,
-        theta, q == nullptr ? 0 : q->ne[1], k == nullptr ? 0 : k->ne[1], tokens, token_stride(q),
-        token_stride(k));
+    launch_maybe_dependent(tokens <= kDependentLaunchMaxTokens, dim3(tokens), dim3(block), 0,
+                           stream, kernel, static_cast<const std::int32_t*>(positions.data),
+                           positions.ne[1],
+                           q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
+                           k == nullptr ? nullptr : static_cast<__nv_bfloat16*>(k->data),
+                           sample.ne[0], rotary_dim, theta, q == nullptr ? 0 : q->ne[1],
+                           k == nullptr ? 0 : k->ne[1], tokens, token_stride(q), token_stride(k));
 }
 
 } // namespace

@@ -7,12 +7,13 @@
 // changes an answer or throws.
 //
 // Every answer is compared with the one from the root. Checked with one lane: conversations that
-// alternate, each resuming from its endpoint; the prompt anchor; fewer state images than
-// checkpoints; eviction when the pool or the images do not suffice, of as many conversations as it
-// takes and the least recent first, also when no time is left to search; a running answer that
-// outgrows the free pages; the pages a finished request keeps; cancellation at every stage and a
-// failure in every call of the execution; one-token requests, which go before the conversations;
-// requests without reuse; more conversations than the catalog holds; a long random mix.
+// alternate, each resuming from its endpoint; the prompt anchor; the same prompt asked again, which
+// runs no token of it; fewer state images than checkpoints; eviction when the pool or the images do
+// not suffice, of as many conversations as it takes and the least recent first, also when no time
+// is left to search; a running answer that outgrows the free pages; the pages a finished request
+// keeps; cancellation at every stage and a failure in every call of the execution; one-token
+// requests, which go before the conversations; requests without reuse; more conversations than the
+// catalog holds; a long random mix.
 //
 // With several, in a queue driven as the Engine drives it: conversations that resume while others
 // write, each in its own lane or in another's, whose endpoint moves to an image; the same
@@ -42,7 +43,8 @@
 #include "models/glimmer/program/program_impl.h"
 #include "models/glimmer/program/runtime_types.h"
 #include "models/glimmer/program/speculative/shape.h"
-#include "models/glimmer/program/state_images.h"
+#include "models/lanes/state_images.h"
+#include "models/prompt_end.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/context_cache/resource_manager.h"
 
@@ -254,16 +256,45 @@ public:
 
     std::optional<TokenId> prefill(std::uint32_t lane, std::span<const TokenId> tokens,
                                    std::uint32_t position,
-                                   const ninfer::ResolvedSamplingParameters* select) override {
+                                   const ninfer::ResolvedSamplingParameters* select,
+                                   const ninfer::models::vision::Chunk* vision,
+                                   ninfer::runtime::RowConstraint*, ninfer::models::PromptEnd* end,
+                                   std::uint32_t drafted_at) override {
+        require(vision == nullptr, "a text prompt reads an image");
         chunks_.push_back({position, std::uint32_t(tokens.size())});
-        const std::uint64_t last = run(lane, tokens, position, true);
+        const std::uint32_t after = position + std::uint32_t(tokens.size());
+        require(after <= drafted_at, "a chunk ends past the position it prepares");
+        const std::uint32_t from = std::max(position, context_.reads_from(drafted_at));
+        const std::uint64_t last = run(lane, tokens, position, after - std::min(after, from));
+        if (end != nullptr) {
+            require(select != nullptr, "a chunk that chooses no token is a prompt's last");
+            *end = {.frontier = after, .argmax = token_of(last), .logits = {float(token_of(last))}};
+        }
         return select != nullptr ? std::optional<TokenId>(token_of(last)) : std::nullopt;
     }
 
+    TokenId choose(const ninfer::models::PromptEnd& end, const ninfer::ResolvedSamplingParameters&,
+                   ninfer::runtime::RowConstraint*) override {
+        require(end.logits.size() == 1 && end.logits.front() == float(end.argmax),
+                "a prompt's end lost its logits");
+        may_fail();
+        return end.argmax;
+    }
+
+    // The images need a device: ninfer_glimmer_engine_vision_test.
+    std::unique_ptr<ninfer::models::vision::PrefillSession>
+    start_vision(const std::vector<ninfer::models::vision::Item>&,
+                 std::vector<std::shared_ptr<const ninfer::models::vision::Payload>>&, std::size_t,
+                 std::vector<ninfer::models::vision::UseSpan>) override {
+        throw std::logic_error("a text prompt has images");
+    }
+
     TokenId decode(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
-                   const ninfer::ResolvedSamplingParameters&, std::span<const TokenId>) override {
+                   const ninfer::ResolvedSamplingParameters&, std::span<const TokenId>,
+                   ninfer::runtime::RowConstraint*) override {
         uncovered_ += !steps_feed() || covered(lane, position) ? 0U : 1U;
-        return token_of(run(lane, tokens, position, tokens.size() > 1 || steps_feed()));
+        const bool feeds = tokens.size() > 1 || steps_feed();
+        return token_of(run(lane, tokens, position, feeds ? std::uint32_t(tokens.size()) : 0U));
     }
 
     std::uint32_t draft_tokens() const noexcept override { return shape_.draft_tokens; }
@@ -328,14 +359,15 @@ public:
                                      std::span<const TokenId> tokens,
                                      std::span<const std::uint32_t> positions,
                                      std::span<const ninfer::ResolvedSamplingParameters* const>,
-                                     std::span<const std::span<const TokenId>>) override {
+                                     std::span<const std::span<const TokenId>>,
+                                     std::span<ninfer::runtime::RowConstraint* const>) override {
         std::vector<TokenId> out;
         if (lanes.size() <= together_.size()) { ++together_[lanes.size() - 1U].steps; }
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             uncovered_ += covered(lanes[row], positions[row]) ? 0U : 1U;
             require(std::count(lanes.begin(), lanes.end(), lanes[row]) == 1, "a lane has two rows");
-            out.push_back(
-                token_of(run(lanes[row], tokens.subspan(row, 1), positions[row], steps_feed())));
+            out.push_back(token_of(
+                run(lanes[row], tokens.subspan(row, 1), positions[row], steps_feed() ? 1U : 0U)));
         }
         return out;
     }
@@ -451,9 +483,9 @@ private:
         lanes_[lane].state.ring[position % kRing] = {position, value};
     }
 
-    // Runs the tokens; returns the value at the last one.
+    // Runs the tokens; returns the value at the last one. The last `fed` are fed to the drafter.
     std::uint64_t run(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
-                      bool feeds) {
+                      std::uint32_t fed) {
         State& state = lanes_.at(lane).state;
         require(position == state.frontier, "a call does not start at the lane's frontier");
         std::uint64_t prefix = 1;
@@ -462,9 +494,9 @@ private:
             require(cell.position == p, "a global page does not hold its positions");
             prefix = mix(prefix, cell.value);
         }
-        if (feeds && shape_.draft_tokens > 0) {
-            context_.feed(lane, position, std::uint32_t(tokens.size()));
-        }
+        if (shape_.draft_tokens == 0) { fed = 0; }
+        const std::uint32_t fed_from = position + std::uint32_t(tokens.size()) - fed;
+        if (fed > 0) { context_.feed(lane, fed_from, fed); }
         std::uint64_t value = 0;
         for (const TokenId token : tokens) {
             value = mix(prefix, std::uint64_t(token));
@@ -474,9 +506,7 @@ private:
                 value = mix(value, cell.value);
             }
             write(lane, position, value);
-            if (feeds && shape_.draft_tokens > 0) {
-                lanes_[lane].pending.push_back({position, value});
-            }
+            if (position >= fed_from) { lanes_[lane].pending.push_back({position, value}); }
             prefix = mix(prefix, value);
             ++position;
             ++forwarded_;
@@ -526,7 +556,7 @@ private:
         TokenId next = row.anchor;
         for (std::uint32_t i = 0; i <= accepted; ++i) {
             next =
-                token_of(run(row.lane, std::span<const TokenId>(&next, 1), row.frontier + i, true));
+                token_of(run(row.lane, std::span<const TokenId>(&next, 1), row.frontier + i, 1U));
             licensed.push_back(next);
         }
         // The rejected drafts' columns are written too.
@@ -1169,6 +1199,68 @@ void anchor(const Shape& shape) {
         check_resume(answer, PrefixReusePath::PrivateLongAnchor, first.size(), "anchor, second");
         session.close();
     }
+}
+
+// The same prompt asked again starts at its end and runs only its answer: right after the first
+// time, after another conversation, after an answer of one token, whose endpoint is the prompt's
+// end, and once it was cancelled before its first token; then the next turn goes on from the last
+// answer.
+void repeated(const Shape& base) {
+    Shape shape  = base;
+    shape.images = 3;
+    for (const std::uint32_t first : {40U, 1U}) {
+        for (const bool other : {false, true}) {
+            const std::string what = "repeated, first answer of " + std::to_string(first) +
+                                     (other ? ", another between" : "");
+            Session session(shape);
+            Conversation talk(text(300, 333));
+            (void)same_as_cold(session, shape, {.prompt = talk.prompt, .output = first}, what);
+            for (std::uint32_t round = 0; round < 3; ++round) {
+                if (other) { (void)session.run({.prompt = text(301 + round, 200)}); }
+                const std::uint64_t before = session.execution().forwarded();
+                const Answer answer =
+                    same_as_cold(session, shape, {.prompt = talk.prompt, .output = 30}, what);
+                check_resume(answer,
+                             first == 1 && round == 0 ? PrefixReusePath::PrivateEndpoint
+                                                      : PrefixReusePath::PrivateLongAnchor,
+                             talk.prompt.size() - 1U, what);
+                check(session.execution().forwarded() == before + 29U,
+                      what + ": tokens of the prompt ran again");
+                talk.answer = answer.tokens;
+            }
+            if (other) { (void)session.run({.prompt = text(310, 200)}); }
+            const Answer cut = session.run({.prompt = talk.prompt, .cancel = Cancel::Prompt});
+            check(cut.tokens.empty() && !cut.complete, what + ": not cancelled as asked");
+            const Answer again = same_as_cold(session, shape, {.prompt = talk.prompt}, what);
+            check_resume(again, PrefixReusePath::PrivateEndpoint, talk.prompt.size() - 1U,
+                         what + ", after a cancellation");
+            talk.answer               = again.tokens;
+            const std::size_t resumed = talk.endpoint();
+            talk.turn(text(311, 20));
+            const Answer next = same_as_cold(session, shape, {.prompt = talk.prompt}, what);
+            check_resume(next, PrefixReusePath::PrivateEndpoint, resumed, what + ", next turn");
+            session.close();
+        }
+    }
+}
+
+// Without an image only the endpoint is kept: the same prompt starts at its end after an answer of
+// one token, and from the root after a longer one. A prompt of one token always does.
+void repeated_without_images(const Shape& base) {
+    Shape shape  = base;
+    shape.images = 0;
+    Session session(shape);
+    const std::vector<TokenId> prompt = text(320, 150), one = text(321, 1);
+    (void)session.run({.prompt = prompt, .output = 1});
+    check_resume(same_as_cold(session, shape, {.prompt = prompt}, "repeated without images"),
+                 PrefixReusePath::PrivateEndpoint, prompt.size() - 1U, "repeated without images");
+    check_resume(same_as_cold(session, shape, {.prompt = prompt}, "repeated without images"),
+                 PrefixReusePath::Root, 0, "repeated without images, after a longer answer");
+    for (std::uint32_t round = 0; round < 2; ++round) {
+        check_resume(same_as_cold(session, shape, {.prompt = one, .output = 1}, "one-token prompt"),
+                     PrefixReusePath::Root, 0, "one-token prompt");
+    }
+    session.close();
 }
 
 // Two images hold one checkpoint of each of two conversations: they alternate from their prompt
@@ -2788,6 +2880,7 @@ void failures_with_a_block(const Shape& base) {
 
 struct Totals {
     std::uint64_t resumed = 0, asked = 0;
+    std::uint64_t repeated = 0; // prompts that started at their end
     std::uint64_t cut = 0, drafted = 0, answered = 0, controlled = 0;
     std::uint64_t blocks = 0, from_block = 0, blocks_evicted = 0;
     // Rounds and ordinary steps of one to four rows, with --spec dflash2 and with --spec auto.
@@ -2901,7 +2994,7 @@ void random_lanes(const Shape& base, std::uint32_t seed, Totals& totals, bool wi
         if (open && pick(0, 19) != 0) { return; }
         if (!open) {
             settle(item);
-            if (!item.talk.answer.empty()) {
+            if (!item.talk.answer.empty() && pick(0, 5) != 0) { // otherwise the same prompt again
                 const std::vector<TokenId> more = text(++texts, pick(1, 90));
                 if (pick(0, 3) == 0) {
                     item.talk.prompt = joined(item.talk.prompt, more); // without the last answer
@@ -2949,6 +3042,7 @@ void random_lanes(const Shape& base, std::uint32_t seed, Totals& totals, bool wi
         check_answer(session, id, what + ", request " + std::to_string(id));
         totals.resumed += answer.reused;
         totals.asked += session.request(id).prompt.size();
+        totals.repeated += answer.reused + 1U == session.request(id).prompt.size() ? 1U : 0U;
         totals.cut += answer.short_of_pages ? 1U : 0U;
         totals.drafted += answer.drafted ? 1U : 0U;
         totals.answered += answer.complete ? 1U : 0U;
@@ -2984,7 +3078,7 @@ void random_mix(const Shape& base, std::uint32_t seed, Totals& totals) {
         const std::size_t t = pick(0, 4);
         if (t >= talks.size()) { talks.emplace_back(text(seed * 1000U + step, pick(1, 400))); }
         Conversation& talk = talks[std::min(t, talks.size() - 1U)];
-        if (!talk.answer.empty()) {
+        if (!talk.answer.empty() && pick(0, 5) != 0) { // otherwise the same prompt again
             const std::vector<TokenId> more = text(seed * 1000U + 500U + step, pick(1, 90));
             if (pick(0, 3) == 0) {
                 talk.prompt = joined(talk.prompt, more); // without the last answer
@@ -3009,6 +3103,7 @@ void random_mix(const Shape& base, std::uint32_t seed, Totals& totals) {
             session.fail_after(0);
             totals.resumed += answer.reused;
             totals.asked += request.prompt.size();
+            totals.repeated += answer.reused + 1U == request.prompt.size() ? 1U : 0U;
             talk.answer = answer.tokens;
         } catch (const DeviceFailure&) {
             session.recover();
@@ -3032,7 +3127,7 @@ void startup_memory() {
     const auto resolve = [&](const ninfer::KvCapacityPolicy& policy, std::size_t bytes,
                              std::uint32_t asked) {
         const std::array<std::size_t, 2> ranks{bytes + 5 * mib, bytes};
-        return gl::detail::resolve_context_memory(policy, curve, ranks, image, asked);
+        return ninfer::models::lanes::resolve_context_memory(policy, curve, ranks, image, asked);
     };
     const auto fixed    = ninfer::KvCapacityPolicy::explicit_capacity(4096 * kPage);
     const auto all      = ninfer::KvCapacityPolicy::automatic(256 * mib);
@@ -3080,6 +3175,8 @@ int main() {
             alternating(shape);
             continued(shape);
             anchor(shape);
+            repeated(shape);
+            repeated_without_images(shape);
             two_images(shape);
             one_image(shape);
             eviction(shape);
@@ -3126,16 +3223,18 @@ int main() {
             Totals totals;
             for (std::uint32_t seed = 1; seed <= 20; ++seed) { random_mix(shape, seed, totals); }
             std::cout << "random: " << totals.resumed << " of " << totals.asked
-                      << " prompt tokens resumed\n";
-            check(totals.resumed * 8U > totals.asked, "random: too few tokens resumed");
+                      << " prompt tokens resumed, " << totals.repeated << " prompts at their end\n";
+            check(totals.resumed * 8U > totals.asked && totals.repeated > 20,
+                  "random: too few tokens resumed");
             Totals lanes;
             for (std::uint32_t seed = 1; seed <= 60; ++seed) { random_lanes(shape, seed, lanes); }
             std::cout << "random lanes: " << lanes.resumed << " of " << lanes.asked
-                      << " prompt tokens resumed, " << lanes.answered << " requests answered, "
-                      << lanes.cut << " short of pages, " << lanes.drafted << " with drafts, "
+                      << " prompt tokens resumed, " << lanes.repeated << " prompts at their end, "
+                      << lanes.answered << " requests answered, " << lanes.cut
+                      << " short of pages, " << lanes.drafted << " with drafts, "
                       << lanes.controlled << " with control tokens\n";
-            check(lanes.resumed * 16U > lanes.asked && lanes.cut > 40 && lanes.controlled > 100 &&
-                      (lanes.drafted > 0) == (draft_tokens > 0) &&
+            check(lanes.resumed * 16U > lanes.asked && lanes.repeated > 40 && lanes.cut > 40 &&
+                      lanes.controlled > 100 && (lanes.drafted > 0) == (draft_tokens > 0) &&
                       (draft_tokens == 0 || lanes.every_round(false)),
                   "random lanes: a case is not covered");
             Totals blocks;
@@ -3143,9 +3242,10 @@ int main() {
                 random_lanes(shape, 1000 + seed, blocks, true);
             }
             std::cout << "random blocks: " << blocks.resumed << " of " << blocks.asked
-                      << " prompt tokens resumed, " << blocks.blocks << " blocks shared, "
-                      << blocks.from_block << " requests from one, " << blocks.blocks_evicted
-                      << " evicted, " << blocks.cut << " short of pages\n";
+                      << " prompt tokens resumed, " << blocks.repeated << " prompts at their end, "
+                      << blocks.blocks << " blocks shared, " << blocks.from_block
+                      << " requests from one, " << blocks.blocks_evicted << " evicted, "
+                      << blocks.cut << " short of pages\n";
             for (std::size_t rows = 2; draft_tokens > 0 && rows <= 4; ++rows) {
                 const auto& always = blocks.together[0][rows - 1U];
                 const auto& chosen = blocks.together[1][rows - 1U];
@@ -3155,8 +3255,8 @@ int main() {
                           << " ordinary steps\n";
             }
             check(blocks.blocks > 200 && blocks.from_block > 1000 && blocks.blocks_evicted > 100 &&
-                      blocks.resumed * 10U > blocks.asked && blocks.cut > 40 &&
-                      (draft_tokens == 0 || blocks.every_round(true)),
+                      blocks.resumed * 10U > blocks.asked && blocks.repeated > 40 &&
+                      blocks.cut > 40 && (draft_tokens == 0 || blocks.every_round(true)),
                   "random blocks: a case is not covered");
         }
     } catch (const std::exception& error) {

@@ -1,6 +1,7 @@
 #include "ops/host_relu2/host_relu2_executor.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <numeric>
@@ -85,7 +86,8 @@ HostRelu2Executor::HostRelu2Executor(HostCpuPool& pool, std::int32_t max_tokens,
 
 HostRelu2Executor::~HostRelu2Executor() = default;
 
-std::int32_t HostRelu2Executor::run(const HostRelu2Layer& layer, const HostRelu2Job& job) {
+HostMoeCallStats HostRelu2Executor::run(const HostRelu2Layer& layer, const HostMoeJob& job) {
+    const auto start = std::chrono::steady_clock::now();
     if (job.tokens < 0 || job.tokens > max_tokens_ || job.top_k < 1 || job.top_k > max_top_k_) {
         throw std::invalid_argument("HostRelu2Executor::run: tokens or top_k outside the bounds");
     }
@@ -116,7 +118,7 @@ std::int32_t HostRelu2Executor::run(const HostRelu2Layer& layer, const HostRelu2
             pair_begin_.push_back(static_cast<std::int32_t>(p));
         }
         pair_token_[p]  = pairs[p].index / job.top_k;
-        pair_weight_[p] = job.weights[pairs[p].index];
+        pair_weight_[p] = job.alpha[pairs[p].index];
     }
     pair_begin_.push_back(static_cast<std::int32_t>(pairs.size()));
     layer_ = &layer;
@@ -126,7 +128,13 @@ std::int32_t HostRelu2Executor::run(const HostRelu2Layer& layer, const HostRelu2
     pool_.run(&HostRelu2Executor::body, this);
     layer_ = nullptr;
     job_   = nullptr;
-    return static_cast<std::int32_t>(unique_.size());
+    HostMoeCallStats stats;
+    stats.experts = static_cast<std::int32_t>(unique_.size());
+    stats.pairs   = static_cast<std::int32_t>(pairs.size());
+    stats.end_ns  = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now() - start)
+                       .count();
+    return stats;
 }
 
 void HostRelu2Executor::body(void* self, std::int32_t member) {

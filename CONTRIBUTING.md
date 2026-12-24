@@ -8,9 +8,9 @@ approach.
 
 ## Project scope and decisions
 
-capy-flash is an intentionally focused inference engine (one or two 16 GB GPUs, Qwen3.8-Flash-Next,
-Qwen3.8-27B and Inkling 2 Mini). Contributions are evaluated against the
-supported product described in [`README.md`](README.md), the public documentation map in
+capy-flash is an intentionally focused inference engine (one or two 16 GB GPUs and the models listed
+in [Pick a model](README.md#pick-a-model)). Contributions are evaluated against the supported
+product described in [`README.md`](README.md), the public documentation map in
 [`docs/README.md`](docs/README.md), and the applicable architecture documents. Broader
 compatibility or generality is not a benefit by itself when it adds a product contract or
 maintenance surface that the project does not intend to own.
@@ -109,7 +109,8 @@ semantic contracts. In particular:
 Use the existing project workflows:
 
 - [`tests/README.md`](tests/README.md) for test organization and commands;
-- [`bench/README.md`](bench/README.md) for product and operator benchmarks; and
+- [`bench/README.md`](bench/README.md) for product and operator benchmarks;
+- [`docs/maintainer/adding-a-model.md`](docs/maintainer/adding-a-model.md) for a new model; and
 - [`docs/maintainer/op-development.md`](docs/maintainer/op-development.md) for numerical Op
   development and qualification.
 
@@ -138,8 +139,9 @@ none.
 - **Comments describe the code as it is**: no dates, versions, measurement IDs or history; those
   belong in commit messages. Dead code goes away in its own commit.
 - **Ratchets.** `tools/check_ratchets.py` keeps per-file counts of what is being phased out (`getenv`,
-  a source file including another one, history in comments, direct `stderr` writes) in
-  `tools/ratchets/*.allow`. A count can only go down; the change that lowers it updates the list.
+  a source file including another one, history in comments, direct `stderr` writes, a model family's
+  header included outside the family) in `tools/ratchets/*.allow`. A count can only go down; the
+  change that lowers it updates the list.
 
 Run the focused checks needed to establish the changed behavior and its material claims. Record the
 exact commands and summarize the results. If a relevant check could not be run, state that

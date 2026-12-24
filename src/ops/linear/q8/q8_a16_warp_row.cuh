@@ -13,6 +13,7 @@
 
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/common/pdl_launch.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/linear/common/epilogue.cuh"
 #include "ops/linear/q8/q8_schedule.cuh"
@@ -82,6 +83,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_a16_war
         packed[phase]     = q8_warp_row_load_codes(code_row + offset * 256);
         scale_bits[phase] = q8_warp_row_load_scale(scale_row + offset * 16);
     }
+
+    // The activations come from the previous kernel of the stream; the weights above do not.
+    pdl_enter();
 
     float acc[T] = {};
 #pragma unroll

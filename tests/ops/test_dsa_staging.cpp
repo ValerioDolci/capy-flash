@@ -190,7 +190,7 @@ struct Region {
         tags.fill(0xFF);
         claims = DeviceBuffer(slots * 8);
         claims.fill(0);
-        constexpr int kWords = ops::kDsaStagingCounterWords;
+        constexpr int kWords = kKvStagingCounterWords;
         std::vector<int> counter_words(static_cast<std::size_t>(layers) * kWords, 0);
         for (int l = 0; l < layers; ++l) {
             counter_words[static_cast<std::size_t>(l) * kWords] = 1;

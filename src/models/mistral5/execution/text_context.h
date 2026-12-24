@@ -30,6 +30,7 @@
 #include "ninfer/ops/softmax_attention.h"
 #include "runtime/contract/execution.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -50,9 +51,18 @@ enum class GdnStateAction : std::uint8_t {
     RecordForReplay,
 };
 
+// Where the carried hidden columns (prefill_hidden, `carried` columns wide) hold the last column of
+// a prompt chunk of `columns` columns: at its own index, or in the last column for a chunk wider
+// than they are. TextContext::prefill_chunk leaves it there and the Program's tail copy reads it.
+[[nodiscard]] constexpr std::int32_t carried_last_column(std::int32_t columns,
+                                                         std::int32_t carried) noexcept {
+    return std::min(columns, carried) - 1;
+}
+
 struct PrefillChunkResult {
-    std::uint32_t processed_tokens = 0;
-    bool finalized                 = false;
+    std::uint32_t processed_tokens  = 0;
+    std::uint32_t last_chunk_tokens = 0; // of those, the last chunk's (a pass runs several)
+    bool finalized                  = false;
     runtime::ExecutionTiming timing;
 };
 
@@ -74,12 +84,14 @@ struct OrdinaryPeerFrame {
 // memory the offload backend lends for the prompt (M5RoutedExperts::prompt_workspace): one span per
 // GPU, the routed stream's arena first (`routed_bytes`), then the main arena with the chunk's
 // x_final. Per planned width (ascending, the last one the Program's prompt chunk) the bytes of the
-// span; a chunk takes the narrowest planned width that holds it. base_chunk 0: none.
+// span, and what each further chunk of a pass adds to them (prompt_pass_chunk_bytes); a chunk takes
+// the narrowest planned width that holds it. base_chunk 0: none.
 struct PromptWorkspacePlan {
     struct Step {
-        std::int32_t columns     = 0;
-        std::size_t bytes        = 0;
-        std::size_t routed_bytes = 0;
+        std::int32_t columns         = 0;
+        std::size_t bytes            = 0;
+        std::size_t routed_bytes     = 0;
+        std::size_t pass_chunk_bytes = 0;
     };
 
     std::int32_t base_chunk = 0;
@@ -153,12 +165,12 @@ struct TpExecution {
 // Page-locked bytes of the HostExchange for the widest exchanges a Program plans: prompt chunks
 // of up to `prompt_columns` (BF16 [H,T] all-reduces), rounds of up to `round_columns` (FP32
 // latent partials [L,T]) and the vocabulary-split head gathered over `logit_columns` columns
-// (rank 1's `peer_head_rows` BF16 rows).
-[[nodiscard]] ops::HostExchange::Capacity host_exchange_capacity(const TextConfig& config,
-                                                                 std::uint32_t prompt_columns,
-                                                                 std::uint32_t round_columns,
-                                                                 std::uint32_t logit_columns,
-                                                                 std::int32_t peer_head_rows);
+// (rank 1's `peer_head_rows` BF16 rows); with prompt passes of up to `pass_chunks` chunks, the
+// lanes of their overlapped exchanges (Forward::run_pass).
+[[nodiscard]] ops::HostExchange::Capacity
+host_exchange_capacity(const TextConfig& config, std::uint32_t prompt_columns,
+                       std::uint32_t round_columns, std::uint32_t logit_columns,
+                       std::int32_t peer_head_rows, std::uint32_t pass_chunks);
 
 enum class HostExchangeBound { PromptChunk, Round, Logits };
 [[nodiscard]] HostExchangeBound host_exchange_bound(const TextConfig& config,
@@ -263,6 +275,9 @@ public:
     // One prompt chunk from `begin` (the sequence's KV base): at most prefill_chunk tokens, cut at
     // the split frontier. With `finalize_at_end` and the chunk reaching the end, the first token
     // is sampled into RoundState::token and, with MTP, the prompt's proposal is drafted.
+    // Chunks on the workspace the expert backend lends run as one pass with the ones after them in
+    // the nominal length (Forward::run_pass), as many as the backend can hold: the chunks, and so
+    // the results, are those of one call per chunk.
     [[nodiscard]] PrefillChunkResult
     prefill_chunk(std::span<const int> full_ids, std::uint32_t begin, std::uint32_t nominal_length,
                   bool finalize_at_end, vision::PrefillSession* vision = nullptr);

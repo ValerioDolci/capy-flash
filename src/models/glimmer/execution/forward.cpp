@@ -17,12 +17,13 @@ namespace ninfer::models::glimmer::execution {
 template class Forward<WorkspaceArena>;
 template class Forward<WorkspaceLayoutBuilder>;
 
-std::array<std::int32_t, 2> prefill_overlap_widths(std::int32_t max_tokens) noexcept {
-    std::array<std::int32_t, 2> widest{};
+std::array<std::int32_t, kMaxPrefillSlices> prefill_slice_widths(std::int32_t max_tokens) noexcept {
+    std::array<std::int32_t, kMaxPrefillSlices> widest{};
     for (std::int32_t len = 1; len <= max_tokens; ++len) {
-        if (const std::int32_t split = prefill_overlap_split(len); split > 0) {
-            widest[0] = std::max(widest[0], split);
-            widest[1] = std::max(widest[1], len - split);
+        const PrefillSlices slices = prefill_slices(len);
+        for (std::int32_t i = 0; i < slices.count; ++i) {
+            auto& width = widest[static_cast<std::size_t>(i)];
+            width       = std::max(width, slices.columns(i, len));
         }
     }
     return widest;
@@ -56,13 +57,13 @@ ops::HostExchange::Capacity host_exchange_capacity(std::int32_t hidden, std::int
                                                    std::int32_t max_tokens,
                                                    std::int32_t max_logit_columns) {
     ops::HostExchange::Capacity capacity;
-    capacity.call_bytes =
-        std::max(std::size_t(hidden) * std::size_t(max_tokens) * sizeof(std::uint16_t),
-                 std::size_t(peer_head_rows) * std::size_t(max_logit_columns) * sizeof(float));
-    const auto halves = prefill_overlap_widths(max_tokens);
-    for (std::size_t lane = 0; lane < halves.size(); ++lane) {
+    capacity.call_bytes = std::max(
+        std::size_t(hidden) * std::size_t(unsliced_columns(max_tokens)) * sizeof(std::uint16_t),
+        std::size_t(peer_head_rows) * std::size_t(max_logit_columns) * sizeof(float));
+    const auto slices = prefill_slice_widths(max_tokens);
+    for (std::size_t lane = 0; lane < slices.size(); ++lane) {
         capacity.lane_bytes[lane] =
-            std::size_t(hidden) * std::size_t(halves[lane]) * sizeof(std::uint16_t);
+            std::size_t(hidden) * std::size_t(slices[lane]) * sizeof(std::uint16_t);
     }
     return capacity;
 }

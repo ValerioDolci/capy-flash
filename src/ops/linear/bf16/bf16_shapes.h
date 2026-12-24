@@ -36,4 +36,11 @@ void launch_bf16_generic(const Tensor& x, const Weight& w, Tensor& out, cudaStre
 void launch_bf16_generic_bias(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out,
                               cudaStream_t stream);
 
+// A BF16 projection with a fused bias [N].
+using Bf16BiasLaunch = void (*)(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out,
+                                cudaStream_t stream);
+// Muse Glimmer's image tower (shapes/glimmer.cu): the generic bias route's bits, on tensor cores at
+// the widths of an image's patches. Rows are multiples of 128 and K of 64.
+[[nodiscard]] Bf16BiasLaunch select_bf16_glimmer_vision_bias(std::int32_t tokens);
+
 } // namespace ninfer::ops::detail

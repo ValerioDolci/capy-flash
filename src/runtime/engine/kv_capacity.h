@@ -32,7 +32,7 @@ resolve_kv_capacity_symmetric(const KvCapacityPolicy& policy, const SequenceCapa
 smaller_capacity_hint(const KvCapacityPolicy& policy, const SequenceCapacityCurve& curve,
                       std::span<const std::size_t> available_runtime_bytes_per_rank);
 
-// For a request whose automatic KV capacity does not fit: the largest max_concurrency below
+// For a request that does not fit at its smallest KV capacity: the largest max_concurrency below
 // `max_concurrency` that fits at `max_context`, and the largest max_context below it, in whole
 // `page_tokens` pages, at which `max_concurrency` fits, as a clause naming the serving flags
 // ("; at --max-context ... at most --max-concurrency ... fits, ..."); empty when neither fits.
@@ -42,6 +42,18 @@ smaller_capacity_hint(const KvCapacityPolicy& policy, const SequenceCapacityCurv
 smaller_request_hint(std::uint32_t max_concurrency, std::uint32_t max_context,
                      std::uint32_t page_tokens,
                      const std::function<bool(std::uint32_t, std::uint32_t)>& fits);
+
+// What fits instead of a KV capacity that resolve_kv_capacity_symmetric refused, as a clause for
+// the refusal: the largest explicit capacity (smaller_capacity_hint) or, when not even the smallest
+// one at `max_context` fits, the smaller requests that do (smaller_request_hint), each with an
+// automatic capacity or with an explicit one equal to its context. Empty when neither helps.
+// `resolve(kv_capacity, max_concurrency, max_context)` plans and resolves one candidate and throws
+// when it does not fit.
+[[nodiscard]] std::string kv_capacity_hint(
+    const KvCapacityPolicy& policy, const SequenceCapacityCurve& curve,
+    std::span<const std::size_t> available_runtime_bytes_per_rank, std::uint32_t max_concurrency,
+    std::uint32_t max_context,
+    const std::function<void(const KvCapacityPolicy&, std::uint32_t, std::uint32_t)>& resolve);
 
 // EngineOptions::prefill_chunk 0: the chunks the Engine tries, widest first. The last one is the
 // chunk it plans without trying the others, and when none fits.

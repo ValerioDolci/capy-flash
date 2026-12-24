@@ -67,6 +67,20 @@ struct Q4MmaDecodeAtom {
         }
     }
 
+    // The two unscaled weights of a code byte.
+    static __device__ __forceinline__ unsigned integer_pair(std::uint8_t code) {
+        const int q0 = (int(code & 15) ^ 8) - 8;
+        const int q1 = (int(code >> 4) ^ 8) - 8;
+
+        union {
+            __nv_bfloat162 value;
+            unsigned bits;
+        } result;
+
+        result.value = __floats2bfloat162_rn(float(q0), float(q1));
+        return result.bits;
+    }
+
     static __device__ __forceinline__ __nv_bfloat162 decode_pair(const std::uint8_t* codes,
                                                                  const std::uint8_t* scale_ptr,
                                                                  std::int64_t group_index,

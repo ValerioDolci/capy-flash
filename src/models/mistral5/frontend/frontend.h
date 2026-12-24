@@ -1,6 +1,7 @@
 #pragma once
 
-#include "models/mistral5/frontend/output_session.h"
+#include "models/frontend/output_session.h"
+#include "models/mistral5/frontend/prepared_prompt.h"
 #include "models/mistral5/resources.h"
 #include "ninfer/types.h"
 #include "runtime/contract/request.h"
@@ -15,6 +16,13 @@
 #include <vector>
 
 namespace ninfer::models::mistral5 {
+
+namespace frontend {
+class Turn;
+} // namespace frontend
+
+using models::PublishedOutput;
+using OutputSession = models::OutputSession<frontend::Turn>;
 
 // The sampling Mistral recommends for the model (temperature 1.0, top_p 1.0, min_p 0.005), the
 // same with and without reasoning.
@@ -33,39 +41,13 @@ struct FrontendOptions {
     std::uint32_t media_preprocess_threads = 0;
     std::uint32_t max_item_vision_tokens   = 3025;
     std::uint32_t max_prompt_vision_tokens = kDefaultMaxPromptVisionTokens;
-};
-
-struct PreparedPromptData;
-class Frontend;
-class PreparedPromptAccess;
-
-class PreparedPrompt {
-public:
-    PreparedPrompt() noexcept;
-    ~PreparedPrompt();
-    PreparedPrompt(PreparedPrompt&&) noexcept;
-    PreparedPrompt& operator=(PreparedPrompt&&) noexcept;
-
-    PreparedPrompt(const PreparedPrompt&)            = delete;
-    PreparedPrompt& operator=(const PreparedPrompt&) = delete;
-
-    [[nodiscard]] PromptSummary summary() const;
-    [[nodiscard]] PromptPreparationStats preparation_stats() const noexcept;
-    [[nodiscard]] std::span<const TokenId> token_ids() const noexcept;
-    [[nodiscard]] explicit operator bool() const noexcept;
-
-private:
-    explicit PreparedPrompt(std::unique_ptr<PreparedPromptData> data) noexcept;
-    std::unique_ptr<PreparedPromptData> data_;
-
-    friend class Frontend;
-    friend class PreparedPromptAccess;
+    // Structured output (models/output_constraint.h).
+    OutputConstraintLimits constraint_limits;
 };
 
 // Mistral 5 input and output semantics behind the Engine's frontend contract: the tekken
 // tokenizer, the chat format v15 (frontend/chat_template.h) and the output channels
-// (frontend/output_parser.h). Text only; structured output (grammars) and tool_choice selection
-// are rejected with RequestError.
+// (frontend/output_parser.h). tool_choice selection is rejected with RequestError.
 class Frontend {
 public:
     Frontend(const Frontend&);

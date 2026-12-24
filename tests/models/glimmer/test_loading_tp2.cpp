@@ -13,6 +13,8 @@
 // --embedding-host: text/token_embedding and its global scale are the plan's HostMapped parents,
 // on no device; once materialized every rank addresses the same page-locked host copies,
 // byte-identical to the artifact's parents.
+// --vision (an artifact with the vision component): the same for every parent of the image tower,
+// and the plan binds exactly the artifact's vision/ parameters.
 
 #include "artifact/binder.h"
 #include "artifact/fixture.h"
@@ -131,7 +133,8 @@ int check_parameters(const gl::Model& model, int device, int tp) {
     return failures;
 }
 
-int run(const std::filesystem::path& path, int tp, bool plan_only, bool embedding_host) {
+int run(const std::filesystem::path& path, int tp, bool plan_only, bool embedding_host,
+        bool vision) {
     artifact::Reader reader(path);
     try {
         (void)qwen3_5::plan_load(reader, {});
@@ -147,7 +150,8 @@ int run(const std::filesystem::path& path, int tp, bool plan_only, bool embeddin
     } catch (const artifact::ArtifactError& error) {
         std::printf("Inkling 2 path rejects it: %s\n", error.what());
     }
-    auto plan = gl::plan_load(reader, LoadOptions{.tp = tp, .embedding_host = embedding_host});
+    auto plan = gl::plan_load(
+        reader, LoadOptions{.vision = vision, .tp = tp, .embedding_host = embedding_host});
     const auto& mplan = plan.materialization();
     require(mplan.device_count == tp, "the plan is not for tp devices");
 
@@ -161,12 +165,15 @@ int run(const std::filesystem::path& path, int tp, bool plan_only, bool embeddin
     std::set<std::size_t> counted;
     std::map<std::string, std::vector<std::uint64_t>> shapes; // parameter -> rank shape
     std::set<std::size_t> host_objects;                       // the HostMapped parents
+    std::set<std::string> bound_tower;                        // the vision/ parameters
     for (std::size_t index = 0; index < plan.parameter_count(); ++index) {
         const auto& reference = plan.parameter(gl::WeightId{index});
         const auto& name      = reference.name;
         auto expect           = expected_placement(name);
         if (tp == 1) { expect = {ShardAxis::Replicated, expect.kind}; }
-        if (embedding_host && is_table(name)) {
+        const bool tower = name.starts_with("vision/");
+        if (tower) { bound_tower.insert(name); }
+        if (tower || (embedding_host && is_table(name))) {
             for (const auto& part : reference.binding.parts) {
                 host_objects.insert(part.object.index);
                 if (placed.contains(part.object.index)) {
@@ -209,18 +216,27 @@ int run(const std::filesystem::path& path, int tp, bool plan_only, bool embeddin
     }
     std::printf("%s: tp %d, %zu parameters, %zu device parents\n", path.filename().c_str(), tp,
                 plan.parameter_count(), mplan.device_objects.size());
-    if (plan.parameter_count() != 4 + 12ULL * plan.config().text.num_hidden_layers) {
+    std::set<std::string> stored_tower;
+    for (const auto& [name, reference] : reader.directory().bindings) {
+        if (vision && name.starts_with("vision/")) { stored_tower.insert(name); }
+    }
+    if (plan.parameter_count() !=
+            4 + 12ULL * plan.config().text.num_hidden_layers + stored_tower.size() ||
+        bound_tower != stored_tower || stored_tower.empty() == vision) {
         std::cerr << "the plan does not bind the contract's parameters\n";
         ++failures;
     }
     std::set<std::size_t> planned_host;
     for (const auto& item : mplan.host_mapped_objects) { planned_host.insert(item.object.index); }
-    if (planned_host != host_objects || host_objects.size() != (embedding_host ? 2U : 0U)) {
-        std::cerr << "the host-mapped parents are not the token embedding's and its scale's\n";
+    const std::size_t tables = embedding_host ? 2U : 0U;
+    if (planned_host != host_objects || host_objects.size() < tables ||
+        (!vision && host_objects.size() != tables)) {
+        std::cerr << "the host-mapped parents are not the token embedding's, its scale's and the "
+                     "image tower's\n";
         ++failures;
     }
-    if (embedding_host) {
-        std::printf("  %-12s %llu B in mapped page-locked host memory\n", "embedding",
+    if (!host_objects.empty()) {
+        std::printf("  %-12s %llu B in mapped page-locked host memory\n", "host",
                     static_cast<unsigned long long>(mplan.host_mapped_bytes));
     }
     for (const auto& [kind, bytes] : by_kind) {
@@ -324,6 +340,7 @@ int run(const std::filesystem::path& path, int tp, bool plan_only, bool embeddin
     std::printf("materialized: %zu device parents compared byte for byte (%llu B), %zu split views "
                 "checked\n",
                 parents_compared, static_cast<unsigned long long>(compared), views_checked);
+    std::uint64_t host_bytes = 0;
     for (const auto object : host_objects) {
         const auto want        = reader.read_object(artifact::ObjectHandle{object});
         const std::byte* first = nullptr;
@@ -350,9 +367,12 @@ int run(const std::filesystem::path& path, int tp, bool plan_only, bool embeddin
                 ++failures;
             }
         }
-        std::printf("host-mapped object %zu: one page-locked copy for %d rank(s), %zu B equal to "
-                    "the artifact\n",
-                    object, tp, want.size());
+        host_bytes += want.size();
+    }
+    if (!host_objects.empty()) {
+        std::printf("host-mapped: %zu parents, one page-locked copy of each for %d rank(s), %llu B "
+                    "compared\n",
+                    host_objects.size(), tp, static_cast<unsigned long long>(host_bytes));
     }
     for (int device = 0; device < tp; ++device) {
         failures += check_parameters(*model, device, tp);
@@ -369,6 +389,7 @@ int main(int argc, char** argv) {
         int tp              = 2;
         bool plan_only      = false;
         bool embedding_host = false;
+        bool vision         = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg(argv[i]);
             if (arg == "--artifact" && i + 1 < argc) {
@@ -379,8 +400,11 @@ int main(int argc, char** argv) {
                 plan_only = true;
             } else if (arg == "--embedding-host") {
                 embedding_host = true;
+            } else if (arg == "--vision") {
+                vision = true;
             } else {
-                std::cerr << "usage: --artifact PATH [--tp 1|2] [--plan-only] [--embedding-host]\n";
+                std::cerr << "usage: --artifact PATH [--tp 1|2] [--plan-only] [--embedding-host] "
+                             "[--vision]\n";
                 return 2;
             }
         }
@@ -388,7 +412,7 @@ int main(int argc, char** argv) {
             std::cout << "SKIP: supply --artifact (a Glimmer artifact)\n";
             return 77;
         }
-        const int failures = run(path, tp, plan_only, embedding_host);
+        const int failures = run(path, tp, plan_only, embedding_host, vision);
         if (failures == 77) { return 77; }
         std::cout << (failures ? "FAIL" : "OK") << " glimmer loading tp " << tp << '\n';
         return failures ? 1 : 0;

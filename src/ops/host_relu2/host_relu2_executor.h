@@ -2,7 +2,7 @@
 
 // Weight-major host executor of the relu² routed experts a layer could not find on the GPU
 // (include/ninfer/ops/moe_relu2.h). One call computes, for T <= max_tokens tokens,
-//   out[t] = sum over the host pairs (t, j) of weights[t][j] * W2_e . h(t, e)
+//   out[t] = sum over the host pairs (t, j) of alpha[t][j] * W2_e . h(t, e)
 //   h(t, e) = BF16(relu(16 tanh(W1_e . x_t / 16))^2)
 // with the mxfp4 weights read in place from the pinned host banks and decoded exactly as on the
 // GPU (ops/moe_relu2/mxfp4.h: E2M1 to BF16 by table, then s - 127 added to the exponent of the
@@ -18,7 +18,7 @@
 //
 // Kernels: AVX-512 BF16 (vdpbf16ps; denormal products flush to zero) or AVX2 FP32 FMA.
 
-#include "ops/host_moe/host_moe_executor.h" // HostCpuPool
+#include "ops/host_moe/host_moe_executor.h" // HostCpuPool, HostMoeJob, HostMoeCallStats
 
 #include <atomic>
 #include <cstddef>
@@ -56,15 +56,6 @@ struct HostRelu2Layer {
     std::int32_t experts            = 0;
 };
 
-struct HostRelu2Job {
-    std::int32_t tokens     = 0;
-    std::int32_t top_k      = 0;
-    const std::uint16_t* x  = nullptr; // [T][H] BF16 bits
-    const std::int32_t* ids = nullptr; // [T][top_k] expert id, or negative = computed elsewhere
-    const float* weights    = nullptr; // [T][top_k]
-    float* out              = nullptr; // [T][H] overwritten
-};
-
 class HostRelu2Executor {
 public:
     static constexpr std::int32_t kHidden       = 768;
@@ -81,8 +72,8 @@ public:
     HostRelu2Executor(const HostRelu2Executor&)            = delete;
     HostRelu2Executor& operator=(const HostRelu2Executor&) = delete;
 
-    // Called by pool member 0 only. Returns the number of distinct host experts of the call.
-    std::int32_t run(const HostRelu2Layer& layer, const HostRelu2Job& job);
+    // Called by pool member 0 only. Fills experts, pairs and end_ns of the stats.
+    HostMoeCallStats run(const HostRelu2Layer& layer, const HostMoeJob& job);
 
     [[nodiscard]] HostRelu2Isa isa() const noexcept { return isa_; }
 
@@ -108,7 +99,7 @@ private:
 
     // Current call: pairs grouped by expert, experts ascending, positions ascending within one.
     const HostRelu2Layer* layer_ = nullptr;
-    const HostRelu2Job* job_     = nullptr;
+    const HostMoeJob* job_       = nullptr;
     std::vector<std::int32_t> unique_;                   // [U] expert id
     std::vector<std::int32_t> pair_begin_;               // [U + 1]
     std::vector<std::int32_t> pair_token_;               // [P]

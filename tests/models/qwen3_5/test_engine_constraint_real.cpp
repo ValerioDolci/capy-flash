@@ -10,8 +10,8 @@
 //           validator (validate_constraint_report.py, `jsonschema`). Mixed batch: with C >= 2,
 //           C free greedy rows run twice, then row 0 is replaced by a constrained row whose
 //           language is row 0's free answer (a literal): the constrained row must reproduce it
-//           and the free rows must stay identical token for token. DFlash2: constrained rows draft
-//           nothing (fallback steps only, D3) while free rows still draft.
+//           and the free rows must stay identical token for token. DFlash2 on a Qwen model:
+//           constrained rows draft nothing (fallback steps only, D3) while free rows still draft.
 //   deadend NINFER_CONSTRAINT_DEAD_END_AFTER must be set (read by this program, which injects
 //           the dead end through runtime::testing; the engine reads no environment hook): a
 //           constrained request fails with ConstraintDeadEnd, a concurrent free one completes,
@@ -385,14 +385,16 @@ const std::vector<std::string> kFreeTexts{
     "Tell a very short story about a lost key.",
 };
 
-void mixed_batch(ninfer::Engine& engine, std::uint32_t concurrency, bool dflash2) {
+// `tokens` must reach the answer of a model that reasons whatever the prompt asks.
+void mixed_batch(ninfer::Engine& engine, std::uint32_t concurrency, std::uint32_t tokens,
+                 bool dflash2) {
     if (concurrency < 2) {
         std::cout << "mixed batch: skipped (max_concurrency 1)\n";
         return;
     }
     const std::size_t rows = concurrency;
     std::vector<std::string> texts(kFreeTexts.begin(), kFreeTexts.begin() + rows);
-    std::vector<ninfer::RequestOptions> free(rows, request(96, 0.0F, std::nullopt));
+    std::vector<ninfer::RequestOptions> free(rows, request(tokens, 0.0F, std::nullopt));
     const auto reference = run_batch(engine, texts, free);
     const auto repeat    = run_batch(engine, texts, free);
     std::size_t stable   = 0;
@@ -438,7 +440,7 @@ void rejection(ninfer::Engine& engine) {
     }
     check(rejected && engine.is_available(), "invalid grammar not rejected before admission");
     const auto yes = engine.generate(engine.prepare(prompt("Say yes.", false)),
-                                     request(16, 0.0F, OutputConstraint::choice({"yes", "no"})));
+                                     request(256, 0.0F, OutputConstraint::choice({"yes", "no"})));
     check(yes.content == "yes" || yes.content == "no", "choice output outside its language");
     check(yes.finish_reason == FinishReason::StopToken, "choice did not end on EOS");
 }
@@ -670,8 +672,7 @@ double ms_per_round(const ninfer::GenerationResult& result) {
     return 1e3 * result.timings.decode_seconds / std::max(1.0, count - 1.0);
 }
 
-void bench(ninfer::Engine& engine, std::uint32_t concurrency) {
-    const std::uint32_t tokens = 256;
+void bench(ninfer::Engine& engine, std::uint32_t concurrency, std::uint32_t tokens) {
     const std::string text =
         "Write a detailed technical explanation of how TCP congestion control works.";
     // C=1: the same tokens free and constrained to a literal of the free answer (identical work,
@@ -710,7 +711,7 @@ void bench(ninfer::Engine& engine, std::uint32_t concurrency) {
         for (const bool constrained : {false, true, true, false}) {
             const auto result = engine.generate(
                 engine.prepare(prompt(schema_text, false)),
-                request(1024, 0.0F,
+                request(4 * tokens, 0.0F,
                         constrained ? std::optional(OutputConstraint::json_schema(schema.dump()))
                                     : std::nullopt));
             const double accepted = result.speculative.drafted_tokens
@@ -728,7 +729,7 @@ void bench(ninfer::Engine& engine, std::uint32_t concurrency) {
     }
     if (concurrency < 2) { return; }
     std::vector<std::string> texts(kFreeTexts.begin(), kFreeTexts.begin() + concurrency);
-    std::vector<ninfer::RequestOptions> free(concurrency, request(128, 0.0F, std::nullopt));
+    std::vector<ninfer::RequestOptions> free(concurrency, request(tokens / 2, 0.0F, std::nullopt));
     const auto batch_reference = run_batch(engine, texts, free);
     auto mixed                 = free;
     mixed[0].constraint        = OutputConstraint::choice({batch_reference[0].content});
@@ -773,16 +774,20 @@ int main(int argc, char** argv) {
         const auto serve = ninfer::serve::parse_serve_options(static_cast<int>(serve_argv.size()),
                                                               serve_argv.data());
         ninfer::Engine engine(engine_options(serve));
-        // ninfer-serve's default: the reasoning EOS guard is on (constrained rows skip it).
-        engine.configure_reasoning_eos_guard(serve.reasoning_eos_guard);
+        // The Qwen models have the reasoning EOS guard, on by default in ninfer-serve (constrained
+        // rows skip it), and draft nothing for a constrained row under DFlash2.
+        const std::string format = engine.load_summary().chat_format;
+        const bool qwen          = format == "qwen3.5" || format == "qwen4";
+        engine.configure_reasoning_eos_guard(qwen && serve.reasoning_eos_guard);
         const std::uint32_t concurrency = serve.max_concurrency;
-        const bool dflash2 = serve.speculative.backend == ninfer::SpeculativeBackend::DFlash2;
+        const bool dflash2 =
+            qwen && serve.speculative.backend == ninfer::SpeculativeBackend::DFlash2;
         const auto started = std::chrono::steady_clock::now();
         if (phase == "main") {
             rejection(engine);
             exact_hit(engine);
             validity(engine, concurrency);
-            mixed_batch(engine, concurrency, dflash2);
+            mixed_batch(engine, concurrency, qwen ? 96 : 768, dflash2);
         } else if (phase == "planningc") {
             validity(engine, concurrency, true, true);
         } else if (phase == "planning") {
@@ -813,7 +818,7 @@ int main(int argc, char** argv) {
         } else if (phase == "equiv") {
             equivalence(engine);
         } else if (phase == "bench") {
-            bench(engine, concurrency);
+            bench(engine, concurrency, qwen ? 256 : 1536);
         } else {
             throw std::invalid_argument("unknown phase " + phase);
         }

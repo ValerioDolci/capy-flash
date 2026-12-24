@@ -16,12 +16,13 @@ namespace ninfer::product {
     throw std::invalid_argument("invalid speculative backend: " + std::string(value));
 }
 
-// `--spec`. off also drops a draft window and proposal head set before it (by a profile).
+// `--spec`. off also drops the draft windows and proposal head set before it (by a profile).
 inline void set_speculative_backend(SpeculativeOptions& options, std::string_view value) {
     options.backend = parse_speculative_backend(value);
     if (options.backend == SpeculativeBackend::None) {
-        options.draft_tokens  = 0;
-        options.proposal_head = ProposalHead::Full;
+        options.draft_tokens    = 0;
+        options.adaptive_drafts = 0;
+        options.proposal_head   = ProposalHead::Full;
     }
 }
 
@@ -50,7 +51,7 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
             throw std::invalid_argument("--prompt-lookup requires --spec mtp");
         }
         if (options.adaptive_drafts != 0) {
-            throw std::invalid_argument("--adaptive-draft requires --spec mtp or --spec dflash2");
+            throw std::invalid_argument("--adaptive-draft requires --spec mtp|dflash2|auto");
         }
         if (options.round_columns != 0) {
             throw std::invalid_argument("--round-columns requires --spec mtp");
@@ -91,10 +92,14 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         if (options.draft_tokens == 0 || options.draft_tokens > 7) {
             throw std::invalid_argument("--spec auto requires --draft-tokens in [1,7]");
         }
-        if (options.prompt_lookup || options.adaptive_drafts != 0 ||
-            options.proposal_head != ProposalHead::Full) {
-            throw std::invalid_argument(
-                "--spec auto takes no --prompt-lookup, --adaptive-draft or --lm-head-draft");
+        if (options.prompt_lookup || options.proposal_head != ProposalHead::Full) {
+            throw std::invalid_argument("--spec auto takes no --prompt-lookup or --lm-head-draft");
+        }
+        if (options.adaptive_drafts > 15) {
+            throw std::invalid_argument("--adaptive-draft with --spec auto takes 1..15 drafts");
+        }
+        if (options.adaptive_drafts != 0 && options.adaptive_drafts < options.draft_tokens) {
+            throw std::invalid_argument("--adaptive-draft must be at least --draft-tokens");
         }
         if (options.round_columns != 0) {
             throw std::invalid_argument("--round-columns requires --spec mtp");

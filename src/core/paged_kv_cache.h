@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -126,6 +127,13 @@ class HostKVAllocationView;
 struct HostKVPageLayout;
 class CudaCompletionEvent;
 class HostKVAllocationConstView;
+
+// The memory of a layout's Host planes (`host_bytes`, planned in its host builder; null when 0): an
+// ElasticMemory::Host arena mapped for `devices` with one elastic range per Host plane, in plane
+// order, nothing backed yet (DeviceKVPagePool::set_host_backing).
+[[nodiscard]] std::unique_ptr<ElasticArena> make_host_kv_arena(std::span<const int> devices,
+                                                               const DeviceKVPagePoolLayout& layout,
+                                                               std::size_t host_bytes);
 
 /**
  * A second device's replica of one pool, kept byte-identical in *addressing* by repeating every
@@ -288,11 +296,13 @@ public:
      * pool's Host planes were bound to, with one elastic range per Host plane, in plane order,
      * each the plane's whole extent. Only the leading host_backed_pages() pages of every Host
      * plane then have RAM: before a page at or beyond them is handed out (materialize,
-     * materialize_one) they grow to the next multiple of `step_pages` (and so does the mirror's,
-     * whose own set_host_backing must have been called with the same step), or the call throws
-     * and leaves the pool unchanged. trim_host_backing(), between windows, releases the RAM of
-     * the pages above the allocated extent (rounded up to the step) on this pool and its mirror,
-     * and returns the pages released; it synchronizes the devices whose Host memory shrinks.
+     * materialize_one) they grow to the next multiple of `step_pages`, or the call throws and
+     * leaves the pool unchanged. The mirror's Host planes grow with them: they are either bound to
+     * the same memory (an arena mapped for both devices; only this pool has a Host backing) or to
+     * an arena of their own (the mirror's own set_host_backing, called with the same step).
+     * trim_host_backing(), between windows, releases the RAM of the pages above the allocated
+     * extent (rounded up to the step), the mirror's too, and returns the pages released; it
+     * synchronizes the devices whose Host memory shrinks.
      * Without an arena the Host planes' memory is the caller's and fully backed.
      */
     void set_host_backing(ElasticArena& arena, std::uint32_t step_pages,
@@ -418,6 +428,7 @@ private:
     std::uint32_t backed_pages_ = 0;
     std::function<void(std::uint32_t)> grow_backing_;
     std::function<void(cudaStream_t)> write_listener_;
+    const void* host_base_ = nullptr; // the memory of the Host planes (null without any)
     // Elastic Host planes: the arena and its prefixes (mutable: rank 0 resizes its mirror's,
     // like it replays the mirror's page copies, through the const mirror pointer).
     ElasticArena* host_arena_ = nullptr;

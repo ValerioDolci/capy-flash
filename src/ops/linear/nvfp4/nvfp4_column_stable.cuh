@@ -8,11 +8,26 @@
 // that stages a single activation row, so less shared memory per CTA leaves room for more CTAs.
 // Every selection here runs as a programmatic dependent (Nvfp4DependentLaunch): at these widths a
 // call is one launch in a chain of short kernels.
+//
+// An SM holds 100 KiB of shared memory and the driver keeps 1 KiB of it per CTA
+// (cudaDeviceProp::reservedSharedMemPerBlock), so two CTAs fit up to 49 KiB each. The token tile of
+// 16 over 32 rows takes 50 KiB with 16 staged activation rows, one CTA per SM, and 48 KiB with 15.
+// At 16 columns the 32-row tiles stage one K tile at a time instead of two (OneStage, 25 KiB). A
+// speculative round of Muse Glimmer on two RTX 5070 Ti (tp 2, perf-max clocks), against 32-row
+// tiles with two stages of 16 rows: 18.73 -> 16.69 ms at 9 columns, 19.70 -> 17.66 at 12, 20.87 ->
+// 19.63 at 16 with 2049 tokens of context; 20.08 -> 18.04, 21.32 -> 19.28 and 23.12 -> 21.89 with
+// 65536. Tiles of 16 rows with two stages also fit two CTAs per SM and take 21.12 ms at 16 columns.
 namespace ninfer::ops::detail::nvfp4_column_stable {
 template <int KWarps, int Tokens, int MinBlocksPerSm, int RowTiles, int StageTokens = Tokens>
 using Schedule = Nvfp4DependentLaunch<
     Nvfp4A16SlicedKMmaSchedule<KWarps, Tokens, MinBlocksPerSm, Cache::ca, Cache::cg,
                                Nvfp4ActivationStage::PaddedZero, 2, RowTiles, StageTokens>>;
+
+// The same with one staged K tile instead of two.
+template <int KWarps, int Tokens, int MinBlocksPerSm, int RowTiles>
+using OneStage = Nvfp4DependentLaunch<
+    Nvfp4A16SlicedKMmaSchedule<KWarps, Tokens, MinBlocksPerSm, Cache::ca, Cache::cg,
+                               Nvfp4ActivationStage::PaddedZero, 1, RowTiles>>;
 
 // The generic sliced-K instance (nvfp4_instances.cuh) of a token tile and K-warp count.
 template <int Tokens, int KWarps, int Stages>

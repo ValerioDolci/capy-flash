@@ -1,6 +1,7 @@
 #pragma once
 
-// ninfer::models::qwen3_5::execution - side streams for the tp 2 GDN gating (PR #64).
+// ninfer::models::qwen3_5::execution - side streams for the tp 2 GDN gating (PR #64) and the
+// decode branches of the generic blocks (TextForward::can_branch).
 //
 // At tp 2 and T <= 32 (decode and verification windows, where the gating kernel takes no
 // workspace) the plain block's GDN gating runs on these streams, forked from the main streams

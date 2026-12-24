@@ -438,12 +438,9 @@ const ForwardRuntime& TextContext::forward_peer_runtime() const {
 }
 
 Tensor TextContext::qwen4_ids_on_rank1(const Tensor& ids) {
-    Tensor out = tp_->work->alloc(DType::I32, {static_cast<std::int32_t>(ids.numel())});
-    const ops::PeerEvents& events = *tp_->events;
-    CUDA_CHECK(cudaEventRecord(events.inputs_ready(0), ctx_.stream));
-    const ScopedCurrentDevice rank1(tp_->execution->dev[1]->device);
-    CUDA_CHECK(cudaStreamWaitEvent(rank_stream(1), events.inputs_ready(0), 0));
-    CUDA_CHECK(::ninfer::memcpy_device_async(out.data, ids.data, ids.bytes(), rank_stream(1)));
+    const Tensor out = tp_->work->alloc(DType::I32, {static_cast<std::int32_t>(ids.numel())});
+    const ops::PeerCopy copy{ids.data, out.data, ids.bytes()};
+    ops::peer_send(0, {&copy, 1}, *tp_->execution, *tp_->events);
     return out;
 }
 
@@ -1184,13 +1181,15 @@ void TextContext::qwen4_mtp_forward_decode(const Tensor& ids, const Tensor& hidd
     require_shape(valid_columns, DType::I32, {B}, "MTP decode valid columns");
     require_shape(kv_table_rows, DType::I32, {B}, "MTP decode KV rows");
     qwen4_mtp_forward_decode(
-        ids, RankTensors{hidden, Tensor{}}, RankTensors{cache_positions, Tensor{}},
-        RankTensors{rope_positions, Tensor{}}, RankTensors{valid_columns, Tensor{}},
-        RankTensors{kv_table_rows, Tensor{}}, envelope, RankTensors{mtp_hidden, Tensor{}});
+        RankTensors{ids, Tensor{}}, RankTensors{hidden, Tensor{}},
+        RankTensors{cache_positions, Tensor{}}, RankTensors{rope_positions, Tensor{}},
+        RankTensors{valid_columns, Tensor{}}, RankTensors{kv_table_rows, Tensor{}}, envelope,
+        RankTensors{mtp_hidden, Tensor{}});
 }
 
-// The MTP layer's round call on every rank; each rank embeds its own copy of the ids.
-void TextContext::qwen4_mtp_forward_decode(const Tensor& ids, const RankTensors& hidden,
+// The MTP layer's round call on every rank; each rank embeds its own copy of the ids (rank
+// 1's sent from rank 0 when the caller has none).
+void TextContext::qwen4_mtp_forward_decode(const RankTensors& ids, const RankTensors& hidden,
                                            const RankTensors& cache_positions,
                                            const RankTensors& rope_positions,
                                            const RankTensors& valid_columns,
@@ -1200,15 +1199,17 @@ void TextContext::qwen4_mtp_forward_decode(const Tensor& ids, const RankTensors&
     const int width              = qwen4_width();
     const auto runtime           = forward_runtimes();
     const auto mtp               = qwen4_mtp_layers("MTP decode");
-    const std::int32_t W         = ids.ne[0];
-    const std::int32_t B         = ids.ne[1];
+    const std::int32_t W         = ids[0].ne[0];
+    const std::int32_t B         = ids[0].ne[1];
     const std::int32_t T         = W * B;
     const std::int32_t wide_rows = dimension(config_.residual_width());
     if (W <= 0 || W > static_cast<std::int32_t>(kMaximumMtpDraftTokens + 1) || B <= 0 ||
         B > static_cast<std::int32_t>(kMaximumConcurrency)) {
         throw std::invalid_argument("Qwen4Exp MTP decode shape is outside the supported domain");
     }
-    require_shape(ids, DType::I32, {W, B}, "MTP decode ids");
+    require_shape(ids[0], DType::I32, {W, B}, "MTP decode ids");
+    const bool own_ids = width == 2 && ids[1].data != nullptr;
+    if (own_ids) { require_shape(ids[1], DType::I32, {W, B}, "MTP decode ids"); }
     for (int rank = 0; rank < width; ++rank) {
         const auto r = static_cast<std::size_t>(rank);
         require_shape(hidden[r], DType::BF16, {wide_rows, W, B}, "MTP decode target hidden");
@@ -1219,7 +1220,7 @@ void TextContext::qwen4_mtp_forward_decode(const Tensor& ids, const RankTensors&
     const RankScopes scope(qwen4_arenas());
     nvtx::ScopedRange range(nvtx::Name::MtpForward, nvtx::Category::Mtp,
                             static_cast<std::uint64_t>(T));
-    const RankTensors rank_ids = qwen4_rank_ids(ids);
+    const RankTensors rank_ids = own_ids ? ids : qwen4_rank_ids(ids[0]);
     // Only the accepted column's output is read (speculative_select_accepted_hidden: column
     // valid_columns[b] - 1 of the alignment, the single column of an AR step), so the MoE routes
     // only that column; the others still append their MTP K/V.

@@ -1,3 +1,4 @@
+#include "models/qwen3_5/chat_format.h"
 #include "serve/anthropic_messages.h"
 
 #include "serve/generation_service.h"
@@ -65,7 +66,8 @@ std::string api_param(const std::function<void()>& action) {
 ResolvedPromptSemantics semantics(const GenerationRequest& request, bool default_thinking = true) {
     ServeOptions options;
     options.enable_thinking = default_thinking;
-    return resolve_prompt_semantics(request, options, ReasoningEffortFamily::Qwen);
+    return resolve_prompt_semantics(request, options,
+                                    ninfer::models::qwen3_5::kQwen3_5ReasoningEfforts);
 }
 
 ninfer::PromptInput prompt(const GenerationRequest& request) {

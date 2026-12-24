@@ -1,40 +1,13 @@
 #include "models/inkling2/program/vision_control.h"
 
-#include <algorithm>
-#include <array>
-#include <cmath>
+#include "models/vision/axis_taps.h"
+
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
 #include <string>
 
 namespace ninfer::models::inkling2 {
-namespace {
-
-// The two taps of index `index` on an axis of `size` patches over a table of `side` rows, and their
-// weights: the reference's bilinear axis taps (align_corners=False, border), its FP32 operations
-// in its order.
-struct AxisTaps {
-    std::array<std::int32_t, 2> taps{};
-    std::array<float, 2> weights{};
-};
-
-AxisTaps axis_taps(std::int32_t index, std::int32_t size, std::int32_t side) {
-    const float source =
-        (static_cast<float>(index) + 0.5F) * static_cast<float>(side) / static_cast<float>(size) -
-        0.5F;
-    const float lower = std::floor(source);
-    AxisTaps out;
-    for (std::size_t offset = 0; offset < 2; ++offset) {
-        out.taps[offset] = std::clamp(
-            static_cast<std::int32_t>(lower) + static_cast<std::int32_t>(offset), 0, side - 1);
-        const float distance = std::fabs(source - lower - static_cast<float>(offset));
-        out.weights[offset]  = std::max(1.0F - distance, 0.0F);
-    }
-    return out;
-}
-
-} // namespace
 
 VisionItemControl build_vision_control(const vision::Grid& grid, std::uint32_t merge,
                                        std::uint32_t position_grid) {
@@ -53,13 +26,15 @@ VisionItemControl build_vision_control(const vision::Grid& grid, std::uint32_t m
     const std::int32_t height = grid.height;
     const std::int32_t width  = grid.width;
     const auto side           = static_cast<std::int32_t>(position_grid);
-    std::vector<AxisTaps> row_taps(static_cast<std::size_t>(height));
-    std::vector<AxisTaps> column_taps(static_cast<std::size_t>(width));
+    std::vector<vision::AxisTaps> row_taps(static_cast<std::size_t>(height));
+    std::vector<vision::AxisTaps> column_taps(static_cast<std::size_t>(width));
     for (std::int32_t y = 0; y < height; ++y) {
-        row_taps[static_cast<std::size_t>(y)] = axis_taps(y, height, side);
+        row_taps[static_cast<std::size_t>(y)] =
+            vision::axis_taps(y, height, side, vision::TapPadding::Border);
     }
     for (std::int32_t x = 0; x < width; ++x) {
-        column_taps[static_cast<std::size_t>(x)] = axis_taps(x, width, side);
+        column_taps[static_cast<std::size_t>(x)] =
+            vision::axis_taps(x, width, side, vision::TapPadding::Border);
     }
 
     VisionItemControl out;
@@ -79,8 +54,8 @@ VisionItemControl build_vision_control(const vision::Grid& grid, std::uint32_t m
                     out.positions[row]        = y + 1;
                     out.positions[rows + row] = x + 1;
                     ++row;
-                    const AxisTaps& along_y = row_taps[static_cast<std::size_t>(y)];
-                    const AxisTaps& along_x = column_taps[static_cast<std::size_t>(x)];
+                    const vision::AxisTaps& along_y = row_taps[static_cast<std::size_t>(y)];
+                    const vision::AxisTaps& along_x = column_taps[static_cast<std::size_t>(x)];
                     for (std::size_t i = 0; i < 2; ++i) {
                         for (std::size_t j = 0; j < 2; ++j) {
                             out.taps.push_back(along_y.taps[i] * side + along_x.taps[j]);

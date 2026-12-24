@@ -85,6 +85,84 @@ void check_finite_language_masks() {
     }
 }
 
+// Turns whose messages control tokens delimit (TurnFrame). Tokens 0..255 are the bytes but 0xFF.
+void check_message_frames() {
+    constexpr int kStart = 256, kMessage = 257, kEnd = 258, kEos = 259;
+    std::vector<std::string> vocabulary;
+    for (int byte = 0; byte < 255; ++byte) { vocabulary.emplace_back(1, static_cast<char>(byte)); }
+    vocabulary.emplace_back();
+    for (std::size_t control = 0; control < 3; ++control) {
+        vocabulary.push_back(ninfer::text::control_spelling(control));
+    }
+    vocabulary.emplace_back();
+    ninfer::text::GrammarCompiler compiler(vocabulary, {kEos}, 1024 * 1024);
+    const std::string start = vocabulary[kStart], message = vocabulary[kMessage],
+                      end = vocabulary[kEnd];
+    // '<' start, '|' message, '>' end, '$' the stop; any other character is its byte.
+    const auto turn = [&](const ninfer::text::TurnFrame& frame, std::string_view text,
+                          const std::string& what, bool legal) {
+        auto session = compiler.compile_turn(
+            ninfer::OutputConstraint::grammar("root ::= \"{\" [a-z]* \"}\""), frame, {});
+        bool accepted = true;
+        for (const char symbol : text) {
+            const int token = symbol == '<'   ? kStart
+                              : symbol == '|' ? kMessage
+                              : symbol == '>' ? kEnd
+                              : symbol == '$' ? kEos
+                                              : static_cast<unsigned char>(symbol);
+            accepted        = allows(mask(*session), token);
+            if (!accepted) { break; }
+            session->accept(token);
+            session->confirm();
+        }
+        require(accepted == legal, ("message frame: " + what).c_str());
+    };
+    // A header the prompt has begun, reasoning messages, then the answer.
+    const ninfer::text::TurnFrame header{.reasoning_open  = start + "a self" + message,
+                                         .reasoning_close = end,
+                                         .content_open    = start + "a user" + message,
+                                         .opened          = start + "a"};
+    turn(header, " self|x{}\xe4 user\n><a user|{ab}$", "reasoned", true);
+    turn(header, " self|x><a self|><a user|{}$", "reasoned twice", true);
+    turn(header, " user|{ab}$", "direct", true);
+    turn(header, " se><a user|{}$", "a cut opening", true);
+    turn(header, " self|x$", "a stop inside the reasoning", false);
+    turn(header, " self|x|", "an opening inside the reasoning", false);
+    turn(header, " tool|", "another recipient", false);
+    turn(header, "|", "no recipient", false);
+    turn(header, " user|{>", "a control token inside the answer", false);
+    turn(header, " user|{}>", "a message after the answer", false);
+    turn(header, " user|{a$", "a stop inside the answer", false);
+    // The answer has no opening of its own; and a message closes it.
+    turn({.reasoning_open = start, .reasoning_close = end}, "<x>{ab}$", "bare answer", true);
+    turn({.reasoning_open = start, .reasoning_close = end}, "{ab}$", "bare answer alone", true);
+    turn({.reasoning_open = start, .reasoning_close = end}, "{<", "reasoning in it", false);
+    const ninfer::text::TurnFrame closed{.reasoning_open  = start + message,
+                                         .reasoning_close = end,
+                                         .content_open    = start + start,
+                                         .content_close   = end};
+    turn(closed, "<|x><<{ab}>$", "closed answer", true);
+    turn(closed, "<><<{}>$", "a cut opening of control tokens", true);
+    turn(closed, "<>><<{}>$", "a cut after an opening the model closed", true);
+    turn(closed, "<<{ab}$", "an answer left open", false);
+    bool empty = false;
+    try {
+        (void)compiler.compile_turn(ninfer::OutputConstraint::regex("[^\\s\\S]"),
+                                    {.reasoning_open = start, .reasoning_close = end}, {});
+    } catch (const ninfer::RequestError&) { empty = true; }
+    require(empty, "a reasoning message hides an empty language");
+    (void)compiler.compile_turn(ninfer::OutputConstraint::regex(""), closed, {});
+    for (const char* reference : {"root ::= Token(258)", "root ::= \"a\" ExcludeToken(97) \"b\""}) {
+        bool refused = false;
+        try {
+            (void)compiler.compile_turn(ninfer::OutputConstraint::grammar(reference), closed, {});
+        } catch (const ninfer::RequestError&) { refused = true; }
+        require(refused, "a grammar can write a control token in the content");
+    }
+    (void)compiler.compile_turn(ninfer::OutputConstraint::grammar("root ::= Token(97)"), closed,
+                                {});
+}
+
 void check_compiled_grammar_lifetime() {
     std::unique_ptr<ninfer::text::GrammarSession> session;
     {
@@ -315,6 +393,8 @@ int main() {
             consume(*split, "\n\n Considering\n</think>\n\n answer");
             require(allows(mask(*split), 256), "close after a cut UTF-8 character refused");
         }
+
+        check_message_frames();
 
         for (const auto& source : {"bad grammar", "root ::= missing", "root ::= Token(256)",
                                    "root ::= Regex(\".*\")", "root[temperature=0.5] ::= \"a\""}) {

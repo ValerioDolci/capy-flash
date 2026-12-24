@@ -27,6 +27,31 @@
 #include <string>
 
 namespace ninfer::models::mistral5::execution {
+
+std::size_t prompt_pass_chunk_bytes(const TextConfig& config, std::int32_t columns, int tp) {
+    const std::int32_t H = dimension(config.hidden_size);
+    WorkspaceLayoutBuilder chunk;
+    // TextContext::prefill_chunk: ids, positions, x_final and the state selectors.
+    (void)chunk.alloc(DType::I32, {columns});
+    (void)chunk.alloc(DType::I32, {columns});
+    (void)chunk.alloc(DType::BF16, {H, columns});
+    (void)chunk.alloc(DType::I32, {1});
+    (void)chunk.alloc(DType::I32, {1});
+    // Forward::run_pass: S and the pending write's operands.
+    (void)chunk.alloc(DType::FP32, {H, 3, columns});
+    (void)chunk.alloc(DType::BF16, {H, columns});
+    (void)chunk.alloc(DType::BF16, {H, columns});
+    if (tp == 2) {
+        // Overlapped exchanges: the shortcut, the staging, the routed partial and its staging.
+        const std::int32_t L = dimension(config.expert_latent);
+        (void)chunk.alloc(DType::BF16, {H, columns});
+        (void)chunk.alloc(DType::BF16, {H, columns});
+        (void)chunk.alloc(DType::FP32, {L, columns});
+        (void)chunk.alloc(DType::FP32, {L, columns});
+    }
+    return chunk.peak_bytes(4096);
+}
+
 namespace {
 
 void require_shape(const Tensor& t, DType dtype, std::initializer_list<std::int32_t> shape,
@@ -99,27 +124,31 @@ struct HostExchangeTerms {
 HostExchangeTerms host_exchange_terms(const TextConfig& config, std::uint32_t prompt_columns,
                                       std::uint32_t round_columns, std::uint32_t logit_columns,
                                       std::int32_t peer_head_rows) {
-    const auto hidden = static_cast<std::size_t>(config.hidden_size);
-    const auto latent = static_cast<std::size_t>(config.expert_latent);
     HostExchangeTerms terms;
-    terms.prompt =
-        std::max(hidden * sizeof(std::uint16_t), latent * sizeof(float)) * prompt_columns;
-    terms.round  = std::max(hidden * sizeof(std::uint16_t), latent * sizeof(float)) * round_columns;
+    terms.prompt = exchange_column_bytes(config) * prompt_columns;
+    terms.round  = exchange_column_bytes(config) * round_columns;
     terms.logits = static_cast<std::size_t>(peer_head_rows) * logit_columns * sizeof(float);
     return terms;
 }
 
 } // namespace
 
-ops::HostExchange::Capacity host_exchange_capacity(const TextConfig& config,
-                                                   std::uint32_t prompt_columns,
-                                                   std::uint32_t round_columns,
-                                                   std::uint32_t logit_columns,
-                                                   std::int32_t peer_head_rows) {
+ops::HostExchange::Capacity
+host_exchange_capacity(const TextConfig& config, std::uint32_t prompt_columns,
+                       std::uint32_t round_columns, std::uint32_t logit_columns,
+                       std::int32_t peer_head_rows, std::uint32_t pass_chunks) {
     const HostExchangeTerms terms =
         host_exchange_terms(config, prompt_columns, round_columns, logit_columns, peer_head_rows);
     ops::HostExchange::Capacity capacity;
     capacity.call_bytes = std::max({terms.prompt, terms.round, terms.logits});
+    if (pass_chunks > 1) {
+        const std::size_t lanes = std::min<std::size_t>(pass_chunks, kPassOverlapChunks);
+        const auto columns      = std::min<std::size_t>(prompt_columns, kPassOverlapColumns);
+        std::fill_n(capacity.lane_bytes.begin(), lanes,
+                    std::size_t(config.hidden_size) * columns * sizeof(std::uint16_t));
+        std::fill_n(capacity.lane_bytes.begin() + kPassOverlapChunks, lanes,
+                    std::size_t(config.expert_latent) * columns * sizeof(float));
+    }
     return capacity;
 }
 
@@ -586,56 +615,105 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
     const bool lends = lend_plan != nullptr && experts0 != nullptr &&
                        experts0->prompt_arena_columns() <= lend_plan->base_chunk;
     if (lend_plan != nullptr && !lends) { len = std::min(len, lend_plan->base_chunk); }
+
     // Rewrite frontiers: a chunk whose end only its width decides ends on the last frontier
     // inside it, so every GDP piece (between frontiers, or from a frontier to a width cap) is the
     // one a chunk starting at that frontier computes; the recurrence restarts at the frontiers
     // inside the chunk. The prompt's end and a split frontier stay where they are.
-    std::vector<std::int32_t> gdp_restarts;
-    {
-        const auto end = static_cast<std::uint32_t>(base_i + len);
+    struct Chunk {
+        std::int32_t begin = 0;
+        std::int32_t len   = 0;
+        std::vector<std::int32_t> gdp_restarts;
+        bool on_frontier = false; // it ends on a rewrite frontier
+    };
+
+    const auto cut = [&](std::int32_t first, std::int32_t columns) {
+        Chunk chunk{.begin = first, .len = columns};
+        const auto end = static_cast<std::uint32_t>(first + columns);
         const auto first_it =
             std::upper_bound(prefill_rewrite_frontiers_.begin(), prefill_rewrite_frontiers_.end(),
-                             static_cast<std::uint32_t>(base_i));
+                             static_cast<std::uint32_t>(first));
         const auto last_it =
             std::lower_bound(first_it, prefill_rewrite_frontiers_.end(), end); // first >= end
         const bool ends_on_frontier =
             last_it != prefill_rewrite_frontiers_.end() && *last_it == end;
         const bool hard_end =
-            end == full_ids.size() || (split_rel > 0 && len == split_rel) || ends_on_frontier;
-        auto inside_end = last_it;
+            end == full_ids.size() || (has_split && split_abs == end) || ends_on_frontier;
+        chunk.on_frontier = ends_on_frontier;
+        auto inside_end   = last_it;
         if (!hard_end && first_it != last_it) {
-            len        = static_cast<int>(*(last_it - 1) - static_cast<std::uint32_t>(base_i));
-            inside_end = last_it - 1; // the new end is a frontier, not a restart
+            chunk.len =
+                static_cast<std::int32_t>(*(last_it - 1) - static_cast<std::uint32_t>(first));
+            chunk.on_frontier = true;
+            inside_end        = last_it - 1; // the new end is a frontier, not a restart
         }
         for (auto it = first_it; it != inside_end; ++it) {
-            gdp_restarts.push_back(
-                static_cast<std::int32_t>(*it - static_cast<std::uint32_t>(base_i)));
+            chunk.gdp_restarts.push_back(
+                static_cast<std::int32_t>(*it - static_cast<std::uint32_t>(first)));
+        }
+        return chunk;
+    };
+    std::vector<Chunk> chunks{cut(base_i, len)};
+    len                   = chunks[0].len;
+    const bool lent_arena = lends && chunks[0].len > lend_plan->base_chunk;
+    // The chunks after it that join its pass: the ones the next calls would run, as long as the
+    // backend holds one more and they are wide enough to share a layer's experts.
+    if (lent_arena && vision == nullptr && taps_ == nullptr) {
+        const std::int32_t widest =
+            std::min(static_cast<std::int32_t>(prefill_chunk_), experts0->prompt_chunk_columns());
+        const std::int32_t most    = experts0->prompt_pass_chunks(widest);
+        const std::int64_t nominal = base_i + T;
+        const std::int64_t segment = split_abs > base_i
+                                         ? std::min<std::int64_t>(split_abs, full_ids.size())
+                                         : static_cast<std::int64_t>(full_ids.size());
+        while (static_cast<std::int32_t>(chunks.size()) < most) {
+            const Chunk& last       = chunks.back();
+            const std::int64_t next = last.begin + last.len;
+            const std::int64_t left = std::min(nominal, segment) - next;
+            // After a chunk that ended on a rewrite frontier the caller starts a new nominal
+            // length: a chunk this one would cut short waits for it.
+            if (last.len < kM5StreamAheadColumns || left < kM5StreamAheadColumns ||
+                (last.on_frontier && left < std::min<std::int64_t>(widest, segment - next))) {
+                break;
+            }
+            Chunk more = cut(static_cast<std::int32_t>(next),
+                             static_cast<std::int32_t>(std::min<std::int64_t>(widest, left)));
+            if (more.len < kM5StreamAheadColumns) { break; }
+            chunks.push_back(std::move(more));
         }
     }
-    const bool lent_arena = lends && len > lend_plan->base_chunk;
+    const std::int32_t end_i = chunks.back().begin + chunks.back().len;
     if (experts0 != nullptr) {
-        experts0->prepare_prompt(len, base_i, static_cast<std::int64_t>(full_ids.size()));
+        std::vector<std::int32_t> widths;
+        widths.reserve(chunks.size());
+        for (const Chunk& chunk : chunks) { widths.push_back(chunk.len); }
+        experts0->prepare_pass(widths, base_i, static_cast<std::int64_t>(full_ids.size()));
     }
-    const bool is_last            = finalize_at_end && len == T;
+    const bool is_last            = finalize_at_end && end_i == base_i + T;
     const bool prepare_mtp_prompt = mtp_enabled() && io_.mtp.has_value() && mtp_kv_.valid();
     if (prepare_mtp_prompt &&
         mtp_proposal_extent_ > static_cast<std::uint32_t>(io_.mtp->draft_tokens.ne[0])) {
         throw std::logic_error("Mistral 5 MTP prefill exceeds the draft window");
     }
     nvtx::ScopedRange chunk_range(nvtx::Name::PrefillChunk, nvtx::Category::Prefill,
-                                  static_cast<std::uint64_t>(len));
+                                  static_cast<std::uint64_t>(end_i - base_i));
     reset_arenas();
     // Each rank's main and routed arenas, on the lent workspace for a wide chunk.
     std::array<ArenaLoan, 4> loans;
-    // One expert window per chunk, with its MTP prompt calls.
+    // One expert window per call, with its chunks' MTP prompt calls.
     ExpertWindow window({experts_, tp2() ? tp_->experts : nullptr},
                         {ctx_.stream, tp2() ? rank_stream(1) : nullptr},
                         {ctx_.device, tp2() ? rank_device(1) : 0}, M5Window::Prompt);
     if (lent_arena) {
-        const PromptWorkspacePlan::Step* step = lend_plan->step(len);
+        const std::int32_t widest =
+            std::max_element(chunks.begin(), chunks.end(), [](const Chunk& a, const Chunk& b) {
+                return a.len < b.len;
+            })->len;
+        const PromptWorkspacePlan::Step* step = lend_plan->step(widest);
         if (step == nullptr) {
             throw std::logic_error("Mistral 5 prompt chunk is wider than its planned workspace");
         }
+        const std::size_t step_bytes = step->bytes + (chunks.size() - 1) * step->pass_chunk_bytes;
         // The compute streams wait for the lend; each routed stream starts its chunk after its
         // compute stream (shortcut_ready).
         const std::array<cudaStream_t, 2> streams{ctx_.stream, tp2() ? rank_stream(1) : nullptr};
@@ -648,7 +726,7 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
         for (int rank = 0; rank < ranks; ++rank) {
             const auto r          = static_cast<std::size_t>(rank);
             const DeviceSpan span = spans[r];
-            if (span.data == nullptr || span.bytes < step->bytes || span.bytes <= routed_bytes) {
+            if (span.data == nullptr || span.bytes < step_bytes || span.bytes <= routed_bytes) {
                 throw std::logic_error("Mistral 5 lent prompt workspace is smaller than its plan");
             }
             auto* base = static_cast<std::byte*>(span.data);
@@ -661,21 +739,43 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
         }
     }
     const std::int32_t H = dimension(config_.hidden_size);
-    RankTensors ids, positions, xf;
-    for (int rank = 0; rank < ranks; ++rank) {
-        const auto r = static_cast<std::size_t>(rank);
-        std::optional<ScopedCurrentDevice> current;
-        if (ranks == 2) { current.emplace(rank_device(rank)); }
-        WorkspaceArena& arena = rank_work(rank);
-        ids[r]                = arena.alloc(DType::I32, {len});
-        CUDA_CHECK(cudaMemcpyAsync(ids[r].data, full_ids.data() + begin, ids[r].bytes(),
-                                   cudaMemcpyHostToDevice, rank_stream(rank)));
-        positions[r] = arena.alloc(DType::I32, {len});
-        ops::fill_i32_positions(positions[r], base_i, rank_stream(rank));
-        const Tensor& carried = rank == 0 ? prefill_hidden_ : tp_->prefill_hidden;
-        xf[r]                 = carried.data != nullptr && len <= carried.ne[1]
-                                    ? carried.slice(1, 0, len)
-                                    : arena.alloc(DType::BF16, {H, len});
+
+    // Each chunk's operands. The GDP state of a prefill chunk advances from the source slot into
+    // the destination slot (the Program's StateImage slots), a later chunk of the pass on the
+    // destination in place; the convolution reads the slots as selectors.
+    struct Operands {
+        RankTensors ids, positions, xf, source_slots, destination_slots;
+        std::int32_t source = 0;
+    };
+
+    std::vector<Operands> operands(chunks.size());
+    for (std::size_t i = 0; i < chunks.size(); ++i) {
+        const Chunk& chunk = chunks[i];
+        Operands& o        = operands[i];
+        o.source           = i == 0 ? linear_state_source_slot_ : linear_state_destination_slot_;
+        for (int rank = 0; rank < ranks; ++rank) {
+            const auto r = static_cast<std::size_t>(rank);
+            std::optional<ScopedCurrentDevice> current;
+            if (ranks == 2) { current.emplace(rank_device(rank)); }
+            WorkspaceArena& arena = rank_work(rank);
+            o.ids[r]              = arena.alloc(DType::I32, {chunk.len});
+            CUDA_CHECK(cudaMemcpyAsync(o.ids[r].data, full_ids.data() + chunk.begin,
+                                       o.ids[r].bytes(), cudaMemcpyHostToDevice,
+                                       rank_stream(rank)));
+            o.positions[r] = arena.alloc(DType::I32, {chunk.len});
+            ops::fill_i32_positions(o.positions[r], chunk.begin, rank_stream(rank));
+            const Tensor& carried = rank == 0 ? prefill_hidden_ : tp_->prefill_hidden;
+            // The chunks of a pass keep theirs until the pass ends: only a chunk alone takes the
+            // carried columns.
+            o.xf[r] = chunks.size() == 1 && carried.data != nullptr && chunk.len <= carried.ne[1]
+                          ? carried.slice(1, 0, chunk.len)
+                          : arena.alloc(DType::BF16, {H, chunk.len});
+            o.source_slots[r]      = arena.alloc(DType::I32, {1});
+            o.destination_slots[r] = arena.alloc(DType::I32, {1});
+            ops::set_i32_scalar(o.source_slots[r], o.source, rank_stream(rank));
+            ops::set_i32_scalar(o.destination_slots[r], linear_state_destination_slot_,
+                                rank_stream(rank));
+        }
     }
     // The chunk's image columns (chunk-relative) and their merged embeddings on each rank.
     RankTensors image_rows, image_columns;
@@ -704,56 +804,59 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
             }
         }
     }
-    const auto visible = static_cast<std::uint32_t>(base_i + len);
-    // The GDP state of a prefill chunk advances from the source slot into the destination slot
-    // (the Program's StateImage slots); the convolution reads them as selectors.
-    RankTensors source_slots, destination_slots;
-    for (int rank = 0; rank < ranks; ++rank) {
-        const auto r = static_cast<std::size_t>(rank);
-        std::optional<ScopedCurrentDevice> current;
-        if (ranks == 2) { current.emplace(rank_device(rank)); }
-        source_slots[r]      = rank_work(rank).alloc(DType::I32, {1});
-        destination_slots[r] = rank_work(rank).alloc(DType::I32, {1});
-        ops::set_i32_scalar(source_slots[r], linear_state_source_slot_, rank_stream(rank));
-        ops::set_i32_scalar(destination_slots[r], linear_state_destination_slot_,
-                            rank_stream(rank));
-    }
+    std::vector<PassChunk> pass(chunks.size());
     {
         std::array<ForwardRank<WorkspaceArena>, 2> rank_ops;
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            const Chunk& chunk = chunks[i];
+            Operands& o        = operands[i];
+            pass[i].ids        = o.ids;
+            pass[i].x_final    = o.xf;
+            for (int rank = 0; rank < ranks; ++rank) {
+                const auto r            = static_cast<std::size_t>(rank);
+                ForwardColumns& columns = pass[i].columns[r];
+                columns.width           = chunk.len;
+                columns.batch           = 1;
+                columns.cache_positions = &o.positions[r];
+                columns.table_rows  = rank == 0 ? &io_.text_kv_table_row : &tp_->text_kv_table_row;
+                columns.max_visible = static_cast<std::uint32_t>(chunk.begin + chunk.len);
+                columns.prefill     = true;
+                columns.source_slot = o.source;
+                columns.destination_slot  = linear_state_destination_slot_;
+                columns.source_slots      = &o.source_slots[r];
+                columns.destination_slots = &o.destination_slots[r];
+                columns.first_position    = chunk.begin;
+                columns.gdp_restarts      = chunk.gdp_restarts;
+                if (has_image) {
+                    columns.image_rows    = &image_rows[r];
+                    columns.image_columns = &image_columns[r];
+                }
+            }
+        }
         for (int rank = 0; rank < ranks; ++rank) {
             const auto r = static_cast<std::size_t>(rank);
-            ForwardColumns columns;
-            columns.width            = len;
-            columns.batch            = 1;
-            columns.cache_positions  = &positions[r];
-            columns.table_rows       = rank == 0 ? &io_.text_kv_table_row : &tp_->text_kv_table_row;
-            columns.max_visible      = visible;
-            columns.prefill          = true;
-            columns.source_slot      = linear_state_source_slot_;
-            columns.destination_slot = linear_state_destination_slot_;
-            columns.source_slots     = &source_slots[r];
-            columns.destination_slots = &destination_slots[r];
-            columns.first_position    = base_i;
-            columns.gdp_restarts      = gdp_restarts;
-            if (has_image) {
-                columns.image_rows    = &image_rows[r];
-                columns.image_columns = &image_columns[r];
-            }
-            rank_ops[r] = forward_rank(rank, columns,
-                                       {.kv     = &rank_decoder(rank, "prefill"),
-                                        .linear = &rank_state(rank),
-                                        .taps   = rank == 0 ? taps_ : nullptr});
+            rank_ops[r]  = forward_rank(rank, pass[0].columns[r],
+                                        {.kv     = &rank_decoder(rank, "prefill"),
+                                         .linear = &rank_state(rank),
+                                         .taps   = rank == 0 ? taps_ : nullptr});
         }
         Forward<WorkspaceArena> forward(config_, rank_ops, ranks, collectives(), len, len);
-        forward.run(ids, xf);
+        if (pass.size() == 1) {
+            forward.run(pass[0].ids, pass[0].x_final);
+        } else {
+            forward.run_pass(pass);
+        }
     }
+    // The last chunk's x_final and columns.
+    const RankTensors& xf  = operands.back().xf;
+    const std::int32_t end = chunks.back().len;
     if (is_last) {
         // The prompt's first token from its last column.
         const RankScopes head_scope({&work_, tp2() ? tp_->work : nullptr});
         RankTensors last;
         for (int rank = 0; rank < ranks; ++rank) {
             const auto r = static_cast<std::size_t>(rank);
-            last[r]      = xf[r].slice(1, len - 1, 1);
+            last[r]      = xf[r].slice(1, end - 1, 1);
         }
         Tensor logits    = io_.logits.slice(1, 0, 1);
         const Tensor f32 = head_logits(last, logits);
@@ -765,15 +868,19 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
         sample_logits(logits, f32, first);
     }
     if (prepare_mtp_prompt) {
-        mtp_prompt_chunk(full_ids, begin, len, is_last, xf, positions, image ? &*image : nullptr);
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            mtp_prompt_chunk(full_ids, static_cast<std::uint32_t>(chunks[i].begin), chunks[i].len,
+                             is_last && i + 1 == chunks.size(), operands[i].xf,
+                             operands[i].positions, image ? &*image : nullptr);
+        }
     }
-    // The chunk's last column: the split checkpoint and the Program's carried hidden.
-    if (split_rel > 0 && len == split_rel && rewrite_checkpoint_hidden_output_ != nullptr) {
-        const Tensor checkpoint = xf[0].slice(1, len - 1, 1);
+    // The last column: the split checkpoint and the Program's carried hidden.
+    if (has_split && end_i == split_abs && rewrite_checkpoint_hidden_output_ != nullptr) {
+        const Tensor checkpoint = xf[0].slice(1, end - 1, 1);
         CUDA_CHECK(::ninfer::memcpy_device_async(rewrite_checkpoint_hidden_output_->data,
                                                  checkpoint.data, checkpoint.bytes(), s));
         if (ranks == 2 && peer_rewrite_checkpoint_hidden_output_ != nullptr) {
-            const Tensor peer = xf[1].slice(1, len - 1, 1);
+            const Tensor peer = xf[1].slice(1, end - 1, 1);
             const ScopedCurrentDevice rank1(rank_device(1));
             CUDA_CHECK(::ninfer::memcpy_device_async(peer_rewrite_checkpoint_hidden_output_->data,
                                                      peer.data, peer.bytes(), rank_stream(1)));
@@ -785,8 +892,8 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
         if (carried.data == nullptr || xf[r].data == carried.data) { continue; }
         std::optional<ScopedCurrentDevice> current;
         if (ranks == 2) { current.emplace(rank_device(rank)); }
-        const Tensor last   = xf[r].slice(1, len - 1, 1);
-        const Tensor target = carried.slice(1, carried.ne[1] - 1, 1);
+        const Tensor last   = xf[r].slice(1, end - 1, 1);
+        const Tensor target = carried.slice(1, carried_last_column(end, carried.ne[1]), 1);
         CUDA_CHECK(
             ::ninfer::memcpy_device_async(target.data, last.data, last.bytes(), rank_stream(rank)));
     }
@@ -799,9 +906,10 @@ PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std
     timing.end_wait();
     window.end();
     reset_arenas();
-    return PrefillChunkResult{.processed_tokens = static_cast<std::uint32_t>(len),
-                              .finalized        = is_last,
-                              .timing           = timing.finish()};
+    return PrefillChunkResult{.processed_tokens  = static_cast<std::uint32_t>(end_i - base_i),
+                              .last_chunk_tokens = static_cast<std::uint32_t>(end),
+                              .finalized         = is_last,
+                              .timing            = timing.finish()};
 }
 
 // ---- Decode and verification

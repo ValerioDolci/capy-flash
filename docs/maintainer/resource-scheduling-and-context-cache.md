@@ -1198,11 +1198,11 @@ Public defaults and startup commands are maintained by `EngineOptions`, [CLI](..
 | common resource summaries | `src/runtime/contract/resources.h` |
 | checkpoint summaries and plain results every Program returns | `src/runtime/contract/program_values.h` |
 | handles every Program issues; the context-cache identity of a prepared prompt | `src/runtime/contract/program_handles.h`, `src/runtime/contract/prepared_context.h` |
-| unique-object projection contract | `src/models/qwen3_5/program/planning/resource_projection.h` |
-| target domain, projection and transaction | `src/models/qwen3_5/program/planning/`, `src/models/qwen3_5/program/transactions/` |
-| State stores | `src/models/qwen3_5/program/storage/state_store.h` |
-| logical KV/address spaces | `src/models/qwen3_5/program/storage/kv_store.h` |
-| Host KV extents | `src/models/qwen3_5/program/storage/host_kv_store.h` |
+| unique-object projection contract | `src/models/context/planning/resource_projection.h` |
+| target domain, projection and transaction | `src/models/context/planning/`, `src/models/context/transactions/` |
+| State stores | `src/models/context/storage/state_store.h` |
+| logical KV/address spaces | `src/models/context/storage/kv_store.h` |
+| Host KV extents | `src/models/context/storage/host_kv_store.h` |
 | public capacity options | `include/ninfer/types.h` |
 
 The paths locate the current implementation; they do not change the ownership boundaries defined in

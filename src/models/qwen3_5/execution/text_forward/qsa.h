@@ -121,8 +121,9 @@ void TextForward<Arena>::qsa(std::size_t layer, const RankTensors& x, RankTensor
     auto scope   = scopes();
     QsaBuffers b = qsa_buffers(layer, y != nullptr);
     each([&](int r) {
-        if (!b.fused) { linear(r, x[at(r)], p(r).projection, b.projection[at(r)]); }
-        linear(r, x[at(r)], p(r).indexer, b.indexer[at(r)]);
+        const std::size_t i = at(r);
+        qsa_indexer(layer, r, x[i], b, kv_layer, y != nullptr);
+        if (!b.fused) { linear(r, x[i], p(r).projection, b.projection[i]); }
     });
     if (b.fused) { qsa_input_projection(layer, x, b.q, b.gate, b.k, b.v); }
     if constexpr (!kExecute) {
@@ -143,6 +144,68 @@ void TextForward<Arena>::qsa(std::size_t layer, const RankTensors& x, RankTensor
                            width_ == 2 ? b.attended[1].view({qw, T}) : Tensor{}};
     output_projection(flat, {&p(0).output, width_ == 2 ? &p(1).output : nullptr}, *y, staging,
                       static_cast<std::int32_t>(layer));
+}
+
+// The operands every Op of one QSA call reads per column.
+template <class Arena>
+struct TextForward<Arena>::QsaColumns {
+    Tensor rope, positions, valid; // [T, 1|3], [W, B], [B] or empty
+};
+
+template <class Arena>
+auto TextForward<Arena>::qsa_columns(int r) const -> QsaColumns {
+    const ForwardColumns& col = c(r);
+    const Tensor& rope        = *col.rope_positions;
+    // Only prefill binds axis-major [T,3] MRoPE rows; decode windows bind [W,B] positions.
+    const bool mrope = col.prefill && rope.ne[1] == 3;
+    return {mrope ? rope : rope.view({columns(), 1}),
+            col.cache_positions->view({col.width, col.batch}),
+            col.valid_columns != nullptr ? *col.valid_columns : Tensor{}};
+}
+
+template <class Arena>
+void TextForward<Arena>::qsa_indexer(std::size_t layer, int r, const Tensor& x, QsaBuffers& b,
+                                     std::uint32_t kv_layer, bool attend) {
+    const std::size_t i     = at(r);
+    const QsaParameters& qp = std::get<QsaParameters>(block(r, layer).mixer);
+    // The selection's scratch is released to the main stream's Linears while the branch runs:
+    // the q|k|gate|v projection must take none.
+    const bool branch         = !b.fused && can_branch({&qp.indexer, &qp.projection});
+    const cudaStream_t stream = branch ? fork_branch(r) : s(r);
+    linear(r, x, qp.indexer, b.indexer[i], stream);
+    std::array parts{b.index_query[i], b.index_key[i]};
+    split_parts(b.indexer[i], parts, stream);
+    b.index_query[i] = parts[0];
+    b.index_key[i]   = parts[1];
+    if constexpr (kExecute) {
+        if (!branch) { return; }
+        const QsaColumns at_columns = qsa_columns(r);
+        ops::qsa_append_index(b.index_key[i].view({b.geometry.index_dim, c(0).width, c(0).batch}),
+                              at_columns.rope, at_columns.positions, at_columns.valid,
+                              *c(r).table_rows, qp.indexer_key_norm, b.geometry,
+                              state(r).kv->qsa_index_planes(kv_layer), stream);
+        if (attend) { qsa_choose(layer, r, b, kv_layer, stream); }
+        close_branch(r);
+    } else {
+        (void)kv_layer, (void)attend;
+    }
+}
+
+template <class Arena>
+void TextForward<Arena>::qsa_choose(std::size_t layer, int r, QsaBuffers& b, std::uint32_t kv_layer,
+                                    cudaStream_t stream) {
+    if constexpr (kExecute) {
+        const std::size_t i         = at(r);
+        const QsaParameters& qp     = std::get<QsaParameters>(block(r, layer).mixer);
+        const QsaColumns at_columns = qsa_columns(r);
+        const auto index_rows       = b.geometry.index_heads * b.geometry.index_dim;
+        ops::qsa_select(b.index_query[i].view({index_rows, c(0).width, c(0).batch}),
+                        at_columns.rope, at_columns.positions, at_columns.valid, *c(r).table_rows,
+                        qp.indexer_query_norm, state(r).kv->qsa_index_planes(kv_layer), b.geometry,
+                        c(r).max_visible, work(r), b.selected[i], b.counts[i], stream);
+    } else {
+        (void)layer, (void)r, (void)b, (void)kv_layer, (void)stream;
+    }
 }
 
 template <class Arena>
@@ -185,59 +248,50 @@ template <class Arena>
 void TextForward<Arena>::qsa_rank(std::size_t layer, int r, QsaBuffers& b, std::uint32_t kv_layer,
                                   bool attend) {
     if constexpr (kExecute) {
-        const std::int32_t T  = columns();
-        const auto& a         = *rc().attention;
-        const auto head_dim   = dimension(a.head_dim);
-        const auto heads      = dimension(a.num_attention_heads);
-        const auto kv_heads   = dimension(a.num_key_value_heads);
-        const auto qw         = dimension(a.query_width());
-        const auto kw         = dimension(a.key_width());
-        const auto& geometry  = b.geometry;
-        const auto index_rows = geometry.index_heads * geometry.index_dim;
-        const bool fused      = b.fused;
+        const std::int32_t T = columns();
+        const auto& a        = *rc().attention;
+        const auto head_dim  = dimension(a.head_dim);
+        const auto heads     = dimension(a.num_attention_heads);
+        const auto kv_heads  = dimension(a.num_key_value_heads);
+        const auto qw        = dimension(a.query_width());
         const std::int32_t W = c(0).width, B = c(0).batch;
         const QsaParameters& qp   = std::get<QsaParameters>(block(r, layer).mixer);
         const std::size_t i       = at(r);
         const ForwardColumns& col = c(r);
         cudaStream_t stream       = s(r);
-        const Tensor qs           = fused ? b.q[i] : split_rows(r, b.projection[i], 0, qw, b.q[i]);
-        const Tensor ks           = fused ? b.k[i] : split_rows(r, b.projection[i], qw, kw, b.k[i]);
-        const Tensor gs =
-            fused ? b.gate[i] : split_rows(r, b.projection[i], qw + kw, qw, b.gate[i]);
-        const Tensor vs = fused ? b.v[i] : split_rows(r, b.projection[i], 2 * qw + kw, kw, b.v[i]);
-        const Tensor iq = split_rows(r, b.indexer[i], 0, index_rows, b.index_query[i]);
-        const Tensor ik =
-            split_rows(r, b.indexer[i], index_rows, geometry.index_dim, b.index_key[i]);
+        std::array parts{b.q[i], b.k[i], b.gate[i], b.v[i]};
+        if (!b.fused) { split_parts(b.projection[i], parts, stream); }
+        const auto& [qs, ks, gs, vs] = parts;
         if (attend) {
             ops::rmsnorm(qs.view({head_dim, heads, T}), qp.query_norm, config_.rms_norm_eps, true,
                          b.qn[i], stream);
         }
         ops::rmsnorm(ks.view({head_dim, kv_heads, T}), qp.key_norm, config_.rms_norm_eps, true,
                      b.kn[i], stream);
-        const Tensor& rope = *col.rope_positions;
-        // Only prefill binds axis-major [T,3] MRoPE rows; decode windows bind [W,B]
-        // positions.
-        const bool mrope       = col.prefill && rope.ne[1] == 3;
-        const Tensor rope_flat = mrope ? rope : rope.view({T});
+        const QsaColumns at_columns = qsa_columns(r);
+        const Tensor rope =
+            at_columns.rope.ne[1] == 3 ? at_columns.rope : at_columns.rope.view({T});
         if (attend) {
-            text_rope(rope_flat, *config_.rope_parameters, b.qn[i], b.kn[i], stream);
+            text_rope(rope, *config_.rope_parameters, b.qn[i], b.kn[i], stream);
         } else {
-            text_rope(rope_flat, *config_.rope_parameters, b.kn[i], stream);
+            text_rope(rope, *config_.rope_parameters, b.kn[i], stream);
         }
-        const Tensor rope_rows = mrope ? rope : rope.view({T, 1});
-        const Tensor positions = col.cache_positions->view({W, B});
-        const Tensor valid     = col.valid_columns != nullptr ? *col.valid_columns : Tensor{};
-        const PagedKVBatchLayerView kv  = state(r).kv->batch_layer_view(kv_layer);
-        const ops::QsaIndexPlanes index = state(r).kv->qsa_index_planes(kv_layer);
-        ops::qsa_append(b.kn[i].view({head_dim, kv_heads, W, B}),
-                        vs.view({head_dim, kv_heads, W, B}), ik.view({geometry.index_dim, W, B}),
-                        rope_rows, positions, valid, *col.table_rows, qp.indexer_key_norm, geometry,
-                        kv, index, stream);
+        const PagedKVBatchLayerView kv = state(r).kv->batch_layer_view(kv_layer);
+        const Tensor k4                = b.kn[i].view({head_dim, kv_heads, W, B});
+        const Tensor v4                = vs.view({head_dim, kv_heads, W, B});
+        if (branched_[i]) {
+            ops::qsa_append_kv(k4, v4, at_columns.positions, at_columns.valid, *col.table_rows, kv,
+                               stream);
+            join_branch(r);
+        } else {
+            ops::qsa_append(k4, v4, b.index_key[i].view({b.geometry.index_dim, W, B}),
+                            at_columns.rope, at_columns.positions, at_columns.valid,
+                            *col.table_rows, qp.indexer_key_norm, b.geometry, kv,
+                            state(r).kv->qsa_index_planes(kv_layer), stream);
+            if (attend) { qsa_choose(layer, r, b, kv_layer, stream); }
+        }
         if (!attend) { return; }
-        ops::qsa_select(iq.view({index_rows, W, B}), rope_rows, positions, valid, *col.table_rows,
-                        qp.indexer_query_norm, index, geometry, col.max_visible, work(r),
-                        b.selected[i], b.counts[i], stream);
-        qsa_attend(r, b, kv, positions, valid, kv_layer);
+        qsa_attend(r, b, kv, at_columns.positions, at_columns.valid, kv_layer);
         Tensor flat = b.attended[i].view({qw, T});
         ops::sigmoid_mul(gs, flat, stream);
     } else {

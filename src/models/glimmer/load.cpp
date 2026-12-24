@@ -56,9 +56,12 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->options = options;
     out->config  = parse_config(reader.directory(), options);
     artifact::Binder binder(reader, options.tp);
-    out->resources = loading::bind_resources(binder);
+    out->resources = loading::bind_resources(binder, out->config);
     loading::Bindings bindings(binder);
     out->weights.text = loading::bind_text(bindings, out->config.text);
+    if (out->config.vision) {
+        out->weights.vision = loading::bind_vision(bindings, *out->config.vision);
+    }
     // --spec dflash2 or auto on an artifact without the drafter decodes without it.
     const artifact::Directory& directory = reader.directory();
     if ((options.dflash2() || options.speculative == SpeculativeBackend::Auto) &&

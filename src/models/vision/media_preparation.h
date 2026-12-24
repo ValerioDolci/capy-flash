@@ -15,9 +15,11 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -165,6 +167,28 @@ void check_media_inputs(std::span<const MediaInput> inputs, const MediaLimits& l
                                              const MediaLimits& limits, const MediaFamily& family,
                                              MediaPreprocessCache& cache,
                                              const PreparationControl& control);
+
+// The media parts of a prompt's messages, in message and part order, after check_media_inputs
+// against `limits` (null without Vision: every media part is refused). `model` names the model in
+// the refusal of a part outside `roles`, which holds the user role; an error of the limits is
+// reported with throw_request_error.
+[[nodiscard]] std::vector<MediaInput> message_media(std::vector<ChatMessage>& messages,
+                                                    std::span<const ChatRole> roles,
+                                                    std::string_view model,
+                                                    const MediaLimits* limits);
+
+// `ids` with the i-th `placeholder` replaced by the merged tokens of items[i] (its grid over
+// `geometry`), all `placeholder` too, between the tokens `open` and `close` when given; sets the
+// items' token spans. The chat template renders one placeholder per media part, and client text
+// never encodes to it.
+[[nodiscard]] std::vector<TokenId> expand_images(std::span<const TokenId> ids, TokenId placeholder,
+                                                 std::span<Item> items,
+                                                 const MediaGeometry& geometry,
+                                                 std::optional<TokenId> open  = std::nullopt,
+                                                 std::optional<TokenId> close = std::nullopt);
+
+// The media part of a prompt's preparation statistics.
+[[nodiscard]] PromptPreparationStats preparation_stats(const MediaStats& media) noexcept;
 
 // The live media bytes that the prepared patches of one prompt at `prompt_tokens` merged tokens
 // take (the cache's largest request); throws std::invalid_argument, naming

@@ -11,6 +11,10 @@
 // program/speculative/draft_draw.h). All of them must write the tokens of the execution without a
 // drafter; the ratio of their rounds is what a draw is worth.
 //
+// With --adaptive the rounds are those of --adaptive-draft 15: the drafter proposes K drafts or 15,
+// and each round verifies as many of them as its price and its extent leave, both changed from
+// round to round so that both blocks and every width take turns.
+//
 // With --rows B,B,... instead, B sequences (2..4) of one execution of four lanes take their rounds
 // together, for the largest K of --draft-tokens; every fifth step is an ordinary one of them all
 // (it feeds the drafter). This runs twice: with two of the rows sampled and with all of them at
@@ -20,7 +24,7 @@
 // and end at different times, so that the rows and the drafts of the rounds go up and down.
 //
 // Usage: --artifact PATH [--tp 1|2] [--prompt FILE]... [--max-new N] [--draft-tokens K,K,...]
-//        [--rows B,B,...] [--seeds S,S,...] [--no-greedy] [--eager] [--json OUT]
+//        [--adaptive] [--rows B,B,...] [--seeds S,S,...] [--no-greedy] [--eager] [--json OUT]
 // A prompt file is a JSON object with "ids" (the token ids, e.g. tools/ref_gl prompts) or a list
 // of ids; without one, a fixed synthetic prompt (with --rows, one per row). Without an artifact, or
 // with an artifact without the dflash2 component, it skips (77).
@@ -38,6 +42,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -46,6 +51,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -79,8 +85,9 @@ struct Options {
     std::vector<std::uint32_t> drafts{3};
     std::vector<std::uint32_t> rows;
     std::vector<std::uint64_t> seeds;
-    bool greedy = true;
-    bool graph  = true;
+    bool greedy   = true;
+    bool graph    = true;
+    bool adaptive = false;
     std::filesystem::path json;
 };
 
@@ -106,8 +113,24 @@ struct Draw {
 struct Generation {
     std::vector<TokenId> tokens;
     std::uint64_t rounds = 0, drafted = 0, accepted = 0;
+    std::set<std::uint32_t> widths; // the drafts its rounds verified
     double seconds = 0;
 };
+
+// The price of adaptive round `i`, and the drafts it may verify: free columns with an extent that
+// steps through the widths, then the K of the short block or all of the long one, at prices from
+// nearly free to too dear for more than the narrowest round.
+constexpr std::uint32_t kAdaptiveDrafts = 15;
+
+gl::speculative::WidthPrice price_of(std::uint64_t i) {
+    constexpr std::array<double, 5> kColumn{0.01, 0.1, 0.3, 0.6, 5.0};
+    return {.token_ms = 1.0, .column_ms = i % 2 == 0 ? 0.0 : kColumn[i / 2 % kColumn.size()]};
+}
+
+std::uint32_t extent_of(std::uint64_t i, std::uint32_t K) {
+    if (i % 2 == 0) { return std::uint32_t(i / 2 % kAdaptiveDrafts) + 1U; }
+    return i % 4 == 1 ? K : kAdaptiveDrafts;
+}
 
 class Runner {
 public:
@@ -127,8 +150,9 @@ public:
         engine.context_cache.enabled = false;
         engine.use_cuda_graph        = options_.graph;
         if (K > 0) {
-            engine.speculative.backend      = SpeculativeBackend::DFlash2;
-            engine.speculative.draft_tokens = K;
+            engine.speculative.backend         = SpeculativeBackend::DFlash2;
+            engine.speculative.draft_tokens    = K;
+            engine.speculative.adaptive_drafts = options_.adaptive ? kAdaptiveDrafts : 0U;
         }
         const auto layout = gl::detail::plan_sequence_layout(parameters_, peer_, engine);
         auto run = gl::detail::make_program_execution(parameters_, peer_, layout, execution_);
@@ -158,17 +182,23 @@ public:
                 executed += 1;
                 continue;
             }
-            const std::uint32_t extent = std::min(K, remaining - 1U);
-            const gl::detail::RoundRow row{.lane      = 0,
-                                           .anchor    = out.tokens.back(),
-                                           .frontier  = executed,
-                                           .extent    = extent,
-                                           .select    = &sampling,
-                                           .generated = out.tokens};
+            const std::uint32_t most =
+                std::min(options_.adaptive ? extent_of(out.rounds, K) : K, remaining - 1U);
+            std::uint32_t extent = most;
+            const gl::detail::RoundRow row{
+                .lane      = 0,
+                .anchor    = out.tokens.back(),
+                .frontier  = executed,
+                .extent    = most,
+                .select    = &sampling,
+                .generated = out.tokens,
+                .price = options_.adaptive ? price_of(out.rounds) : gl::speculative::WidthPrice{},
+                .verified = &extent};
             const auto licensed = run->speculate({&row, 1}).front();
-            if (licensed.empty() || licensed.size() > extent + 1U) {
+            if (extent > most || licensed.empty() || licensed.size() > extent + 1U) {
                 throw std::runtime_error("a round licensed an invalid count");
             }
+            out.widths.insert(extent);
             out.rounds += 1;
             out.drafted += extent;
             out.accepted += licensed.size() - 1U;
@@ -506,6 +536,12 @@ int run(const Options& options) {
                     std::printf("    first difference at generated token %zu\n", first);
                     ++failures;
                 }
+                if (options.adaptive) {
+                    std::printf("    rounds of");
+                    for (const std::uint32_t width : drafted.widths) { std::printf(" %u", width); }
+                    std::printf(" drafts\n");
+                    if (drafted.widths.size() < 2) { ++failures; }
+                }
                 report.push_back({{"prompt", prompt.name},
                                   {"sampling", how},
                                   {"draw", draw.name},
@@ -569,13 +605,15 @@ int main(int argc, char** argv) {
                 }
             } else if (arg == "--no-greedy") {
                 options.greedy = false;
+            } else if (arg == "--adaptive") {
+                options.adaptive = true;
             } else if (arg == "--eager") {
                 options.graph = false;
             } else if (arg == "--json") {
                 options.json = value();
             } else {
                 std::cerr << "usage: --artifact PATH [--tp 1|2] [--prompt FILE]... [--max-new N] "
-                             "[--draft-tokens K,...] [--rows B,...] [--seeds S,...] "
+                             "[--draft-tokens K,...] [--adaptive] [--rows B,...] [--seeds S,...] "
                              "[--no-greedy] [--eager] [--json OUT]\n";
                 return 2;
             }

@@ -1,8 +1,8 @@
 #pragma once
 
-// A rank's routed stream R (execution/forward.h): the stream, its two events
-// (shortcut_ready M -> R, routed_ready R -> M) and its own workspace arena, created on the rank's
-// device and destroyed there.
+// A rank's routed stream R (execution/forward.h): the stream, its events
+// (shortcut_ready M -> R, routed_ready and pass_ready R -> M) and its own workspace arena, created
+// on the rank's device and destroyed there.
 
 #include "core/arena.h"
 #include "core/device.h"
@@ -23,11 +23,15 @@ public:
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_.stream, cudaStreamNonBlocking));
         CUDA_CHECK(cudaEventCreateWithFlags(&stream_.shortcut_ready, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&stream_.routed_ready, cudaEventDisableTiming));
+        for (cudaEvent_t& ready : stream_.pass_ready) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+        }
     }
 
     ~RoutedLane() {
         const ScopedCurrentDevice scope(device_);
         (void)cudaStreamSynchronize(stream_.stream);
+        for (const cudaEvent_t ready : stream_.pass_ready) { (void)cudaEventDestroy(ready); }
         (void)cudaEventDestroy(stream_.routed_ready);
         (void)cudaEventDestroy(stream_.shortcut_ready);
         (void)cudaStreamDestroy(stream_.stream);

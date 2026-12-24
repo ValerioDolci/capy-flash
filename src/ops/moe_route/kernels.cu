@@ -9,6 +9,7 @@
 #include "core/pdl.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/moe_geometry_dispatch.h"
+#include "ops/common/pdl_launch.cuh"
 #include "ops/common/warp.cuh"
 
 #include <cuda_bf16.h>
@@ -240,6 +241,7 @@ __global__ void moe_accumulate_shared_kernel(const float* __restrict__ shared_ga
                                              const __nv_bfloat16* __restrict__ shared,
                                              float* __restrict__ partial, std::int32_t rows,
                                              std::int64_t count) {
+    pdl_enter();
     for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < count; i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
         const std::int64_t t = i / rows;
@@ -322,10 +324,11 @@ void moe_accumulate_shared_launch(const Tensor& shared_gate, const Tensor& share
     const int threads        = 256;
     const auto blocks        = static_cast<int>(
         std::min<std::int64_t>((count + threads - 1) / threads, std::int64_t(70) * 16));
-    moe_accumulate_shared_kernel<<<blocks, threads, 0, stream>>>(
-        static_cast<const float*>(shared_gate.data), static_cast<const __nv_bfloat16*>(shared.data),
-        static_cast<float*>(partial.data), partial.ne[0], count);
-    CUDA_CHECK(cudaGetLastError());
+    launch_maybe_dependent(partial.ne[1] <= kDependentLaunchMaxTokens, dim3(blocks), dim3(threads),
+                           0, stream, moe_accumulate_shared_kernel,
+                           static_cast<const float*>(shared_gate.data),
+                           static_cast<const __nv_bfloat16*>(shared.data),
+                           static_cast<float*>(partial.data), partial.ne[0], count);
 }
 
 } // namespace ninfer::ops::detail

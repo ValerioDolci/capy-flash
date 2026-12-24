@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/kv_staging.h"
 #include "core/paged_kv_cache.h"
 #include "core/tensor.h"
 
@@ -121,6 +122,19 @@ void qsa_append(const Tensor& k, const Tensor& v, const Tensor& index_keys,
                 const QsaIndexPlanes& index, cudaStream_t stream);
 
 /**
+ * The two independent halves of qsa_append, which writes the same bytes: the K/V rows, and the raw
+ * index records with the block keys they complete. qsa_select reads only what the index half
+ * writes, qsa_attention only what the K/V half writes, so each pair may run on its own stream.
+ */
+void qsa_append_kv(const Tensor& k, const Tensor& v, const Tensor& cache_positions,
+                   const Tensor& valid_columns, const Tensor& table_rows,
+                   const PagedKVBatchLayerView& kv, cudaStream_t stream);
+void qsa_append_index(const Tensor& index_keys, const Tensor& rope_positions,
+                      const Tensor& cache_positions, const Tensor& valid_columns,
+                      const Tensor& table_rows, const Tensor& key_norm, const QsaGeometry& geometry,
+                      const QsaIndexPlanes& index, cudaStream_t stream);
+
+/**
  * Transient capacity of qsa_select for every call of at most `columns` = W*B columns whose
  * visible extents do not exceed `max_visible_keys`. Throws for an indexer geometry the Ops do not
  * implement.
@@ -213,39 +227,12 @@ enum QsaStagingStat : std::int32_t {
     kQsaStagingStatCount
 };
 
-/** Words of QsaStagingRegion::counters per attention layer. */
-inline constexpr std::int32_t kQsaStagingCounterWords = 8;
-
 /**
- * Persistent staging state of one device for `layers` attention layers and the `table_rows` KV
- * table rows a call may name (one per concurrent request). Region slot s (a 4-token block)
- * occupies rows (s % 16) * 4 .. +3 of region page s / 16: layer l's cache slots are
- * [l * cache_blocks, (l + 1) * cache_blocks), shared by every table row; the overflow slots follow
- * all layers. The caller owns the memory and initializes it: tags -1, claims 0, counters 0 except
- * word 0 (epoch) = 1, row_starts 0, stats 0, block_tables[i] = i, table_row = 0.
+ * Persistent staging state of one device (core/kv_staging.h) and its K/V pages. The caller owns the
+ * memory and initializes it (initialize_kv_staging).
  */
-struct QsaStagingRegion {
+struct QsaStagingRegion : KvStagingState {
     PagedKVBatchLayerView pages; // planes [leading, 64, kv_heads, total_pages], identity table
-    Tensor table_row; // I32 [table_rows] = 0: the identity row, one entry per lane of a call
-    // I64 [layers * cache_blocks]: (generation << 32 | key) of the block a slot holds, key =
-    // table row << 20 | block index (32 bits: table rows below 4096, blocks below 2^20); -1 =
-    // empty.
-    Tensor tags;
-    Tensor claims;   // I64 [layers * cache_blocks]: (epoch << 32 | key) of a call's claimant
-    Tensor counters; // I32 [layers * kQsaStagingCounterWords]: epoch, finished CTAs, overflow
-                     // cursor, spare, generation, 3 spare words
-    // I32 [layers * table_rows]: 1 + the first position of each table row's last decode/verify
-    // call of the layer (0: none yet).
-    Tensor row_starts;
-    Tensor stats; // I64 [layers * kQsaStagingStatCount]
-    std::int32_t layers          = 0;
-    std::int32_t table_rows      = 1;
-    std::int32_t cache_blocks    = 0; // per layer, a multiple of 16
-    std::int32_t overflow_blocks = 0; // a multiple of 16
-
-    [[nodiscard]] std::int32_t total_pages() const noexcept {
-        return (layers * cache_blocks + overflow_blocks) / 16;
-    }
 };
 
 /**
@@ -267,7 +254,7 @@ void qsa_stage_visible_pages(const PagedKVBatchLayerView& kv, const Tensor& cach
 
 /** 4-token blocks a staging region holds (every layer's cache slots and the overflow). */
 [[nodiscard]] inline std::int64_t qsa_staging_region_blocks(const QsaStagingRegion& region) {
-    return static_cast<std::int64_t>(region.layers) * region.cache_blocks + region.overflow_blocks;
+    return region.total_blocks();
 }
 
 /**

@@ -28,6 +28,7 @@ struct Profile {
 
 constexpr Profile kD72{72, 0.11785113019775792073F};
 constexpr Profile kD64{64, 0.125F};
+constexpr Profile kD96{96, 0.10206207261596575409F};
 constexpr Profile kD128{128, 0.08838834764831844055F};
 
 constexpr ReductionCriterion kPackedAttentionBf16Criterion{
@@ -263,6 +264,23 @@ int run_softmax_attention_packed_tests() {
         std::sort(rows.begin(), rows.end());
         rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
         failures += run_case(kD128, {0, length}, 73u + static_cast<std::uint32_t>(length),
+                             StorageProfile::InterleavedQkv, InputProfile::Random, rows);
+    }
+
+    // D=96 (Muse Glimmer's image tower): windows of up to 32x32 patches, several per launch, and
+    // sampled rows of a whole image up to 128x128 patches.
+    failures += run_case(kD96, {0, 4}, 81u, StorageProfile::Contiguous);
+    failures += run_case(kD96, {0, 12, 24, 36}, 83u, StorageProfile::InterleavedQkv,
+                         InputProfile::SegmentIsolation);
+    failures += run_case(kD96, {0, 320, 640}, 87u, StorageProfile::InterleavedQkv);
+    failures += run_case(kD96, {0, 1024, 2048}, 89u, StorageProfile::InterleavedQkv);
+    for (const int length : {2516, 16384}) {
+        std::vector<int> rows{0,  1,  15,          16,          31,         32,        63,
+                              64, 65, length - 65, length - 64, length - 2, length - 1};
+        for (int row = 97; row < length; row += length / 24) rows.push_back(row);
+        std::sort(rows.begin(), rows.end());
+        rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+        failures += run_case(kD96, {0, length}, 97u + static_cast<std::uint32_t>(length),
                              StorageProfile::InterleavedQkv, InputProfile::Random, rows);
     }
 

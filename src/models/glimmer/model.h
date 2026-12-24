@@ -10,6 +10,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,7 +18,7 @@
 
 namespace ninfer::models::glimmer {
 
-// Frontend resources of the Text component; the views borrow the model's Host backing.
+// Frontend resources of the Text component (the views borrow the model's Host backing).
 struct Resources {
     std::string_view tokenizer_json;
     std::string_view tokenizer_config_json;

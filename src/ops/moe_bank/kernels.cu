@@ -130,6 +130,50 @@ __device__ float row_dot(const MoeBankPlane& plane, std::int64_t row,
     return acc;
 }
 
+// row_dot's NVFP4 share of one lane of kLanes with every weight load issued before the first use:
+// kGroups groups of 16 columns (a row has kLanes * kGroups of them), the same operations in the
+// same order.
+template <int kLanes, int kGroups>
+struct RowShare {
+    uint2 codes[kGroups];
+    std::uint8_t scales[kGroups];
+
+    __device__ __forceinline__ void load(const MoeBankPlane& plane, std::int64_t row, int lane) {
+        const auto* code_row       = plane.data + row * (kLanes * kGroups * 8);
+        const std::int64_t k_tiles = kLanes * kGroups / 4;
+        const std::int64_t inner   = row % 128;
+        const auto* scale_row      = plane.data + plane.scale_offset + (row / 128) * k_tiles * 512 +
+                                (inner % 32) * 16 + (inner / 32) * 4;
+#pragma unroll
+        for (int i = 0; i < kGroups; ++i) {
+            const int g = lane + i * kLanes;
+            codes[i]    = *reinterpret_cast<const uint2*>(code_row + g * 8);
+            scales[i]   = static_cast<std::uint8_t>(scale_row[(g / 4) * 512 + g % 4]);
+        }
+    }
+
+    __device__ __forceinline__ float dot(const __nv_bfloat16* __restrict__ v, int lane) const {
+        float acc = 0.0F;
+#pragma unroll
+        for (int i = 0; i < kGroups; ++i) {
+            const auto* vg = reinterpret_cast<const uint4*>(v + (lane + i * kLanes) * 16);
+            const uint4 v0 = vg[0], v1 = vg[1];
+            const std::uint32_t vw[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+            float block               = 0.0F;
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const std::uint32_t word = c < 4 ? codes[i].x : codes[i].y;
+                const float2 w           = e2m1x2(__byte_perm(word, 0U, 0x4440U + c % 4));
+                // A BF16 value is the upper half of its float.
+                block = fmaf(w.x, __uint_as_float(vw[c] << 16), block);
+                block = fmaf(w.y, __uint_as_float(vw[c] & 0xFFFF0000U), block);
+            }
+            acc = fmaf(block, e4m3fn(scales[i]), acc);
+        }
+        return acc;
+    }
+};
+
 __device__ __forceinline__ std::int64_t scale_tile_base(const MoeBankPlane& plane,
                                                         std::int64_t row) {
     const std::int64_t inner = row % 128;
@@ -180,6 +224,43 @@ __global__ void __launch_bounds__(kThreads)
         dot += __shfl_xor_sync(kFullWarpMask, dot, offset);
     }
     const float v = bf16_round(gate_up.nvfp4 ? dot / row_divisor(gate_up, row) : dot);
+    const float a = __shfl_sync(kFullWarpMask, v, kGateUpLanes);
+    if (lane == 0) {
+        hidden_out[static_cast<std::int64_t>(assignment) * shape.intermediate + channel] =
+            capped_swiglu(v, a, activation);
+    }
+}
+
+// moe_bank_gate_up_kernel for NVFP4 rows of 2048 columns, a lane's whole share in flight at once.
+constexpr int kGateUpGroups = 8;
+
+__global__ void __launch_bounds__(kThreads)
+    moe_bank_gate_up_share_kernel(const __nv_bfloat16* __restrict__ x,
+                                  const std::int32_t* __restrict__ ids, MoeBankPlane gate_up,
+                                  MoeBankShape shape, CappedSwiglu activation,
+                                  __nv_bfloat16* __restrict__ hidden_out) {
+    pdl_enter();
+    const int assignment = static_cast<int>(blockIdx.x); // t * k + j
+    const int b          = ids[assignment] - shape.first_expert;
+    if (ids[assignment] < 0 || b < 0 || b >= shape.experts) { return; }
+    const int warp    = static_cast<int>(threadIdx.x) >> 5;
+    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    const int channel = static_cast<int>(blockIdx.y) * kWarps + warp;
+    if (channel >= shape.intermediate) { return; }
+    const int token        = assignment / shape.top_k;
+    const __nv_bfloat16* u = x + static_cast<std::int64_t>(token) * shape.hidden;
+    const int half = lane / kGateUpLanes, part = lane % kGateUpLanes;
+    const std::int64_t row = gate_up.row_begin +
+                             static_cast<std::int64_t>(b) * 2 * shape.intermediate +
+                             (half != 0 ? shape.intermediate : 0) + channel;
+    RowShare<kGateUpLanes, kGateUpGroups> share;
+    share.load(gate_up, row, part);
+    float dot = share.dot(u, part);
+#pragma unroll
+    for (int offset = 1; offset < kGateUpLanes; offset <<= 1) {
+        dot += __shfl_xor_sync(kFullWarpMask, dot, offset);
+    }
+    const float v = bf16_round(dot / row_divisor(gate_up, row));
     const float a = __shfl_sync(kFullWarpMask, v, kGateUpLanes);
     if (lane == 0) {
         hidden_out[static_cast<std::int64_t>(assignment) * shape.intermediate + channel] =
@@ -1062,6 +1143,94 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+// moe_bank_down_kernel for NVFP4 rows of 512 columns and eight positions, the same bits: at tp 2
+// about half of a token's positions are the other rank's, so the lanes take only the positions in
+// this bank. A block owns kDownRows rows and runs kDownPassSlots of the token's positions in the
+// bank per pass, one group of kDownLanes lanes per (row, position); the terms meet in shared memory
+// and are summed by position, those outside the bank as the +0 they are. The first pass's weights
+// are requested before the dependency wait, while the gate|up kernel drains: the ids were written
+// before that kernel, which waited for them before it released this one.
+constexpr int kDownGroups    = 8;
+constexpr int kDownRows      = 32;
+constexpr int kDownPassSlots = kThreads / (kDownLanes * kDownRows);
+static_assert(kDownPassSlots == 2);
+
+// `mask` without its lowest set bit.
+__device__ __forceinline__ unsigned drop_lowest(unsigned mask) { return mask & (mask - 1U); }
+
+__global__ void __launch_bounds__(kThreads)
+    moe_bank_down_share_kernel(const std::int32_t* __restrict__ ids,
+                               const float* __restrict__ weights,
+                               const __nv_bfloat16* __restrict__ hidden_in, MoeBankPlane down,
+                               MoeBankShape shape, bool accumulate, float* __restrict__ partial) {
+    __shared__ float terms[kDownRows][kDownSlots];
+    const int token      = static_cast<int>(blockIdx.x);
+    const int assignment = token * kDownSlots;
+    const int first_row  = static_cast<int>(blockIdx.y) * kDownRows;
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int part       = tid % kDownLanes;
+    const int line       = tid / kDownLanes % kDownRows;
+    std::int32_t bank[kDownSlots];
+    unsigned in_bank = 0;
+#pragma unroll
+    for (int j = 0; j < kDownSlots; ++j) {
+        const std::int32_t id = ids[assignment + j];
+        bank[j]               = id - shape.first_expert;
+        if (id >= 0 && bank[j] >= 0 && bank[j] < shape.experts) { in_bank |= 1U << j; }
+    }
+    // This lane's positions: every kDownPassSlots-th of the bank's, from its place in the pass.
+    unsigned mine = in_bank;
+    if (tid >= kDownLanes * kDownRows) { mine = drop_lowest(mine); }
+    RowShare<kDownLanes, kDownGroups> share;
+    float divisor   = 1.0F;
+    const auto load = [&] {
+        if (mine == 0U) { return; }
+        const std::int64_t row = down.row_begin +
+                                 static_cast<std::int64_t>(bank[__ffs(mine) - 1]) * shape.hidden +
+                                 first_row + line;
+        share.load(down, row, part);
+        divisor = row_divisor(down, row);
+    };
+    load();
+    pdl_enter();
+    const int passes = (__popc(in_bank) + kDownPassSlots - 1) / kDownPassSlots;
+#pragma unroll 1
+    for (int pass = 0; pass < passes; ++pass) {
+        if (pass != 0) { load(); }
+        const int slot = __ffs(mine) - 1; // -1: no position left for this lane
+        float dot      = 0.0F;
+        if (slot >= 0) {
+            dot = share.dot(hidden_in +
+                                static_cast<std::int64_t>(assignment + slot) * shape.intermediate,
+                            part);
+        }
+#pragma unroll
+        for (int offset = 1; offset < kDownLanes; offset <<= 1) {
+            dot += __shfl_xor_sync(kFullWarpMask, dot, offset);
+        }
+        if (slot >= 0 && part == 0) {
+            terms[line][slot] = __fmul_rn(weights[assignment + slot], bf16_round(dot / divisor));
+        }
+#pragma unroll
+        for (int k = 0; k < kDownPassSlots; ++k) { mine = drop_lowest(mine); }
+    }
+    __syncthreads();
+    if (tid >= kDownRows) { return; }
+    float term[kDownSlots];
+#pragma unroll
+    for (int j = 0; j < kDownSlots; ++j) {
+        term[j] = (in_bank >> j & 1U) != 0U ? terms[tid][j] : 0.0F;
+    }
+#pragma unroll
+    for (int width = kDownSlots / 2; width > 0; width /= 2) {
+#pragma unroll
+        for (int j = 0; j < width; ++j) { term[j] = __fadd_rn(term[2 * j], term[2 * j + 1]); }
+    }
+    const float sum = __fadd_rn(0.0F, term[0]);
+    float* out      = partial + static_cast<std::int64_t>(token) * shape.hidden + first_row + tid;
+    *out            = accumulate ? __fadd_rn(*out, sum) : sum;
+}
+
 __global__ void moe_partial_to_bf16_kernel(const float* __restrict__ partial,
                                            __nv_bfloat16* __restrict__ y, std::int64_t count) {
     pdl_enter();
@@ -1150,12 +1319,20 @@ void moe_bank_capped_swiglu_launch(const Tensor& x, const Tensor& ids, const Ten
     const dim3 gate_grid(static_cast<unsigned>(shape.tokens * shape.top_k),
                          (shape.intermediate + kWarps - 1) / kWarps);
     // The narrow route serves decode and verification widths (the wide one takes the rest).
-    const bool dependent = shape.tokens <= kDependentLaunchMaxTokens;
-    launch_maybe_dependent(dependent, gate_grid, dim3(kThreads), 0, stream, moe_bank_gate_up_kernel,
-                           xp, idp, gate_up, shape, activation, hidden);
-    const dim3 down_grid(static_cast<unsigned>(shape.tokens), (shape.hidden + kWarps - 1) / kWarps);
-    launch_maybe_dependent(dependent, down_grid, dim3(kThreads), 0, stream, moe_bank_down_kernel,
-                           idp, wp, hidden, down, shape, accumulate, pp);
+    const bool dependent  = shape.tokens <= kDependentLaunchMaxTokens;
+    const bool gate_share = gate_up.nvfp4 && gate_up.columns == kGateUpLanes * kGateUpGroups * 16;
+    const bool down_share = down.nvfp4 && shape.top_k == kDownSlots &&
+                            down.columns == kDownLanes * kDownGroups * 16 &&
+                            shape.hidden % kDownRows == 0;
+    launch_maybe_dependent(dependent, gate_grid, dim3(kThreads), 0, stream,
+                           gate_share ? moe_bank_gate_up_share_kernel : moe_bank_gate_up_kernel, xp,
+                           idp, gate_up, shape, activation, hidden);
+    const int down_rows = down_share ? kDownRows : kWarps; // rows per block
+    const dim3 down_grid(static_cast<unsigned>(shape.tokens),
+                         (shape.hidden + down_rows - 1) / down_rows);
+    launch_maybe_dependent(dependent, down_grid, dim3(kThreads), 0, stream,
+                           down_share ? moe_bank_down_share_kernel : moe_bank_down_kernel, idp, wp,
+                           hidden, down, shape, accumulate, pp);
 }
 
 void moe_partial_to_bf16_launch(const Tensor& partial, Tensor& y, cudaStream_t stream) {

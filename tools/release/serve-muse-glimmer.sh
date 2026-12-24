@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # Muse Glimmer 1.5 launcher for the release tarball: serve-muse-glimmer.sh <artifact.ninfer> [ninfer-serve flags...]
 # The capy-flash serving profile, `ninfer-serve --profile muse-glimmer` (two 16 GB sm_120 boards in tensor parallel, no
-# P2P; the model does not fit one): text only, BF16 KV, one request at a time, the token embedding in pinned host memory,
-# and with the artifact's DFlash2 drafter (the published artifact carries it) a round of 7 drafts or an ordinary step,
-# chosen for every step (--spec auto).
+# P2P; the model does not fit one): BF16 KV, one request at a time, the token embedding in pinned host memory,
+# and with the artifact's DFlash2 drafter (the published artifact carries it) a round of drafts or an ordinary step,
+# chosen for every step (--spec auto); a round drafts 7 or 15 tokens and verifies as many as pay (--adaptive-draft 15).
 # Environment overrides:
 #   NINFER_HOST (127.0.0.1)  NINFER_PORT (8080)  NINFER_DEVICES (0,1: two ids)  NINFER_MAX_CONTEXT (the profile's)
 #   NINFER_MODEL_ID (muse-glimmer-1.5: the `model` name requests must use)
 # Extra flags are appended and win over the profile: `--spec off` decodes without the drafter, `--spec dflash2` drafts
-# at every step, `--draft-tokens N` (1..7; 1..15 with `--spec dflash2`) changes the drafts per round. Run it under a supervisor that restarts on a non-zero exit: ninfer-serve exits
+# at every step, `--draft-tokens N` (1..7; 1..15 with `--spec dflash2`) changes the drafts per round,
+# `--vision --vision-device 1` reads images with an artifact that carries the image tower
+# (tools/capy_flash/add_vision.py). Run it under a supervisor that restarts on a non-zero exit: ninfer-serve exits
 # with status 2 once the Engine fails (docs/serving/endpoints.md).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

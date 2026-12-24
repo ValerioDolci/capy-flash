@@ -8,6 +8,7 @@
 // Diagnostic: `ninfer_request_json_depth_test --unguarded N` runs every case at nesting N without
 // the limit, to measure how far the recursive consumers go before the stack runs out.
 
+#include "models/qwen3_5/chat_format.h"
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
@@ -105,7 +106,9 @@ ninfer::PromptInput lower_chat(const RequestJson& body) {
     const ServeOptions server;
     return to_prompt_input(
         request.generation,
-        resolve_prompt_semantics(request.generation, server, ReasoningEffortFamily::Qwen), {});
+        resolve_prompt_semantics(request.generation, server,
+                                 ninfer::models::qwen3_5::kQwen3_5ReasoningEfforts),
+        {});
 }
 
 ninfer::PromptInput lower_anthropic(const RequestJson& body) {
@@ -113,7 +116,9 @@ ninfer::PromptInput lower_anthropic(const RequestJson& body) {
     const ServeOptions server;
     return to_prompt_input(
         request.generation,
-        resolve_prompt_semantics(request.generation, server, ReasoningEffortFamily::Qwen), {});
+        resolve_prompt_semantics(request.generation, server,
+                                 ninfer::models::qwen3_5::kQwen3_5ReasoningEfforts),
+        {});
 }
 
 ninfer::PromptInput lower_responses(const RequestJson& body) {
@@ -123,7 +128,9 @@ ninfer::PromptInput lower_responses(const RequestJson& body) {
     const ServeOptions server;
     return to_prompt_input(
         resolved.generation,
-        resolve_prompt_semantics(resolved.generation, server, ReasoningEffortFamily::Qwen), {});
+        resolve_prompt_semantics(resolved.generation, server,
+                                 ninfer::models::qwen3_5::kQwen3_5ReasoningEfforts),
+        {});
 }
 
 std::vector<Case> cases() {

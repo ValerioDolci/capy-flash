@@ -2,17 +2,19 @@
 // (tests/models/mistral5/tokenizer_fixture.json, written by tools/ref_m5/tokenizer_fixtures.py):
 // identical token ids for texts and for v15 conversations, encode/decode round trip, streaming
 // decode, the output channels and tool calls of generated turns token by token, the thinking
-// budget, and the prepared prompt's identity. Needs tekken.json (and params.json) of the checkpoint
-// in NINFER_TEST_MISTRAL5_TOKENIZER_DIR; skips (77) without it. With
+// budget, the prepared prompt's identity and structured output. Needs tekken.json (and params.json)
+// of the checkpoint in NINFER_TEST_MISTRAL5_TOKENIZER_DIR; skips (77) without it. With
 // NINFER_TEST_MISTRAL5_TOKENIZER_RANDOM (the --random-out file of the fixture tool) the random
 // strings are checked too. CPU only.
 
+#include "models/constrained_output.h"
 #include "models/mistral5/frontend/chat_template.h"
 #include "models/mistral5/frontend/frontend.h"
 #include "models/mistral5/frontend/output_parser.h"
 #include "models/mistral5/frontend/prepared_prompt.h"
 #include "models/mistral5/frontend/python_json.h"
 #include "models/mistral5/frontend/tokenizer.h"
+#include "text/utf8_stream.h"
 
 #include <nlohmann/json.hpp>
 
@@ -117,9 +119,9 @@ void special_tokens(const fe::Tokenizer& tokenizer, const Json& fixture) {
 
 void stream_round_trip(const fe::Tokenizer& tokenizer, const std::vector<int>& ids,
                        const std::string& text, const std::string& name) {
-    fe::TokenStreamDecoder stream(tokenizer);
+    ninfer::text::Utf8Stream stream;
     std::string streamed;
-    for (const int id : ids) { streamed += stream.push(id); }
+    for (const int id : ids) { streamed += stream.push(tokenizer.decode_token_bytes(id)); }
     streamed += stream.finish();
     check(streamed == text, name + ": streaming decode differs");
 }
@@ -628,6 +630,9 @@ void prepared_prompts(const m5::Frontend& frontend, const fe::Tokenizer& tokeniz
           "tool block is a shared candidate");
     check(data.token_ids[*encoded.tools_end - 1] == 6, "tools end after [/AVAILABLE_TOOLS]");
     check(data.has_active_tools && !data.starts_in_reasoning, "prompt flags");
+    check(!prompt.summary().starts_in_reasoning && prompt.summary().may_reason() &&
+              !frontend.prepare_tokens({3, 4}).summary().may_reason(),
+          "thinking budgets apply to chat replies alone");
     check(frontend.count_tokens(copy) == tokens, "count_tokens");
 
     // Context limit.
@@ -656,7 +661,9 @@ void prepared_prompts(const m5::Frontend& frontend, const fe::Tokenizer& tokeniz
         const m5::PreparedPrompt continued =
             frontend.prepare_continuation(std::move(again), appended);
         const m5::PreparedPromptData& c = m5::PreparedPromptAccess::view(continued);
-        check(c.continuation && c.resume_tokens == appended &&
+        const auto* chat = dynamic_cast<const m5::ChatPromptState*>(c.frontend_state.get());
+        check(c.continuation && !continued.summary().may_reason() && chat != nullptr &&
+                  chat->resume_tokens == appended &&
                   c.token_ids.size() == tokens + appended.size() &&
                   c.context_cache.opportunities.empty(),
               "continuation prompt");
@@ -678,6 +685,36 @@ void prepared_prompts(const m5::Frontend& frontend, const fe::Tokenizer& tokeniz
     check(sampling.thinking.temperature == 1.0F && sampling.thinking.top_p == 1.0F &&
               std::abs(sampling.thinking.min_p - 0.005F) < 1e-9F,
           "recommended sampling");
+}
+
+// Structured output (tests/models/constrained_output.h).
+void constraints(const m5::Frontend& frontend, const fe::Tokenizer& tokenizer) {
+    const auto prompt = [&](bool tools) {
+        ninfer::PromptInput input;
+        input.messages.push_back({.role = ninfer::ChatRole::User, .parts = {{.text = "Ciao."}}});
+        if (tools) {
+            input.options.tool_jsons.push_back(
+                R"({"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}})");
+        }
+        return frontend.prepare(input);
+    };
+    const auto control = [&](const char* text) {
+        return std::pair<std::string, ninfer::TokenId>(text, tokenizer.require_special_token(text));
+    };
+    constrained_output::Suite<m5::Frontend, m5::PreparedPrompt>(
+        frontend,
+        {.reasoning_open        = "[THINK]",
+         .reasoning_close       = "[/THINK]",
+         .content_open          = "",
+         .content_after         = "",
+         .content_close         = "",
+         .foreign               = {"[TOOL_CALLS]", "[/THINK]", "x"},
+         .marks                 = {control("[THINK]"), control("[/THINK]"), control("[TOOL_CALLS]"),
+                                   control("[INST]")},
+         .eos                   = tokenizer.require_special_token("</s>"),
+         .budget_counts_opening = false},
+        tokenizer.vocab_size(), prompt, check)
+        .run();
 }
 
 } // namespace
@@ -720,6 +757,7 @@ int main() {
         parser_cases(frontend, tokenizer, fixture);
         output_contract(frontend, tokenizer);
         prepared_prompts(frontend, tokenizer);
+        constraints(frontend, tokenizer);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
         return 1;
@@ -728,7 +766,8 @@ int main() {
         std::cerr << failures << " check(s) failed\n";
         return 1;
     }
-    std::cout << "mistral5 frontend: fixture ids of texts and conversations, round trip, streaming "
-                 "decode, output channels and tool calls, prepared prompts passed\n";
+    std::cout
+        << "mistral5 frontend: fixture ids of texts and conversations, round trip, streaming "
+           "decode, output channels and tool calls, prepared prompts, structured output passed\n";
     return 0;
 }

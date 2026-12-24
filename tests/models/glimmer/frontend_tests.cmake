@@ -34,9 +34,18 @@ if(glimmer_frontend_env)
   set_tests_properties(ninfer_glimmer_frontend_test PROPERTIES ENVIRONMENT "${glimmer_frontend_env}")
 endif()
 
+# The image processor through the common media preparation: patch payloads and grids against the
+# reference processor's (vision_fixture.json, tools/ref_gl/vision_fixture.py), the item ceiling and
+# video refused.
+ninfer_add_test(ninfer_glimmer_vision_processor_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_processor.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_glimmer_frontend ninfer_model_loading)
+
 # The Frontend contract: preparation and prefix frontiers on the same fixture, the fixture's
 # generated turns through output sessions in steps of 1 and 7 tokens, stop tokens and strings,
-# the thinking budget, preview/discard/commit, continuation, guard tokens and sampling defaults.
+# the thinking budget, preview/discard/commit, continuation, guard tokens and sampling defaults;
+# prompts with images (vision_fixture.json).
 ninfer_add_test(ninfer_glimmer_frontend_contract_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend_contract.cpp"
   NEEDS_SOURCE_DIR

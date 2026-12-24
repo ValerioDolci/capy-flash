@@ -25,6 +25,10 @@
 //             comma-separated list): every column's logits bit for bit (C <= 16 keeps every Op on
 //             the arithmetic of one column). With --rows B, B sequences (the ids rotated by b)
 //             decoded together as B rows of one call against each decoded alone, bit for bit.
+//   chunks    a prompt of --length tokens (the ids over and over) read in calls of each width of
+//             --block against calls of 512 columns, which run whole while the widths from 768 up
+//             run in slices (forward/overlap.h): the K/V of every layer on every rank and the
+//             logits of the last columns, bit for bit.
 // Ids: a whitespace-separated text file, or a reference JSON whose prompt_ids (+ generated_ids
 // when scoring) are used. --embedding-host loads every mode's model with the token embedding in
 // one mapped page-locked host copy (LoadOptions::embedding_host). Exit 77 without the artifact or
@@ -381,6 +385,14 @@ public:
 
     [[nodiscard]] std::size_t workspace_peak(int r) const { return work_[r]->peak_used(); }
 
+    // The K/V state of rank `r` as it stands.
+    [[nodiscard]] std::vector<std::byte> state_host(int r) const {
+        const ScopedCurrentDevice scope(r);
+        std::vector<std::byte> host(backing_[r]->bytes);
+        CUDA_CHECK(cudaMemcpy(host.data(), backing_[r]->p, host.size(), cudaMemcpyDeviceToHost));
+        return host;
+    }
+
     // A new sequence on lane `lane`: its next call starts at position 0.
     void reset(std::uint32_t lane = 0) {
         if (lanes_ == 1) {
@@ -615,6 +627,7 @@ struct Options {
     std::int32_t eos      = 200001;
     std::uint32_t context = 0;
     std::uint32_t lanes   = 1; // blocks: B rows decoded together
+    std::int32_t length   = 0; // chunks: the prompt's tokens
     double kl_mean = 0, kl_max = 0;
     bool graph       = false;
     bool graph_check = false; // generate --graph: the replayed steps against eager on a second load
@@ -918,6 +931,68 @@ int run_blocks(const Options& o) {
     return failures == 0 ? 0 : 1;
 }
 
+int run_chunks(const Options& o) {
+    constexpr std::int32_t kWhole = 512, kLogits = 64;
+    const Ids ids = read_ids(o.ids);
+    std::vector<std::int32_t> prompt;
+    while (prompt.size() < std::size_t(o.length)) {
+        // Each copy starts one token later: no stretch of the prompt repeats another at the same
+        // distance.
+        const auto shift = std::ptrdiff_t(prompt.size() / ids.prompt.size() % ids.prompt.size());
+        prompt.insert(prompt.end(), ids.prompt.begin() + shift, ids.prompt.end());
+    }
+    prompt.resize(std::size_t(o.length));
+    std::int32_t widest = kWhole;
+    const auto widths   = split_list(o.block);
+    for (const auto& w : widths) { widest = std::max(widest, std::stoi(w)); }
+    Session session(o.artifact, o.tp, widest, kLogits, std::uint32_t(o.length));
+
+    struct Read {
+        std::vector<std::vector<float>> logits;
+        std::vector<std::vector<std::byte>> state;
+    };
+
+    const auto read = [&](std::int32_t width) {
+        session.reset();
+        for (std::size_t first = 0; first < prompt.size(); first += std::size_t(width)) {
+            const std::vector<std::int32_t> call(
+                prompt.begin() + std::ptrdiff_t(first),
+                prompt.begin() +
+                    std::ptrdiff_t(std::min(prompt.size(), first + std::size_t(width))));
+            // Up to 16 columns an Op may take another route than a wide call's.
+            if (call.size() <= 16) {
+                throw std::invalid_argument("chunks: a call of up to 16 tokens ends the prompt");
+            }
+            session.step(call, std::min(kLogits, std::int32_t(call.size())), nullptr);
+        }
+        Read out{session.logits_host(), {}};
+        for (int r = 0; r < o.tp; ++r) { out.state.push_back(session.state_host(r)); }
+        return out;
+    };
+    const Read whole     = read(kWhole);
+    std::size_t failures = 0;
+    for (const auto& w : widths) {
+        const Read wide    = read(std::stoi(w));
+        const auto columns = std::min(whole.logits.size(), wide.logits.size());
+        const auto last    = [&](const Read& from) {
+            return std::vector<std::vector<float>>(from.logits.end() - std::ptrdiff_t(columns),
+                                                      from.logits.end());
+        };
+        const auto logits = differing_columns(last(whole), last(wide), "calls of " + w);
+        std::size_t state = 0;
+        for (std::size_t r = 0; r < wide.state.size(); ++r) {
+            for (std::size_t i = 0; i < wide.state[r].size(); ++i) {
+                state += wide.state[r][i] != whole.state[r][i] ? 1U : 0U;
+            }
+        }
+        failures += logits + state;
+        std::printf("calls of %s against calls of %d: %zu of the last %zu logit columns and %zu "
+                    "bytes of state differ\n",
+                    w.c_str(), kWhole, logits, columns, state);
+    }
+    return failures == 0 ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -960,13 +1035,16 @@ int main(int argc, char** argv) {
                 o.graph_check = true;
             } else if (arg == "--lanes") {
                 o.lanes = static_cast<std::uint32_t>(std::stoul(next()));
+            } else if (arg == "--length") {
+                o.length = std::stoi(next());
             } else if (arg == "--context") {
                 o.context = static_cast<std::uint32_t>(std::stoul(next()));
             } else if (arg == "--embedding-host") {
                 embedding_host = true;
             } else {
                 std::cerr << "usage: --artifact PATH --ids FILE [--mode score|generate|tp-parity|"
-                             "blocks] [--tp 1|2] [--block N[,N...]] [--lanes B] [--out PATH] "
+                             "blocks|chunks] [--tp 1|2] [--block N[,N...]] [--lanes B] "
+                             "[--length N] [--out PATH] "
                              "[--rows SPEC] [--logit-rows SPEC] [--max-new N] [--eos ID] "
                              "[--context N] [--kl-mean X --kl-max X] [--graph [--graph-check]] "
                              "[--embedding-host]\n";
@@ -993,6 +1071,8 @@ int main(int argc, char** argv) {
             rc = run_tp_parity(o);
         } else if (o.mode == "blocks") {
             rc = run_blocks(o);
+        } else if (o.mode == "chunks") {
+            rc = run_chunks(o);
         } else {
             throw std::invalid_argument("unknown mode " + o.mode);
         }

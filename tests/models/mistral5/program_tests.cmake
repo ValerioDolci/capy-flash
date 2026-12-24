@@ -38,6 +38,14 @@ add_test(NAME ninfer_mistral5_prefix_reuse_disk_test
 add_test(NAME ninfer_mistral5_prefix_reuse_disk_mtp_tp2_test
   COMMAND ninfer_mistral5_prefix_reuse_test --tp 2 --spec 3 --disk 1 --chat 0)
 
+# Long prompts whose wide chunks run as passes against the same chunks one by one: tokens, resumes,
+# a cancelled prefill, two lanes; at tp 1 and tp 2 with MTP rounds.
+ninfer_add_test(ninfer_mistral5_prompt_pass_engine_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_m5_prompt_pass.cpp"
+  LIBRARIES ninfer_engine)
+add_test(NAME ninfer_mistral5_prompt_pass_engine_tp2_test
+  COMMAND ninfer_mistral5_prompt_pass_engine_test --tp 2)
+
 set_tests_properties(
   ninfer_mistral5_mtp_engine_test
   ninfer_mistral5_mtp_engine_tp2_test
@@ -50,6 +58,8 @@ set_tests_properties(
   ninfer_mistral5_prefix_reuse_kvram_mtp_tp2_test
   ninfer_mistral5_prefix_reuse_disk_test
   ninfer_mistral5_prefix_reuse_disk_mtp_tp2_test
+  ninfer_mistral5_prompt_pass_engine_test
+  ninfer_mistral5_prompt_pass_engine_tp2_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 if(NINFER_TEST_M5_ARTIFACT)
   set_tests_properties(
@@ -64,6 +74,8 @@ if(NINFER_TEST_M5_ARTIFACT)
     ninfer_mistral5_prefix_reuse_kvram_mtp_tp2_test
     ninfer_mistral5_prefix_reuse_disk_test
     ninfer_mistral5_prefix_reuse_disk_mtp_tp2_test
+    ninfer_mistral5_prompt_pass_engine_test
+    ninfer_mistral5_prompt_pass_engine_tp2_test
     PROPERTIES ENVIRONMENT "NINFER_TEST_M5_ARTIFACT=${NINFER_TEST_M5_ARTIFACT}")
 endif()
 

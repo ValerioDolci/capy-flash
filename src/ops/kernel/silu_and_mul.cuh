@@ -5,6 +5,7 @@
 // Vectorized over bf16 pairs; included only by its launcher. See
 // docs/op-development.md §6 (no math approximation).
 
+#include "core/pdl.cuh"
 #include "ops/common/math.cuh"
 
 #include <cuda_bf16.h>
@@ -64,6 +65,9 @@ __launch_bounds__(256) __global__
     void silu_and_mul_dim0_split_kernel(const __nv_bfloat16* gate, const __nv_bfloat16* up,
                                         __nv_bfloat16* out, std::int32_t rows,
                                         std::int64_t gate_col_stride, std::int64_t up_col_stride) {
+    // Waits as a dependent, releases none: the next kernel is the down projection, and starting it
+    // while this one drains cost Muse Glimmer 3 % of a round (15.4 -> 16.0 ms with 7 drafts).
+    pdl::wait_for_dependencies();
     const int col            = blockIdx.y;
     const std::int64_t pair0 = (blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x) *
                                kSiluAndMulPairsPerThread;
@@ -82,6 +86,7 @@ __launch_bounds__(256) __global__
 __launch_bounds__(256) __global__
     void silu_and_mul_kernel(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,
                              std::int64_t n) {
+    pdl::wait_for_dependencies(); // as above
     const std::int64_t tid = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     const std::int64_t stride =
         static_cast<std::int64_t>(gridDim.x) * blockDim.x * kSiluAndMulPairsPerThread;

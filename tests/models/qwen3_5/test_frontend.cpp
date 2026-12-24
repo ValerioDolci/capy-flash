@@ -1085,7 +1085,7 @@ int test_reasoning_continuation(const Frontend& frontend) {
                   data.identity.rewrite_checkpoint->frontier ==
                       base_data.identity.rewrite_checkpoint->frontier &&
                   data.position_axis(0).back() == static_cast<std::int32_t>(expected.size() - 1U) &&
-                  data.tool_call_output == base_data.tool_call_output,
+                  data.frontend_state == base_data.frontend_state,
               "reasoning continuation did not append the reply and close to the chat "
               "prompt, or did not continue in content");
     failures += check(throws_invalid_argument([&] {
@@ -2318,15 +2318,15 @@ int test_streamed_trailing_prose() {
 int test_qwen4_chat_format() {
     int failures = 0;
     failures += check(fi::CompiledChatTemplate::resolve(qwen4_template_source()).format() ==
-                          ninfer::ChatFormat::Qwen4,
+                          ninfer::models::qwen3_5::ChatFormat::Qwen4,
                       "the Qwen4 template was not recognized as the Qwen4 chat format");
     failures +=
-        check(thinking_toggle_template().format() == ninfer::ChatFormat::Qwen3_5 &&
+        check(thinking_toggle_template().format() == ninfer::models::qwen3_5::ChatFormat::Qwen3_5 &&
                   fi::CompiledChatTemplate::resolve(reasoning_effort_template_source()).format() ==
-                      ninfer::ChatFormat::Qwen3_5,
+                      ninfer::models::qwen3_5::ChatFormat::Qwen3_5,
               "a Qwen3.x template was not recognized as the Qwen3.5 chat format");
     failures += check(fi::CompiledChatTemplate::resolve("{{ raise_exception('no') }}").format() ==
-                          ninfer::ChatFormat::Qwen3_5,
+                          ninfer::models::qwen3_5::ChatFormat::Qwen3_5,
                       "a template that rejects the probes left the Qwen3.5 chat format");
     // Compact only at the generation prompt: both probes must agree.
     failures += check(
@@ -2334,12 +2334,12 @@ int test_qwen4_chat_format() {
             "{%- for m in messages %}<|im_start|>{{ m.role }}\n<think>\n{{ m.reasoning_content }}"
             "\n</think>\n\n{{ m.content }}<|im_end|>\n{%- endfor %}{%- if add_generation_prompt "
             "%}<|im_start|>assistant\n<think></think>{%- endif %}")
-                .format() == ninfer::ChatFormat::Qwen3_5,
+                .format() == ninfer::models::qwen3_5::ChatFormat::Qwen3_5,
         "a template compact at one probe only was recognized as Qwen4");
 
     const FrontendResources owned = resources(qwen4_template_source());
     const Frontend frontend       = make_frontend(owned, false);
-    failures += check(frontend.chat_format() == ninfer::ChatFormat::Qwen4,
+    failures += check(frontend.chat_format() == ninfer::models::qwen3_5::ChatFormat::Qwen4,
                       "the frontend did not take the template's chat format");
     const auto user = [](std::string text) {
         ninfer::ChatMessage message;
@@ -3372,8 +3372,9 @@ int run_oracle(const char* tokenizer_json, const char* tokenizer_config_json,
                 for (const Json& tool : input.value("tools", Json::array()))
                     options.tool_jsons.push_back(tool.dump());
                 const fi::RenderedChat rendered = compiled.render(messages, options);
-                result["format"] = std::string(ninfer::chat_format_name(compiled.format()));
-                result["text"]   = rendered.text;
+                result["format"] =
+                    std::string(ninfer::models::qwen3_5::chat_format_name(compiled.format()));
+                result["text"]                = rendered.text;
                 result["starts_in_reasoning"] = rendered.starts_in_reasoning;
                 if (!media) result["ids"] = fi::encode_rendered_chat(*tokens, rendered).input_ids;
             }

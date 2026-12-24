@@ -28,9 +28,11 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -690,6 +692,109 @@ int run_mixed_width_case(const ExecutionContext& ec, const ops::PeerEvents& stag
     return failures;
 }
 
+// peer_send in both directions between two sums, replayed: every launch must deliver the words its
+// sender holds then, the captured mailbox must carry it, and the ranges around the message (one
+// word, odd counts, a full message) must stay untouched. `events` without a mailbox, and an eager
+// call, run the driver copies and must deliver the same, as must a message past the kernel's reach.
+int run_peer_send_case(const char* label, const std::vector<std::size_t>& words,
+                       const ExecutionContext& ec, const ops::PeerEvents& events, bool captured) {
+    constexpr std::size_t kSumElements = 2048;
+    int failures                       = 0;
+    std::vector<std::unique_ptr<GuardedDeviceBuffer>> owned;
+    const auto buffer = [&](int rank, std::size_t bytes) {
+        set_device(ec, rank);
+        owned.push_back(std::make_unique<GuardedDeviceBuffer>(bytes));
+        owned.back()->fill(0);
+        return owned.back().get();
+    };
+    std::array<Tensor, 2> sum;
+    std::array<Tensor, 2> staging;
+    for (int rank = 0; rank < 2; ++rank) {
+        sum[rank]     = Tensor(buffer(rank, kSumElements * 2)->data(), DType::BF16, {kSumElements});
+        staging[rank] = Tensor(buffer(rank, kSumElements * 2)->data(), DType::BF16, {kSumElements});
+    }
+    // [direction][range]: rank `direction` sends.
+    std::array<std::vector<GuardedDeviceBuffer*>, 2> sources;
+    std::array<std::vector<GuardedDeviceBuffer*>, 2> destinations;
+    std::array<std::vector<ops::PeerCopy>, 2> copies;
+    for (int from = 0; from < 2; ++from) {
+        for (const std::size_t count : words) {
+            sources[from].push_back(buffer(from, count * 4));
+            destinations[from].push_back(buffer(1 - from, count * 4));
+            copies[from].push_back(
+                {sources[from].back()->data(), destinations[from].back()->data(), count * 4});
+        }
+    }
+    retire_staging(ec);
+    const auto body = [&] {
+        ops::allreduce_sum(sum, staging, ec, events);
+        ops::peer_send(0, copies[0], ec, events);
+        ops::peer_send(1, copies[1], ec, events);
+        ops::allreduce_sum(sum, staging, ec, events);
+    };
+    const DecodeGraphPeerBridge bridge(ec.dev[0]->device, ec.dev[1]->device);
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable executable;
+    const ops::PeerMailbox* mailbox = events.mailbox();
+    const std::uint64_t before      = mailbox != nullptr ? mailbox->captured_exchanges() : 0;
+    if (captured) {
+        capture_two_devices(ec, bridge, definition, body);
+        executable.instantiate(definition);
+    }
+    const std::uint64_t taken = mailbox != nullptr ? mailbox->captured_exchanges() - before : 0;
+    std::size_t total         = 0;
+    for (const std::size_t count : words) { total += count * 4; }
+    const bool fits = words.size() <= ops::PeerMailbox::kMessageRanges &&
+                      total <= ops::PeerMailbox::kMessageBytes;
+    if (taken != (!captured || mailbox == nullptr ? 0U : (fits ? 4U : 2U))) {
+        std::cerr << label << ": " << taken << " calls took the mailbox\n";
+        ++failures;
+    }
+    for (std::uint32_t launch = 0; launch < 5; ++launch) {
+        std::array<std::vector<std::vector<std::int32_t>>, 2> expected;
+        for (int from = 0; from < 2; ++from) {
+            set_device(ec, from);
+            for (std::size_t i = 0; i < words.size(); ++i) {
+                std::vector<std::int32_t> values(words[i]);
+                for (std::size_t w = 0; w < values.size(); ++w) {
+                    values[w] = static_cast<std::int32_t>(
+                        (launch * 1000003U + from * 7919U + i * 104729U + w + 1U) * 2654435761U);
+                }
+                sources[from][i]->copy_from_host(values.data(), words[i] * 4);
+                expected[from].push_back(std::move(values));
+            }
+        }
+        retire_staging(ec);
+        if (captured) {
+            launch_two_devices(ec, executable);
+        } else {
+            body();
+            for (int rank = 0; rank < 2; ++rank) {
+                set_device(ec, rank);
+                cuda_check(cudaStreamSynchronize(ec.dev[rank]->stream), "peer_send");
+            }
+        }
+        for (int from = 0; from < 2; ++from) {
+            set_device(ec, 1 - from);
+            for (std::size_t i = 0; i < words.size(); ++i) {
+                const std::string id = std::string(label) + " launch " + std::to_string(launch) +
+                                       " from " + std::to_string(from) + " range " +
+                                       std::to_string(i);
+                failures += verify_exact(
+                    id.c_str(), from_device<std::int32_t>(destinations[from][i]->data(), words[i]),
+                    expected[from][i]);
+                failures += destinations[from][i]->verify_guards(id);
+            }
+        }
+    }
+    if (mailbox != nullptr && mailbox->hang_reported()) {
+        std::cerr << label << ": the mailbox reported a hang\n";
+        ++failures;
+    }
+    std::cout << (failures != 0 ? "FAIL " : "OK ") << label << '\n';
+    return failures;
+}
+
 // A peer that never arrives: only rank 0 enqueues its half. The poller must give up, report the
 // hang and return before a display watchdog (about 2 s on Windows WDDM) would reset the device.
 int run_mailbox_hang_case(const ExecutionContext& ec) {
@@ -816,6 +921,23 @@ int main() {
     failures +=
         run_transport_identity_case("identity [5120,24]", 5120, 24, 411u, ec, events, batch_events);
     failures += run_mixed_width_case(ec, events);
+
+    for (const auto& [name, words] :
+         std::initializer_list<std::pair<const char*, std::vector<std::size_t>>>{
+             {"one word", {1}},
+             {"a round's counters", {4, 4, 4, 4}},
+             {"odd counts", {3, 7, 1}},
+             {"a full message", {128, 64, 63, 1}},
+             {"past one message", {128, 64, 63, 2}},
+             {"five ranges", {1, 1, 1, 1, 1}}}) {
+        const std::string id(name);
+        failures += run_peer_send_case(("peer_send mailbox, " + id).c_str(), words, ec,
+                                       mailbox_events, true);
+        failures +=
+            run_peer_send_case(("peer_send staged, " + id).c_str(), words, ec, events, true);
+        failures += run_peer_send_case(("peer_send eager, " + id).c_str(), words, ec,
+                                       mailbox_events, false);
+    }
 
     failures += run_mailbox_hang_case(ec);
 

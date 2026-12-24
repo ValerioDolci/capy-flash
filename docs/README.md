@@ -10,6 +10,7 @@ benchmarks.
 | [capy-flash serving](serving/capy-flash.md) | launchers, the four profiles in full, which `install.sh --model` runs which, RAM per GPU count, chat template, CPU expert threads, client setup (Claude Code, Codex CLI, OpenCode) |
 | [Environment variables](capy-flash/diagnostics.md) | production settings, A/B switches, dumps and validation aids of the engine |
 | [Release tarball](../tools/release/README-release.md) | contents of the prebuilt release, requirements, launcher commands |
+| [Changelog](changelog.md) | what changed from v0.13.0 to v0.18.1; newer versions are in the project README |
 | [ninfer-tp2 README](https://github.com/ValerioDolci/capy-flash/blob/v0.4.9/README.md) | the historical README of ninfer-tp2 v0.4.x, at its last tag (not current usage) |
 
 ## User guides
@@ -56,6 +57,7 @@ other references own narrower contracts:
 | Document | Responsibility |
 |---|---|
 | [Engine architecture](maintainer/engine-architecture.md) | model/config/weight ownership, loading-to-execution flow, requests, scheduling, transactions and graphs |
+| [Adding a model](maintainer/adding-a-model.md) | the steps to serve a new architecture, what each reuses and what proves it, the files to touch outside the family's directory, the traps |
 | [Build system](maintainer/build-system.md) | CMake targets, explicit source ownership, CUDA compilation boundaries, presets and developer configuration |
 | [Artifact container](maintainer/artifact-container.md) | v3 directory, objects, logical bindings, Uses, resources and file framing/sharding |
 | [Numeric formats](maintainer/tensor-formats.md) | represented values, codes/scales, conversion arithmetic and numerical interpretation |
@@ -64,6 +66,7 @@ other references own narrower contracts:
 | [Qwen4Exp model](maintainer/qwen4-exp-model.md) | Qwen3.8-Flash-Next mathematics (hyper-connections, QSA, PLE, MTP, the dense FFN), its artifact names and loading residency, and the one Text forward every model runs (Qwen3.8-27B included) |
 | [Inkling 2 model](maintainer/inkling2-model.md) | Inkling 2 Mini mathematics (48 visits, block attention residuals, cross-pass messages, relative-sink attention, sigmoid-routed MoE), its artifact, two-rank placement, per-sequence state, forward, DSpark and DFlash2 drafters, `--spec auto` and speculative decoding, Program and frontend |
 | [Tuning `--spec auto`](maintainer/inkling2-auto-tuning.md) | Inkling 2's choice between its two drafters: what adapts by itself, what to retune, `tools/inkling2_tune` (`tune.sh`, `check.sh`) |
+| [Mistral 5 model](maintainer/mistral5-model.md) | NemoChonk Nano mathematics (wide residual, gated DeltaProduct, sparse attention with an indexer, latent MoE), its artifact, two-rank placement, per-sequence state, forward on two streams, routed experts in host memory, MTP, Program and frontend |
 | [Muse Glimmer model](maintainer/glimmer-model.md) | Muse Glimmer 1.5 mathematics (sandwich norms, gated attention over sliding-window and global layers, softcapped logits), its NVFP4 artifact, two-rank placement, ring and paged KV state, forward, the DFlash2 drafter and speculative decoding, Program and frontend |
 | [DFlash2](maintainer/dflash.md) | conditioning, masked draft computation, proposal distributions and backend state |
 | [Resource scheduling and context cache](maintainer/resource-scheduling-and-context-cache.md) | candidate selection, retention, materialization and Device/Host checkpoint policy |

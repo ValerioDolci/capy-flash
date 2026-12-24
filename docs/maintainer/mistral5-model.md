@@ -28,15 +28,15 @@ The upstream authority is Mistral's vLLM implementation of the checkpoint
 | `--max-concurrency 1` to `8` with prefix reuse at any width ([Several requests](#several-requests)) | More than 8 requests at a time |
 | Speculative decoding with the checkpoint's MTP layer (artifact component `mtp`): `--spec mtp --draft-tokens K`, with `--prompt-lookup`, `--adaptive-draft N` and `--round-columns N` | `--spec dflash2`, `--spec auto`, `--lm-head-draft` |
 | Prefix reuse: private continuations, shared prefixes, Host tier, disk tier ([Prefix reuse](#prefix-reuse)) | `--mask-scripts`, loop contrast |
-| Greedy decoding and device sampling (temperature, top-k, top-p, min-p, presence and frequency penalties) | Structured output and grammars |
-| Tool calls, reasoning effort, thinking budget, stop tokens and strings | `tool_choice` other than automatic (`required`, allowed names, `parallel=false`, strict constraints); the reasoning EOS guard |
+| Greedy decoding and device sampling (temperature, top-k, top-p, min-p, presence and frequency penalties) | |
+| Tool calls, reasoning effort, thinking budget, stop tokens and strings, structured output ([frontend](#frontend)) | `tool_choice` other than automatic (`required`, allowed names, `parallel=false`, strict constraints); the reasoning EOS guard |
 | Decode from CUDA Graphs (`--no-cuda-graph`: eager); `--embedding-host`; `--kv-ram-active` ([KV in RAM](#kv-in-ram)) | |
 
 The refusals live in `parse_config` ([`config.cpp`](../../src/models/mistral5/config.cpp)),
 `validate_options` and `validate_artifact` ([`instance.cpp`](../../src/models/mistral5/instance.cpp)),
 `validate_target_options` ([`planning/startup.cpp`](../../src/models/mistral5/program/planning/startup.cpp)),
 the Engine's family branch ([`engine.cpp`](../../src/runtime/engine/engine.cpp): masked scripts and
-loop contrast) and the frontend (media parts, structured output, `tool_choice`). `--draft-tokens`
+loop contrast) and the frontend (media parts, `tool_choice`). `--draft-tokens`
 must lie in 1 to `mtp.depth` (3 on the released config) and in 1 to 5 (the server's and the
 Program's bound). The release launcher
 [`serve-nemochonk-nano.sh`](../../tools/release/serve-nemochonk-nano.sh) serves at `--tp 2` with
@@ -309,7 +309,7 @@ Weight bytes, computed from the shapes of Mistral 5 Nano:
 ## Per-sequence state
 
 [`state/decoder_state.h`](../../src/models/mistral5/state/decoder_state.h) and
-[`state/state_image.h`](../../src/models/mistral5/state/state_image.h) hold what a token leaves
+[`context/storage/state_image.h`](../../src/models/context/storage/state_image.h) hold what a token leaves
 for the tokens after it:
 
 | State | Layout | Size |
@@ -328,7 +328,7 @@ slots of them. S and the block buffers are per call, not state.
 ### KV in RAM
 
 With `--kv-ram-active` the K/V planes of both pools live in page-locked host memory, one copy for
-both ranks (`DsaHostKv`, a `SharedHostArena` mapped for every device): rank 0's pool grows and
+both ranks (`DsaHostKv`, an `ElasticArena` mapped for every device): rank 0's pool grows and
 trims it in steps of 128 pages, rank 1's writes the same bytes at the same addresses. The indexer
 planes stay in VRAM. Each attention call stages the rows it reads into a device region
 ([`execution/kv_staging.h`](../../src/models/mistral5/execution/kv_staging.h)): decode and
@@ -377,8 +377,8 @@ from `RoutedExpertOptions` (`--experts offload|resident`; the mapped backend thr
 `EngineOptions` only):
 
 - **Offload** (default). A device slot cache per expert layer (`moe_slots_relu2` on the slot
-  table) and the CPU for the experts no GPU holds (`HostRelu2Executor` through `HostRelu2Mailbox`,
-  [`src/ops/host_relu2/`](../../src/ops/host_relu2/)), inside the round's CUDA Graph; the CPU's
+  table) and the CPU for the experts no GPU holds (`HostRelu2Executor` as the service of
+  `HostMoeMailbox`, [`src/ops/host_relu2/`](../../src/ops/host_relu2/)), inside the round's CUDA Graph; the CPU's
   FP32 partial is added to the GPU's. At tp 2 rank 0's backend owns both GPUs' caches (each
   holding experts of its parity), the mailbox and the executor, and the CPU's partial joins rank
   0's before X1. The cache policy runs on the host between windows (LRU, decayed-frequency
@@ -390,6 +390,16 @@ from `RoutedExpertOptions` (`--experts offload|resident`; the mapped backend thr
   GPU, from their slot or copied from the pinned bank into a ring of lent slots, in two copy
   groups. Chunks wider than the Program's arenas run on workspace the cache lends for the prompt
   (`RoutedExpertOptions::prompt_chunk`: the widest of 32768, 16384, ... that fits).
+- **Prompt passes** (prefill streaming, chunks of at least 4,096 columns on the lent workspace):
+  consecutive chunks run as one pass, block by block, every chunk of a block before the next block
+  (`Forward::run_pass`), so a layer's experts are copied once for all of them. The chunks are
+  those of one call each, with the same widths and the same cuts at the capture frontiers, and so
+  are the kernels; from the second chunk on the GDP state advances in place in the destination
+  slot. Each further chunk keeps S and its pending write on the lent workspace: a pass takes as
+  many chunks as the slots can lend, at most `RoutedExpertOptions::prompt_pass_chunks` (4; 2 at
+  tp 2) and the 32,768 columns of a prefill step, so progress and cancellation keep their steps.
+  Chunks of a prompt with images run one by one, and so does every chunk when `--stream-min-tokens`
+  is above 4,096: a later chunk of the pass could then be too narrow to stream.
 - **Resident**: every expert of the rank's parity copied once to the device at startup.
 - **Mapped**: every expert read in place from the host bank over PCIe.
 
@@ -431,7 +441,18 @@ and B. Resource tiers of the visible key count (up to 128, 512, ... 32768, then 
 share one node topology ([`planning/graph_profiles.cpp`](../../src/models/mistral5/program/planning/graph_profiles.cpp)).
 At tp 2 a graph holds both ranks' nodes and launches once from rank 0's stream
 ([`program/graphs.cpp`](../../src/models/mistral5/program/graphs.cpp)). Prefill, scoring and
-`--no-cuda-graph` run eagerly; without peer access their exchanges use a `HostExchange`.
+`--no-cuda-graph` run eagerly; without peer access their exchanges use a `HostExchange`. In a
+prompt pass (below) every chunk's exchanges take their own lanes of the split all-reduces
+(`allreduce_sum_begin/finish`, `allreduce_sum_f32_begin/finish`): a block runs in three parts
+(mixer, FFN, join), each for every chunk before the next part, so a chunk's exchange moves while the
+other chunks compute. The lanes have page-locked buffers for 16,384 columns (150 MB per chunk and
+GPU); wider chunks, and passes of one chunk, keep the one-call exchanges.
+
+Both ranks need a chunk's whole DSA selection, whose cost grows with the visible keys. At tp 2 a
+prompt chunk of at least 1,024 columns over at least 16,384 visible keys splits it: each rank
+selects for half the columns and `ops::allgather_halves` exchanges the halves. A column's selection
+depends on that column alone, so the result is that of one call. An artifact whose half selection
+(2 `top_k` bytes per column) exceeds the one-call exchange buffers keeps the whole one on each rank.
 
 ### Several requests
 
@@ -485,34 +506,26 @@ which proposes the first round's drafts. Acceptance per draft position is report
 
 ### The contract
 
-[`program/program.h`](../../src/models/mistral5/program/program.h) declares the types the common
-cores instantiate ([`program/runtime_types.h`](../../src/models/mistral5/program/runtime_types.h)),
-naming the values and handles every family uses alike from
-[`program_values.h`](../../src/runtime/contract/program_values.h) and
-[`program_handles.h`](../../src/runtime/contract/program_handles.h). The Program follows the Qwen
-Program's contract and file structure: `ProgramImpl`
-([`program/program_impl.h`](../../src/models/mistral5/program/program_impl.h)) over 1 to 8 lanes,
-with planning, captures and transactions (`planning/`, `transactions/`), page and StateImage
-stores with Host and disk tiers (`storage/`), prefill, decode and graphs, MTP rounds
-(`speculative/`) and the second rank (`tp2/`). What is the model's own: the DSA pools, the GDP
+The common cores ([`program/runtime_types.h`](../../src/models/mistral5/program/runtime_types.h))
+instantiate the Program contract of the paged-KV families
+([`context/program.h`](../../src/models/context/program.h)). `ProgramImpl`
+([`program/program_impl.h`](../../src/models/mistral5/program/program_impl.h)), over 1 to 8 lanes,
+derives from their [`ContextStore`](../../src/models/context/context_store.h), which holds
+planning, captures, transactions and the page and StateImage stores with Host and disk tiers, and
+adds the sequence plan (`planning/`), prefill, decode and graphs, MTP rounds (`speculative/`) and
+the second rank (`tp2/`). What is the model's own: the DSA pools, the GDP
 StateImage and replay records, and the routed-expert runtime, whose expert windows wrap every
 execution that runs experts. Every prefill splits at the prompt's rewrite frontiers.
 
 ### Engine hooks
 
-`Engine::Impl` ([`engine.cpp`](../../src/runtime/engine/engine.cpp)) asks
-`mistral5::is_mistral5_artifact` after the Inkling 2 check and before `runtime::construct_model`:
-it opens the artifact's `Reader` and compares the Text component's `architectures` and
-`model_type`. The branch refuses masked scripts and loop contrast; `EngineFamily::start`
-([`engine_family.h`](../../src/models/mistral5/engine_family.h)) then runs `construct_model`
-(option checks, load, sequence planning, KV capacity, Program) and builds the common `EngineCore`
-or `CausalScoreCore` over `mistral5::ModelInstance`. These methods delegate: `prepare`,
-`prepare_tokens`, `prepare_continuation`, `reasoning_guard_tokens`,
-`configure_reasoning_eos_guard` (refuses `true`), `tokenize_text`, `detokenize_text`,
-`score_tokens`, `count_tokens`, `submit`,
-`memory_summary`, `media_cache_summary` (empty), `runtime_stats`, `is_available`,
-`reset_memory_peaks`, `persist_context_cache` (the generation core's shutdown save of the disk
-tier) and `PreparedPrompt::token_ids`; `release_host_weights` returns none.
+The Engine reaches the family through its row in
+[`families.cpp`](../../src/models/families.cpp) ([Engine architecture §3.6](engine-architecture.md#36-model-families)):
+`is_mistral5` compares the Text component's `architectures` and `model_type`, and `start_engine`
+([`instance.cpp`](../../src/models/mistral5/instance.cpp)) runs `construct_model` (option checks,
+which refuse masked scripts and loop contrast; load, sequence planning, KV capacity, Program) and
+builds the common cores over `mistral5::ModelInstance`. The reasoning EOS guard is refused and no
+host weights are kept across an unload; the generation core saves the disk tier at shutdown.
 
 ### Prefix reuse
 
@@ -571,9 +584,17 @@ behind the Engine's frontend contract. It reads no chat template file.
   whose arguments are not a JSON object, whose name is empty or outside `[A-Za-z0-9_-]`, or that
   names a tool filtered out for the turn becomes content; one still open when the output is cut
   stays content. `</s>` and the control tokens that open a turn the model does not write end it.
-- **Thinking**: a chat prompt does not start in reasoning; the model opens `[THINK]` itself. A
+- **Thinking**: a chat prompt does not start in reasoning; the model opens `[THINK]` itself
+  (`PromptSummary::may_open_reasoning`: thinking budgets and the answer reserve apply). A
   thinking budget closes it with the forced token `[/THINK]`, after which the reply goes on as
   content.
+- **Structured output** ([`models/output_constraint.h`](../../src/models/output_constraint.h),
+  [client contract](../serving/structured-output.md)): the turn is a `text::TurnFrame` whose
+  reasoning is `[THINK]…[/THINK]`, at most once (a model cut by its thinking budget would open it again), and whose content follows directly; a token
+  prompt has the content alone. The two control tokens are in the grammar's vocabulary under a
+  private spelling that no UTF-8 text contains, so an answer that spells `[/THINK]` stays text; the
+  other control tokens are never legal. The Program masks the logits on the GPU, for the main head
+  and the verified drafts ([`grammar_masks.cpp`](../../src/models/context/grammar_masks.cpp)).
 - **Sampling defaults**: temperature 1.0, top-p 1.0, min-p 0.005, top-k off, with and without
   reasoning.
 
@@ -612,8 +633,12 @@ once (`rmsnorm_f32`); the head's logits are FP32 (`head_f32`). Each Op's header 
 3. **Loading and forward** (`NINFER_TEST_MISTRAL5_ARTIFACT`, synthetic or released):
    `ninfer_mistral5_loading_tp{1,2}_test` (every device parent against its host-applied slice);
    with `NINFER_TEST_MISTRAL5_IDS`, `ninfer_mistral5_two_stream_tp{1,2}_test` (two streams
-   against the serial order, every tap byte-identical). `ninfer_m5_experts_test` and
-   `ninfer_m5_experts_synth_test` check the backends against FP64.
+   against the serial order, every tap byte-identical) and `ninfer_mistral5_prompt_pass_tp{1,2}_test`
+   (passes of four chunks, two at tp 2, against the chunks one by one, S after every block and the
+   logits byte-identical); `ninfer_mistral5_prompt_pass_tail_tp{1,2}_test` runs a pass whose last chunk
+   is the narrower one through `TextContext::prefill_chunk` and compares the last column it leaves
+   for the Program's tail copy with the one of the chunks run alone. `ninfer_m5_experts_test` and `ninfer_m5_experts_synth_test` check the
+   backends against FP64.
 4. **By hand**: `ninfer_mistral5_tf_driver --mode score` writes a `tfdump/1` dump (FP32 logits,
    S after every block, routes, selections) to compare with a reference dump of the same ids
    (`tools/ref_q4/tf_compare.py`); `--mode generate` and `ninfer_mistral5_engine_driver
@@ -625,7 +650,9 @@ once (`rmsnorm_f32`); the head's logits are FP32 (`head_f32`). Each Op's header 
    oracle drafts, a cancelled row, a continuation through the MTP bridge),
    `ninfer_mistral5_prefix_reuse{,_tp2,_mtp_tp2}_test` (endpoint resume, a shared chat prefix
    against a fresh Engine, an unrelated prompt from the root), and the same with the KV in RAM:
-   `ninfer_mistral5_mtp_engine_kvram{,_tp2}_test`, `ninfer_mistral5_prefix_reuse_kvram{,_mtp_tp2}_test`.
+   `ninfer_mistral5_mtp_engine_kvram{,_tp2}_test`, `ninfer_mistral5_prefix_reuse_kvram{,_mtp_tp2}_test`;
+   `ninfer_mistral5_prompt_pass_engine{,_tp2}_test` (long prompts with and without passes: tokens,
+   resumes, a cancelled prefill, two lanes; only the released artifact has the expert slots).
 
 The Program reads its validation hooks from `EngineOptions::validation` (`ValidationOptions` in
 [`types.h`](../../include/ninfer/types.h)) once, at construction
@@ -660,8 +687,8 @@ frozen expert residency), needs only that proof.
 | `execution/text_context.{h,cpp}`, `execution/draft_shortlist.{h,cpp}` | head, sampling, MTP calls; the draft shortlist head |
 | `execution/m5_experts.{h,cpp}`, `execution/m5_expert_stream.{h,cpp}`, `m5_layer_profile.h`, `m5_slot_curves.h` | routed-expert backends, prefill streaming, slot profiles |
 | `execution/kv_staging.{h,cpp}`, `state/` | KV in RAM staging; decoder state, StateImage, shared host arena |
-| `program/` | the Program (`planning/`, `transactions/`, `storage/`, `speculative/`, `tp2/`, validation hooks, expert runtime) |
-| `instance.{h,cpp}`, `engine_family.{h,cpp}` | model instance, startup checks, KV capacity, Engine family |
+| `program/` | the Program over the common context store (`planning/`, `speculative/`, `tp2/`, validation hooks, expert runtime) |
+| `instance.{h,cpp}`, `chat_format.h` | model instance, startup checks, KV capacity, Engine start; the chat format and reasoning efforts serving reads |
 | `frontend/` | tokenizer, chat format, output parser and session, prepared prompt, image processor (`processor.{h,cpp}`) |
 | `vision_config.h`, `execution/vision.{h,cpp}` | the vision component's geometry; the streaming Pixtral encoder |
 | `include/ninfer/ops/{wide_residual,gated_delta_product,dsa,dsa_staging,linear_relu2,moe_relu2,moe_relu2_stream,m5_head}.h`, `rope_pixtral_2d` in `include/ninfer/ops/rope.h` | the Op contracts this family added; implementations in `src/ops/<family>/`, the CPU executor in `src/ops/host_relu2/` |
@@ -690,7 +717,8 @@ to the text width (2048 to 3072, tanh GELU, 3072 to 3072). `tools/convert/mistra
 - **Encoder** ([`execution/vision.cpp`](../../src/models/mistral5/execution/vision.cpp)): the weights are
   HostMapped and stream stage by stage (the patch embedding; per block the attention, gate|up, down; the merger; the
   adapter) through two 48 MiB slots of the encoding rank's workspace on a copy stream, so the tower holds no VRAM
-  between images. At `--tp 2` the other rank receives the merged embeddings (vision::PrefillSession).
+  between images. Block and streaming are the towers' shared ones ([shared blocks](block-specs.md)). At `--tp 2`
+  the other rank receives the merged embeddings (vision::PrefillSession).
 - **Prefill:** a chunk reads every image whose rows start in it while they fit a handoff of 8192 merged
   tokens, side by side (`vision::PrefillSession::enable_multi_item`); `Forward::embed` scatters their rows
   into the token embeddings before the wide residual; the MTP

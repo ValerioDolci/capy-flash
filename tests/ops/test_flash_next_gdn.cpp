@@ -3,6 +3,9 @@
 //   gdn_projected_conv_{snapshot,record} -> gdn_gating -> gated_delta_net_{batch_update,
 //   replay_record} -> gated_rmsnorm_sigmoid, then gdn_replay_fold over the geometry's layers.
 //
+// The verify rounds also run gdn_projection_conv_record, the record form over the unsplit
+// q|k|v|z projection, and require the bits of gdn_projected_conv_record.
+//
 // Ports the intent of ninfer6000 tests/ops/test_flash_next_gdn.cpp (FP64 oracle of the complete
 // block with nonzero persistent state, selected slots and a CUDA Graph replay) to the tp2 ReplaySSM
 // contract: MTP verify windows record their transitions, a random accepted prefix is folded into
@@ -302,6 +305,7 @@ RowInputs make_inputs(const Geometry& g, int width, std::uint64_t seed) {
 struct RoundBuffers {
     int width;
     DeviceBuffer projected, z, a, b, q, k, v, gg, beta, o, y, valid, src, dst;
+    DeviceBuffer projection; // projected and z, column by column
 
     RoundBuffers(const Geometry& g, int w)
         : width(w), projected(static_cast<std::size_t>(g.channels()) * w * kRows * 2),
@@ -315,7 +319,8 @@ struct RoundBuffers {
           beta(static_cast<std::size_t>(g.value_heads) * w * kRows * 4),
           o(static_cast<std::size_t>(g.value_rows()) * w * kRows * 2),
           y(static_cast<std::size_t>(g.value_rows()) * w * kRows * 2), valid(kRows * 4),
-          src(kRows * 4), dst(kRows * 4) {}
+          src(kRows * 4), dst(kRows * 4),
+          projection(static_cast<std::size_t>(g.channels() + g.value_rows()) * w * kRows * 2) {}
 
     void upload(const std::vector<RowInputs>& rows) {
         const auto put = [&](DeviceBuffer& buffer, auto member) {
@@ -330,6 +335,17 @@ struct RoundBuffers {
         put(z, &RowInputs::z);
         put(a, &RowInputs::a);
         put(b, &RowInputs::b);
+        std::vector<std::uint16_t> whole;
+        for (const RowInputs& r : rows) {
+            const auto qkv = bits(r.projected), gate = bits(r.z);
+            const auto C = static_cast<std::ptrdiff_t>(qkv.size() / width);
+            const auto V = static_cast<std::ptrdiff_t>(gate.size() / width);
+            for (int t = 0; t < width; ++t) {
+                whole.insert(whole.end(), qkv.begin() + t * C, qkv.begin() + (t + 1) * C);
+                whole.insert(whole.end(), gate.begin() + t * V, gate.begin() + (t + 1) * V);
+            }
+        }
+        projection.copy_from_host(whole.data(), whole.size() * 2);
     }
 };
 
@@ -406,6 +422,43 @@ void verify_round(const Geometry& g, Fixture& f, Records& replay, RoundBuffers& 
                                        kScale, layer.recurrent, valid, src, key_record,
                                        value_record, gate_record, o, stream);
     norm_launch(g, f, r, stream);
+}
+
+// gdn_projection_conv_record against the round's gdn_projected_conv_record outputs and inputs.
+int check_unsplit_record(const Geometry& g, Fixture& f, Records& replay, RoundBuffers& r,
+                         const std::vector<int>& valid, const std::string& label,
+                         cudaStream_t stream) {
+    const int W = r.width, C = g.channels(), Q = g.query_rows(), V = g.value_rows();
+    const auto elements = [&](int rows) { return static_cast<std::size_t>(rows) * W * kRows; };
+    DeviceBuffer record(elements(C) * 2), q(elements(Q) * 2), k(elements(Q) * 2);
+    DeviceBuffer v(elements(V) * 2), z(elements(V) * 2);
+    Tensor record_t(record.p, DType::BF16, {C, W, kRows});
+    Tensor q_t(q.p, DType::BF16, {Q, W, kRows}), k_t(k.p, DType::BF16, {Q, W, kRows});
+    Tensor v_t(v.p, DType::BF16, {V, W, kRows}), z_t(z.p, DType::BF16, {V, W, kRows});
+    ops::gdn_projection_conv_record(
+        Tensor(r.projection.p, DType::BF16, {C + V, W, kRows}),
+        Tensor(f.conv_weight.p, DType::BF16, {C, 4}), f.pool->layer_view(kLayer).conv,
+        Tensor(r.valid.p, DType::I32, {kRows}), Tensor(r.src.p, DType::I32, {kRows}), record_t, q_t,
+        k_t, v_t, z_t, stream);
+    cuda_synchronize(stream);
+    const auto same = [&](const char* name, const void* got, const void* want, int rows) {
+        return verify_exact((label + " unsplit " + name).c_str(),
+                            from_device_bf16(got, elements(rows)),
+                            from_device_bf16(want, elements(rows)));
+    };
+    int failures = same("query", q.p, r.q.p, Q) + same("key", k.p, r.k.p, Q) +
+                   same("value", v.p, r.v.p, V) + same("z", z.p, r.z.p, V);
+    const auto got  = from_device_bf16(record.p, elements(C));
+    const auto want = from_device_bf16(replay.records.layer(kLayer, kRows).conv.data, elements(C));
+    for (int row = 0; row < kRows; ++row) {
+        const auto begin = static_cast<std::ptrdiff_t>(row) * W * C;
+        const auto count = static_cast<std::ptrdiff_t>(valid[row]) * C;
+        if (!std::equal(got.begin() + begin, got.begin() + begin + count, want.begin() + begin)) {
+            std::cerr << label << " row " << row << ": unsplit conv record differs\n";
+            ++failures;
+        }
+    }
+    return failures;
 }
 
 int check_round(const Geometry& g, Fixture& f, RoundBuffers& r, const std::vector<RowInputs>& in,
@@ -555,6 +608,7 @@ int run_geometry(const Geometry& g) {
         verify_round(g, f, *records, buffers, stream);
         cuda_synchronize(stream);
         failures += check_round(g, f, buffers, inputs, oracles, plan.valid, label);
+        failures += check_unsplit_record(g, f, *records, buffers, plan.valid, label, stream);
         // The source slots are unchanged by the verify; commit the accepted prefixes.
         std::vector<ops::GdnReplayFoldRow> rows;
         for (int row = 0; row < kRows; ++row) {

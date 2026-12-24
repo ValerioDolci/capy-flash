@@ -12,6 +12,7 @@
 #include "models/glimmer/frontend/chat_template.h"
 #include "models/glimmer/frontend/output_parser.h"
 #include "models/glimmer/frontend/tokenizer.h"
+#include "text/utf8_stream.h"
 
 #include <nlohmann/json.hpp>
 
@@ -113,9 +114,9 @@ void texts(const gl::Tokenizer& tokenizer, const Json& fixture) {
         const auto got         = tokenizer.encode(text);
         check(got == want, "text " + name + ": " + first_difference(got, want));
         check(tokenizer.decode(got) == text, "text " + name + ": decode(encode(x)) != x");
-        gl::TokenStreamDecoder stream(tokenizer);
+        ninfer::text::Utf8Stream stream;
         std::string streamed;
-        for (const int id : got) { streamed += stream.push(id); }
+        for (const int id : got) { streamed += stream.push(tokenizer.decode_token_bytes(id)); }
         streamed += stream.finish();
         check(streamed == text, "text " + name + ": streaming decode differs");
         if (got == want) { ++passed; }
@@ -263,11 +264,6 @@ void rejections(const gl::CompiledChatTemplate& chat, const Json& fixture) {
     check(error_of(user, {.continuation = ninfer::PromptContinuationMode::ContinueFinalAssistant})
               .has_value(),
           "continuation accepted");
-    check(error_of({{.role  = ninfer::ChatRole::User,
-                     .parts = {{.kind = ninfer::MessagePartKind::Media}}}},
-                   {})
-              .has_value(),
-          "media accepted");
     check(error_of(user, {.chat_template_kwargs_json = R"({"bos_token":"x"})"}).has_value(),
           "bos_token override accepted");
     // Thinking off is the lowest effort; every typed effort folds onto the template's four.
@@ -294,9 +290,9 @@ void rejections(const gl::CompiledChatTemplate& chat, const Json& fixture) {
 
 // The text the parser sees for `ids`, one piece per token (complete UTF-8 as it arrives).
 std::vector<std::string> token_texts(const gl::Tokenizer& tokenizer, const std::vector<int>& ids) {
-    gl::TokenStreamDecoder decoder(tokenizer);
+    ninfer::text::Utf8Stream decoder;
     std::vector<std::string> pieces;
-    for (const int id : ids) { pieces.push_back(decoder.push(id)); }
+    for (const int id : ids) { pieces.push_back(decoder.push(tokenizer.decode_token_bytes(id))); }
     if (!pieces.empty()) { pieces.back() += decoder.finish(); }
     return pieces;
 }
@@ -328,7 +324,7 @@ void outputs(const gl::Tokenizer& tokenizer, const Json& fixture) {
                 }
                 std::string step_reasoning;
                 std::string step_content;
-                for (const auto& delta : parser.emit().deltas) {
+                for (const auto& delta : parser.emit()) {
                     (delta.channel == ninfer::OutputChannel::Reasoning ? step_reasoning
                                                                        : step_content) +=
                         delta.text;
@@ -417,9 +413,10 @@ int main(int argc, char** argv) {
         const std::string tokenizer_config_json  = read_file(dir + "/tokenizer_config.json");
         const std::string generation_config_json = read_file(dir + "/generation_config.json");
         const gl::Tokenizer tokenizer(
-            gl::TokenizerResources{.tokenizer_json         = tokenizer_json,
-                                   .tokenizer_config_json  = tokenizer_config_json,
-                                   .generation_config_json = generation_config_json});
+            gl::kTokenizerRules,
+            ninfer::text::TokenizerResources{.tokenizer_json         = tokenizer_json,
+                                             .tokenizer_config_json  = tokenizer_config_json,
+                                             .generation_config_json = generation_config_json});
         const auto chat = gl::CompiledChatTemplate::resolve(read_file(dir + "/chat_template.jinja"),
                                                             tokenizer.bos_token());
         const Json fixture = Json::parse(read_file(std::string(NINFER_SOURCE_DIR) +

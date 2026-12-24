@@ -122,14 +122,14 @@ void __wrap__ZN6ninfer16DeviceKVPagePool18resize_reservationERNS_23DeviceKVPageR
         self, reservation, pages);
 }
 
-// ContextTransactionProgress ninfer::models::qwen3_5::Program::progress_context_transaction(
+// ContextTransactionProgress ninfer::models::context::Program::progress_context_transaction(
 //     runtime::CancellationFlagView)
 ninfer::models::qwen3_5::ContextTransactionProgress
-__real__ZN6ninfer6models7qwen3_57Program28progress_context_transactionENS_7runtime20CancellationFlagViewE(
+__real__ZN6ninfer6models7context7Program28progress_context_transactionENS_7runtime20CancellationFlagViewE(
     ninfer::models::qwen3_5::Program* self, ninfer::runtime::CancellationFlagView cancellation);
 
 ninfer::models::qwen3_5::ContextTransactionProgress
-__wrap__ZN6ninfer6models7qwen3_57Program28progress_context_transactionENS_7runtime20CancellationFlagViewE(
+__wrap__ZN6ninfer6models7context7Program28progress_context_transactionENS_7runtime20CancellationFlagViewE(
     ninfer::models::qwen3_5::Program* self, ninfer::runtime::CancellationFlagView cancellation) {
     std::optional<ninfer::DeviceKVPageReservation> running;
     int capture = 2;
@@ -138,7 +138,7 @@ __wrap__ZN6ninfer6models7qwen3_57Program28progress_context_transactionENS_7runti
         running                        = pool->reserve(pool->available_pages());
         g_taken.fetch_add(1);
     }
-    return __real__ZN6ninfer6models7qwen3_57Program28progress_context_transactionENS_7runtime20CancellationFlagViewE(
+    return __real__ZN6ninfer6models7context7Program28progress_context_transactionENS_7runtime20CancellationFlagViewE(
         self, cancellation);
 }
 }

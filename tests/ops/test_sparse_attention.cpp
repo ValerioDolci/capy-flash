@@ -10,7 +10,8 @@
 // CUDA Graph replay of the decode chain, and the indexer under YaRN on each device.
 //
 // Oracles (all FP64 from represented inputs):
-// - qsa_append K/V: byte-identical to kv_cache_append of the same rows (every cache profile);
+// - qsa_append K/V: byte-identical to kv_cache_append of the same rows (every cache profile), and
+//   its two halves to one call;
 //   records exact; block keys against the FP64 pooled key, within its BF16 storage rounding.
 // - qsa_select: FP64 scores over the contract's pooled keys (BF16 mean, ideal FP64 norm/RoPE,
 //   then the documented BF16 storage rounding). A selected block may differ from the oracle only
@@ -281,8 +282,10 @@ struct Window {
     int salt = 0;
 };
 
-// Appends one [W,B] window through qsa_append and mirrors the stored raw keys on the host.
-void append(Layer& layer, const Window& window, const DeviceBuffer& key_norm, cudaStream_t stream) {
+// Appends one [W,B] window through qsa_append (`halves`: qsa_append_kv and qsa_append_index) and
+// mirrors the stored raw keys on the host.
+void append(Layer& layer, const Window& window, const DeviceBuffer& key_norm, cudaStream_t stream,
+            bool halves = false) {
     const int W = window.width, B = layer.lanes;
     const std::size_t columns = static_cast<std::size_t>(W) * B;
     std::vector<std::uint16_t> k(columns * layer.kv_heads * kHeadDim),
@@ -313,13 +316,21 @@ void append(Layer& layer, const Window& window, const DeviceBuffer& key_norm, cu
     DeviceBuffer dk = to_device(k), dv = to_device(v), di = to_device(idx);
     DeviceBuffer dc = to_device_i32(cache), dr = to_device_i32(rope),
                  dvalid = to_device_i32(window.valid);
-    ops::qsa_append(Tensor(dk.p, DType::BF16, {kHeadDim, layer.kv_heads, W, B}),
-                    Tensor(dv.p, DType::BF16, {kHeadDim, layer.kv_heads, W, B}),
-                    Tensor(di.p, DType::BF16, {index_dim(), W, B}),
-                    Tensor(dr.p, DType::I32, {static_cast<std::int32_t>(columns), 3}),
-                    Tensor(dc.p, DType::I32, {W, B}), Tensor(dvalid.p, DType::I32, {B}),
-                    layer.rows(), Tensor(key_norm.p, DType::BF16, {index_dim()}), g_geometry,
-                    layer.kv, layer.index, stream);
+    const Tensor k_rows(dk.p, DType::BF16, {kHeadDim, layer.kv_heads, W, B});
+    const Tensor v_rows(dv.p, DType::BF16, {kHeadDim, layer.kv_heads, W, B});
+    const Tensor index_rows(di.p, DType::BF16, {index_dim(), W, B});
+    const Tensor rope_rows(dr.p, DType::I32, {static_cast<std::int32_t>(columns), 3});
+    const Tensor positions(dc.p, DType::I32, {W, B});
+    const Tensor valid(dvalid.p, DType::I32, {B});
+    const Tensor norm(key_norm.p, DType::BF16, {index_dim()});
+    if (halves) {
+        ops::qsa_append_index(index_rows, rope_rows, positions, valid, layer.rows(), norm,
+                              g_geometry, layer.index, stream);
+        ops::qsa_append_kv(k_rows, v_rows, positions, valid, layer.rows(), layer.kv, stream);
+    } else {
+        ops::qsa_append(k_rows, v_rows, index_rows, rope_rows, positions, valid, layer.rows(), norm,
+                        g_geometry, layer.kv, layer.index, stream);
+    }
     cuda_synchronize(stream);
 }
 
@@ -785,6 +796,20 @@ int test_append_profiles() {
         failures += verify_exact((name + " V scales").c_str(),
                                  bytes_of(layer.kv.v_scale_pages, layer.v_scales),
                                  bytes_of(reference.kv.v_scale_pages, reference.v_scales));
+        // The two halves write the same K/V, record and block-key bytes as one call.
+        Layer halves(kLanes, kTokens, storage);
+        append(halves, bulk(kLanes, 0, kTokens), dkn, nullptr, true);
+        const auto same = [&](const char* plane, const Tensor& t, const DeviceBuffer& one,
+                              const DeviceBuffer& two) {
+            failures += verify_exact((name + " halves " + plane).c_str(), bytes_of(t, two),
+                                     bytes_of(t, one));
+        };
+        same("K", layer.kv.k_pages, layer.k_pages, halves.k_pages);
+        same("V", layer.kv.v_pages, layer.v_pages, halves.v_pages);
+        same("K scales", layer.kv.k_scale_pages, layer.k_scales, halves.k_scales);
+        same("V scales", layer.kv.v_scale_pages, layer.v_scales, halves.v_scales);
+        same("records", layer.index.records, layer.records, halves.records);
+        same("block keys", layer.index.block_keys, layer.block_keys, halves.block_keys);
         // Records: raw keys and the three positions, exactly.
         const auto records = from_device<std::uint16_t>(
             layer.records, static_cast<std::size_t>(record_words()) * kPage * layer.pages);

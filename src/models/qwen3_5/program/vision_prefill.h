@@ -11,8 +11,8 @@
 
 namespace ninfer::models::qwen3_5::detail {
 
+// The items a prefill encodes, as start_vision_prefill reads them.
 struct VisionPrefillPlan {
-    std::shared_ptr<const qwen3_5::VisionControlPlan> control_plan;
     std::shared_ptr<const qwen3_5::VisionControl> control;
     std::vector<vision::UseSpan> uses;
 };

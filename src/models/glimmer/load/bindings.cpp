@@ -7,9 +7,9 @@
 
 namespace ninfer::models::glimmer::loading {
 
-Resources bind_resources(artifact::Binder& binder) {
-    const auto resource = [&](std::string_view role) {
-        const auto bytes = binder.host_object(binder.resource("text", role));
+Resources bind_resources(artifact::Binder& binder, const Config& config) {
+    const auto resource = [&](std::string_view role, std::string_view component = "text") {
+        const auto bytes = binder.host_object(binder.resource(component, role));
         return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     };
     Resources out;
@@ -17,6 +17,9 @@ Resources bind_resources(artifact::Binder& binder) {
     out.tokenizer_config_json  = resource("tokenizer_config.json");
     out.chat_template_jinja    = resource("chat_template.jinja");
     out.generation_config_json = resource("generation_config.json");
+    if (config.vision) {
+        check_processor_config(resource("processor_config.json", "vision"), *config.vision);
+    }
     return out;
 }
 

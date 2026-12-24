@@ -612,7 +612,9 @@ execution::PromptWorkspacePlan prompt_workspace_plan(const SequencePlanImpl& pla
         out.steps.push_back({.columns = static_cast<std::int32_t>(width),
                              .bytes   = std::max(need.text_prefill, need.mtp_prefill) + hidden +
                                       need.routed_capacity + (std::size_t(64) << 20),
-                             .routed_bytes = need.routed_capacity});
+                             .routed_bytes     = need.routed_capacity,
+                             .pass_chunk_bytes = execution::prompt_pass_chunk_bytes(
+                                 config, static_cast<std::int32_t>(width), inputs.tp)});
     }
     if (out.steps.empty()) { return out; }
     std::reverse(out.steps.begin(), out.steps.end());

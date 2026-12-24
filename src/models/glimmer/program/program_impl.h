@@ -6,13 +6,19 @@
 #include "models/glimmer/program/execution.h"
 #include "models/glimmer/program/program.h"
 #include "models/glimmer/program/speculative/shape.h"
+#include "models/prompt_end.h"
+#include "models/vision/prefill_plan.h"
+#include "models/vision/prefill_session.h"
+#include "models/vision/prompt_media.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -28,6 +34,22 @@ inline constexpr std::size_t kMaxRoundWidth = speculative::kMaxWidth;
 // chunks they have without sharing.
 inline constexpr std::uint32_t kSharedPrefixTokens = 1024;
 
+// The most prompt tokens of one call while other lanes decode: they take a step after every call.
+inline constexpr std::uint32_t kSharedPrefillTokens = 2048;
+
+// The tokens of the next call over a stretch of a prompt with `left` tokens to read: a prefill
+// chunk of `widest`, above kSharedPrefillTokens in whole multiples of it and only when `alone`.
+// Up to kMaxRoundWidth columns compute the bits of one column and wider calls their own, so the
+// tokens that kSharedPrefillTokens at a time would leave to such a narrow last call get it here
+// too: a prompt computes the same bits whatever the other lanes do.
+[[nodiscard]] constexpr std::uint32_t prompt_call(std::uint32_t left, std::uint32_t widest,
+                                                  bool alone) noexcept {
+    constexpr std::uint32_t kUnit = kSharedPrefillTokens;
+    if (widest > kUnit) { widest = alone ? widest / kUnit * kUnit : kUnit; }
+    const std::uint32_t tokens = std::min(widest, left), tail = tokens % kUnit;
+    return tokens > kUnit && tail <= kMaxRoundWidth ? tokens - tail : tokens;
+}
+
 // Per-rank layout chosen at startup. One Main KV page group holds `page_tokens` positions of every
 // global layer's K/V; the local layers' rings are fixed per lane, and a state image holds a copy of
 // one lane's.
@@ -38,7 +60,7 @@ struct SequenceLayout {
     std::uint32_t page_tokens     = 0;
     std::size_t fixed_bytes       = 0; // per rank, independent of the KV page count
     std::size_t page_group_bytes  = 0; // per rank, one Main KV page group
-    std::size_t workspace_bytes   = 0; // per rank, the forward's; in fixed_bytes
+    std::size_t workspace_bytes   = 0; // per rank, the forward's (rank_workspace_bytes)
     // Per rank, one state image: rings, drafter context, and with shared leading blocks one page
     // group.
     std::size_t image_bytes           = 0;
@@ -48,8 +70,11 @@ struct SequenceLayout {
     bool cuda_graph                   = false; // single-token decode replays one captured graph
     // Drafts per speculative round (--spec dflash2|auto --draft-tokens K with the artifact's
     // drafter); 0: no drafter, every decode step is ordinary. With auto (draft_backend) the
-    // Program chooses a round or an ordinary step for every decode step (DrafterChoice).
+    // Program chooses a round or an ordinary step for every decode step (DrafterChoice). With
+    // --adaptive-draft N a round of one row drafts K or N tokens (adaptive_drafts; 0 without) and
+    // verifies as many of them as pay (speculative/width.h).
     std::uint32_t draft_tokens       = 0;
+    std::uint32_t adaptive_drafts    = 0;
     SpeculativeBackend draft_backend = SpeculativeBackend::None;
     // The forward's planned bounds: columns of the widest speculative round over every row
     // (speculative/shape.h), of a call (the prefill chunk, or that round when wider) and logit
@@ -70,37 +95,48 @@ struct SequenceLayout {
     // block's end first, a state other conversations may start from; 0: no block is shared. That
     // needs an image more than the lanes, so that the running requests keep their prompt anchors.
     std::uint32_t shared_prefix_tokens = 0;
+    // With --vision: the image regions of each rank's workspace past the forward's (the encoding
+    // rank `vision_rank` encodes over the forward's part; at tp 2 the other rank only receives
+    // each image's merged embeddings).
+    std::array<std::optional<vision::WorkspacePlan>, 2> vision;
+    int vision_rank                    = 0;
+    std::uint32_t vision_prompt_tokens = 0; // the merged tokens of one prompt's images, at most
+
+    // Takes `count` state images into fixed_bytes and returns their bytes. Leading blocks are
+    // shared only with an image more than the lanes.
+    std::size_t take_state_images(std::uint32_t count) {
+        if (count != 0 && !context_cache) {
+            throw std::logic_error("state images need the context cache");
+        }
+        const std::size_t bytes = image_bytes * count;
+        image_slots             = count;
+        if (count <= max_concurrency) { shared_prefix_tokens = 0; }
+        fixed_bytes += bytes;
+        return bytes;
+    }
+
+    // Rank `rank`'s workspace: the forward's and its image regions; the larger of the ranks' is in
+    // fixed_bytes.
+    [[nodiscard]] std::size_t rank_workspace_bytes(int rank) const noexcept {
+        const auto& plan = vision[static_cast<std::size_t>(rank)];
+        return plan ? plan->capacity_bytes : workspace_bytes;
+    }
 };
 
-struct SequencePlannerImpl {
-    SequenceLayout layout;
-    runtime::SequenceCapacityCurve curve;
-};
-
-struct SequencePlanImpl {
-    SequenceLayout layout;
-    std::uint32_t main_page_groups       = 0;
-    std::uint32_t kv_capacity            = 0;
-    std::size_t device_reservation_bytes = 0;
-};
-
-// Prefix identity of a token sequence: two independent 64-bit polynomial hashes per frontier.
-using PrefixDigest                                = std::array<std::uint64_t, 2>;
-inline constexpr std::uint32_t kPrefixIdentityTag = 1;
-
-// digests[f] = digest of tokens[0..f).
-[[nodiscard]] std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens);
+using SequencePlanImpl = lanes::PlannedSequence<SequenceLayout>;
+using lanes::kPrefixIdentityTag;
 
 // The work of reading a prompt's tokens [from, to) in chunks of `chunk`, one of which ends at `cut`
-// when that is between them.
+// when that is between them, with the images `vision` among them.
 [[nodiscard]] runtime::PrefillWork prompt_work(std::uint32_t from, std::uint32_t to,
-                                               std::uint32_t cut, std::uint32_t chunk) noexcept;
+                                               std::uint32_t cut, std::uint32_t chunk,
+                                               const vision::PrefillVisionWork& vision) noexcept;
 
 struct RequestBasePlanImpl {
     runtime::RequestPlanSummary summary;
     PreparedContextCache context_cache;
     ResolvedSamplingParameters sampling;
-    std::vector<PrefixDigest> digests; // empty when the request may not reuse a prefix
+    std::vector<vision::PrefixDigest> digests; // empty when the request may not reuse a prefix
     // The end of a leading block long enough to share, where the prompt's prefill stops once (0:
     // none), and the work of reading it.
     std::uint32_t cut = 0;
@@ -130,6 +166,10 @@ struct AdmissionCandidateImpl {
     ResolvedSamplingParameters sampling;
     AdmissionSource source          = AdmissionSource::Root;
     std::uint64_t source_generation = 0; // the conversation it continues, or the block it reuses
+    // The tokens its source has run: the reused ones, or the whole prompt when it is asked again,
+    // whose last token then counts as read by the request (PromptEnd).
+    std::uint32_t frontier = 0;
+    vision::PrefillVisionWork vision; // the images past the reused tokens
     // The conversations and blocks it degrades (never Keep): empty unless pressure planning chose
     // them.
     std::vector<ResidentClaim> claims;
@@ -226,6 +266,11 @@ struct PressurePlanningSessionImpl {
     [[nodiscard]] AssessedPressureTarget assess(PressureTargetHandle target);
     [[nodiscard]] PreparedPressureExpansion prepare_expansion(PressureTargetHandle parent);
     [[nodiscard]] PressureExpansionView commit_expansion(PreparedPressureExpansion&& prepared);
+
+    static void schedule_captures(AdmissionCandidateImpl& admission,
+                                  std::span<const std::uint32_t> frontiers) {
+        detail::schedule_captures(admission, frontiers);
+    }
 
     [[nodiscard]] runtime::ProgramResourceRevision revision() const noexcept { return revision_; }
 
@@ -410,6 +455,14 @@ private:
         std::uint32_t pages = 0;
     };
 
+    // The images of a prompt during its prefill: the session that encodes each one the prefill
+    // reads once, on the items and patch rows it holds.
+    struct VisionPrefill {
+        std::vector<vision::Item> items;
+        std::vector<std::shared_ptr<const vision::Payload>> payloads;
+        std::unique_ptr<vision::PrefillSession> session;
+    };
+
     struct Lane {
         bool occupied       = false;
         bool poisoned       = false; // a discarded round left execution state ahead of tokens
@@ -424,6 +477,7 @@ private:
         // The state image the prompt anchor goes to, the lane's from admission (none: the request
         // publishes no continuation, or the other running requests hold every image).
         std::optional<std::uint32_t> anchor_image;
+        PromptEnd end; // after the prompt's last token, once it has run
         runtime::RequestPlanSummary summary;
         ResolvedSamplingParameters sampling;
         GenerationTimings timings;
@@ -439,6 +493,9 @@ private:
         std::uint64_t offer              = 0; // the capture offer that stands; 0 = none
         Clock::time_point started;
         Clock::time_point first_token;
+        std::vector<vision::Item> vision_items; // the prompt's images (their identity)
+        // While the prompt's images before its end are prefilled: their encoding.
+        std::unique_ptr<VisionPrefill> vision_prefill;
     };
 
     // A conversation kept on the device after its request finished, catalogued as one continuation
@@ -449,9 +506,11 @@ private:
     // (take_image).
     struct Resident {
         std::uint64_t generation = 0;
-        std::vector<TokenId> tokens; // the executed ones
+        std::vector<TokenId> tokens;            // the executed ones
+        std::vector<vision::Item> vision_items; // the images among them
         std::vector<std::int32_t> pages;
         std::uint32_t anchor = 0; // the prompt anchor's frontier; 0 = none
+        PromptEnd end;            // at the checkpoint that ends the prompt, while it is kept
         std::optional<std::uint32_t> anchor_image, endpoint_image;
         std::optional<std::uint32_t> lane;
         BlockUse block;
@@ -468,13 +527,13 @@ private:
         }
     };
 
-    // A leading block (the system message and the tools) that conversations start with, read once:
-    // the state at its end, catalogued as one shared prefix. Its full pages of global K/V stay
-    // those of the lane that read them, used by both; the state image holds the rest: the rings,
-    // the drafter's context and the K/V of the last page when the block ends inside it. A request
-    // that starts from the block reads the same pages and restores the image, the last page into
-    // one of its own, so nobody writes a shared page. Evicted, the block gives up its image and
-    // its use of the pages. There are at most as many as leave an image to every lane.
+    // A leading block (the system message and the tools, text alone) that conversations start with,
+    // read once: the state at its end, catalogued as one shared prefix. Its full pages of global
+    // K/V stay those of the lane that read them, used by both; the state image holds the rest: the
+    // rings, the drafter's context and the K/V of the last page when the block ends inside it. A
+    // request that starts from the block reads the same pages and restores the image, the last page
+    // into one of its own, so nobody writes a shared page. Evicted, the block gives up its image
+    // and its use of the pages. There are at most as many as leave an image to every lane.
     struct Block {
         std::uint64_t generation = 0;
         std::vector<TokenId> tokens;
@@ -518,6 +577,13 @@ private:
         std::array<bool, kMaximumEngineConcurrency> speculative{};
         std::array<std::uint32_t, kMaximumEngineConcurrency> frontier{};
     };
+
+    // The most drafts of a round of one row (with --adaptive-draft those of the longer block), 0
+    // without a drafter.
+    [[nodiscard]] std::uint32_t most_drafts() const noexcept {
+        const std::uint32_t drafts = execution_->draft_tokens();
+        return drafts == 0 ? 0U : std::max(drafts, plan_.layout.adaptive_drafts);
+    }
 
     // Whether lane `lane`'s next decode step is a speculative round, and how many drafts it
     // verifies within the budget and the context.
@@ -569,6 +635,11 @@ private:
                       std::span<const TokenId> licensed);
     void record_step(std::size_t row, Lane& lane, TokenId token, double seconds);
 
+    // The batch of pending_'s tokens, whose rows fail where their constraint has no token left.
+    [[nodiscard]] PendingBatch make_pending(std::span<const SequenceHandle> sequences,
+                                            std::uint32_t row_stride,
+                                            runtime::ExecutionTiming timing);
+
     // decode() of more than one row: one call over every row with one token to execute.
     [[nodiscard]] PendingBatch decode_rows(std::span<const SequenceHandle> sequences,
                                            std::span<const runtime::RoundBudget> budgets,
@@ -619,8 +690,9 @@ private:
     [[nodiscard]] const Block* block_of(std::uint64_t generation) const noexcept;
     // The lane whose leading block `offer` offers; null when it does not stand any more.
     [[nodiscard]] const Lane* lane_of(const CaptureOffer& offer) const noexcept;
-    // The state after `tokens`.
+    // The state after `tokens`, with the images of `items` among them.
     [[nodiscard]] CheckpointSummary checkpoint(std::span<const TokenId> tokens,
+                                               const std::vector<vision::Item>& items,
                                                runtime::CheckpointKind kind,
                                                std::uint32_t ordinal) const;
     [[nodiscard]] ContinuationSummary resident_summary(const Resident& resident) const;
@@ -632,7 +704,8 @@ private:
     [[nodiscard]] std::uint32_t take_image();
     void free_image(std::optional<std::uint32_t>& image) noexcept;
     [[nodiscard]] std::uint64_t service_work(const runtime::RequestPlanSummary& summary,
-                                             std::uint32_t cut) const;
+                                             std::uint32_t cut,
+                                             const vision::PrefillVisionWork& vision) const;
     // The prompt's position where the prefill stops for a leading block worth sharing; 0: none.
     [[nodiscard]] std::uint32_t cut_of(const PreparedPrompt& prompt) const;
     // The blocks that leave an image to every lane.
@@ -649,6 +722,7 @@ private:
     std::uint64_t next_generation_ = 1;      // of the conversations and the blocks
     std::uint64_t next_offer_      = 1;
     Pending pending_;
+    runtime::RowConstraints constraints_; // of the current call's rows
     std::uint64_t next_transaction_ = 1;
     std::uint64_t next_epoch_       = 1;
     runtime::ProgramResourceRevision revision_{.value = 1};

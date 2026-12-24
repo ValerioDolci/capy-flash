@@ -37,3 +37,4 @@ Collet = "Collet"  # Yann Collet, author of xxHash
 
 [default.extend-identifiers]
 cudaMemcpy3DParms = "cudaMemcpy3DParms"  # CUDA API
+countr_zero = "countr_zero"  # C++ <bit>

@@ -5,11 +5,13 @@
 // calls in one turn, a truncated call, a budget cut inside a character, stop strings, the thinking
 // budget, preview/discard/commit and continuation; prompts with images against the reference
 // processor's ids (tests/models/inkling2/vision_fixture.json, tools/ref_ink/vision_fixture.py), the
-// image refusals and the media budgets. Needs the files of an Inkling 2 Mini checkpoint in
-// NINFER_TEST_INKLING2_TOKENIZER_DIR; skips (77) without them. CPU only.
+// image refusals and the media budgets; structured output. Needs the files of an Inkling 2 Mini
+// checkpoint in NINFER_TEST_INKLING2_TOKENIZER_DIR; skips (77) without them. CPU only.
 
+#include "models/constrained_output.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/frontend/prepared_prompt.h"
+#include "models/inkling2/frontend/tokenizer.h"
 #include "models/inkling2/vision_fixture.h"
 #include "models/vision/sha256.h"
 
@@ -503,12 +505,6 @@ void contract(const ink::Frontend& frontend) {
     };
     expect_error(
         [&] {
-            (void)frontend.make_output_session(prompt, {}, {}, {},
-                                               ninfer::OutputConstraint::grammar("root ::= \"a\""));
-        },
-        RequestErrorKind::UnsupportedOutputCombination, "grammar");
-    expect_error(
-        [&] {
             (void)frontend.make_output_session(prompt, {}, {}, {}, {},
                                                {.mode = ninfer::ToolChoiceMode::Required});
         },
@@ -692,6 +688,36 @@ void images(const MakeFrontend& make) {
     check(live(10).empty(), "1000 tokens refused in 10 MiB: " + live(10));
 }
 
+// Structured output (tests/models/constrained_output.h).
+void constraints(const ink::Frontend& frontend, std::size_t vocab) {
+    const auto prompt = [&](bool tools) {
+        PromptInput input;
+        input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Una città."}}});
+        if (tools) {
+            input.options.tool_jsons.push_back(
+                R"({"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}})");
+        }
+        return frontend.prepare(input);
+    };
+    constrained_output::Suite<ink::Frontend, ink::PreparedPrompt>(
+        frontend,
+        {.reasoning_open  = "<|message_model|><|content_thinking|>",
+         .reasoning_again = "<|message_model|><|content_thinking|>",
+         .reasoning_close = "<|end_message|>",
+         .content_open    = "<|message_model|><|content_text|>",
+         .content_after   = "<|message_model|><|content_text|>",
+         .content_close   = "<|end_message|>",
+         .foreign         = {"<|message_model|>lookup", "<|content_text|>", "{"},
+         .marks           = {{"<|message_model|>", kMessageModel},
+                             {"<|content_thinking|>", kThinking},
+                             {"<|content_text|>", kContentText},
+                             {"<|end_message|>", kEndMessage},
+                             {"<|content_model_end_sampling|>", kEndSampling}},
+         .eos             = kEndSampling},
+        vocab, prompt, check)
+        .run();
+}
+
 } // namespace
 
 int main() {
@@ -709,12 +735,12 @@ int main() {
         const std::string image_token =
             Json::parse(read_file(dir + "/processor_config.json")).at("image_token");
         const MakeFrontend make = [&](const ink::FrontendOptions& options) {
-            return ink::make_frontend({.tokenizer_json         = tokenizer_json,
-                                       .tokenizer_config_json  = tokenizer_config_json,
-                                       .chat_template_jinja    = chat_template,
-                                       .generation_config_json = generation_config_json,
-                                       .image_token            = image_token},
-                                      options);
+            return ink::Frontend::load({.tokenizer_json         = tokenizer_json,
+                                        .tokenizer_config_json  = tokenizer_config_json,
+                                        .chat_template_jinja    = chat_template,
+                                        .generation_config_json = generation_config_json,
+                                        .image_token            = image_token},
+                                       options);
         };
         const ink::Frontend frontend = make({.max_context = 4096});
         const std::string base       = std::string(NINFER_SOURCE_DIR) + "/tests/models/inkling2/";
@@ -723,6 +749,12 @@ int main() {
         greedy_turns(frontend, Json::parse(read_file(base + "greedy_fixture.json")));
         synthetic_turns(frontend);
         images(make);
+        constraints(frontend,
+                    ink::frontend::Tokenizer(ink::frontend::kTokenizerRules,
+                                             {.tokenizer_json         = tokenizer_json,
+                                              .tokenizer_config_json  = tokenizer_config_json,
+                                              .generation_config_json = generation_config_json})
+                        .vocab_size());
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
         return 1;
@@ -734,6 +766,6 @@ int main() {
     std::cout
         << "inkling2 frontend contract: preparation, frontiers, real greedy turns, tool calls, "
            "truncation, split UTF-8, stop strings, thinking budget, preview, continuation, "
-           "images passed\n";
+           "images, structured output passed\n";
     return 0;
 }

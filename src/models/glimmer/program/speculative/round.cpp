@@ -27,7 +27,125 @@ static_assert(sizeof(TokenId) == 4);
     return Tensor(static_cast<std::byte*>(buffer.p) + offset, DType::I32, shape);
 }
 
+// The proposals of `rows` rows of `drafts` from the operands of an ingress record on every rank, at
+// most `width` pending columns each, written over the record's drafts.
+[[nodiscard]] draft::DFlash2Round proposals_of(const std::array<const DeviceBuffer*, 2>& records,
+                                               int ranks, std::int32_t rows, std::int32_t drafts,
+                                               std::int32_t width,
+                                               const std::array<Tensor, 2>& lanes) {
+    draft::DFlash2Round out{.rows = rows, .proposals = drafts, .width = width, .lanes = lanes};
+    for (int r = 0; r < ranks; ++r) {
+        const DeviceBuffer& record = *records[at(r)];
+        out.anchor[at(r)]          = words(record, offsetof(VerifyIngress, anchor), {rows});
+        out.frontier[at(r)]        = words(record, offsetof(VerifyIngress, frontier), {rows});
+        out.pending[at(r)]         = words(record, offsetof(VerifyIngress, pending), {rows});
+        out.drafts[at(r)] = words(record, offsetof(VerifyIngress, drafts), {rows * drafts});
+        out.draw[at(r)]   = reinterpret_cast<const ops::SamplingConfig*>(
+            static_cast<const std::byte*>(record.p) + offsetof(VerifyIngress, proposal));
+    }
+    return out;
+}
+
 } // namespace
+
+void RankGraph::synchronize() const {
+    for (int r = 0; r < width_; ++r) {
+        const ScopedCurrentDevice scope(ranks_[at(r)].device);
+        CUDA_CHECK(cudaStreamSynchronize(ranks_[at(r)].stream));
+    }
+}
+
+std::size_t RankGraph::nodes() const { return definition_.ready() ? definition_.node_count() : 0; }
+
+void RankGraph::run(const std::function<void()>& body, bool graph) {
+    synchronize();
+    if (!graph) {
+        body();
+        synchronize();
+        return;
+    }
+    const ScopedCurrentDevice scope(ranks_[0].device);
+    const cudaStream_t stream = ranks_[0].stream, peer = ranks_[1].stream;
+    if (!graph_.ready()) {
+        if (width_ == 2) {
+            definition_.capture(stream, body, DecodeGraphPeerCapture{bridge_, peer});
+        } else {
+            definition_.capture(stream, body);
+        }
+        graph_.instantiate(definition_);
+        graph_.upload(stream);
+        synchronize();
+    }
+    if (width_ == 2) { bridge_->gate_launch(peer, stream); }
+    graph_.launch(stream);
+    if (width_ == 2) { bridge_->gate_peer_after_launch(peer, stream); }
+    synchronize();
+}
+
+DraftRound::DraftRound(std::array<RoundRank, 2> ranks, int width,
+                       const DecodeGraphPeerBridge* bridge, std::uint32_t drafts,
+                       std::uint32_t pending, draft::DFlash2Drafter& drafter)
+    : ranks_(ranks), width_(width), drafts_(drafts), pending_(pending), drafter_(drafter),
+      graph_(ranks, width, bridge) {
+    if (drafts == 0 || drafts > std::min(kMaxDrafts, drafter.proposals()) || pending == 0 ||
+        pending > kMaxWidth || (width != 1 && width != 2) || (width == 2 && bridge == nullptr)) {
+        throw std::invalid_argument(
+            "Glimmer draft round: invalid drafts, pending columns or ranks");
+    }
+    for (int r = 0; r < width_; ++r) {
+        const ScopedCurrentDevice scope(ranks_[at(r)].device);
+        record_[at(r)] = std::make_unique<DeviceBuffer>(sizeof(VerifyIngress));
+    }
+    const ScopedCurrentDevice scope(ranks_[0].device);
+    egress_   = std::make_unique<DeviceBuffer>(sizeof(DraftEgress));
+    host_     = std::make_unique<PinnedHostBuffer>(sizeof(VerifyIngress) + sizeof(DraftEgress));
+    ingress() = VerifyIngress{};
+}
+
+DraftRound::~DraftRound() = default;
+
+VerifyIngress& DraftRound::ingress() noexcept {
+    return *static_cast<VerifyIngress*>(host_->data());
+}
+
+const DraftEgress& DraftRound::egress() const noexcept {
+    return *reinterpret_cast<const DraftEgress*>(static_cast<const std::byte*>(host_->data()) +
+                                                 sizeof(VerifyIngress));
+}
+
+void DraftRound::body() {
+    const auto K = static_cast<std::int32_t>(drafts_);
+    std::array<Tensor, 2> lanes;
+    for (int r = 0; r < width_; ++r) {
+        const ScopedCurrentDevice scope(ranks_[at(r)].device);
+        CUDA_CHECK(cudaMemcpyAsync(record_[at(r)]->p, host_->data(), sizeof(VerifyIngress),
+                                   cudaMemcpyHostToDevice, ranks_[at(r)].stream));
+        const KvState& state = *ranks_[at(r)].state;
+        lanes[at(r)]         = state.lanes() > 1 ? state.rows(1) : Tensor{};
+    }
+    draft::DFlash2Round proposals = proposals_of({record_[0].get(), record_[1].get()}, width_, 1, K,
+                                                 static_cast<std::int32_t>(pending_), lanes);
+    proposals.leads = Tensor(static_cast<std::byte*>(egress_->p) + offsetof(DraftEgress, leads),
+                             DType::FP32, {K});
+    drafter_.propose(proposals);
+    const ScopedCurrentDevice scope(ranks_[0].device);
+    const cudaStream_t stream = ranks_[0].stream;
+    CUDA_CHECK(::ninfer::memcpy_device_async(
+        static_cast<std::byte*>(egress_->p) + offsetof(DraftEgress, drafts),
+        proposals.drafts[0].data, std::size_t(K) * sizeof(TokenId), stream));
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(host_->data()) + sizeof(VerifyIngress),
+                               egress_->p, sizeof(DraftEgress), cudaMemcpyDeviceToHost, stream));
+}
+
+void DraftRound::launch(bool graph) {
+    const VerifyIngress& in = ingress();
+    if (in.frontier[0] < 0 || in.pending[0] < 0 || in.pending[0] > in.frontier[0] ||
+        in.pending[0] > static_cast<std::int32_t>(pending_)) {
+        throw std::invalid_argument(
+            "Glimmer draft round: the frontier or the pending columns are out of range");
+    }
+    graph_.run([this] { body(); }, graph);
+}
 
 // Rank r's device side of the round. Rank 0 also holds the egress record, the column argmax and
 // the sampling configurations of the acceptance.
@@ -47,9 +165,10 @@ VerifyRound::VerifyRound(const TextConfig& config, std::array<RoundRank, 2> rank
                          execution::ForwardCollectives collectives,
                          const DecodeGraphPeerBridge* bridge, std::uint32_t rows,
                          std::uint32_t drafts, execution::ForwardBounds bounds, void* logits,
-                         draft::DFlash2Drafter* drafter)
-    : config_(config), ranks_(ranks), width_(width), collectives_(collectives), bridge_(bridge),
-      rows_(rows), drafts_(drafts), bounds_(bounds), drafter_(drafter) {
+                         draft::DFlash2Drafter* drafter, Drafts source)
+    : config_(config), ranks_(ranks), width_(width), collectives_(collectives), rows_(rows),
+      drafts_(drafts), bounds_(bounds), drafter_(drafter), source_(source),
+      graph_(ranks, width, bridge) {
     if (drafts == 0 || drafts > kMaxDrafts || rows == 0 || rows > kMaxRows ||
         rows * (drafts + 1U) > kMaxWidth || (drafter != nullptr && drafts > drafter->proposals())) {
         throw std::invalid_argument("Glimmer verification round: rows of 1.." +
@@ -106,17 +225,6 @@ const VerifyEgress& VerifyRound::egress() const noexcept {
                                                   sizeof(VerifyIngress));
 }
 
-std::size_t VerifyRound::graph_nodes() const {
-    return definition_.ready() ? definition_.node_count() : 0;
-}
-
-void VerifyRound::synchronize() const {
-    for (int r = 0; r < width_; ++r) {
-        const ScopedCurrentDevice scope(ranks_[at(r)].device);
-        CUDA_CHECK(cudaStreamSynchronize(stream(r)));
-    }
-}
-
 void VerifyRound::body() {
     const auto B                    = static_cast<std::int32_t>(rows_);
     const auto K                    = static_cast<std::int32_t>(drafts_);
@@ -126,13 +234,12 @@ void VerifyRound::body() {
     constexpr std::size_t kAnchor   = offsetof(VerifyIngress, anchor);
     constexpr std::size_t kFrontier = offsetof(VerifyIngress, frontier);
     constexpr std::size_t kExtent   = offsetof(VerifyIngress, extent);
-    constexpr std::size_t kPending  = offsetof(VerifyIngress, pending);
     constexpr std::size_t kDrafts   = offsetof(VerifyIngress, drafts);
     constexpr std::size_t kLicensed = offsetof(VerifyEgress, licensed);
     constexpr std::size_t kCount    = offsetof(VerifyEgress, count);
     constexpr std::size_t kAccepted = offsetof(VerifyEgress, accepted);
 
-    // 1-2. Every rank uploads the record; a drafter writes its proposals over the record's drafts.
+    // 1-2. Every rank uploads the record; a proposing drafter writes over the record's drafts.
     std::array<Tensor, 2> lanes;
     for (int r = 0; r < width_; ++r) {
         const ScopedCurrentDevice scope(ranks_[at(r)].device);
@@ -141,18 +248,10 @@ void VerifyRound::body() {
         const KvState& state = *ranks_[at(r)].state;
         lanes[at(r)]         = state.lanes() > 1 ? state.rows(B) : Tensor{};
     }
-    if (drafter_ != nullptr) {
-        draft::DFlash2Round proposals{.rows = B, .proposals = K, .width = T, .lanes = lanes};
-        for (int r = 0; r < width_; ++r) {
-            const DeviceBuffer& record = rank_[at(r)]->ingress;
-            proposals.anchor[at(r)]    = words(record, kAnchor, {B});
-            proposals.frontier[at(r)]  = words(record, kFrontier, {B});
-            proposals.pending[at(r)]   = words(record, kPending, {B});
-            proposals.drafts[at(r)]    = words(record, kDrafts, {B * K});
-            proposals.draw[at(r)]      = reinterpret_cast<const ops::SamplingConfig*>(
-                static_cast<const std::byte*>(record.p) + offsetof(VerifyIngress, proposal));
-        }
-        drafter_->propose(proposals);
+    if (drafter_ != nullptr && source_ == Drafts::Proposed) {
+        std::array<const DeviceBuffer*, 2> records{};
+        for (int r = 0; r < width_; ++r) { records[at(r)] = &rank_[at(r)]->ingress; }
+        drafter_->propose(proposals_of(records, width_, B, K, T, lanes));
     }
 
     // 3. Every rank derives its own verify inputs.
@@ -216,20 +315,6 @@ void VerifyRound::body() {
                                stream(0)));
 }
 
-void VerifyRound::capture() {
-    synchronize();
-    const ScopedCurrentDevice scope(ranks_[0].device);
-    if (width_ == 2) {
-        definition_.capture(
-            stream(0), [this] { body(); }, DecodeGraphPeerCapture{bridge_, stream(1)});
-    } else {
-        definition_.capture(stream(0), [this] { body(); });
-    }
-    graph_.instantiate(definition_);
-    graph_.upload(stream(0));
-    synchronize();
-}
-
 void VerifyRound::launch(bool graph) {
     const VerifyIngress& in = ingress();
     for (std::size_t b = 0; b < rows_; ++b) {
@@ -242,18 +327,7 @@ void VerifyRound::launch(bool graph) {
                 "of range");
         }
     }
-    synchronize();
-    if (!graph) {
-        body();
-        synchronize();
-        return;
-    }
-    if (!graph_.ready()) { capture(); }
-    const ScopedCurrentDevice scope(ranks_[0].device);
-    if (width_ == 2) { bridge_->gate_launch(stream(1), stream(0)); }
-    graph_.launch(stream(0));
-    if (width_ == 2) { bridge_->gate_peer_after_launch(stream(1), stream(0)); }
-    synchronize();
+    graph_.run([this] { body(); }, graph);
 }
 
 } // namespace ninfer::models::glimmer::speculative

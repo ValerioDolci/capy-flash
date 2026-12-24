@@ -17,4 +17,10 @@ void gdn_projected_conv_record_launch(const Tensor& conv_record, const Tensor& c
                                       const Tensor& initial_state_slots, Tensor& query, Tensor& key,
                                       Tensor& value, cudaStream_t stream);
 
+void gdn_projection_conv_record_launch(const Tensor& projection, const Tensor& conv_weight,
+                                       const Tensor& conv_states, const Tensor& valid_columns,
+                                       const Tensor& initial_state_slots, Tensor& conv_record,
+                                       Tensor& query, Tensor& key, Tensor& value, Tensor& z,
+                                       cudaStream_t stream);
+
 } // namespace ninfer::ops::detail

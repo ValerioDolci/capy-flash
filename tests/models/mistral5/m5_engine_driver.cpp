@@ -6,7 +6,7 @@
 //       [--no-cuda-graph] [--reuse-prefix] [--repeat R] [--reference GREEDY.json]
 //       [--margin M] [--memory] [--out F] [--experts offload|mapped|resident]
 //       [--expert-slots N] [--stream-min-tokens N] [--ring-slots N] [--prompt-chunk N]
-//       [--kv-ram-active] [--kv-ram-region-tokens N] [--kv-ram-cache-blocks N]
+//       [--pass-chunks N] [--kv-ram-active] [--kv-ram-region-tokens N] [--kv-ram-cache-blocks N]
 //
 // FILE: a reference prompt ({"ids": [...]}), a greedy reference ({"prompt_ids": [...]}) or
 // whitespace-separated ids. ART defaults to NINFER_TEST_M5_ARTIFACT. One JSON line per run:
@@ -16,13 +16,14 @@
 // differ and the reference's top-1/top-2 margin there; the run passes when the tokens are equal
 // or the first divergence is at a margin below --margin (default 0.3). --memory prints the
 // Engine's MemorySummary (KV payload, sequence state, workspace). --experts, --expert-slots,
-// --stream-min-tokens, --ring-slots, --prompt-chunk, --cpu-threads, --stream-host on|off and
-// --stream-cost EXPERT_US,TOKEN_US,LINK_US set the routed-expert options (RoutedExpertOptions
-// backend, slots_per_layer, stream_min_tokens, stream_ring_slots, prompt_chunk, cpu_threads,
-// stream_cpu_tail, stream_cpu_expert_us / stream_cpu_token_us / stream_link_us); --stream-host on
-// without --stream-cost takes Mistral 5's measured costs 60,24,124 (the host share is off at the
-// Engine's default costs). --kv-ram-active keeps the K/V in RAM (EngineOptions::kv_ram_active,
-// with its region and cache sizes). Exit: 0 pass, 1 fail, 77 no artifact or no CUDA device.
+// --stream-min-tokens, --ring-slots, --prompt-chunk, --pass-chunks, --cpu-threads,
+// --stream-host on|off and --stream-cost EXPERT_US,TOKEN_US,LINK_US set the routed-expert options
+// (RoutedExpertOptions backend, slots_per_layer, stream_min_tokens, stream_ring_slots,
+// prompt_chunk, prompt_pass_chunks, cpu_threads, stream_cpu_tail, stream_cpu_expert_us /
+// stream_cpu_token_us / stream_link_us); --stream-host on without --stream-cost takes Mistral 5's
+// measured costs 60,24,124 (the host share is off at the Engine's default costs). --kv-ram-active
+// keeps the K/V in RAM (EngineOptions::kv_ram_active, with its region and cache sizes). Exit: 0
+// pass, 1 fail, 77 no artifact or no CUDA device.
 #include "ninfer/engine.h"
 
 #include <cuda_runtime.h>
@@ -108,7 +109,7 @@ int main(int argc, char** argv) {
         bool mtp              = false;
         std::optional<ninfer::RoutedExpertBackend> backend;
         std::optional<std::uint32_t> expert_slots, stream_min_tokens, ring_slots, prompt_chunk;
-        std::optional<std::uint32_t> cpu_threads;
+        std::optional<std::uint32_t> pass_chunks, cpu_threads;
         std::optional<bool> host_share;
         std::optional<std::array<float, 3>> stream_cost;
         bool kv_ram                        = false;
@@ -176,6 +177,8 @@ int main(int argc, char** argv) {
                 ring_slots = static_cast<std::uint32_t>(std::stoul(next()));
             } else if (arg == "--prompt-chunk") {
                 prompt_chunk = static_cast<std::uint32_t>(std::stoul(next()));
+            } else if (arg == "--pass-chunks") {
+                pass_chunks = static_cast<std::uint32_t>(std::stoul(next()));
             } else if (arg == "--cpu-threads") {
                 cpu_threads = static_cast<std::uint32_t>(std::stoul(next()));
             } else if (arg == "--stream-host") {
@@ -248,6 +251,7 @@ int main(int argc, char** argv) {
         }
         if (ring_slots) { options.routed_experts.stream_ring_slots = *ring_slots; }
         if (prompt_chunk) { options.routed_experts.prompt_chunk = *prompt_chunk; }
+        if (pass_chunks) { options.routed_experts.prompt_pass_chunks = *pass_chunks; }
         if (cpu_threads) { options.routed_experts.cpu_threads = *cpu_threads; }
         if (host_share) { options.routed_experts.stream_cpu_tail = *host_share; }
         if (host_share && *host_share && !stream_cost) {

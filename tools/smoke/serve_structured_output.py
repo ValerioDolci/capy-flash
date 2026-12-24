@@ -17,6 +17,8 @@ Usage (from the repository root, with `pip install -r tests/text/requirements.tx
 
     python -m tools.smoke.serve_structured_output --base-url http://127.0.0.1:18080 --model qwen
 
+A model that reasons even when asked not to needs --reasoning-tokens N, added to every output limit.
+
 Exit status 0 when every check passes. A report is printed and, with --json, written to a file.
 It refuses the production ports (8081, 8099) unless --allow-port is given for that port.
 """
@@ -40,6 +42,9 @@ except ImportError:  # pragma: no cover - reported at startup
     jsonschema = None
 
 PRODUCTION_PORTS = {8081, 8099}
+OUTPUT_LIMITS = ("max_tokens", "max_output_tokens")
+COMPILE_TIMEOUT_SECONDS = 5.0  # the server's default --constraint-compile-timeout-ms
+reasoning_tokens = 0  # --reasoning-tokens
 
 SCHEMAS: dict[str, dict[str, Any]] = {
     "flat": {
@@ -123,6 +128,7 @@ def post(
     timeout: float,
     raw: bytes | None = None,
 ) -> HttpReply:
+    payload = {key: value + reasoning_tokens if key in OUTPUT_LIMITS else value for key, value in payload.items()}
     data = raw if raw is not None else json.dumps(payload).encode()
     request = urllib.request.Request(
         base_url.rstrip("/") + path, data=data, method="POST", headers={"Content-Type": "application/json", **headers}
@@ -765,6 +771,9 @@ def check_hostile_rejections(args: argparse.Namespace) -> list[Result]:
             and error.get("code") == code
             and fragment in (error.get("message") or "")
         )
+        # The model's vocabulary decides how long a compilation takes: some finish it in time.
+        in_time = reply.status == 200 and seconds < COMPILE_TIMEOUT_SECONDS
+        ok = ok or (in_time and fragment == "--constraint-compile-timeout-ms")
         alive = healthy(args)
         results.append(
             Result(
@@ -1112,6 +1121,7 @@ def main() -> int:
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--model", default="qwen")
     parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--reasoning-tokens", type=int, default=0, help="tokens added to every output limit")
     parser.add_argument("--timeout", type=float, default=600.0)
     parser.add_argument("--repeat", type=int, default=1, help="requests per valid-output case")
     parser.add_argument("--thinking", choices=["on", "off", "both"], default="both")
@@ -1131,6 +1141,8 @@ def main() -> int:
     parser.add_argument("--cpu-hogs", type=int, default=0, help="busy processes for the CPU-load checks (0 skips)")
     parser.add_argument("--load-tokens", type=int, default=1500, help="tokens of the CPU-load pattern request")
     args = parser.parse_args()
+    global reasoning_tokens
+    reasoning_tokens = args.reasoning_tokens
     args.thinking = {"on": [True], "off": [False], "both": [False, True]}[args.thinking]
 
     port = urlsplit(args.base_url).port

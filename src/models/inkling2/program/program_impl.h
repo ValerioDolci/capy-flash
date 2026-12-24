@@ -4,6 +4,9 @@
 #include "models/inkling2/program/execution.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/program/program.h"
+#include "models/lanes/no_shared_prefixes.h"
+#include "models/lanes/root_pressure.h"
+#include "models/vision/prefill_plan.h"
 #include "models/vision/prefill_session.h"
 #include "models/vision/prompt_media.h"
 
@@ -60,33 +63,14 @@ struct SequenceLayout {
     }
 };
 
-struct SequencePlannerImpl {
-    SequenceLayout layout;
-    runtime::SequenceCapacityCurve curve;
-};
-
-struct SequencePlanImpl {
-    SequenceLayout layout;
-    std::uint32_t main_page_groups       = 0;
-    std::uint32_t kv_capacity            = 0;
-    std::size_t device_reservation_bytes = 0;
-};
-
-// Prefix identity of a token sequence and its Vision items: two independent 64-bit polynomial
-// hashes per frontier.
-using PrefixDigest                                = std::array<std::uint64_t, 2>;
-inline constexpr std::uint32_t kPrefixIdentityTag = 1;
-
-// digests[f] = digest of tokens[0..f) and of the items among them: an item enters after its last
-// row, so the digest of a frontier inside an item holds its rows but not the item.
-[[nodiscard]] std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens,
-                                                       std::span<const vision::Item> items);
+using SequencePlanImpl = lanes::PlannedSequence<SequenceLayout>;
+using lanes::kPrefixIdentityTag;
 
 struct RequestBasePlanImpl {
     runtime::RequestPlanSummary summary;
     PreparedContextCache context_cache;
     ResolvedSamplingParameters sampling;
-    std::vector<PrefixDigest> digests; // empty when the request may not reuse a prefix
+    std::vector<vision::PrefixDigest> digests; // empty when the request may not reuse a prefix
 };
 
 // Where an admission starts from: the root, or the resident sequence's endpoint or prompt anchor.
@@ -99,27 +83,25 @@ struct AdmissionCandidateImpl {
     ResolvedSamplingParameters sampling;
     AdmissionSource source            = AdmissionSource::Root;
     std::uint64_t resident_generation = 0; // the source (or evicted) resident sequence
+    // The tokens the source has run: the reused ones, or the whole prompt when it is asked again,
+    // whose last token then counts as read by the request (PromptEnd).
+    std::uint32_t frontier = 0;
     // Root admission that evicts the catalogued resident sequence: its planning owner.
     std::optional<runtime::PlanningOwnerId> evicted_owner;
 };
 
 struct CapturePressureCandidateImpl {};
 
-// The root-maximal pressure target only: the root admission with every catalogued owner evicted.
-struct PressurePlanningSessionImpl {
-    std::optional<AdmissionCandidateImpl> root;
-    runtime::PlanningCandidateId root_id;
-    std::vector<runtime::PressureOwnerOutcome> outcomes;
-    // Every checkpoint of an evicted owner is lost; recovery = prefill from the root.
-    std::vector<std::vector<runtime::CheckpointRecoveryAlternativeWork>> recovery;
-    std::vector<runtime::PressureCheckpointRecoveryImpact> impacts;
-    runtime::ProgramResourceRevision revision;
+using PressurePlanningSessionImpl = lanes::RootPressureSession<ProgramFamily>;
+
+struct CaptureAssessmentImpl {
+    CapturePressureCandidateImpl candidate;
 };
 
-struct CaptureAssessmentImpl {};
-
-class ProgramImpl {
+class ProgramImpl : public lanes::NoSharedPrefixes<ProgramFamily> {
 public:
+    using NoSharedPrefixes::checkpoint_recovery_work;
+
     ProgramImpl(SequencePlanImpl plan, std::unique_ptr<ProgramExecution> execution);
 
     [[nodiscard]] RequestBasePlan plan_request(const PreparedPrompt& prompt,
@@ -129,14 +111,15 @@ public:
     [[nodiscard]] std::optional<AdmissionCandidate>
     inspect_admission(const PreparedPrompt& prompt, const RequestBasePlan& base,
                       runtime::LaneId destination, const ContinuationHandle* source,
-                      std::optional<runtime::CheckpointRef> checkpoint, bool from_shared,
-                      bool retain_source);
+                      const SharedPrefixHandle* shared_source,
+                      std::optional<runtime::CheckpointRef> checkpoint, bool retain_source);
     [[nodiscard]] std::unique_ptr<PressurePlanningSessionImpl>
     begin_pressure_planning(std::span<const AdmissionCandidate* const> candidates,
                             std::span<const runtime::PlanningCandidateId> candidate_ids,
                             std::span<const ContinuationHandle* const> private_owners,
                             std::span<const runtime::PlanningOwnerId> private_owner_ids,
-                            std::span<const SharedPrefixHandle* const> shared_owners);
+                            std::span<const SharedPrefixHandle* const> shared_owners,
+                            std::span<const runtime::PlanningOwnerId> shared_owner_ids);
     [[nodiscard]] std::vector<runtime::CheckpointRecoveryAlternativeWork>
     checkpoint_recovery_work(const ContinuationHandle& owner,
                              runtime::CheckpointRef checkpoint) const;
@@ -170,7 +153,8 @@ public:
     [[nodiscard]] FinishResult finish(SequenceHandle sequence) noexcept;
     [[nodiscard]] AbortResult abort(SequenceHandle sequence) noexcept;
     [[nodiscard]] std::optional<std::uint32_t>
-    device_kv_lease_settlement_tokens(SequenceHandle sequence) const noexcept;
+    device_kv_lease_settlement_tokens(SequenceHandle sequence,
+                                      std::uint32_t forced_tokens) const noexcept;
     void fail_all_cleanup() noexcept;
     [[nodiscard]] bool isolated_request_feasible(const RequestBasePlan& base) const noexcept;
 
@@ -213,6 +197,7 @@ private:
         std::uint32_t reused        = 0; // prompt tokens taken from the resident sequence
         PrefixReusePath path        = PrefixReusePath::Root;
         std::uint32_t anchor        = 0; // frontier of the lane's anchor image; 0 = none
+        PromptEnd end;                   // after the prompt's last token, once it has run
         runtime::RequestPlanSummary summary;
         ResolvedSamplingParameters sampling;
         GenerationTimings timings;
@@ -234,6 +219,7 @@ private:
         std::vector<TokenId> tokens;
         std::uint32_t executed = 0;
         std::uint32_t anchor   = 0;
+        PromptEnd end; // at the checkpoint that ends the prompt
         std::vector<vision::Item> vision_items;
     };
 
@@ -264,6 +250,11 @@ private:
 
     // Pool pages a request needs: every position it may write (prompt, output, a round's drafts).
     [[nodiscard]] std::uint32_t pool_pages_for(const runtime::RequestPlanSummary& summary) const;
+
+    // The batch of pending_'s tokens, whose rows fail where their constraint has no token left.
+    [[nodiscard]] PendingBatch make_pending(std::span<const SequenceHandle> sequences,
+                                            std::uint32_t row_stride,
+                                            runtime::ExecutionTiming timing);
 
     // decode() of more than one row: one forward over every row with one token to execute.
     [[nodiscard]] PendingBatch decode_rows(std::span<const SequenceHandle> sequences,
@@ -296,6 +287,7 @@ private:
     std::optional<Resident> resident_;
     std::uint64_t next_generation_ = 1;
     Pending pending_;
+    runtime::RowConstraints constraints_; // of the current call's rows
     std::uint64_t next_transaction_ = 1;
     std::uint64_t next_epoch_       = 1;
     runtime::ProgramResourceRevision revision_{.value = 1};

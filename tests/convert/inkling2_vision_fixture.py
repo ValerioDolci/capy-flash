@@ -71,6 +71,25 @@ def words(name: str, shape) -> torch.Tensor:
 FILE = "model-00001-of-00001.safetensors"
 
 
+def write_safetensors(path, order, tensors) -> None:
+    """The tensors named by ``order``, in that order, as one safetensors file."""
+    header, offset = {"__metadata__": {"format": "pt"}}, 0
+    for name in order:
+        size = tensors[name].numel() * tensors[name].element_size()
+        dtype_name = {torch.bfloat16: "BF16", torch.float32: "F32"}[tensors[name].dtype]
+        header[name] = {
+            "dtype": dtype_name,
+            "shape": list(tensors[name].shape),
+            "data_offsets": [offset, offset + size],
+        }
+        offset += size
+    encoded = json.dumps(header).encode()
+    with open(path, "wb") as stream:
+        stream.write(struct.pack("<Q", len(encoded)) + encoded)
+        for name in order:
+            stream.write(tensors[name].reshape(-1).view(torch.uint8).numpy().tobytes())
+
+
 def write_checkpoint(path, *, extra=(), drop=(), dtype=None, inside=False):
     """The tower and one text tensor in a safetensors file written in name order (with ``inside`` the
     text tensor sits inside the tower's bytes), its index, config.json and processor_config.json."""
@@ -83,21 +102,7 @@ def write_checkpoint(path, *, extra=(), drop=(), dtype=None, inside=False):
     order = sorted(tensors)
     order.insert(len(order) // 2 if inside else 0, "model.llm.embed.weight")
     tensors["model.llm.embed.weight"] = words("embed", (4, TEXT))
-    header, offset = {"__metadata__": {"format": "pt"}}, 0
-    for name in order:
-        size = tensors[name].numel() * tensors[name].element_size()
-        dtype_name = {torch.bfloat16: "BF16", torch.float32: "F32"}[tensors[name].dtype]
-        header[name] = {
-            "dtype": dtype_name,
-            "shape": list(tensors[name].shape),
-            "data_offsets": [offset, offset + size],
-        }
-        offset += size
-    encoded = json.dumps(header).encode()
-    with open(path / FILE, "wb") as stream:
-        stream.write(struct.pack("<Q", len(encoded)) + encoded)
-        for name in order:
-            stream.write(tensors[name].reshape(-1).view(torch.uint8).numpy().tobytes())
+    write_safetensors(path / FILE, order, tensors)
     (path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {name: FILE for name in order}}))
     (path / "config.json").write_text(json.dumps(CONFIG))
     (path / "processor_config.json").write_bytes(PROCESSOR)

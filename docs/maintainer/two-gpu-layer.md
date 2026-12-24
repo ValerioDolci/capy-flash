@@ -21,7 +21,7 @@ only hooks** (an include, a registration line, one call).
 | `src/ops/common/{allreduce,peer_mailbox}.cu`, `src/ops/kernel/peer_exchange.cuh`, `src/ops/launcher/{argmax_split,concat_rows}.*`, `include/ninfer/ops/{allreduce,peer_mailbox}.h` | transport and gathers |
 | `src/core/tp2/device_tuning.h` | the per-GPU table (§5) |
 | `src/core/tp2/` | dual-device CUDA Graph capture (`decode_graph_peer.h`, `decode_graph_tp2.inc`), KV mirrors (`paged_kv_cache_tp2.cpp`) |
-| `validate_tensor_parallel_options` in `src/runtime/engine/model_instance.cpp` | tp 2 Engine option checks |
+| `validate_tensor_parallel_options` in `src/models/qwen3_5/instance.cpp` | tp 2 Engine option checks |
 | `tools/tp2/` | `gate.sh` (§4), `mailbox_probe.cu` |
 | `tests/ops/test_*_split.cpp`, `test_allreduce.cpp`, `test_attention_headlocal.cpp`, `tests/models/qwen3_5/test_*tp2*.cpp` | two-device tests |
 
@@ -119,7 +119,7 @@ small unless noted.
 | Kind | Where | Why it cannot move |
 |---|---|---|
 | Hooks: one include, one call, one registration line | `text.cpp/h`, `program_impl.cpp/h`, `startup.cpp`, `prefill.cpp`, `speculative/{mtp,target_verification}.cpp`, `decode_graph.{h,cpp}`, `paged_kv_cache.cpp`, `model_instance.cpp`, `basic_sources.cmake`, `execution_sources.cmake`, `linear/*/shapes.h` and `sources.cmake` | by design |
-| Two-device branches inside single-device functions | `program/{graphs,prefill,decode,storage/context,transactions/*}.cpp`, `speculative/mtp.cpp` round body, `execution/{vision,draft,parameters}.cpp`, `startup.cpp` (per-rank layouts, the shared workspace helpers) | they read and write the function's locals at many points; `prepare_graphs()` is the largest (retry loop and mailbox step-down) |
+| Two-device branches inside single-device functions | `program/{graphs,prefill,decode,kv_binding,forced_tokens,media}.cpp`, `speculative/mtp.cpp` round body, `execution/{vision,draft,parameters}.cpp`, `startup.cpp` (per-rank layouts, the shared workspace helpers) | they read and write the function's locals at many points; `prepare_graphs()` is the largest (retry loop and mailbox step-down) |
 | Shape registrations inside the Ops | `linear_add` (FP8/NVFP4 `output_family(K)`, half cases), `linear_swiglu` wrapper (half shape, routing), `causal_conv1d` (split geometries), `gdn_projected_conv.cu` (5120-channel geometry), `mtp_pack` (12/2 layout), `gdn_gating_proj` (24-head shard kernels), GDN replay and recurrence (8/24 heads), softmax attention (12/2 instances); for Qwen3.8-Flash-Next: GDN replay fold (36 layers, full and 8/24 shard), `gdn_gating` (24-head shard), the sigmoid epilogue of `rmsnorm` (`gated_rmsnorm_sigmoid`) and the public `gdn_projected_conv_{snapshot,record}` wrappers; for the 16/32 GDN head geometry: GDN replay fold (8/16 shard of 30 layers, and 3 layers full and shard), the split `causal_conv1d` and `gdn_projected_conv` row profiles (8192 and 4096 channels), `gdn_gating` (32 and 16 heads) and the replay record (8/16 heads) | the Op selects on the shape inside its own code |
 | Engine-wide, public or product surface | `include/ninfer/types.h`, `apps/*/options.cpp`, `serve_options.cpp`, `serve/operational_log.cpp` (`log_tensor_parallel`), `kv_capacity.cpp`, `engine.cpp`, `resource_manager.h` (Host-less reclaim), artifact `binder`/`materializer`/`views` (multi-device materialization) | public API, CLI and loading paths |
 | Head counts and geometries the two-device drafter instantiates | `softmax_attention/common/context_query.cuh` and `sliding_window/kernel.cuh` (query/KV head counts as template parameters, defaulting to 32/8), `context_kv_materialize/materialize.cu` (the KV-head count as one named, overridable constant), `weight_input.cpp` (the drafter's `[2048|512|512,5120]` QKV shard), `state/state_image.cpp` (the mirror replays DFlash rings when the mirror has them) | the kernels hard-coded one geometry; parameterizing keeps one source for both |
@@ -176,10 +176,12 @@ the single-device Op code (shared by every device) and would have to become tabl
 
 ## 6. Adding a new model to tp2
 
-Two-GPU execution exists for the Qwen3.5 family (Qwen3.6/3.8 artifacts, Qwen3.8-Flash-Next included) and
-for Inkling 2 (`src/models/inkling2/`, its own placement, config split and two-rank forward over the
-generic column below: [Inkling 2 model](inkling2-model.md#loading-and-two-rank-tensor-parallelism)).
-What is generic and what a new model family implements:
+Two-GPU execution exists for every family: Qwen3.5 (Qwen3.6/3.8 artifacts, Qwen3.8-Flash-Next
+included), and [Inkling 2](inkling2-model.md#loading-and-two-rank-tensor-parallelism),
+[Mistral 5](mistral5-model.md#loading-and-two-rank-tensor-parallelism) and
+[Muse Glimmer](glimmer-model.md#loading-and-two-rank-tensor-parallelism), each with its own placement,
+config split and two-rank forward over the generic column below. The other steps of a new model are in
+[Adding a model](adding-a-model.md). What is generic and what a new model family implements:
 
 | Generic (reuse as is) | Model-specific today (Qwen3.5), to implement for a new family |
 |---|---|

@@ -22,7 +22,7 @@ Source and documentation: https://github.com/ValerioDolci/capy-flash.
 | `serve-qwen4-35b.sh` | launcher for Qwen4-35B-A3B on two 16 GB boards (`--profile 35b-a3b`: every routed expert resident on the GPUs) |
 | `capy-serve-inkling2-mini.sh` | launcher for Inkling 2 Mini on two 16 GB boards (one request at a time, 253,952-token context with 4096-token prefill blocks, both of its drafters (`--spec auto`); `NINFER_DRAFTER=1` uses the DSpark drafter alone; `NINFER_LOOPCD=1` adds LoopCD; `--vision --vision-device 1` after an artifact with its tower serves images and reserves less context, 221,184 tokens with both drafters) |
 | `serve-nemochonk-nano.sh` | launcher for NemoChonk Nano (Mistral 5 Nano) on two 16 GB boards, or one with `NINFER_DEVICES=0` (64 GB of RAM) (one request at a time, 131,072-token context, MTP with one to three drafts per round over the draft shortlist beside the artifact, one on one board; the MXFP4 routed experts in page-locked RAM, about 60 GiB free needed; `NINFER_MAX_CONCURRENCY=3` with `--spec off` for three requests; `--kv-capacity 1048576 --kv-ram-active` with `NINFER_MAX_CONTEXT=1048576` for the whole context) |
-| `serve-muse-glimmer.sh` | launcher for Muse Glimmer 1.5 on two 16 GB boards (`--profile muse-glimmer`: text only, BF16 KV, one request at a time, the token embedding in pinned host memory, and with the artifact's DFlash2 drafter a round of 7 drafts or an ordinary step, chosen for every step (`--spec auto`); `--spec off` decodes without it, `--spec dflash2` drafts in every step; `NINFER_MAX_CONTEXT=1048576` for the model's whole context on two GPUs that run nothing else; `--max-concurrency N` for several requests) |
+| `serve-muse-glimmer.sh` | launcher for Muse Glimmer 1.5 on two 16 GB boards (`--profile muse-glimmer`: BF16 KV, one request at a time, the token embedding in pinned host memory, and with the artifact's DFlash2 drafter a round of 7 drafts or an ordinary step, chosen for every step (`--spec auto`); `--spec off` decodes without it, `--spec dflash2` drafts in every step; `NINFER_MAX_CONTEXT=1048576` for the model's whole context on two GPUs that run nothing else; `--max-concurrency N` for several requests) |
 | `chat_templates/` | `qwen3_8.jinja` (NInfer's Qwen3.8 chat template, which the launchers pass with `--chat-template`; it accepts the `developer` role and Responses `instructions`, needed by Codex CLI) and its `LICENSE` |
 | `SHA256SUMS` | digests of every file above; check with `sha256sum -c SHA256SUMS` |
 
@@ -89,7 +89,9 @@ disk they need are in the main README (https://github.com/ValerioDolci/capy-flas
 
 Vision: the two 27B artifacts contain the vision tower and `serve-tp2.sh` / `serve-27b-16gb.sh` load it by default
 (it takes VRAM from the KV pool); `NINFER_VISION=0` before the launcher, or `--no-vision` after the artifact, turns it
-off. Flash-Next loads no tower unless `--vision` is given with the Vision artifact.
+off. Flash-Next loads no tower unless `--vision` is given with the Vision artifact. The Muse Glimmer 1.5 artifact
+is text only: `tools/capy_flash/add_vision.py` of the source repository adds its tower, and `--vision --vision-device 1`
+after that artifact serves images.
 
 Clients: Claude Code with `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`; Codex CLI, OpenCode and other OpenAI clients
 with base URL `http://127.0.0.1:8080/v1` and the model id above (Codex: a custom provider with the `responses` wire

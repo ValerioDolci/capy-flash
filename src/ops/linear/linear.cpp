@@ -2,17 +2,14 @@
 #include "ninfer/ops/linear.h"
 
 #include "ops/linear/bf16/bf16_dispatch.h"
-#include "ops/linear/bf16/bf16_shapes.h"
 #include "ops/linear/fp8/fp8_dispatch.h"
 #include "ops/linear/mxfp8/mxfp8_dispatch.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/q3/q3_arena.h"
 #include "ops/linear/q3/q3_linear.h"
-#include "ops/linear/q4/q4_dispatch.h"
-#include "ops/linear/q5/q5_dispatch.h"
-#include "ops/linear/q6/q6_dispatch.h"
 #include "ops/linear/q8/q8_a8.h"
 #include "ops/linear/q8/q8_dispatch.h"
+#include "ops/linear/rowsplit/rowsplit_dispatch.h"
 #include "ninfer/ops/tp2/linear.h"
 #include "ops/common/split_launch.h"
 #include "ops/linear/linear_dispatch.h"
@@ -141,13 +138,9 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         return;
     }
     case QType::Q4_G64_FP16:
-        detail::q4_dispatch(x, w, out, policy, stream);
-        return;
     case QType::Q5_G64_FP16:
-        detail::q5_dispatch(x, w, out, policy, stream);
-        return;
     case QType::Q6_G64_FP16:
-        detail::q6_dispatch(x, w, out, policy, stream);
+        detail::rowsplit_dispatch(x, w, out, policy, stream);
         return;
     case QType::Q8_G32_FP16:
         // Prefill widths of the admitted shapes on int8 tensor cores when NINFER_Q8_A8 is set
@@ -202,16 +195,10 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
         }
         return detail::q3_workspace_bytes(input_rows, max_tokens);
     case QType::Q4_G64_FP16:
-        (void)detail::select_q4_launch(output_rows, input_rows, min_tokens, policy);
-        (void)detail::select_q4_launch(output_rows, input_rows, max_tokens, policy);
-        return 0;
     case QType::Q5_G64_FP16:
-        (void)detail::select_q5_launch(output_rows, input_rows, min_tokens, policy);
-        (void)detail::select_q5_launch(output_rows, input_rows, max_tokens, policy);
-        return 0;
     case QType::Q6_G64_FP16:
-        (void)detail::select_q6_launch(output_rows, input_rows, min_tokens, policy);
-        (void)detail::select_q6_launch(output_rows, input_rows, max_tokens, policy);
+        (void)detail::select_rowsplit_launch(qtype, output_rows, input_rows, min_tokens, policy);
+        (void)detail::select_rowsplit_launch(qtype, output_rows, input_rows, max_tokens, policy);
         return 0;
     case QType::Q8_G32_FP16:
         (void)detail::select_q8_launch(output_rows, input_rows, min_tokens, policy);
@@ -266,7 +253,7 @@ void linear(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out,
     if (detail::overlaps(bias, x) || detail::overlaps(bias, out)) {
         throw std::invalid_argument("linear: bias must not overlap x or out");
     }
-    detail::launch_bf16_generic_bias(x, w, bias, out, stream);
+    detail::bf16_bias_dispatch(x, w, bias, out, stream);
 }
 
 // Two-device (tp 2) column- and row-parallel linear, declared in ninfer/ops/tp2/linear.h.

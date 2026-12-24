@@ -75,7 +75,7 @@ void launch_nvfp4_a16_sliced_k_mma(const Nvfp4A16Operands& p, Output output, Epi
                                    cudaStream_t stream, Rows rows = {}) {
     validate_nvfp4_operands<Schedule>(p);
     constexpr int capacity =
-        Schedule::kTokenCapacity ? Schedule::kTokenCapacity : Schedule::kBlockTokens;
+        Schedule::kTokenCapacity ? Schedule::kTokenCapacity : Schedule::kStageTokens;
     static_assert(capacity > 0 && capacity <= Schedule::kBlockTokens);
     if (p.rows % Schedule::kBlockRows || p.k % Schedule::kBlockK ||
         (Schedule::kExactTokens && p.tokens != capacity))

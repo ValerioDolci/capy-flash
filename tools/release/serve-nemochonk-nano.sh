@@ -6,8 +6,9 @@
 # at a time. Needs about 60 GiB of free RAM. Several requests at once: NINFER_MAX_CONCURRENCY=3 with --spec off
 # --draft-tokens 0 (MTP verifies more columns per round there and serves less).
 # The expert CPU threads follow the machine (logged at startup); --expert-cpu-threads N sets them (the app's tuning).
-# One GPU (one id in NINFER_DEVICES): --tp 1 with smaller RAM caches (1 GiB of host KV, 2 host states), for 64 GB of RAM,
-# and one draft per round (more do not pay there).
+# One GPU (one id in NINFER_DEVICES): --tp 1 with a smaller RAM cache (1 GiB of host KV), for 64 GB of RAM, and one draft
+# per round (more do not pay there). The 8 host states (27 MiB each) hold the turn checkpoints of the retained
+# conversations: with fewer, a new conversation finds them all taken and its next turn reads its whole prompt again.
 # Environment overrides:
 #   NINFER_HOST (127.0.0.1)  NINFER_PORT (8080)  NINFER_DEVICES (0,1; one id = one GPU)  NINFER_MAX_CONTEXT (131072)
 #   NINFER_MAX_CONCURRENCY (1)  NINFER_MODEL_ID (nemochonk-nano: the `model` name requests must use)
@@ -20,7 +21,7 @@ artifact=$1; shift
 export LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 devices=${NINFER_DEVICES:-0,1}
 if [ "${devices#*,}" = "$devices" ]; then
-  placement=(--tp 1 --devices "$devices" --host-kv-mib 1024 --host-state-slots 2)
+  placement=(--tp 1 --devices "$devices" --host-kv-mib 1024 --host-state-slots 8)
   drafts=()
 else
   placement=(--tp 2 --devices "$devices" --host-kv-mib 4096 --host-state-slots 8)

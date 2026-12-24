@@ -1,4 +1,5 @@
-#include "runtime/engine/model_instance.h"
+#include "models/qwen3_5/instance.h"
+#include "runtime/engine/engine_options.h"
 
 #include "core/device.h"
 #include "runtime/engine/context_cache/context_cost.h"
@@ -139,11 +140,12 @@ int run(const Options& options) {
     engine.use_cuda_graph            = options.use_cuda_graph;
 
     engine = ninfer::runtime::normalize_engine_options(std::move(engine));
-    ninfer::DeviceContext device(options.device);
-    auto constructed = ninfer::runtime::construct_model(engine, device);
-    auto& frontend   = constructed.instance->frontend;
-    auto& program    = constructed.instance->program;
-    auto prompt      = frontend.prepare_tokens(seed, false);
+    ninfer::ExecutionContext ranks(engine.devices);
+    ninfer::DeviceContext& device = ranks.primary();
+    auto constructed              = qwen::construct_model(engine, ranks);
+    auto& frontend                = constructed.instance->frontend;
+    auto& program                 = constructed.instance->program;
+    auto prompt                   = frontend.prepare_tokens(seed, false);
     ninfer::runtime::ResolvedExecutionOptions execution;
     execution.requested_output_tokens = 1 + measured_rounds * (options.draft_tokens + 1);
     execution.allow_prefix_reuse      = false;

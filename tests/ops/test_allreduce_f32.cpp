@@ -502,6 +502,100 @@ int run_host_exchange_case(const char* label, std::int32_t ne0, std::int32_t ne1
     return buffers.verify(ec, label, oracle(a, b, std::ldexp(1.0, calls - 1)), true);
 }
 
+// The split-phase FP32 sum on two lanes over the column halves [0,split) and [split,ne1), `rounds`
+// times as a pass of prompt chunks issues them (begin A, begin B, finish A, begin A, ...), a 64 MB
+// memset skewing rank 1 before every begin: s = fl(a + b) after a half's first call, doubled
+// exactly by every later one.
+int run_split_f32_case(const char* label, std::int32_t ne0, std::int32_t ne1, std::int32_t split,
+                       int rounds, std::uint32_t seed, const ExecutionContext& ec,
+                       const ops::PeerEvents& host) {
+    const std::size_t count = static_cast<std::size_t>(ne0) * static_cast<std::size_t>(ne1);
+    const auto a            = make_partial(count, seed);
+    const auto b            = make_partial(count, seed + 1);
+    RankBuffers buffers(ec, ne0, ne1);
+    buffers.upload(ec, a, b);
+    std::array<std::array<Tensor, 2>, 2> partial, staging;
+    for (int rank = 0; rank < 2; ++rank) {
+        partial[0][rank] = buffers.partial_t[rank].slice(1, 0, split);
+        partial[1][rank] = buffers.partial_t[rank].slice(1, split, ne1 - split);
+        staging[0][rank] = buffers.staging_t[rank].slice(1, 0, split);
+        staging[1][rank] = buffers.staging_t[rank].slice(1, split, ne1 - split);
+    }
+    set_device(ec, 1);
+    DeviceBuffer skew(64u << 20);
+    synchronize_both(ec);
+    for (int round = 0; round <= rounds; ++round) {
+        for (int h = 0; h < 2; ++h) {
+            if (round > 0) { ops::allreduce_sum_f32_finish(partial[h], staging[h], ec, host, h); }
+            if (round == rounds) { continue; }
+            set_device(ec, 1);
+            cuda_check(cudaMemsetAsync(skew.p, round * 2 + h, skew.bytes, ec.dev[1]->stream),
+                       "skew memset");
+            ops::allreduce_sum_f32_begin(partial[h], staging[h], ec, host, h);
+        }
+    }
+    synchronize_both(ec);
+    return buffers.verify(ec, label, oracle(a, b, std::ldexp(1.0, rounds - 1)), false);
+}
+
+// allgather_halves, `calls` times back to back behind a 64 MB memset skewing rank 1: each rank
+// writes its half of an I32 [ne0,ne1] buffer (the other half holds a filler), and both ranks must
+// end with both halves of the last call.
+int run_allgather_case(const char* label, std::int32_t ne0, std::int32_t ne1, int calls,
+                       const ExecutionContext& ec, const ops::PeerEvents& events) {
+    const std::size_t count = static_cast<std::size_t>(ne0) * static_cast<std::size_t>(ne1);
+    std::array<std::unique_ptr<GuardedDeviceBuffer>, 2> buffer;
+    std::array<Tensor, 2> tensor;
+    std::vector<std::vector<std::int32_t>> value(static_cast<std::size_t>(calls));
+    std::vector<std::array<std::unique_ptr<GuardedDeviceBuffer>, 2>> half(value.size());
+    for (std::size_t call = 0; call < value.size(); ++call) {
+        value[call].resize(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            value[call][i] = static_cast<std::int32_t>((i * 2654435761U) ^ (call * 40503U));
+        }
+        for (int rank = 0; rank < 2; ++rank) {
+            set_device(ec, rank);
+            half[call][rank] = std::make_unique<GuardedDeviceBuffer>(count / 2 * 4);
+            half[call][rank]->copy_from_host(value[call].data() + rank * (count / 2),
+                                             count / 2 * 4);
+        }
+    }
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        buffer[rank] = std::make_unique<GuardedDeviceBuffer>(count * 4);
+        buffer[rank]->fill(0x5a);
+        tensor[rank] = Tensor(buffer[rank]->data(), DType::I32, {ne0, ne1});
+    }
+    set_device(ec, 1);
+    DeviceBuffer skew(64u << 20);
+    synchronize_both(ec);
+    for (std::size_t call = 0; call < value.size(); ++call) {
+        set_device(ec, 1);
+        cuda_check(cudaMemsetAsync(skew.p, static_cast<int>(call), skew.bytes, ec.dev[1]->stream),
+                   "skew memset");
+        for (int rank = 0; rank < 2; ++rank) {
+            set_device(ec, rank);
+            cuda_check(cudaMemcpyAsync(static_cast<std::byte*>(buffer[rank]->data()) +
+                                           rank * (count / 2 * 4),
+                                       half[call][rank]->data(), count / 2 * 4,
+                                       cudaMemcpyDeviceToDevice, ec.dev[rank]->stream),
+                       "half copy");
+        }
+        ops::allgather_halves(tensor, ec, events);
+    }
+    synchronize_both(ec);
+    int failures = 0;
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        const std::string rank_label = std::string(label) + " rank " + std::to_string(rank);
+        failures +=
+            verify_exact(rank_label.c_str(), from_device<std::int32_t>(buffer[rank]->data(), count),
+                         value.back());
+        failures += buffer[rank]->verify_guards(rank_label);
+    }
+    return failures;
+}
+
 // The BF16 allreduce_sum through the HostExchange, back to back, against the exact host oracle:
 // s = RNE_bf16(x0 + x1) after the first call, doubled (exactly) by every later call. The
 // driver-staged pull of the same calls is computed and reported, not counted: without peer access
@@ -1091,6 +1185,7 @@ int main(int argc, char** argv) {
     failures += run_eager_case("eager [17,3]", 17, 3, 109u, true, ec, events);
     failures += run_eager_case("eager [1]", 1, 1, 111u, true, ec, events);
     failures += run_rejections(ec, events);
+    failures += run_allgather_case("allgather halves staged [2048,64]", 2048, 64, 1, ec, events);
 
     // The Program's slot: [2560, K+1] FP32 at K = 3.
     ops::PeerMailbox mailbox(ec, static_cast<std::size_t>(kHidden) * 4 * 4);
@@ -1113,10 +1208,14 @@ int main(int argc, char** argv) {
                                   mailbox_events, &mailbox);
     failures += run_interleaved_case(ec, events, mailbox_events, mailbox);
 
-    {
+    // The receive legs as copies, then read by kernel (pairs without peer access; the same copies
+    // with it).
+    for (const bool by_kernel : {false, true}) {
+        if (by_kernel) { std::cout << "host exchange cases again, read by kernel\n"; }
         // Eager exchanges through pinned host buffers sized for [2560,64] FP32 (lanes: 64 BF16
         // columns). 4 KiB chunks: many chunks per call.
-        ops::HostExchange exchange(ec, exchange_capacity(kHidden * 64 * 4, kHidden * 64 * 2), 4096);
+        ops::HostExchange exchange(ec, exchange_capacity(kHidden * 64 * 4, kHidden * 64 * 2), 4096,
+                                   by_kernel);
         ops::PeerEvents host_events(ec);
         host_events.attach_host_exchange(&exchange);
         failures += run_eager_case("host exchange [2560]", kHidden, 1, 201u, true, ec, host_events);
@@ -1130,6 +1229,11 @@ int main(int argc, char** argv) {
                                                 209u, ec, events, host_events);
         failures += run_split_lane_case("split lanes bf16 [2560,96] 32+64 x3 + sum", kHidden, 96,
                                         32, 3, 213u, ec, host_events);
+        failures += run_split_f32_case("split lanes fp32 [2560,48] 16+32 x3", kHidden, 48, 16, 3,
+                                       219u, ec, host_events);
+        failures +=
+            run_allgather_case("allgather halves [2048,64] x3", 2048, 64, 3, ec, host_events);
+        failures += run_allgather_case("allgather halves [1,6]", 1, 6, 2, ec, host_events);
         if (ops::allreduce_sum_split_available(ec, events)) {
             std::cerr << "split all-reduce available without a host exchange\n";
             ++failures;
@@ -1140,7 +1244,8 @@ int main(int argc, char** argv) {
                                       false, ec, host_events, nullptr);
         // Default chunk (8 MiB), a prefill-sized partial: [2560,1024] FP32 = 10 MiB, two chunks;
         // lanes of [2560,1024] BF16.
-        ops::HostExchange wide(ec, exchange_capacity(kHidden * 1024 * 4, kHidden * 1024 * 2));
+        ops::HostExchange wide(ec, exchange_capacity(kHidden * 1024 * 4, kHidden * 1024 * 2),
+                               ops::HostExchange::kChunkBytes, by_kernel);
         ops::PeerEvents wide_events(ec);
         wide_events.attach_host_exchange(&wide);
         failures += run_host_exchange_case("host exchange 8 MiB chunks [2560,1024] x3", kHidden,

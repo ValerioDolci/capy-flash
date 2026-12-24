@@ -24,9 +24,13 @@
 // 1 + min(mean, extent) tokens, extent the drafts the round verifies of the row, against one token
 // per row of an ordinary step, at the costs of that many rows; a probe waits until every row's
 // ordinary steps cover its expected loss.
+//
+// With --adaptive-draft N the lane also chooses the drafter's block of its rounds alone, K drafts
+// or N: N while a second mean of the accepted drafts, which follows the text faster, is high.
 
 #include "models/glimmer/program/drafter_costs.h"
 #include "models/glimmer/program/drafter_tuning.h"
+#include "models/glimmer/program/speculative/width.h"
 
 #include <cstdint>
 #include <span>
@@ -57,6 +61,14 @@ public:
     [[nodiscard]] static bool choose(std::span<const Row> rows, std::uint32_t frontier,
                                      const StepCosts& costs);
 
+    // What a token and one more verified draft are worth to the lane at `frontier`: the time per
+    // token of the better of a round and an ordinary step, and the draft's column.
+    [[nodiscard]] speculative::WidthPrice price(std::uint32_t frontier,
+                                                const StepCosts& costs) const noexcept;
+
+    // Whether a round of this lane alone drafts the N tokens of --adaptive-draft, not K.
+    [[nodiscard]] bool deep() const noexcept { return fast_ >= tuning::kDeepMean; }
+
     // After a round that accepted `accepted` drafts.
     void observe(std::uint32_t accepted);
     // After a round that may have verified fewer drafts than a round of this lane alone, `extent`:
@@ -75,7 +87,8 @@ private:
     void average(double accepted);
 
     double mean_          = kPriorMean;
-    std::uint32_t seen_   = kPriorRounds; // rounds the mean holds, the prior's included
+    double fast_          = tuning::kFastPrior; // the block's mean
+    std::uint32_t seen_   = kPriorRounds;       // rounds the mean holds, the prior's included
     std::uint32_t rounds_ = 0;
     std::uint32_t steps_  = 0;
     double plain_ms_      = 0.0;   // milliseconds of ordinary steps since the last round

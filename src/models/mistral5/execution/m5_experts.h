@@ -13,7 +13,7 @@
 // Backends:
 //   * M5ResidentExperts - every routed expert of the GPU's partition resident in device memory.
 //   * M5OffloadExperts (default) - per layer, inside the round's CUDA Graph: right after the
-//     router the layer's routing and input go to the CPU through ops::host::HostRelu2Mailbox
+//     router the layer's routing and input go to the CPU through ops::host::HostMoeMailbox
 //     (stream memory operations, no SM held); the GPU runs ops::moe_slots_relu2 over the experts
 //     resident in a device slot cache (ExpertCache, slot table read in the kernel) while the CPU
 //     computes the routed experts the table does not hold (ops::host::HostRelu2Executor); the CPU
@@ -46,7 +46,7 @@
 #include "core/weight_view.h"
 #include "ninfer/ops/moe_relu2.h"
 #include "ninfer/types.h"
-#include "ops/host_relu2/host_relu2_mailbox.h"
+#include "ops/host_moe/host_moe_mailbox.h"
 
 #include <cuda_runtime.h>
 
@@ -169,6 +169,23 @@ public:
         (void)columns, (void)begin, (void)prompt_tokens;
     }
 
+    // Several prompt chunks run as one pass (Forward::run_pass): one window, every layer called
+    // once per chunk in the chunks' order before the next layer, so the layer's experts are copied
+    // once. prompt_pass_chunks: how many chunks of up to `columns` columns one pass can hold now;
+    // prepare_pass replaces prepare_prompt and takes the width of each chunk.
+    [[nodiscard]] virtual std::int32_t prompt_pass_chunks(std::int32_t columns) const noexcept {
+        (void)columns;
+        return 1;
+    }
+
+    virtual void prepare_pass(std::span<const std::int32_t> columns, std::int64_t begin,
+                              std::int64_t prompt_tokens) {
+        for (const std::int32_t c : columns) {
+            prepare_prompt(c, begin, prompt_tokens);
+            begin += c;
+        }
+    }
+
     [[nodiscard]] virtual std::int32_t prompt_arena_columns() const noexcept {
         return std::numeric_limits<std::int32_t>::max();
     }
@@ -249,6 +266,10 @@ inline constexpr std::int32_t kM5StreamCopyGroups = 2;
 // plan: the expert kernels' FP32 partials are summed in another order.
 inline constexpr std::int32_t kM5StreamAheadColumns = 4096;
 
+// Columns of one pass of prompt chunks at most (M5RoutedExperts::prepare_pass): the widest prefill
+// step, so a pass keeps the steps of progress and cancellation.
+inline constexpr std::int32_t kM5PassColumns = 32768;
+
 class M5ResidentExperts final : public M5RoutedExperts {
 public:
     // Program-owned device memory of one rank: four planar slot arrays (plane q of slot s at
@@ -302,7 +323,7 @@ struct M5OffloadOptions {
     std::int32_t elastic_columns = 0;
     std::int32_t cpu_threads; // host expert threads, spread over the CCDs
     // RoutedExpertOptions::cpus: the executor's CPUs in place of cpu_threads spread over the
-    // CCDs; empty = NINFER_HOST_MOE_CPUS or the spread (ops::host::HostRelu2MailboxConfig).
+    // CCDs; empty = NINFER_HOST_MOE_CPUS or the spread (ops::host::HostMoeMailboxConfig).
     std::vector<int> cpus;
     std::int32_t insert_cap; // insertions per layer per decode window (0 = no cap)
     double admit_threshold;  // > 0: decayed-frequency admission into a full layer
@@ -360,9 +381,21 @@ struct M5OffloadOptions {
     // (reclaimed and refilled before the first decode window, as the ring). 0 = off.
     std::int32_t base_chunk             = 0;
     std::int64_t prompt_workspace_bytes = 0;
-    // Per planned chunk width (ascending, last = the widest) the workspace it needs; a chunk
-    // borrows the layers of the narrowest planned width >= its columns.
-    std::vector<std::pair<std::int32_t, std::int64_t>> prompt_workspace_steps;
+
+    // Per planned chunk width (ascending, last = the widest) the workspace it needs, and what each
+    // further chunk of a pass adds to it; a chunk borrows the layers of the narrowest planned width
+    // >= its columns.
+    struct PromptWorkspaceStep {
+        std::int32_t columns          = 0;
+        std::int64_t bytes            = 0;
+        std::int64_t pass_chunk_bytes = 0;
+    };
+
+    std::vector<PromptWorkspaceStep> prompt_workspace_steps;
+    // Chunks of one pass at most (1 = every chunk alone; at tp 2 kPassOverlapChunks), and their
+    // columns together (the routing log of a layer holds them, 40 bytes a column).
+    std::int32_t prompt_pass_chunks;
+    std::int32_t prompt_pass_columns = kM5PassColumns;
     // The first `boost_windows` decode windows after a prompt insert up to `boost_cap`
     // experts per layer per GPU instead of insert_cap: the prompt's residency predicts the
     // decode's routing poorly (agentic turns: 10-30 % hits at the first window), and the
@@ -530,6 +563,9 @@ public:
 
     void prepare_prompt(std::int32_t columns, std::int64_t begin,
                         std::int64_t prompt_tokens) override;
+    [[nodiscard]] std::int32_t prompt_pass_chunks(std::int32_t columns) const noexcept override;
+    void prepare_pass(std::span<const std::int32_t> columns, std::int64_t begin,
+                      std::int64_t prompt_tokens) override;
     void exchanged(std::int32_t layer, cudaStream_t stream) override;
 
     void set_wait_prefetch(std::span<const ops::PeerL2Range> ranges) override {
@@ -696,7 +732,7 @@ private:
     }
 
     void observe_layer(std::int32_t layer);
-    // Throws when the host expert executor has failed (HostRelu2Mailbox::failed).
+    // Throws when the host expert executor has failed (HostMoeMailbox::failed).
     void require_executor() const;
     // Decode calls timed before --miss-split calibrate fits the CPU cost line.
     static constexpr std::int64_t kSplitCalibrationCalls = 4096;
@@ -739,8 +775,12 @@ private:
     // took elastic columns) keeps it. save_residency: the same without marking the layers lent.
     void save_lent_residency(std::int32_t first, std::int32_t count);
     void save_residency(std::int32_t first, std::int32_t count);
-    // Lent workspace layers a prompt chunk of `columns` needs.
-    [[nodiscard]] std::int32_t workspace_layers_for(std::int32_t columns) const noexcept;
+    // Lent workspace layers a pass of `chunks` prompt chunks of up to `columns` columns needs, with
+    // the ring in elastic columns (`column_ring`) or in the last Text layers.
+    [[nodiscard]] std::int32_t workspace_layers_for(std::int32_t columns, std::int32_t chunks,
+                                                    bool column_ring) const noexcept;
+    // Whether the open window's calls of Text layer `layer` have all logged their routing.
+    [[nodiscard]] bool layer_logged(std::int32_t layer) const;
     // Routing-log offset of a publish of `tokens` columns of `layer` (0 for the Text layers;
     // the calls of a later layer in one execution append, wrapping at the log's length).
     std::int32_t log_offset(std::int32_t layer, std::int32_t tokens);
@@ -767,7 +807,7 @@ private:
     std::vector<M5ExpertBank> device_banks_; // the pool as slots
     std::unique_ptr<expert_cache::ExpertCache> cache_;
     std::vector<std::int32_t> prompt_rank_; // warm start: [layers * 512] rank in the targets
-    std::unique_ptr<ops::host::HostRelu2Mailbox> mailbox_;
+    std::unique_ptr<ops::host::HostMoeMailbox> mailbox_;
     std::vector<expert_cache::Routed> routed_;
 
     // Window state.
@@ -817,6 +857,17 @@ private:
     std::int32_t workspace_layers_ = 0;
     std::array<std::int32_t, 2> wide_columns_{};
     std::int32_t prompt_columns_ = 0;
+
+    // The prepared or open window's pass: its chunks, their columns together, and on each GPU the
+    // calls of each Text layer so far and the columns they had.
+    struct LayerCalls {
+        std::int32_t calls   = 0;
+        std::int32_t columns = 0;
+    };
+
+    std::int32_t pass_chunks_  = 1;
+    std::int32_t pass_columns_ = 0;
+    std::array<std::vector<LayerCalls>, 2> pass_calls_;
     std::array<bool, 2> lend_waited_{};
     std::array<std::byte*, 4> peer_pool_{};
     std::array<int, 2> device_ids_{};

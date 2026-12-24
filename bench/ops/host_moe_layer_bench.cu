@@ -564,8 +564,8 @@ void run_probe(const Args& a, const Bank& bank) {
     const auto all = spread_cpus(a.threads + 1);
     cfg.cpus.assign(all.begin() + 1, all.end()); // the echo thread keeps all[0]
     cfg.trace_capacity = static_cast<std::int64_t>(L) * (a.warmup + a.replays);
-    HostMoeMailbox mailbox(cfg,
-                           std::vector<HostExpertLayer>(static_cast<std::size_t>(L), bank.layer));
+    HostMoeMailbox mailbox(cfg, host_moe_service(std::vector<HostExpertLayer>(
+                                    static_cast<std::size_t>(L), bank.layer)));
     const int xv = T * H / 8, pv = T * H / 4;
     for (int v = 0; v < 14; ++v) {
         cudaGraph_t g;
@@ -1001,8 +1001,8 @@ void run_graph(const Args& a, const Bank& bank, bool calib_only) {
     cfg.hidden = H, cfg.intermediate = I;
     cfg.cpus           = spread_cpus(a.threads);
     cfg.trace_capacity = L * 4;
-    HostMoeMailbox mailbox(cfg,
-                           std::vector<HostExpertLayer>(static_cast<std::size_t>(L), bank.layer));
+    HostMoeMailbox mailbox(cfg, host_moe_service(std::vector<HostExpertLayer>(
+                                    static_cast<std::size_t>(L), bank.layer)));
 
     const std::size_t nx = static_cast<std::size_t>(L) * T * H,
                       nr = static_cast<std::size_t>(L) * T * TOPK;

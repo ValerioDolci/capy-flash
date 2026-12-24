@@ -8,9 +8,9 @@
 #include "ops/common/math.h"
 #include "ops/gdn_input_proj/gdn_conv.cuh"
 #include "ops/gdn_input_proj/gdn_projected_conv.h"
-#include "ops/linear/q4/q4_simt_launch.cuh"
+#include "ops/linear/rowsplit/rowsplit_simt_launch.cuh"
 #include "ops/linear/q4/q4_gemv_launch.cuh"
-#include "ops/linear/q5/q5_simt_launch.cuh"
+#include "ops/linear/q5/q5_direct_simt_launch.cuh"
 #include "ops/linear/q5/q5_gemv_launch.cuh"
 
 #include <cuda_bf16.h>
@@ -29,8 +29,8 @@ constexpr int kQkRows      = kQueryRows + kKeyRows;
 constexpr int kChannels    = kQkRows + kValueRows;
 constexpr int kValueOffset = kQkRows;
 
-using Q4ScheduleT4 = Q4A16SimtSchedule<8, 4, 1, 16, 2, Cache::ca, 1, true>;
-using Q4ScheduleT8 = Q4A16SimtSchedule<8, 8, 1, 16, 2, Cache::ca, 1, true>;
+using Q4ScheduleT4 = RowSplitA16SimtSchedule<Q4RowSplit, 8, 4, 1, 16, 2, Cache::ca, 1, true>;
+using Q4ScheduleT8 = RowSplitA16SimtSchedule<Q4RowSplit, 8, 8, 1, 16, 2, Cache::ca, 1, true>;
 
 enum class PdlOrder {
     Q4ThenQ5,
@@ -123,7 +123,7 @@ template <class Publish, bool TriggerPdl, bool JoinPdl, bool Dependent>
 void launch_q4_t1(const Tensor& x, const Weight& qk_weight,
                   const GdnConvEpilogue<Publish>& qk_epilogue, Tensor& query, cudaStream_t stream) {
     launch_q4_a16_gemv<q4_instances::GemvR1W8K5120, TriggerPdl, JoinPdl, Dependent>(
-        q4_linear_operands(x, qk_weight),
+        rowsplit_linear_operands<Q4RowSplit>(x, qk_weight),
         LinearBf16Output{static_cast<__nv_bfloat16*>(query.data), query.ne[0]},
         Q4GdnDecodeEpilogue<Publish>{qk_epilogue}, stream);
 }
@@ -132,7 +132,8 @@ template <class Publish, bool TriggerPdl, bool JoinPdl, bool Dependent>
 void launch_q5_t1(const Tensor& x, const Weight& value_z_weight,
                   const GdnConvEpilogue<Publish>& value_epilogue, Tensor& z, cudaStream_t stream) {
     launch_q5_a16_gemv<q5_instances::GemvR16W1G16S2XK5120, TriggerPdl, JoinPdl, Dependent>(
-        q5_linear_operands(x, value_z_weight), Q5GdnZOutput{static_cast<__nv_bfloat16*>(z.data)},
+        rowsplit_linear_operands<Q5RowSplit>(x, value_z_weight),
+        Q5GdnZOutput{static_cast<__nv_bfloat16*>(z.data)},
         Q5GdnProjectionEpilogue<1, Publish>{value_epilogue}, stream);
 }
 
@@ -141,8 +142,8 @@ template <int Tokens, class Q4Schedule, class Publish, bool TriggerPdl, bool Joi
 void launch_q4_simt(const Tensor& x, const Weight& qk_weight,
                     const GdnConvEpilogue<Publish>& qk_epilogue, Tensor& query,
                     cudaStream_t stream) {
-    launch_q4_a16_simt<Q4Schedule, TriggerPdl, JoinPdl, Dependent>(
-        q4_linear_operands(x, qk_weight),
+    launch_rowsplit_a16_simt<Q4Schedule, TriggerPdl, JoinPdl, Dependent>(
+        rowsplit_linear_operands<Q4RowSplit>(x, qk_weight),
         LinearBf16Output{static_cast<__nv_bfloat16*>(query.data), query.ne[0]},
         Q4GdnSmallTEpilogue<Tokens, Publish>{qk_epilogue}, stream);
 }
@@ -157,7 +158,8 @@ void launch_q5_small_t(const Tensor& x, const Weight& value_z_weight,
     using Schedule =
         Q5A16DirectSimtSchedule<kRows, Tokens, kWarps, 16 / kWarps, kMinBlocks, kHidden, true>;
     launch_q5_a16_direct_simt<Schedule, TriggerPdl, JoinPdl, Dependent>(
-        q5_linear_operands(x, value_z_weight), Q5GdnZOutput{static_cast<__nv_bfloat16*>(z.data)},
+        rowsplit_linear_operands<Q5RowSplit>(x, value_z_weight),
+        Q5GdnZOutput{static_cast<__nv_bfloat16*>(z.data)},
         Q5GdnProjectionEpilogue<Tokens, Publish>{value_epilogue}, stream);
 }
 

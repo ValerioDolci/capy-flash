@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/device_scope.h"
+#include "core/host_sampler.h"
 #include "core/layout.h"
 #include "models/inkling2/draft/dflash2.h"
 #include "models/inkling2/draft/draft.h"
@@ -17,6 +18,7 @@
 #include "models/inkling2/program/speculative/round.h"
 #include "models/inkling2/program/vision_control.h"
 #include "models/inkling2/state/visit_state.h"
+#include "models/lanes/logit_columns.h"
 #include "models/load_options.h"
 #include "ninfer/ops/allreduce.h"
 #include "core/decode_graph.h"
@@ -37,7 +39,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace ninfer::models::inkling2::detail {
@@ -48,6 +49,9 @@ namespace exec = execution;
 // Logit columns of one scoring call: the logits come back to the Host in FP32 after the soft cap,
 // so a column costs 4 bytes per vocabulary row of Host traffic and of device buffer.
 constexpr std::int32_t kScoreColumns = 64;
+
+// The host sampler of a row (core/host_sampler.h): at most 20 tokens, one uniform per position.
+constexpr HostSamplerRule kHostSampler{20, HostDraw::InverseCdf};
 
 // The mailbox slot of the captured decode step's all-reduces (one token's partial sums).
 constexpr std::size_t kMailboxSlotBytes = std::size_t{16} << 10;
@@ -63,79 +67,6 @@ constexpr std::size_t kRowsGraphAllowanceBytes = std::size_t{6} << 20;
 constexpr std::size_t kRoundAllowanceBytes = std::size_t{32} << 20;
 
 [[nodiscard]] std::size_t at(int rank) { return static_cast<std::size_t>(rank); }
-
-// Counter-based uniform draw in [0, 1) keyed by (seed, position): no state, the same draw for the
-// same request position.
-[[nodiscard]] double uniform(std::uint64_t seed, std::uint32_t position) noexcept {
-    std::uint64_t z = seed ^ (0x9e3779b97f4a7c15ULL * (std::uint64_t(position) + 1U));
-    z               = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-    z               = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
-    z ^= z >> 31U;
-    return double(z >> 11U) * (1.0 / 9007199254740992.0);
-}
-
-// The sampling contract of ops::sample (ninfer/ops/sampling.h) over Host FP32 logits: penalties,
-// then the top_k best (lower id first on ties), weights exp((v - max) / temperature), min_p, top_p,
-// one draw.
-[[nodiscard]] TokenId sample_host(std::span<const float> logits,
-                                  const ResolvedSamplingParameters& sampling,
-                                  std::span<const TokenId> generated, std::uint32_t position) {
-    std::unordered_map<TokenId, std::uint32_t> counts;
-    if (sampling.presence_penalty != 0.0F || sampling.frequency_penalty != 0.0F) {
-        for (const TokenId id : generated) { ++counts[id]; }
-    }
-    const auto adjusted = [&](std::size_t v) {
-        float value = logits[v];
-        if (!counts.empty()) {
-            if (const auto found = counts.find(static_cast<TokenId>(v)); found != counts.end()) {
-                value -=
-                    sampling.presence_penalty + sampling.frequency_penalty * float(found->second);
-            }
-        }
-        return value;
-    };
-    const std::size_t k = std::size_t(std::clamp(sampling.top_k <= 0 ? 20 : sampling.top_k, 1, 20));
-    std::vector<std::pair<float, TokenId>> best;
-    best.reserve(k + 1);
-    for (std::size_t v = 0; v < logits.size(); ++v) {
-        const float value = adjusted(v);
-        if (!std::isfinite(value)) { continue; }
-        if (best.size() == k && value <= best.back().first) { continue; }
-        auto where = std::upper_bound(best.begin(), best.end(), value,
-                                      [](float x, const auto& item) { return x > item.first; });
-        best.insert(where, {value, static_cast<TokenId>(v)});
-        if (best.size() > k) { best.pop_back(); }
-    }
-    if (best.empty()) { throw std::runtime_error("sampling found no finite logit"); }
-    if (sampling.temperature <= 0.0F) { return best.front().second; }
-    std::vector<double> weights(best.size());
-    for (std::size_t i = 0; i < best.size(); ++i) {
-        weights[i] = std::exp(double(best[i].first - best.front().first) / sampling.temperature);
-    }
-    const double total = std::accumulate(weights.begin(), weights.end(), 0.0);
-    std::size_t keep   = weights.size();
-    if (sampling.min_p > 0.0F) {
-        while (keep > 1 && weights[keep - 1] < sampling.min_p * weights[0]) { --keep; }
-    }
-    if (sampling.top_p < 1.0F) {
-        double cumulative = 0.0;
-        for (std::size_t i = 0; i < keep; ++i) {
-            cumulative += weights[i];
-            if (cumulative >= sampling.top_p * total) {
-                keep = i + 1;
-                break;
-            }
-        }
-    }
-    const double kept =
-        std::accumulate(weights.begin(), weights.begin() + std::ptrdiff_t(keep), 0.0);
-    double draw = uniform(sampling.seed, position) * kept;
-    for (std::size_t i = 0; i < keep; ++i) {
-        draw -= weights[i];
-        if (draw < 0.0) { return best[i].second; }
-    }
-    return best[keep - 1].second;
-}
 
 // The byte ranges of a rank's visit state that an anchor image keeps: the local rings (one
 // contiguous range, planned first) and the convolution tails with the batch row (the reset range).
@@ -262,6 +193,9 @@ public:
         logits_mem_         = std::make_unique<DeviceBuffer>(V * std::size_t(max_logits_) * 2);
         capped_mem_         = std::make_unique<DeviceBuffer>(V * std::size_t(max_logits_) * 4);
         argmax_mem_         = std::make_unique<DeviceBuffer>(std::size_t(lanes_) * 4);
+        host_columns_       = std::make_unique<lanes::LogitColumns>(
+            execution_.dev[0]->device, stream(0), std::int32_t(V),
+            std::int32_t(std::max(lanes_, layout_.draft_tokens + 1U)), kHostSampler, "Inkling 2");
         if (layout_.draft_tokens > 0) { create_drafter(); }
         prepare();
     }
@@ -320,14 +254,16 @@ public:
         return drafter_ && (lanes_ == 1 || owner_ == std::int32_t(lane));
     }
 
-    std::vector<TokenId> decode_rows(std::span<const std::uint32_t> lanes,
-                                     std::span<const TokenId> tokens,
-                                     std::span<const std::uint32_t> positions,
-                                     std::span<const ResolvedSamplingParameters* const> select,
-                                     std::span<const std::span<const TokenId>> generated) override {
+    std::vector<TokenId>
+    decode_rows(std::span<const std::uint32_t> lanes, std::span<const TokenId> tokens,
+                std::span<const std::uint32_t> positions,
+                std::span<const ResolvedSamplingParameters* const> select,
+                std::span<const std::span<const TokenId>> generated,
+                std::span<runtime::RowConstraint* const> constraints = {}) override {
         const std::size_t B = lanes.size();
         if (B == 0 || B > lanes_ || tokens.size() != B || positions.size() != B ||
-            select.size() != B || generated.size() != B) {
+            select.size() != B || generated.size() != B ||
+            (!constraints.empty() && constraints.size() != B)) {
             throw std::logic_error("Inkling 2 decode rows are invalid");
         }
         for (std::size_t b = 0; b < B; ++b) {
@@ -388,24 +324,26 @@ public:
             ++pending_columns_;
             pending_width_ = std::max(pending_width_, pending_columns_);
         }
-        // The rows' tokens: the device argmax for greedy rows without penalties, sample_host over
-        // the row's soft-capped logits otherwise.
+        // The rows' tokens: the device argmax for greedy rows without penalties when the row's
+        // constraint admits it, the host sampler over the row's soft-capped logits otherwise.
         const ScopedCurrentDevice scope(execution_.dev[0]->device);
         const auto V = static_cast<std::int32_t>(config_.unpadded_vocab_size);
         logits_      = Tensor(logits_mem_->p, DType::BF16, {V, rows});
         capped_      = Tensor(capped_mem_->p, DType::FP32, {V, rows});
         std::vector<TokenId> chosen(B), out(B);
         CUDA_CHECK(cudaMemcpy(chosen.data(), argmax_mem_->p, B * 4, cudaMemcpyDeviceToHost));
-        std::vector<float> host;
+        host_columns_->bind(capped_);
         for (std::size_t b = 0; b < B; ++b) {
-            const std::size_t i = order[b];
-            out[i]              = chosen[b];
-            if (!host_choice(*select[i])) { continue; }
-            host.resize(std::size_t(V));
-            CUDA_CHECK(cudaMemcpy(host.data(),
-                                  static_cast<const float*>(capped_mem_->p) + b * std::size_t(V),
-                                  host.size() * 4, cudaMemcpyDeviceToHost));
-            out[i] = sample_host(host, *select[i], generated[i], positions[i]);
+            const std::size_t i                = order[b];
+            out[i]                             = chosen[b];
+            runtime::RowConstraint* constraint = constraints.empty() ? nullptr : constraints[i];
+            if (constraint != nullptr) { constraint->fill({}, std::size_t(V)); }
+            if (!host_choice(*select[i]) &&
+                (constraint == nullptr || constraint->admit({&out[i], 1}))) {
+                continue;
+            }
+            out[i] = host_columns_->draw(std::int32_t(b), *select[i], generated[i], positions[i],
+                                         runtime::admitted(constraint, 0));
         }
         return out;
     }
@@ -431,8 +369,8 @@ public:
 
     std::vector<TokenId> speculate(std::uint32_t lane, TokenId anchor, std::uint32_t frontier,
                                    std::uint32_t extent, const ResolvedSamplingParameters& select,
-                                   std::span<const TokenId> generated,
-                                   SpeculativeBackend drafter) override {
+                                   std::span<const TokenId> generated, SpeculativeBackend drafter,
+                                   runtime::RowConstraint* constraint = nullptr) override {
         require_lane(lane);
         if (!drafts(lane) || extent > layout_.draft_tokens ||
             frontier + layout_.draft_tokens + 1U > layout_.capacity) {
@@ -475,27 +413,19 @@ public:
         fed_synced_                          = false;
         const speculative::VerifyEgress& out = round->egress();
         pending_columns_                     = out.count;
-        if (!host_choice(select)) {
-            return {out.licensed.begin(), out.licensed.begin() + out.count};
+        const std::size_t V                  = config_.unpadded_vocab_size;
+        const std::span<const TokenId> own(out.licensed.data(), std::size_t(out.count));
+        if (constraint != nullptr) { constraint->fill({out.drafts.data(), extent}, V); }
+        if (!host_choice(select) && (constraint == nullptr || constraint->admit(own))) {
+            return {own.begin(), own.end()};
         }
-        // The Host sampler, column by column, on the soft-capped logits of the columns verified.
-        const std::size_t V = config_.unpadded_vocab_size;
-        if (!sampled_) {
-            sampled_ = std::make_unique<PinnedHostBuffer>(
-                V * (std::size_t(layout_.draft_tokens) + 1U) * sizeof(float));
-        }
-        const std::span<const float> host(static_cast<const float*>(sampled_->data()),
-                                          V * (std::size_t(extent) + 1U));
-        {
-            const ScopedCurrentDevice scope(execution_.dev[0]->device);
-            CUDA_CHECK(cudaMemcpy(sampled_->data(), round->capped().data, host.size() * 4,
-                                  cudaMemcpyDeviceToHost));
-        }
+        // The host sampler, column by column, on the soft-capped logits of the columns verified.
+        host_columns_->bind(round->capped().slice(1, 0, std::int32_t(extent) + 1));
         std::vector<TokenId> history(generated.begin(), generated.end());
         std::vector<TokenId> taken;
         for (std::uint32_t j = 0; j <= extent; ++j) {
-            const TokenId token =
-                sample_host(host.subspan(std::size_t(j) * V, V), select, history, frontier + j);
+            const TokenId token = host_columns_->draw(
+                std::int32_t(j), select, history, frontier + j, runtime::admitted(constraint, j));
             taken.push_back(token);
             if (j == extent || token != out.drafts[j]) { break; }
             history.push_back(token);
@@ -519,13 +449,34 @@ public:
 
     std::optional<TokenId> prefill(std::uint32_t lane, std::span<const TokenId> tokens,
                                    std::uint32_t position, const ResolvedSamplingParameters* select,
-                                   const vision::Chunk* vision) override {
+                                   const vision::Chunk* vision, runtime::RowConstraint* constraint,
+                                   PromptEnd* end) override {
         require_lane(lane);
         bind(lane);
-        run(tokens, position, select != nullptr ? 1 : 0, select != nullptr && host_choice(*select),
+        run(tokens, position, select != nullptr ? 1 : 0,
+            select != nullptr && (host_choice(*select) || constraint != nullptr || end != nullptr),
             drafts(lane), vision);
         if (select == nullptr) { return std::nullopt; }
-        return choose(*select, {}, position + std::uint32_t(tokens.size()) - 1U);
+        const std::uint32_t frontier = position + std::uint32_t(tokens.size());
+        if (end == nullptr) { return choose(*select, {}, frontier - 1U, false, constraint); }
+        end->argmax   = argmax_of_last();
+        end->logits   = capped_of_last();
+        end->frontier = frontier;
+        return choose(*end, *select, constraint);
+    }
+
+    TokenId choose(const PromptEnd& end, const ResolvedSamplingParameters& select,
+                   runtime::RowConstraint* constraint) override {
+        if (end.frontier == 0 || end.logits.size() != config_.unpadded_vocab_size) {
+            throw std::logic_error("Inkling 2 execution: no logits after the prompt");
+        }
+        if (constraint != nullptr) { constraint->fill({}, config_.unpadded_vocab_size); }
+        if (!host_choice(select) &&
+            (constraint == nullptr || constraint->admit({&end.argmax, 1}))) {
+            return end.argmax;
+        }
+        return sample_host(end.logits, select, {}, end.frontier - 1U, kHostSampler,
+                           runtime::admitted(constraint, 0));
     }
 
     std::unique_ptr<vision::PrefillSession>
@@ -558,8 +509,8 @@ public:
     }
 
     TokenId decode(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
-                   const ResolvedSamplingParameters& select,
-                   std::span<const TokenId> generated) override {
+                   const ResolvedSamplingParameters& select, std::span<const TokenId> generated,
+                   runtime::RowConstraint* constraint = nullptr) override {
         require_lane(lane);
         // A lane the drafter does not follow decodes one token as a row of its own, unfed.
         if (tokens.size() == 1 && drafter_ && !drafts(lane)) {
@@ -567,16 +518,18 @@ public:
             return decode_rows(std::span<const std::uint32_t>(&lane, 1), tokens,
                                std::span<const std::uint32_t>(&position, 1),
                                std::span<const ResolvedSamplingParameters* const>(&row, 1),
-                               std::span<const std::span<const TokenId>>(&generated, 1))
+                               std::span<const std::span<const TokenId>>(&generated, 1),
+                               std::span<runtime::RowConstraint* const>(&constraint, 1))
                 .front();
         }
         bind(lane);
         if (tokens.size() == 1 && (layout_.cuda_graph || paired_drafters())) {
             replay(tokens.front(), position);
-            return choose(select, generated, position, true);
+            return choose(select, generated, position, true, constraint);
         }
-        run(tokens, position, 1, host_choice(select), drafts(lane));
-        return choose(select, generated, position + std::uint32_t(tokens.size()) - 1U);
+        run(tokens, position, 1, host_choice(select) || constraint != nullptr, drafts(lane));
+        return choose(select, generated, position + std::uint32_t(tokens.size()) - 1U, false,
+                      constraint);
     }
 
     std::vector<float> score(std::span<const TokenId> tokens, std::uint32_t first_target) override {
@@ -1018,6 +971,7 @@ private:
         owner_ = drafter_ ? 0 : -1;
         run(block, 0, std::min<std::int32_t>(max_logits_, std::int32_t(width)), true, true);
         (void)choose(greedy, {}, width - 1U);
+        (void)choose({.temperature = 1.0F}, {}, width - 1U);
         const std::array<TokenId, 1> next{0};
         (void)decode(0, next, width, greedy, {});
         // The speculative round's graph, captured here like the decode step's.
@@ -1287,37 +1241,56 @@ private:
         drafter_->commit(counts);
     }
 
+    // The argmax of the last column of the BF16 logits, and that column of the soft-capped FP32
+    // logits on the Host.
+    [[nodiscard]] TokenId argmax_of_last() {
+        const ScopedCurrentDevice scope(execution_.dev[0]->device);
+        const auto V = static_cast<std::int32_t>(config_.unpadded_vocab_size);
+        Tensor last  = logits_.slice(1, logits_.ne[1] - 1, 1).view({V, 1});
+        Tensor out(argmax_mem_->p, DType::I32, {1});
+        ops::argmax(last, out, V, stream(0));
+        CUDA_CHECK(cudaStreamSynchronize(stream(0)));
+        TokenId id = 0;
+        CUDA_CHECK(cudaMemcpy(&id, argmax_mem_->p, 4, cudaMemcpyDeviceToHost));
+        return id;
+    }
+
+    [[nodiscard]] std::vector<float> capped_of_last() const {
+        const ScopedCurrentDevice scope(execution_.dev[0]->device);
+        std::vector<float> host(config_.unpadded_vocab_size);
+        const std::size_t column = std::size_t(capped_.ne[1] - 1) * host.size();
+        CUDA_CHECK(cudaMemcpy(host.data(), static_cast<const float*>(capped_mem_->p) + column,
+                              host.size() * 4, cudaMemcpyDeviceToHost));
+        return host;
+    }
+
     // The token of the last logit column: argmax of the BF16 logits for a greedy row without
-    // penalties (the soft cap is monotone), otherwise sample_host over the soft-capped FP32 logits.
+    // penalties (the soft cap is monotone) when `constraint` admits it, otherwise the host sampler
+    // over the soft-capped FP32 logits.
     // `replayed`: the captured step already wrote the argmax and the soft-capped logits.
     [[nodiscard]] TokenId choose(const ResolvedSamplingParameters& sampling,
                                  std::span<const TokenId> generated, std::uint32_t position,
-                                 bool replayed = false) {
+                                 bool replayed                      = false,
+                                 runtime::RowConstraint* constraint = nullptr) {
         const ScopedCurrentDevice scope(execution_.dev[0]->device);
         const auto V = static_cast<std::int32_t>(config_.unpadded_vocab_size);
+        if (constraint != nullptr) { constraint->fill({}, std::size_t(V)); }
         if (replayed) {
             logits_ = Tensor(logits_mem_->p, DType::BF16, {V, 1});
             capped_ = Tensor(capped_mem_->p, DType::FP32, {V, 1});
         }
-        if (!host_choice(sampling) && replayed) {
-            TokenId id = 0;
-            CUDA_CHECK(cudaMemcpy(&id, argmax_mem_->p, 4, cudaMemcpyDeviceToHost));
-            return id;
-        }
         if (!host_choice(sampling)) {
-            Tensor last = logits_.slice(1, logits_.ne[1] - 1, 1).view({V, 1});
-            Tensor out(argmax_mem_->p, DType::I32, {1});
-            ops::argmax(last, out, V, stream(0));
             TokenId id = 0;
-            CUDA_CHECK(cudaStreamSynchronize(stream(0)));
-            CUDA_CHECK(cudaMemcpy(&id, argmax_mem_->p, 4, cudaMemcpyDeviceToHost));
-            return id;
+            if (replayed) {
+                CUDA_CHECK(cudaMemcpy(&id, argmax_mem_->p, 4, cudaMemcpyDeviceToHost));
+            } else {
+                id = argmax_of_last();
+            }
+            if (constraint == nullptr || constraint->admit({&id, 1})) { return id; }
         }
-        std::vector<float> host(static_cast<std::size_t>(V));
-        const std::size_t column = std::size_t(capped_.ne[1] - 1) * std::size_t(V);
-        CUDA_CHECK(cudaMemcpy(host.data(), static_cast<const float*>(capped_mem_->p) + column,
-                              host.size() * 4, cudaMemcpyDeviceToHost));
-        return sample_host(host, sampling, generated, position);
+        host_columns_->bind(capped_.slice(1, capped_.ne[1] - 1, 1));
+        return host_columns_->draw(0, sampling, generated, position,
+                                   runtime::admitted(constraint, 0));
     }
 
     ExecutionContext& execution_;
@@ -1371,8 +1344,8 @@ private:
     std::unique_ptr<draft::Proposer> drafter_;
     std::array<std::unique_ptr<speculative::VerifyRound>, 2> rounds_;
     speculative::VerifyRound* last_round_ = nullptr;
-    // The soft-capped logits of a sampled round's columns on the Host.
-    std::unique_ptr<PinnedHostBuffer> sampled_;
+    // The host sampler over the soft-capped logits of a step or a round.
+    std::unique_ptr<lanes::LogitColumns> host_columns_;
     // The width of the calls whose features the drafter has not consumed (0: none), and how many
     // of their columns are pending (the drafters' device count).
     std::int32_t pending_width_   = 0;

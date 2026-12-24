@@ -8,7 +8,7 @@
 #include "core/tensor.h"
 #include "models/qwen3_5/state/decoder_state.h"
 #include "models/qwen3_5/program/round_buffers.h"
-#include "models/qwen3_5/state/state_image.h"
+#include "models/context/storage/state_image.h"
 #include "models/load_options.h"
 #include "models/vision/prefill_session.h"
 

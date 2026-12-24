@@ -33,6 +33,7 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
     // three blocks to two, while every other instantiation stays at three. So only that epilogue
     // consults the grid, and the un-prefetched instantiation is compiled only where it is reached.
     constexpr bool kGateOnGrid = is_gated(Epilogue);
+    const bool dependent       = rows * d <= kDependentLaunchMaxElements;
 
     if constexpr (!is_gated(Epilogue)) {
         if (aligned2 && d == 5120) {
@@ -58,11 +59,13 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
         if (aligned2 && d == 256) {
             // One warp per row, four rows per CTA across both query and key projections.
             constexpr int block = 128;
-            rmsnorm_warp_bf16x2_kernel<Epilogue, block, true, 256>
-                <<<static_cast<unsigned>((rows + 3) / 4), block, 0, stream>>>(
-                    reinterpret_cast<const __nv_bfloat162*>(x_bf16),
-                    reinterpret_cast<const __nv_bfloat162*>(w_bf16), nullptr,
-                    reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps);
+            launch_maybe_dependent(dependent, dim3(static_cast<unsigned>((rows + 3) / 4)),
+                                   dim3(block), 0, stream,
+                                   rmsnorm_warp_bf16x2_kernel<Epilogue, block, true, 256>,
+                                   reinterpret_cast<const __nv_bfloat162*>(x_bf16),
+                                   reinterpret_cast<const __nv_bfloat162*>(w_bf16),
+                                   static_cast<const __nv_bfloat162*>(nullptr),
+                                   reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps);
             return;
         }
     }
@@ -83,19 +86,21 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
         const auto blocks = static_cast<unsigned int>((rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
         if constexpr (kGateOnGrid) {
             if (blocks > kRmsPrefetchBlocks) {
-                rmsnorm_warp_bf16x2_kernel<Epilogue, kBlock, false><<<blocks, kBlock, 0, stream>>>(
-                    reinterpret_cast<const __nv_bfloat162*>(x_bf16),
-                    reinterpret_cast<const __nv_bfloat162*>(w_bf16),
-                    reinterpret_cast<const __nv_bfloat162*>(z_bf16),
-                    reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps);
+                launch_maybe_dependent(dependent, dim3(blocks), dim3(kBlock), 0, stream,
+                                       rmsnorm_warp_bf16x2_kernel<Epilogue, kBlock, false>,
+                                       reinterpret_cast<const __nv_bfloat162*>(x_bf16),
+                                       reinterpret_cast<const __nv_bfloat162*>(w_bf16),
+                                       reinterpret_cast<const __nv_bfloat162*>(z_bf16),
+                                       reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps);
                 return;
             }
         }
-        rmsnorm_warp_bf16x2_kernel<Epilogue, kBlock, true><<<blocks, kBlock, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat162*>(x_bf16),
-            reinterpret_cast<const __nv_bfloat162*>(w_bf16),
-            reinterpret_cast<const __nv_bfloat162*>(z_bf16),
-            reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps);
+        launch_maybe_dependent(dependent, dim3(blocks), dim3(kBlock), 0, stream,
+                               rmsnorm_warp_bf16x2_kernel<Epilogue, kBlock, true>,
+                               reinterpret_cast<const __nv_bfloat162*>(x_bf16),
+                               reinterpret_cast<const __nv_bfloat162*>(w_bf16),
+                               reinterpret_cast<const __nv_bfloat162*>(z_bf16),
+                               reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps);
     } else if (aligned2 && d == 2048 && Epilogue == RmsEpilogue::Plain) {
         // The 512-thread CTA is faster than 128/256-thread alternatives at every measured DFlash
         // extent and reaches the same-topology payload floor at the prefill endpoint.

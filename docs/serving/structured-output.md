@@ -1,11 +1,16 @@
 # Structured output
 
 A constrained request limits the response content to a language: one JSON Schema, any JSON object,
-a GBNF grammar, a regular expression, or a list of literal strings. Before every decode round a
+a GBNF grammar, a regular expression, or a list of literal strings. In every decode round a
 per-request matcher (XGrammar, vendored in `third_party/xgrammar`) computes the tokens that keep the
-content in the language; sampling, MTP verification and the bonus token draw only from them, so a
+content in the language; sampling, draft verification and the bonus token draw only from them, so a
 response that ends with the model's stop token is in the language. Requests without a constraint run
 exactly as before.
+
+The model does not see the constraint: the server does not add the schema to the prompt. Ask for JSON
+in the prompt and name its fields. A model that is not told finds out only when it starts to write:
+it often pads the answer with whitespace (at most 64 characters in a row) and can put a meaningless
+value in a field.
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -86,9 +91,21 @@ can end with `constraint_budget_exceeded`; close the object if that happens. In 
 (`prefixItems`) without `items` is closed, so a `minItems` larger than the tuple makes the schema
 unsatisfiable (HTTP 400): add `items`, or use `--constraint-json-strict off`.
 
-With thinking on, only the content is constrained: the reasoning stays free until the canonical
-`\n</think>\n\n` close, then the content follows the constraint; the thinking budget applies as
-usual. Unless the client sets `presence_penalty`, a constrained request uses `0` instead of the
+Every chat model has structured output. Only the content is constrained: the reasoning stays free
+until its close, then the content follows the constraint; the thinking budget applies as usual.
+What closes the reasoning is the model's own format:
+
+| Models | Reasoning | Answer |
+|---|---|---|
+| Qwen3.8, Qwen4 | free up to the canonical `</think>` close | the content after it |
+| NemoChonk Nano | `[THINK]`…`[/THINK]`, at most once | the content after it |
+| Muse Glimmer 1.5 | messages `to=self`, any number | one message `to=user` |
+| Inkling 2 Mini | `content_thinking` messages, any number | one `content_text` message |
+
+On the last three the matcher also holds the turn to that form: the model cannot address a tool,
+open a message of another kind or end the turn before its answer, and only the control tokens
+themselves count as such: a string of the answer may spell `<|eom|>` or `[/THINK]`. A prompt given
+as tokens has no messages: the constraint holds from the first token, and the model cannot reason. Unless the client sets `presence_penalty`, a constrained request uses `0` instead of the
 model preset or `--presence-penalty`, which would push the model away from repeated JSON
 punctuation. One request carries at most one constraint, and a constraint cannot be combined with
 custom stop strings (`stop`, `stop_sequences`), active tools (`tool_choice:"none"` keeps declared
@@ -143,7 +160,7 @@ for at most `--constraint-compile-wait-ms`: someone else's slow schemas can dela
 not make it fail as too complex; it gives its memory back to the system when it was
 large or failed, and a failed compilation is not cached. A conjunction (`allOf`, `$ref`) expands to
 at most `--constraint-max-items` subschemas; a reference reached again through another branch adds
-nothing. During generation the matcher runs on the Engine thread before each round, so an
+nothing. During generation the matcher runs on the Engine thread in each round, so an
 expensive one would slow every request in the batch: the round and request budgets stop that
 request instead, and the memory bound stops an ambiguous grammar whose matcher state grows with the
 square of the output. The budgets count the CPU time of the Engine thread, so a busy machine
@@ -162,6 +179,11 @@ On Qwen3.8-27B (tp 2, MTP 3) an ordinary schema costs about 18 µs of host work 
 the round; on Flash-Next the difference is below run-to-run noise. The first request with a new
 constraint compiles it (milliseconds for typical schemas, up to seconds near the limits) and the
 first constrained request of a server builds the vocabulary index once (about 0.1 s); later requests
-with the same constraint use the cache. With DFlash2 a constrained request decodes without drafts
-(ordinary rounds), so it is slower than an unconstrained one; the other requests of the batch keep
-drafting.
+with the same constraint use the cache. With DFlash2 a constrained request to a Qwen model decodes
+without drafts (ordinary rounds), so it is slower than an unconstrained one; the other requests of
+the batch keep drafting.
+
+Muse Glimmer 1.5, Inkling 2 Mini and NemoChonk Nano draft for constrained requests as for the others.
+On two RTX 5070 Ti, for the same tokens, a round takes the same time with and without a constraint;
+under a JSON Schema, 1 % more on Glimmer (15.1 against 15.0 ms) and 0.2 % on Inkling, on NemoChonk
+less than run-to-run noise. The other requests of the batch are not slower.

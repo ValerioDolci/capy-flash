@@ -1,12 +1,14 @@
 // ops::linear with a bias operand against an FP64 oracle: the Vision tower shapes at the GEMV
-// widths, the first tiled width and the tower's segment lengths; a registered shape, which the
-// bias form must not take to its tuned route; a cancellation case, where the bias removes the
-// projection up to its BF16 rounding, that a projection rounded before the bias is added cannot
-// pass; weights in other formats refused by name.
+// widths, the first tiled width and the tower's segment lengths; Muse Glimmer's tower shapes
+// (shapes/glimmer.cu), whose tensor-core route also gives the generic route's bits; a shape
+// registered without a bias, which the bias form must not take to its tuned route; a cancellation
+// case, where the bias removes the projection up to its BF16 rounding, that a projection rounded
+// before the bias is added cannot pass; weights in other formats refused by name.
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 
 #include "ops/direct_bf16_weight.h"
+#include "ops/linear/bf16/bf16_shapes.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -55,9 +57,9 @@ struct Case {
 
 // Every column for T <= 16; else sampled columns with every row and sampled rows with every
 // column. Returns the failures; `two_roundings` also requires a projection rounded before the
-// bias to fail the criterion.
+// bias to fail the criterion, `generic_bits` the generic route's bits.
 int run_case(const std::string& label, DeviceWeight& weight, std::int32_t tokens, const Case& in,
-             bool two_roundings = false) {
+             bool two_roundings = false, bool generic_bits = false) {
     const std::int32_t n = weight.host.n, k = weight.host.k;
     DeviceBuffer x = to_device(in.x), bias = to_device(in.bias);
     GuardedDeviceBuffer out(static_cast<std::size_t>(n) * tokens * 2);
@@ -96,6 +98,15 @@ int run_case(const std::string& label, DeviceWeight& weight, std::int32_t tokens
     int failures = verify_reduction(label, actual, expected, kA16Tolerance);
     failures += out.verify_guards(label + " out guards");
     failures += weight.verify_preserved(label);
+    if (generic_bits) {
+        ops::detail::launch_bf16_generic_bias(x_tensor, weight.view(), bias_tensor, out_tensor,
+                                              nullptr);
+        cuda_synchronize();
+        if (from_device<std::uint16_t>(out.data(), static_cast<std::size_t>(n) * tokens) != got) {
+            std::cerr << label << ": the bits differ from the generic route's\n";
+            ++failures;
+        }
+    }
     if (two_roundings) {
         const ReductionStats stats = compute_reduction_stats(
             rounded_first.data(), expected.data(), static_cast<std::int64_t>(expected.size()));
@@ -184,7 +195,21 @@ int main() {
             }
         }
     }
-    // A registered BF16 problem: its tuned route has no bias, the bias form must not reach it.
+    // Muse Glimmer's tower: q|k|v, the attention output, fc1 and fc2, at the widths of both tiles
+    // with whole and partial token tiles; fc's widest pass is 1,024 columns.
+    for (const Shape shape :
+         {Shape{4608, 1536}, Shape{1536, 1536}, Shape{8960, 1536}, Shape{1536, 8960}}) {
+        DeviceWeight weight(make_patterned(shape.n, shape.k, seed));
+        const std::string name =
+            "[" + std::to_string(shape.n) + "," + std::to_string(shape.k) + "]";
+        for (const std::int32_t tokens : {4, 17, 128, 212, 512, 513, 1024}) {
+            failures += run_case(name + " T=" + std::to_string(tokens), weight, tokens,
+                                 random_case(shape.n, shape.k, tokens, seed += 7U), false, true);
+        }
+        failures += run_case(name + " cancellation T=600", weight, 600,
+                             cancellation_case(weight.host, 600, seed += 7U), true, true);
+    }
+    // A BF16 problem registered without a bias: the bias form must not reach its tuned route.
     DeviceWeight registered(make_patterned(256, 5120, 5U));
     for (const std::int32_t tokens : {4, 145}) {
         failures += run_case("registered [256,5120] T=" + std::to_string(tokens), registered,

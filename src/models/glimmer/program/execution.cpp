@@ -12,13 +12,19 @@
 #include "models/glimmer/execution/forward.h"
 #include "models/glimmer/execution/parameters.h"
 #include "models/glimmer/execution/tp.h"
+#include "models/glimmer/execution/vision.h"
 #include "models/glimmer/program/drafter_context.h"
 #include "models/glimmer/program/drafter_tuning.h"
 #include "models/glimmer/program/page_pool.h"
 #include "models/glimmer/program/program_impl.h"
 #include "models/glimmer/program/speculative/draft_draw.h"
 #include "models/glimmer/program/speculative/round.h"
+#include "models/glimmer/program/speculative/width.h"
 #include "models/glimmer/state/kv_state.h"
+#include "models/glimmer/vision_layout.h"
+#include "models/lanes/logit_columns.h"
+#include "models/load_options.h"
+#include "models/vision/prefill_session.h"
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/glimmer_argmax.h"
 #include "ninfer/ops/m5_head.h"
@@ -68,17 +74,10 @@ constexpr std::size_t kRowsGraphAllowanceBytes = std::size_t{6} << 20;
 // and buffers, and its graph.
 constexpr std::size_t kRoundAllowanceBytes = std::size_t{32} << 20;
 
-// The most candidates the Host sampler keeps (top_k up to the model card's 64).
-constexpr std::int32_t kHostTopK = 64;
+// The Host sampler: top_k up to the model card's 64, and the noise the drafter's own draws share.
+constexpr HostSamplerRule kHostSampler{64, HostDraw::Gumbel};
 
 [[nodiscard]] std::size_t at(int rank) { return static_cast<std::size_t>(rank); }
-
-// The Host sampler (core/host_sampler.h) at this model's candidate cap.
-[[nodiscard]] TokenId sample(std::span<const float> logits,
-                             const ResolvedSamplingParameters& sampling,
-                             std::span<const TokenId> generated, std::uint32_t position) {
-    return sample_host(logits, sampling, generated, position, kHostTopK);
-}
 
 // The bytes of a rank's KV state that a state image keeps: one lane's rings. The global pages stay
 // in place and the batch row is written before every call.
@@ -92,11 +91,12 @@ constexpr std::int32_t kHostTopK = 64;
     return ring_bytes(state) + (layout.shared_prefix_tokens != 0 ? layout.page_group_bytes : 0U);
 }
 
-// The widest call whose features the drafter consumes: a prompt chunk, or a round's block.
+// The most columns of a call whose features the drafter consumes: those of a prompt chunk within
+// its window, or a round's block.
 [[nodiscard]] std::int32_t draft_width(const SequenceLayout& layout,
                                        const draft::DFlash2Config& config) {
-    return std::max<std::int32_t>(std::int32_t(layout.forward_tokens),
-                                  std::int32_t(config.block_size));
+    return std::int32_t(
+        std::max(std::min(layout.forward_tokens, config.sliding_window), config.block_size));
 }
 
 // A row whose token needs the capped FP32 logits on the Host: sampling or penalties.
@@ -117,13 +117,14 @@ constexpr std::int32_t kHostTopK = 64;
 // lane and its block-table row, so a call only writes the batch rows' lanes (set_rows()).
 //
 // With --spec dflash2 or auto the drafter holds a context per lane (context_). It comes from every
-// call with more than one token (prompt chunks, forced tokens), from the rounds (speculate(), one
-// captured graph per number of rows) and, with --spec auto or several lanes, from the ordinary
-// steps: there a lane takes one whenever more rows run together than a round takes, and must find
-// its context complete when fewer do. The step's graph copies its rows' five states into a staging
-// block and appends them to the lanes' pending features at the columns of the step words; a round
-// materializes its rows' pending features inside its graph when there are at most K + 1, otherwise
-// they become context eagerly before it (catch_up), as before a prompt chunk.
+// call with more than one token (the prompt chunks' columns it will read, forced tokens), from the
+// rounds (speculate(), one captured graph per number of rows) and, with --spec auto or several
+// lanes, from the ordinary steps: there a lane takes one whenever more rows run together than a
+// round takes, and must find its context complete when fewer do. The step's graph copies its rows'
+// five states into a staging block and appends them to the lanes' pending features at the columns
+// of the step words; a round materializes its rows' pending features inside its graph when there
+// are at most K + 1, otherwise they become context eagerly before it (catch_up), as before a prompt
+// chunk.
 class ForwardExecution final : public ProgramExecution {
 public:
     ForwardExecution(const exec::Parameters& parameters, const exec::Parameters* peer,
@@ -181,7 +182,8 @@ public:
             for (std::uint32_t lane = 0; lane < lanes_; ++lane) {
                 rings_[at(r)].push_back(lane_rings(state_layout_[at(r)], lane));
             }
-            workspace_[at(r)] = std::make_unique<DeviceBuffer>(layout_.workspace_bytes);
+            // The forward's arena, then what images need past it (SequenceLayout::vision).
+            workspace_[at(r)] = std::make_unique<DeviceBuffer>(layout_.rank_workspace_bytes(r));
             work_[at(r)]      = std::make_unique<WorkspaceArena>(
                 DeviceSpan{workspace_[at(r)]->p, layout_.workspace_bytes});
             const std::size_t columns = std::max(layout_.forward_tokens, lanes_);
@@ -199,7 +201,13 @@ public:
         argmax_partials_     = std::make_unique<DeviceBuffer>(
             ops::glimmer_argmax_partial_bytes(static_cast<std::int32_t>(lanes_)));
         step_io_ = std::make_unique<PinnedHostBuffer>(kStepWords * lanes_ * sizeof(std::int32_t));
+        host_columns_ = std::make_unique<lanes::LogitColumns>(
+            execution_.dev[0]->device, stream(0), std::int32_t(config_.vocab_size),
+            std::int32_t(std::max(lanes_, speculative::kMaxWidth)), kHostSampler, "Glimmer");
         if (layout_.draft_tokens > 0) { create_drafter(); }
+        if (layout_.vision[at(layout_.vision_rank)]) {
+            encoder_.emplace(execution_.dev[at(layout_.vision_rank)]->device);
+        }
         prepare();
     }
 
@@ -269,14 +277,16 @@ public:
         return drafter_ && context_.covers(lane, frontier);
     }
 
-    std::vector<TokenId> decode_rows(std::span<const std::uint32_t> lanes,
-                                     std::span<const TokenId> tokens,
-                                     std::span<const std::uint32_t> positions,
-                                     std::span<const ResolvedSamplingParameters* const> select,
-                                     std::span<const std::span<const TokenId>> generated) override {
+    std::vector<TokenId>
+    decode_rows(std::span<const std::uint32_t> lanes, std::span<const TokenId> tokens,
+                std::span<const std::uint32_t> positions,
+                std::span<const ResolvedSamplingParameters* const> select,
+                std::span<const std::span<const TokenId>> generated,
+                std::span<runtime::RowConstraint* const> constraints = {}) override {
         const std::size_t B = lanes.size();
         if (B == 0 || B > lanes_ || tokens.size() != B || positions.size() != B ||
-            select.size() != B || generated.size() != B) {
+            select.size() != B || generated.size() != B ||
+            (!constraints.empty() && constraints.size() != B)) {
             throw std::logic_error("Glimmer decode rows are invalid");
         }
         for (std::size_t b = 0; b < B; ++b) {
@@ -287,20 +297,22 @@ public:
             }
         }
         step(lanes, tokens, positions);
-        // The rows' tokens: the device argmax for greedy rows without penalties, sample_host over
-        // the row's capped logits otherwise.
+        // The rows' tokens: the device argmax for greedy rows without penalties when the row's
+        // constraint admits it, the Host sampler over the row's capped logits otherwise.
         const ScopedCurrentDevice scope(execution_.dev[0]->device);
         bind_logits(std::int32_t(B));
         const std::int32_t* argmax = step_words(B, StepWord::Argmax);
         std::vector<TokenId> out(argmax, argmax + B);
-        std::vector<float> host;
-        const std::size_t Vp = config_.padded_vocab_size, V = config_.vocab_size;
+        host_columns_->bind(logits_);
         for (std::size_t b = 0; b < B; ++b) {
-            if (!host_choice(*select[b])) { continue; }
-            host.resize(V);
-            CUDA_CHECK(cudaMemcpy(host.data(), static_cast<const float*>(logits_mem_->p) + b * Vp,
-                                  V * 4, cudaMemcpyDeviceToHost));
-            out[b] = sample(host, *select[b], generated[b], positions[b]);
+            runtime::RowConstraint* constraint = constraints.empty() ? nullptr : constraints[b];
+            if (constraint != nullptr) { constraint->fill({}, config_.vocab_size); }
+            if (!host_choice(*select[b]) &&
+                (constraint == nullptr || constraint->admit({&out[b], 1}))) {
+                continue;
+            }
+            out[b] = host_columns_->draw(std::int32_t(b), *select[b], generated[b], positions[b],
+                                         runtime::admitted(constraint, 0));
         }
         return out;
     }
@@ -335,7 +347,11 @@ public:
 
     std::vector<std::vector<TokenId>> speculate(std::span<const RoundRow> rows) override {
         const std::size_t B   = rows.size();
-        const std::uint32_t K = speculative::round_drafts(layout_.draft_tokens, B);
+        const bool adaptive   = B == 1 && layout_.adaptive_drafts > 0;
+        const std::uint32_t K = adaptive ? block_drafts(rows[0].extent)
+                                         : speculative::round_drafts(layout_.draft_tokens, B);
+        // The pending columns a round takes: with --adaptive-draft those of the widest round.
+        const std::uint32_t width = (adaptive ? most_drafts() : K) + 1U;
         if (!drafter_ || B > lanes_ || K == 0) {
             throw std::logic_error("Glimmer speculative round of an unplanned number of rows");
         }
@@ -350,23 +366,17 @@ public:
             }
             lanes[b] = row.lane;
             // The round's graph takes a row's pending features as the ones that end at its frontier
-            // and materializes at most its own width of them; ordinary steps, or a round of fewer
-            // rows, may have left more.
-            if (pending_[row.lane] > std::int32_t(K) + 1 ||
+            // and materializes at most `width` of them; ordinary steps, or a round of fewer rows,
+            // may have left more.
+            if (pending_[row.lane] > std::int32_t(width) ||
                 context_.end(row.lane) != row.frontier) {
                 catch_up(row.lane);
             }
         }
         set_rows(std::span(lanes).first(B));
-        speculative::VerifyRound& round = round_of(B, K);
+        speculative::VerifyRound& round = adaptive ? draft_and_choose(rows[0]) : round_of(B, K);
         speculative::VerifyIngress& in  = round.ingress();
-        for (std::size_t b = 0; b < B; ++b) {
-            in.anchor[b]   = rows[b].anchor;
-            in.frontier[b] = static_cast<std::int32_t>(rows[b].frontier);
-            in.extent[b]   = static_cast<std::int32_t>(rows[b].extent);
-            in.pending[b]  = pending_[rows[b].lane];
-            in.proposal[b] = speculative::proposal_config(draft_draw_, *rows[b].select);
-        }
+        for (std::size_t b = 0; b < B && !adaptive; ++b) { fill(in, b, rows[b]); }
         round.launch(layout_.cuda_graph);
         const speculative::VerifyEgress& out = round.egress();
         for (std::size_t b = 0; b < B; ++b) {
@@ -374,16 +384,26 @@ public:
             context_.feed(rows[b].lane, rows[b].frontier, std::uint32_t(out.count[b]));
         }
         std::vector<std::vector<TokenId>> licensed(B);
+        const std::size_t stride = round.drafts();
         for (std::size_t b = 0; b < B; ++b) {
-            if (host_choice(*rows[b].select)) {
-                licensed[b] = sample_row(round, rows[b], b * (K + 1U), &out.drafts[b * K]);
-                if (static_cast<std::int32_t>(licensed[b].size()) != out.count[b]) {
-                    settle(rows[b].lane, static_cast<std::uint32_t>(licensed[b].size()));
-                }
+            const TokenId* drafts = &out.drafts[b * stride];
+            const auto extent     = static_cast<std::uint32_t>(in.extent[b]);
+            const std::span<const TokenId> tokens(out.licensed.data() + b * (stride + 1U),
+                                                  std::size_t(out.count[b]));
+            if (rows[b].verified != nullptr) { *rows[b].verified = extent; }
+            if (rows[b].constraint != nullptr) {
+                rows[b].constraint->fill({drafts, extent}, config_.vocab_size);
+            }
+            // The round's own tokens are the row's unless it samples or its constraint refuses one.
+            if (!host_choice(*rows[b].select) &&
+                (rows[b].constraint == nullptr || rows[b].constraint->admit(tokens))) {
+                licensed[b].assign(tokens.begin(), tokens.end());
                 continue;
             }
-            const TokenId* tokens = out.licensed.data() + b * (K + 1U);
-            licensed[b].assign(tokens, tokens + out.count[b]);
+            licensed[b] = sample_row(round, rows[b], extent, b * (stride + 1U), drafts);
+            if (licensed[b].size() != tokens.size()) {
+                settle(rows[b].lane, static_cast<std::uint32_t>(licensed[b].size()));
+            }
         }
         return licensed;
     }
@@ -398,26 +418,78 @@ public:
     }
 
     std::optional<TokenId> prefill(std::uint32_t lane, std::span<const TokenId> tokens,
-                                   std::uint32_t position,
-                                   const ResolvedSamplingParameters* select) override {
+                                   std::uint32_t position, const ResolvedSamplingParameters* select,
+                                   const vision::Chunk* vision, runtime::RowConstraint* constraint,
+                                   PromptEnd* end, std::uint32_t drafted_at) override {
         require_mapped(lane, position, std::uint64_t(position) + tokens.size());
         bind(lane);
-        run(lane, tokens, position, select != nullptr ? 1 : 0, drafter_ != nullptr);
+        const std::uint32_t after = position + std::uint32_t(tokens.size());
+        const std::uint32_t from  = std::max(position, context_.reads_from(drafted_at));
+        run(lane, tokens, position, select != nullptr ? 1 : 0, after - std::min(after, from),
+            vision);
         if (select == nullptr) { return std::nullopt; }
-        return choose(*select, {}, position + std::uint32_t(tokens.size()) - 1U);
+        if (end == nullptr) { return choose(*select, {}, after - 1U, false, constraint); }
+        end->argmax   = argmax_of_last();
+        end->logits   = logits_of_last();
+        end->frontier = after;
+        return choose(*end, *select, constraint);
+    }
+
+    TokenId choose(const PromptEnd& end, const ResolvedSamplingParameters& select,
+                   runtime::RowConstraint* constraint) override {
+        if (end.frontier == 0 || end.logits.size() != config_.vocab_size) {
+            throw std::logic_error("Glimmer execution: no logits after the prompt");
+        }
+        if (constraint != nullptr) { constraint->fill({}, config_.vocab_size); }
+        if (!host_choice(select) &&
+            (constraint == nullptr || constraint->admit({&end.argmax, 1}))) {
+            return end.argmax;
+        }
+        return sample_host(end.logits, select, {}, end.frontier - 1U, kHostSampler,
+                           runtime::admitted(constraint, 0));
+    }
+
+    std::unique_ptr<vision::PrefillSession>
+    start_vision(const std::vector<vision::Item>& items,
+                 std::vector<std::shared_ptr<const vision::Payload>>& payloads,
+                 std::size_t prompt_tokens, std::vector<vision::UseSpan> uses) override {
+        const int rank = layout_.vision_rank;
+        if (!encoder_ || !parameters_[at(rank)]->vision) {
+            throw std::logic_error("Glimmer execution has no image tower");
+        }
+        std::array<vision::Rank, 2> ranks{};
+        for (int r = 0; r < tp_; ++r) {
+            ranks[at(r)] = {&*execution_.dev[at(r)],
+                            DeviceSpan{workspace_[at(r)]->p, workspace_[at(r)]->bytes},
+                            &*layout_.vision[at(r)]};
+        }
+        const VisionConfig& config           = *parameters_[0]->model.config().vision;
+        const exec::VisionHostWeights& tower = *parameters_[at(rank)]->vision;
+        return std::make_unique<vision::PrefillSession>(
+            std::span<const vision::Rank>(ranks.data(), at(tp_)), rank, items, payloads,
+            prompt_tokens, std::move(uses), config.patch_features(),
+            [this, &config, &tower, &items](std::uint32_t item,
+                                            std::span<const std::uint16_t> patches, Tensor& output,
+                                            const vision::Rank& on) {
+                encoder_->encode_image(config, tower, build_vision_layout(items[item].grid, config),
+                                       patches, config_.rms_norm_eps, output, on.workspace,
+                                       *on.plan, on.device->stream);
+            },
+            handoff_peak_bytes_);
     }
 
     TokenId decode(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
-                   const ResolvedSamplingParameters& select,
-                   std::span<const TokenId> generated) override {
+                   const ResolvedSamplingParameters& select, std::span<const TokenId> generated,
+                   runtime::RowConstraint* constraint = nullptr) override {
         require_mapped(lane, position, std::uint64_t(position) + tokens.size());
         if (tokens.size() == 1 && layout_.cuda_graph) {
             step({&lane, 1}, tokens, {&position, 1});
-            return choose(select, generated, position, true);
+            return choose(select, generated, position, true, constraint);
         }
         bind(lane);
-        run(lane, tokens, position, 1, drafter_ != nullptr);
-        return choose(select, generated, position + std::uint32_t(tokens.size()) - 1U);
+        run(lane, tokens, position, 1, std::uint32_t(tokens.size()));
+        return choose(select, generated, position + std::uint32_t(tokens.size()) - 1U, false,
+                      constraint);
     }
 
     std::vector<float> score(std::span<const TokenId> tokens, std::uint32_t first_target) override {
@@ -435,7 +507,7 @@ public:
             const std::uint32_t width =
                 std::min({std::uint32_t(max_logits_), layout_.prefill_chunk, inputs - begin});
             const bool wanted = begin + width >= first_target;
-            run(0, tokens.subspan(begin, width), begin, wanted ? std::int32_t(width) : 0, false);
+            run(0, tokens.subspan(begin, width), begin, wanted ? std::int32_t(width) : 0, 0);
             if (wanted) {
                 host.resize(Vp * width);
                 const ScopedCurrentDevice scope(execution_.dev[0]->device);
@@ -479,9 +551,20 @@ public:
         out.workspace =
             ArenaMemorySummary{workspace_[0]->bytes, work_[0]->used(), work_[0]->peak_used()};
         out.workspace_logical_peak_bytes = work_[0]->peak_used();
-        out.cuda_graph_allowance_bytes   = layout_.graph_allowance_bytes;
-        out.cuda_graph_observed_bytes    = graph_observed_bytes_;
-        out.kv_payload_bytes             = layout_.page_group_bytes *
+        if (const auto& plan = layout_.vision[0]) {
+            out.vision_workspace = VisionWorkspaceMemorySummary{
+                .aggregate_prompt_tokens = layout_.vision_prompt_tokens,
+                .max_item_tokens         = plan->max_merged_tokens,
+                .general_capacity_bytes  = plan->general_capacity_bytes,
+                .encode_peak_bytes       = plan->encode_peak_bytes,
+                .handoff_offset_bytes    = plan->handoff_offset_bytes,
+                .handoff_capacity_bytes  = plan->handoff_capacity_bytes,
+                .handoff_peak_bytes      = handoff_peak_bytes_,
+            };
+        }
+        out.cuda_graph_allowance_bytes = layout_.graph_allowance_bytes;
+        out.cuda_graph_observed_bytes  = graph_observed_bytes_;
+        out.kv_payload_bytes           = layout_.page_group_bytes *
                                (layout_.pool_pages != 0
                                     ? std::size_t(layout_.pool_pages)
                                     : std::size_t(state_layout_[0].pages) * state_layout_[0].lanes);
@@ -491,6 +574,7 @@ public:
 
     void reset_memory_peaks() noexcept override {
         for (int r = 0; r < tp_; ++r) { work_[at(r)]->reset_peak(); }
+        handoff_peak_bytes_ = 0;
     }
 
     std::vector<std::uint8_t> snapshot(std::uint32_t lane) const override {
@@ -516,13 +600,16 @@ public:
     TpTransportStatus tp_transport() const override {
         TpTransportStatus out;
         if (drafter_) {
-            out.drafter = "DFlash2 (dflash2), " + std::to_string(layout_.draft_tokens) +
-                          " drafts per round" +
-                          (layout_.draft_backend == SpeculativeBackend::Auto
-                               ? " or an ordinary step, chosen per step"
-                               : "") +
-                          speculative::describe(draft_draw_) +
-                          (tp_ == 2 ? ", split by heads and vocabulary over 2 ranks" : "");
+            out.drafter =
+                "DFlash2 (dflash2), " + std::to_string(layout_.draft_tokens) +
+                (layout_.adaptive_drafts > 0 ? " or " + std::to_string(layout_.adaptive_drafts) +
+                                                   " drafts a round, verified as they pay,"
+                                             : " drafts per round") +
+                (layout_.draft_backend == SpeculativeBackend::Auto
+                     ? " or an ordinary step, chosen per step"
+                     : "") +
+                speculative::describe(draft_draw_) +
+                (tp_ == 2 ? ", split by heads and vocabulary over 2 ranks" : "");
             if (lanes_ > 1) {
                 out.drafter += "; together";
                 for (std::uint32_t rows = 2; rows <= lanes_ && round_rows(rows); ++rows) {
@@ -671,11 +758,75 @@ private:
         return drafter_ && speculative::round_drafts(layout_.draft_tokens, rows) > 0;
     }
 
-    // The round of B rows of K drafts, created at its first use.
+    // Row b of a round's record, without its drafts.
+    void fill(speculative::VerifyIngress& in, std::size_t b, const RoundRow& row) const {
+        in.anchor[b]   = row.anchor;
+        in.frontier[b] = static_cast<std::int32_t>(row.frontier);
+        in.extent[b]   = static_cast<std::int32_t>(row.extent);
+        in.pending[b]  = pending_[row.lane];
+        in.proposal[b] = speculative::proposal_config(draft_draw_, *row.select);
+    }
+
+    // The most drafts of a round of one row.
+    [[nodiscard]] std::uint32_t most_drafts() const {
+        return std::max(layout_.draft_tokens, layout_.adaptive_drafts);
+    }
+
+    // The drafts of the block that serves `extent` of them with --adaptive-draft.
+    [[nodiscard]] std::uint32_t block_drafts(std::uint32_t extent) const {
+        return extent > layout_.draft_tokens ? most_drafts() : layout_.draft_tokens;
+    }
+
+    // The drafter's block for `row`, then the round of the width that pays for its drafts, its
+    // record filled.
+    speculative::VerifyRound& draft_and_choose(const RoundRow& row) {
+        const std::uint32_t drafts = block_drafts(row.extent);
+        auto& drafter_round        = draft_rounds_.at(drafts > layout_.draft_tokens ? 1 : 0);
+        if (!drafter_round) {
+            transport();
+            drafter_round = std::make_unique<speculative::DraftRound>(
+                round_ranks(), tp_, bridge_ ? &*bridge_ : nullptr, drafts, most_drafts() + 1U,
+                *drafter_);
+        }
+        fill(drafter_round->ingress(), 0, row);
+        drafter_round->launch(layout_.cuda_graph);
+        const speculative::DraftEgress& block = drafter_round->egress();
+        const speculative::VerifyIngress& in  = drafter_round->ingress();
+        const std::uint32_t verified =
+            speculative::choose_drafts(std::span(block.leads).first(drafts),
+                                       in.proposal[0].temperature > 0.0F, row.extent, row.price);
+        const std::size_t index = speculative::round_index(verified);
+        auto& round             = given_rounds_.at(index);
+        if (!round) {
+            round = make_round(1, std::min(speculative::kVerifyDrafts[index], most_drafts()),
+                               speculative::Drafts::Given);
+        }
+        speculative::VerifyIngress& given = round->ingress();
+        given                             = in;
+        given.extent[0]                   = static_cast<std::int32_t>(verified);
+        given.pending[0]                  = 0; // the block took them
+        std::copy_n(block.drafts.begin(), round->drafts(), given.drafts.begin());
+        return *round;
+    }
+
+    // The round of B rows of K drafts each, created at its first use.
     speculative::VerifyRound& round_of(std::size_t B, std::uint32_t K) {
         auto& round = rounds_.at(B - 1U);
-        if (round) { return *round; }
+        if (!round) { round = make_round(B, K, speculative::Drafts::Proposed); }
+        return *round;
+    }
+
+    [[nodiscard]] std::unique_ptr<speculative::VerifyRound>
+    make_round(std::size_t B, std::uint32_t K, speculative::Drafts source) {
         transport();
+        return std::make_unique<speculative::VerifyRound>(
+            config_, round_ranks(), tp_,
+            exec::ForwardCollectives{&execution_, events_ ? &*events_ : nullptr},
+            bridge_ ? &*bridge_ : nullptr, std::uint32_t(B), K, bounds_, logits_mem_->p,
+            drafter_.get(), source);
+    }
+
+    [[nodiscard]] std::array<speculative::RoundRank, 2> round_ranks() {
         std::array<speculative::RoundRank, 2> ranks{};
         for (int r = 0; r < tp_; ++r) {
             ranks[at(r)] = {.config     = &rank_config_,
@@ -685,39 +836,23 @@ private:
                             .device     = execution_.dev[at(r)]->device,
                             .state      = state_[at(r)].get()};
         }
-        round = std::make_unique<speculative::VerifyRound>(
-            config_, ranks, tp_,
-            exec::ForwardCollectives{&execution_, events_ ? &*events_ : nullptr},
-            bridge_ ? &*bridge_ : nullptr, std::uint32_t(B), K, bounds_, logits_mem_->p,
-            drafter_.get());
-        return *round;
+        return ranks;
     }
 
     // The Host sampler over the columns a round verified for `row`, from its logit column `first`
-    // on, column by column: `drafts` are the row's.
+    // on, column by column: `drafts` are the row's, `extent` of them verified.
     [[nodiscard]] std::vector<TokenId> sample_row(const speculative::VerifyRound& round,
-                                                  const RoundRow& row, std::size_t first,
-                                                  const TokenId* drafts) {
-        const std::size_t Vp = config_.padded_vocab_size, V = config_.vocab_size;
-        if (!sampled_) {
-            sampled_ = std::make_unique<PinnedHostBuffer>(
-                Vp * (std::size_t(layout_.draft_tokens) + 1U) * sizeof(float));
-        }
-        const std::span<const float> host(static_cast<const float*>(sampled_->data()),
-                                          Vp * (std::size_t(row.extent) + 1U));
-        {
-            const ScopedCurrentDevice scope(execution_.dev[0]->device);
-            CUDA_CHECK(cudaMemcpy(sampled_->data(),
-                                  static_cast<const float*>(round.logits().data) + first * Vp,
-                                  host.size() * 4, cudaMemcpyDeviceToHost));
-        }
+                                                  const RoundRow& row, std::uint32_t extent,
+                                                  std::size_t first, const TokenId* drafts) {
+        host_columns_->bind(round.logits().slice(1, std::int32_t(first), std::int32_t(extent) + 1));
         std::vector<TokenId> history(row.generated.begin(), row.generated.end());
         std::vector<TokenId> taken;
-        for (std::uint32_t j = 0; j <= row.extent; ++j) {
-            const TokenId token = sample(host.subspan(std::size_t(j) * Vp, V), *row.select, history,
-                                         row.frontier + j);
+        for (std::uint32_t j = 0; j <= extent; ++j) {
+            const TokenId token =
+                host_columns_->draw(std::int32_t(j), *row.select, history, row.frontier + j,
+                                    runtime::admitted(row.constraint, j));
             taken.push_back(token);
-            if (j == row.extent || token != drafts[j]) { break; }
+            if (j == extent || token != drafts[j]) { break; }
             history.push_back(token);
         }
         return taken;
@@ -762,15 +897,40 @@ private:
         return ranks;
     }
 
+    // Every rank's rows of the chunk's image among the T columns from `position`: one run, since an
+    // image is one span of the prompt; none when the image has no row there.
+    [[nodiscard]] std::optional<std::array<exec::ForwardImage, 2>>
+    image_rows(const vision::Chunk* vision, std::int32_t position, std::int32_t T) const {
+        if (vision == nullptr || !vision->item) { return std::nullopt; }
+        const std::span<const std::int32_t> rows = vision->token_positions;
+        const auto first = std::lower_bound(rows.begin(), rows.end(), position);
+        const auto last  = std::lower_bound(first, rows.end(), position + T);
+        const auto count = std::int32_t(last - first);
+        if (count == 0) { return std::nullopt; }
+        if (*(last - 1) - *first != count - 1) {
+            throw std::logic_error("Glimmer image rows are not one run of the prompt");
+        }
+        const std::array<const Tensor*, 2> handoff{&vision->embeddings, &vision->peer_embeddings};
+        std::array<exec::ForwardImage, 2> out{};
+        for (int r = 0; r < tp_; ++r) {
+            out[at(r)] = {*first - position,
+                          handoff[at(r)]->slice(1, std::int32_t(first - rows.begin()), count)};
+        }
+        return out;
+    }
+
     // Runs `tokens` at `position` on every rank, on lane `lane` (batch row 0's); the head writes
-    // the last `logit_columns` columns. With `fed`, the call's states become the drafter's context.
+    // the last `logit_columns` columns. With a drafter the states of the last `fed` columns, or of
+    // the last of its window, become its context. With `vision`, the rows of its image among the
+    // tokens take the image's merged embeddings.
     void run(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
-             std::int32_t logit_columns, bool fed) {
+             std::int32_t logit_columns, std::uint32_t fed, const vision::Chunk* vision = nullptr) {
         const auto T = static_cast<std::int32_t>(tokens.size());
         if (T == 0 || T > bounds_.max_tokens || logit_columns > max_logits_ ||
             position + tokens.size() > layout_.capacity) {
             throw std::logic_error("Glimmer forward call exceeds its planned extent");
         }
+        const auto image = image_rows(vision, std::int32_t(position), T);
         std::vector<std::int32_t> positions(tokens.size());
         std::iota(positions.begin(), positions.end(), std::int32_t(position));
         for (int r = 0; r < tp_; ++r) {
@@ -781,9 +941,18 @@ private:
         }
         std::array<Tensor, 2> ids, position_tensors;
         auto ranks = forward_ranks(T, ids, position_tensors);
-        // The lane's pending features first: with one lane this call's replace them.
-        if (fed) { catch_up(lane); }
-        for (int r = 0; fed && r < tp_; ++r) { ranks[at(r)].features = drafter_->sink(r, T); }
+        std::array<exec::FeatureSink, 2> sinks;
+        fed = drafter_ ? std::min({fed, std::uint32_t(T), dflash2_config_.sliding_window}) : 0U;
+        if (fed > 0) {
+            // The lane's pending features first: with one lane this call's replace them.
+            catch_up(lane);
+            for (int r = 0; r < tp_; ++r) {
+                sinks[at(r)]          = *drafter_->sink(r, std::int32_t(fed));
+                sinks[at(r)].first    = T - std::int32_t(fed);
+                ranks[at(r)].features = &sinks[at(r)];
+            }
+        }
+        for (int r = 0; image && r < tp_; ++r) { ranks[at(r)].image = &(*image)[at(r)]; }
         exec::Forward<WorkspaceArena> forward(
             config_, ranks, tp_, {&execution_, events_ ? &*events_ : nullptr}, bounds_);
         bind_logits(logit_columns);
@@ -793,9 +962,10 @@ private:
                         exec::ForwardLogits{&logits_});
         }
         synchronize();
-        if (fed) {
-            drafter_->append(std::int32_t(lane), std::int32_t(position), T);
-            context_.feed(lane, position, std::uint32_t(T));
+        if (fed > 0) {
+            const std::uint32_t first = position + std::uint32_t(T) - fed;
+            drafter_->append(std::int32_t(lane), std::int32_t(first), std::int32_t(fed));
+            context_.feed(lane, first, fed);
         }
     }
 
@@ -862,7 +1032,7 @@ private:
         const std::vector<TokenId> block(width, 0);
         // With a pool every lane maps the positions the warmup writes, each to pages of its own.
         if (layout_.pool_pages != 0) {
-            const std::uint32_t written = width + layout_.draft_tokens + 2U;
+            const std::uint32_t written = width + most_drafts() + 2U;
             for (std::uint32_t lane = 0; lane < lanes_; ++lane) {
                 if (!map_lane(lane, std::min(layout_.capacity, written))) {
                     throw std::invalid_argument(
@@ -873,20 +1043,27 @@ private:
         }
         bind(0);
         for (std::uint32_t lane = 0; drafter_ && lane < lanes_; ++lane) { context_.reset(lane); }
-        run(0, block, 0, std::min<std::int32_t>(max_logits_, std::int32_t(width)),
-            drafter_ != nullptr);
+        run(0, block, 0, std::min<std::int32_t>(max_logits_, std::int32_t(width)), width);
         (void)choose(greedy, {}, width - 1U);
+        (void)choose({.temperature = 1.0F}, {}, width - 1U);
         const std::array<TokenId, 1> next{0};
         (void)decode(0, next, width, greedy, {});
         // The steps of 2..lanes batch rows, captured like the decode step's (each row a lane of
         // its own at the same position), and the rounds of every number of rows.
         for (std::uint32_t rows = 2; rows <= lanes_; ++rows) { step_together(rows, width); }
         const std::uint32_t after = width + 1U;
-        if (drafter_ && after + layout_.draft_tokens + 1U <= layout_.capacity) {
+        if (drafter_ && after + most_drafts() + 1U <= layout_.capacity) {
             for (std::uint32_t rows = 1; rows <= lanes_ && round_rows(rows); ++rows) {
                 draft_together(rows, after, 0);
             }
-            if (layout_.draft_backend == SpeculativeBackend::Auto && layout_.cuda_graph) {
+            if (layout_.adaptive_drafts > 0) { // free columns: both blocks, every width
+                for (const std::uint32_t drafts : speculative::kVerifyDrafts) {
+                    draft_together(1, after, std::min(drafts, most_drafts()));
+                }
+            }
+            if ((layout_.draft_backend == SpeculativeBackend::Auto ||
+                 layout_.adaptive_drafts > 0) &&
+                layout_.cuda_graph) {
                 time_steps(after);
             }
         }
@@ -930,12 +1107,12 @@ private:
         (void)speculate(round);
     }
 
-    // The startup's timing of the decode steps of --spec auto (startup_costs()): for every number
-    // of rows of a round, at every context of the cost table from `first` on that leaves room for
-    // the round (and whose pages the pool holds for every row), and at the last position that does,
-    // five fed ordinary steps and five rounds, each block's median of its last three. Every call
-    // runs at its position with nothing pending, so the drafter materializes nothing; prepare()
-    // resets the state afterwards.
+    // The startup's timing of the decode steps of --spec auto or --adaptive-draft
+    // (startup_costs()): for every number of rows of a round, at every context of the cost table
+    // from `first` on that leaves room for the round (and whose pages the pool holds for every
+    // row), and at the last position that does, five fed ordinary steps and five rounds, each
+    // block's median of its last three. Every call runs at its position with nothing pending, so
+    // the drafter materializes nothing; prepare() resets the state afterwards.
     void time_steps(std::uint32_t first) {
         using Clock       = std::chrono::steady_clock;
         const auto median = [&](const auto& call) {
@@ -954,7 +1131,9 @@ private:
         };
         for (std::uint32_t rows = 1; rows <= lanes_ && round_rows(rows); ++rows) {
             const std::uint32_t K = speculative::round_drafts(layout_.draft_tokens, rows);
-            std::uint64_t reach   = layout_.capacity;
+            // The drafts verified by the rounds of the cost table, whose time it is.
+            const std::uint32_t timed = std::min(K, tuning::kCostDrafts);
+            std::uint64_t reach       = layout_.capacity;
             if (layout_.pool_pages != 0) {
                 for (std::uint32_t lane = 0; lane < lanes_; ++lane) { pool_.release(lane); }
                 reach = std::min(reach, std::uint64_t(layout_.pool_pages / rows) *
@@ -980,7 +1159,7 @@ private:
                 cost.rows     = rows;
                 cost.position = at;
                 cost.step_ms  = median([&] { step_together(rows, at); });
-                cost.round_ms = median([&] { draft_together(rows, at, K); });
+                cost.round_ms = median([&] { draft_together(rows, at, timed); });
                 startup_costs_.push_back(cost);
             }
         }
@@ -1120,29 +1299,42 @@ private:
         ops::glimmer_argmax_f32(logits, std::int32_t(config_.vocab_size), partials, out, stream(0));
     }
 
-    // The token of the last logit column: the argmax of the capped logits over the vocabulary for
-    // a greedy row without penalties, otherwise sample_host over them. `replayed`: the captured
-    // step already wrote the argmax.
-    [[nodiscard]] TokenId choose(const ResolvedSamplingParameters& sampling,
-                                 std::span<const TokenId> generated, std::uint32_t position,
-                                 bool replayed = false) {
+    // The argmax of the last logit column over the vocabulary, and the column on the Host.
+    [[nodiscard]] TokenId argmax_of_last() {
         const ScopedCurrentDevice scope(execution_.dev[0]->device);
-        if (replayed) { bind_logits(1); }
-        if (!host_choice(sampling)) {
-            if (!replayed) {
-                argmax(logits_.slice(1, logits_.ne[1] - 1, 1));
-                CUDA_CHECK(cudaStreamSynchronize(stream(0)));
-            }
-            if (replayed) { return *step_words(1, StepWord::Argmax); }
-            TokenId id = 0;
-            CUDA_CHECK(cudaMemcpy(&id, argmax_mem_->p, 4, cudaMemcpyDeviceToHost));
-            return id;
-        }
+        argmax(logits_.slice(1, logits_.ne[1] - 1, 1));
+        CUDA_CHECK(cudaStreamSynchronize(stream(0)));
+        TokenId id = 0;
+        CUDA_CHECK(cudaMemcpy(&id, argmax_mem_->p, 4, cudaMemcpyDeviceToHost));
+        return id;
+    }
+
+    [[nodiscard]] std::vector<float> logits_of_last() const {
+        const ScopedCurrentDevice scope(execution_.dev[0]->device);
         std::vector<float> host(config_.vocab_size);
         const std::size_t column = std::size_t(logits_.ne[1] - 1) * config_.padded_vocab_size;
         CUDA_CHECK(cudaMemcpy(host.data(), static_cast<const float*>(logits_mem_->p) + column,
                               host.size() * 4, cudaMemcpyDeviceToHost));
-        return sample(host, sampling, generated, position);
+        return host;
+    }
+
+    // The token of the last logit column: the argmax of the capped logits over the vocabulary for
+    // a greedy row without penalties when `constraint` admits it, otherwise the Host sampler's.
+    // `replayed`: the captured step already wrote the argmax.
+    [[nodiscard]] TokenId choose(const ResolvedSamplingParameters& sampling,
+                                 std::span<const TokenId> generated, std::uint32_t position,
+                                 bool replayed                      = false,
+                                 runtime::RowConstraint* constraint = nullptr) {
+        const ScopedCurrentDevice scope(execution_.dev[0]->device);
+        if (replayed) { bind_logits(1); }
+        if (constraint != nullptr) { constraint->fill({}, config_.vocab_size); }
+        if (!host_choice(sampling)) {
+            const TokenId id = replayed ? *step_words(1, StepWord::Argmax) : argmax_of_last();
+            if (constraint == nullptr || constraint->admit({&id, 1})) { return id; }
+        }
+        host_columns_->bind(logits_.slice(1, logits_.ne[1] - 1, 1));
+        return host_columns_->draw(0, sampling, generated, position,
+                                   runtime::admitted(constraint, 0));
     }
 
     ExecutionContext& execution_;
@@ -1173,8 +1365,12 @@ private:
     std::array<std::unique_ptr<KvState>, 2> state_;
     std::array<std::unique_ptr<DeviceBuffer>, 2> workspace_;
     std::array<std::unique_ptr<WorkspaceArena>, 2> work_;
+    std::optional<exec::VisionEncoder> encoder_; // on rank layout_.vision_rank
+    std::size_t handoff_peak_bytes_ = 0;         // of the images' merged embeddings
     // Rank 0's capped FP32 logits [Vp, columns] of the last call, and the rows' argmax.
     std::unique_ptr<DeviceBuffer> logits_mem_, argmax_mem_, argmax_partials_;
+    // The Host sampler over columns of those logits.
+    std::unique_ptr<lanes::LogitColumns> host_columns_;
     // The step words of a step of B rows, B of each StepWord: token and position (read by the
     // step), argmax (written by it) and, with feeds_, the pending column of the drafter the row
     // joins.
@@ -1182,15 +1378,18 @@ private:
     std::unique_ptr<PinnedHostBuffer> step_io_;
     Tensor logits_;
     // The drafter (--spec dflash2 or auto with the artifact's component), the context it holds of
-    // every lane (the pending features included), the rounds of B rows (index B - 1), and the
-    // capped logits of a sampled row's columns on the Host.
+    // every lane (the pending features included), and the rounds of B rows (index B - 1).
     draft::DFlash2Config dflash2_config_;
     std::array<std::unique_ptr<draft::DFlash2Parameters>, 2> dflash2_parameters_;
     std::unique_ptr<draft::DFlash2Drafter> drafter_;
     std::array<std::unique_ptr<speculative::VerifyRound>, speculative::kMaxRows> rounds_;
+    // With --adaptive-draft, in place of the round of one row: the drafter's blocks of
+    // --draft-tokens and of --adaptive-draft, and the rounds that verify kVerifyDrafts of one.
+    std::array<std::unique_ptr<speculative::DraftRound>, 2> draft_rounds_;
+    std::array<std::unique_ptr<speculative::VerifyRound>, speculative::kVerifyDrafts.size()>
+        given_rounds_;
     DrafterContext context_;
     const speculative::DraftDraw draft_draw_ = speculative::draft_draw_from_environment();
-    std::unique_ptr<PinnedHostBuffer> sampled_;
     // Per lane, the last positions fed that are pending features, not context yet.
     std::vector<std::int32_t> pending_;
     // The ordinary steps feed the drafter (feeds_: --spec auto, or several lanes). Per rank the
@@ -1235,7 +1434,9 @@ SequenceLayout plan_sequence_layout(const exec::Parameters& parameters,
     const bool drafted  = (options.speculative.backend == SpeculativeBackend::DFlash2 ||
                           options.speculative.backend == SpeculativeBackend::Auto) &&
                          dflash2 && options.speculative.draft_tokens > 0;
-    const std::uint32_t K = drafted ? options.speculative.draft_tokens : 0U;
+    const std::uint32_t K =
+        drafted ? std::max(options.speculative.draft_tokens, options.speculative.adaptive_drafts)
+                : 0U;
     const auto lanes      = std::max<std::uint32_t>(options.max_concurrency, 1);
     layout.round_columns  = speculative::round_columns(K, lanes);
     layout.forward_tokens = std::max(options.prefill_chunk, layout.round_columns);
@@ -1248,8 +1449,28 @@ SequenceLayout plan_sequence_layout(const exec::Parameters& parameters,
                                      .max_row_columns = std::int32_t(layout.round_columns),
                                      .max_context     = options.max_context};
     layout.workspace_bytes = exec::forward_workspace_bytes(logical, ranks, tp, bounds);
-    const std::size_t Vp   = logical.padded_vocab_size;
-    const std::size_t io   = std::size_t(std::max(options.prefill_chunk, lanes)) * 8 +
+    if (options.enable_vision) {
+        // One image of up to the frontend's item ceiling in the handoff; the encoding rank encodes
+        // over the forward's part of its workspace, which no forward uses meanwhile.
+        const auto& tower = parameters.model.config().vision;
+        if (!tower) { throw std::logic_error("Glimmer Vision layout without the image tower"); }
+        const int encoder          = models::vision_rank(options);
+        layout.vision_rank         = encoder;
+        layout.vision[at(encoder)] = exec::plan_vision_workspace(
+            *tower,
+            std::min({options.max_context, kDefaultMaxVisionTokens,
+                      options.max_vision_tokens.value_or(kDefaultMaxVisionTokens)}),
+            layout.workspace_bytes);
+        if (tp == 2) {
+            layout.vision[at(1 - encoder)] =
+                vision::plan_receiver_workspace(*layout.vision[at(encoder)]);
+        }
+        layout.vision_prompt_tokens =
+            std::min(options.max_context,
+                     options.max_prompt_vision_tokens.value_or(kDefaultMaxPromptVisionTokens));
+    }
+    const std::size_t Vp = logical.padded_vocab_size;
+    const std::size_t io = std::size_t(std::max(options.prefill_chunk, lanes)) * 8 +
                            Vp * std::size_t(bounds.max_logit_columns) * 4 + lanes * 4;
     // The global K/V planes are the curve's page groups: the fixed bytes leave them out.
     const std::size_t global_kv = layout.page_group_bytes * state.pages * state.lanes;
@@ -1276,9 +1497,14 @@ SequenceLayout plan_sequence_layout(const exec::Parameters& parameters,
         : state.lanes > 1  ? 2 * kGraphAllowanceBytes + kRowsGraphAllowanceBytes * graphs
                            : kGraphAllowanceBytes;
     if (drafted) {
-        layout.draft_tokens  = K;
-        layout.draft_backend = options.speculative.backend;
-        layout.draft_bytes   = draft::DFlash2Drafter::planned_bytes(
+        layout.draft_tokens    = options.speculative.draft_tokens;
+        layout.adaptive_drafts = options.speculative.adaptive_drafts;
+        layout.draft_backend   = options.speculative.backend;
+        if (layout.adaptive_drafts > 0 && layout.cuda_graph) { // two blocks, a graph per width
+            layout.graph_allowance_bytes +=
+                kRowsGraphAllowanceBytes * (speculative::kVerifyDrafts.size() + 1U);
+        }
+        layout.draft_bytes = draft::DFlash2Drafter::planned_bytes(
                                  dflash2->config, draft::shard_dflash2_config(dflash2->config, tp),
                                  parameters.text.head_rows, draft_width(layout, dflash2->config),
                                  std::int32_t(lanes)) +
@@ -1288,8 +1514,12 @@ SequenceLayout plan_sequence_layout(const exec::Parameters& parameters,
                 draft::shard_dflash2_config(dflash2->config, tp));
         }
     }
-    layout.fixed_bytes = state.bytes - std::min(state.bytes, global_kv) + layout.workspace_bytes +
-                         io + layout.graph_allowance_bytes + layout.draft_bytes;
+    std::size_t workspace = 0;
+    for (int r = 0; r < tp; ++r) {
+        workspace = std::max(workspace, layout.rank_workspace_bytes(r));
+    }
+    layout.fixed_bytes = state.bytes - std::min(state.bytes, global_kv) + workspace + io +
+                         layout.graph_allowance_bytes + layout.draft_bytes;
     return layout;
 }
 

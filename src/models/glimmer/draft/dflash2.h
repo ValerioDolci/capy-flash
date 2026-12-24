@@ -102,13 +102,16 @@ inline constexpr std::int32_t kLaneColumns = 64;
 // (no data with one lane) and the destination of the drafts, row b's from b proposals on. `draw`
 // is each rank's device array of one configuration per row, the same on both ranks: at temperature
 // <= 0 a row's proposals are its argmax, otherwise the selector's draw with the noise of the row's
-// (seed, position) (CandidateDraw::SharedGumbel).
+// (seed, position) (CandidateDraw::SharedGumbel). `leads` (no data: not asked for) is rank 0's
+// destination of the proposals' leads, FP32 in the drafts' order: how far the draw's score of a
+// proposal lies above its best rival's (candidate_selector_path).
 struct DFlash2Round {
     std::int32_t rows      = 1;
     std::int32_t proposals = 0;
     std::int32_t width     = 0;
     std::array<Tensor, 2> anchor, frontier, pending, lanes, drafts;
     std::array<const ops::SamplingConfig*, 2> draw{};
+    Tensor leads;
 };
 
 class DFlash2Drafter {

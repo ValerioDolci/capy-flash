@@ -17,13 +17,11 @@ const char* candidate_selector_path_route_name(int steps, int batch) {
     return selector_route_name(candidate_selector_path_route(steps, batch));
 }
 
-void candidate_selector_path_dispatch(const Tensor& candidate_ids, const Tensor& unary_scores,
-                                      const Tensor& projected_hidden, const Tensor& anchors,
-                                      const Tensor& predecessor_codebook,
-                                      const Tensor& successor_codebook,
-                                      const Tensor& base_positions, const SamplingConfig* configs,
-                                      CandidateDraw draw, Tensor& drafts, Tensor& proposal_q,
-                                      WorkspaceArena& workspace, cudaStream_t stream) {
+void candidate_selector_path_dispatch(
+    const Tensor& candidate_ids, const Tensor& unary_scores, const Tensor& projected_hidden,
+    const Tensor& anchors, const Tensor& predecessor_codebook, const Tensor& successor_codebook,
+    const Tensor& base_positions, const SamplingConfig* configs, CandidateDraw draw, Tensor& drafts,
+    Tensor& proposal_q, float* leads, WorkspaceArena& workspace, cudaStream_t stream) {
     const auto route = candidate_selector_path_route(candidate_ids.ne[1], candidate_ids.ne[2]);
     auto scope       = workspace.scope();
     const auto scratch =
@@ -40,12 +38,15 @@ void candidate_selector_path_dispatch(const Tensor& candidate_ids, const Tensor&
             if (begin < tb + tensor->bytes() && tb < end)
                 throw std::invalid_argument("selector workspace overlaps operand");
         }
+        const auto lb = reinterpret_cast<std::uintptr_t>(leads);
+        if (leads != nullptr && begin < lb + drafts.bytes() && lb < end)
+            throw std::invalid_argument("selector workspace overlaps leads");
         const auto cb = reinterpret_cast<std::uintptr_t>(configs);
         if (begin < cb + candidate_ids.ne[2] * sizeof(SamplingConfig) && cb < end)
             throw std::invalid_argument("selector workspace overlaps configs");
     }
     candidate_selector_path_launch(route, candidate_ids, unary_scores, projected_hidden, anchors,
                                    predecessor_codebook, successor_codebook, base_positions,
-                                   configs, draw, drafts, proposal_q, scratch, stream);
+                                   configs, draw, drafts, proposal_q, leads, scratch, stream);
 }
 } // namespace ninfer::ops::detail

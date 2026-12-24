@@ -53,11 +53,33 @@ if(NINFER_TEST_MISTRAL5_ARTIFACT AND NINFER_TEST_MISTRAL5_IDS)
   set(mistral5_forward_args --artifact "${NINFER_TEST_MISTRAL5_ARTIFACT}"
     --ids "${NINFER_TEST_MISTRAL5_IDS}")
 endif()
+# The directory of a libninfer_shared.so whose prompt passes leave their last column at the end of the
+# carried hidden columns (TextContext::prefill_chunk): the tail tests must tell it from this build's.
+set(NINFER_TEST_M5_MISPLACED_TAIL_DIR "" CACHE PATH "Library that misplaces the last column of a pass")
 foreach(tp 1 2)
   add_test(NAME ninfer_mistral5_two_stream_tp${tp}_test
     COMMAND ninfer_mistral5_tf_driver ${mistral5_forward_args} --mode two-stream --block 64
     --repeat 8 --tp ${tp} --out "${CMAKE_CURRENT_BINARY_DIR}/m5_two_stream_tp${tp}")
+  # Passes of 4 blocks at tp 1, 2 at tp 2 (Forward::run_pass) against single blocks, bit for bit.
+  math(EXPR mistral5_pass_chunks "6 - 2 * ${tp}")
+  add_test(NAME ninfer_mistral5_prompt_pass_tp${tp}_test
+    COMMAND ninfer_mistral5_tf_driver ${mistral5_forward_args} --mode pass --block 64
+    --chunks ${mistral5_pass_chunks} --repeat 2 --tp ${tp} --out "${CMAKE_CURRENT_BINARY_DIR}/m5_prompt_pass_tp${tp}")
+  # The last column a pass leaves for the tail copy, against the same chunks one per call.
+  add_test(NAME ninfer_mistral5_prompt_pass_tail_tp${tp}_test
+    COMMAND ninfer_mistral5_tf_driver ${mistral5_forward_args} --mode tail --block 4352
+    --chunks 2 --tp ${tp} --serial --embedding-host)
+  if(NINFER_TEST_M5_MISPLACED_TAIL_DIR)
+    add_test(NAME ninfer_mistral5_prompt_pass_tail_unfixed_tp${tp}_test
+      COMMAND ninfer_mistral5_tf_driver ${mistral5_forward_args} --mode tail --block 4352
+      --chunks 2 --tp ${tp} --serial --embedding-host --misplaced-tail)
+    set_tests_properties(ninfer_mistral5_prompt_pass_tail_unfixed_tp${tp}_test PROPERTIES
+      SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory
+      ENVIRONMENT "LD_LIBRARY_PATH=${NINFER_TEST_M5_MISPLACED_TAIL_DIR}")
+  endif()
   set_tests_properties(ninfer_mistral5_two_stream_tp${tp}_test
+    ninfer_mistral5_prompt_pass_tp${tp}_test
+    ninfer_mistral5_prompt_pass_tail_tp${tp}_test
     PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 endforeach()
 

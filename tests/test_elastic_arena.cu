@@ -9,9 +9,11 @@
 //     unchanged; allocated_extent() tracks the highest allocated page.
 //   - Host arenas (ElasticMemory::Host, active KV in RAM): the same bookkeeping on page-locked
 //     Host memory the device and the CPU address at one pointer; newly backed bytes read zero
-//     from both; the RAM follows the prefixes;
+//     from both; the RAM follows the prefixes; one arena mapped for two devices is one copy both
+//     read and write;
 //   - DeviceKVPagePool::set_host_backing: the Host planes' RAM grows in steps before a page past
-//     it is handed out, on the pool and its mirror alike, keeps the bytes already written, and
+//     it is handed out, on the pool and its mirror alike (an arena each, or one mapped for both
+//     devices), keeps the bytes already written, and
 //     trim_host_backing() returns it down to the allocated extent.
 // Exit 77 when no GPU is usable.
 
@@ -333,9 +335,60 @@ void test_host_arena() {
     CUDA_CHECK(cudaStreamDestroy(s));
 }
 
-void test_pool_host_backing(int mirror_device) {
+// One arena mapped for two devices: what either writes, the other and the CPU read at the same
+// address, through growth and release.
+void test_shared_host_arena(int peer) {
+    const int devices[2] = {0, peer};
+    std::size_t g        = 0;
+    {
+        ElasticArena probe(devices, 1, {}, ElasticMemory::Host);
+        g = probe.granule();
+        check(probe.devices().size() == 2, "shared arena: both devices");
+    }
+    const ElasticRangeSpec ranges[1] = {{0, 3 * g, 0}};
+    ElasticArena a(devices, 3 * g, ranges, ElasticMemory::Host);
+    std::byte* base          = static_cast<std::byte*>(a.span().data);
+    const std::size_t two[1] = {2 * g};
+    const std::size_t one[1] = {g};
+    a.set_mapped(two, nullptr);
+    check(a.physical_bytes() == 2 * g && host_all(base, 2 * g, 0), "shared arena: backed, zero");
+    for (const int device : {peer, 0}) {
+        CUDA_CHECK(cudaSetDevice(device));
+        const unsigned char value = device == 0 ? 0x21 : 0x42;
+        uva_fill_async(base + g, value, g, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaSetDevice(device == 0 ? peer : 0));
+        DeviceArena copy(g);
+        std::byte* seen = static_cast<std::byte*>(copy.alloc_bytes(g).data);
+        uva_copy_async(seen, base + g, g, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        check(all(read(seen, g), value) && host_all(base + g, g, value),
+              "shared arena: device " + std::to_string(device) +
+                  "'s write is what the others read");
+    }
+    CUDA_CHECK(cudaSetDevice(0));
+    a.set_mapped(one, nullptr);
+    a.set_mapped(two, nullptr);
+    check(a.span().data == base && host_all(base + g, g, 0),
+          "shared arena: a released granule comes back zeroed");
+
+    int rejected             = 0;
+    const int twice[2]       = {0, 0};
+    const auto expect_reject = [&](std::span<const int> list, ElasticMemory memory) {
+        try {
+            ElasticArena bad(list, 1, {}, memory);
+        } catch (const std::invalid_argument&) { ++rejected; }
+    };
+    expect_reject(devices, ElasticMemory::Device);
+    expect_reject(twice, ElasticMemory::Host);
+    expect_reject({}, ElasticMemory::Host);
+    check(rejected == 3, "only distinct devices over Host memory share an arena");
+}
+
+void test_pool_host_backing(int mirror_device, bool shared) {
     // Two planes of 64 pages: plane 0 in Host memory (64 x 2048 BF16 = 256 KiB per page), plane 1
-    // on the device; the Host plane gets an elastic Host arena, on the origin and on a mirror pool.
+    // on the device; the Host plane gets an elastic Host arena, on the origin and on a mirror pool:
+    // one each, or `shared`, the origin's, mapped for both devices.
     KVPageGeometry geometry;
     geometry.planes.push_back({DType::BF16, 2048, 1, 256, true});
     geometry.planes.push_back({DType::BF16, 32, 1, 256});
@@ -361,18 +414,18 @@ void test_pool_host_backing(int mirror_device) {
             &side.host_builder);
         side.bytes      = side.builder.finish(256);
         side.host_bytes = side.host_builder.finish(2U << 20);
-        std::vector<ElasticRangeSpec> ranges;
-        for (const DeviceKVPlaneLayout& plane : side.layout.planes) {
-            if (plane.geometry.host) {
-                ranges.push_back({plane.storage.region.offset, plane.storage.region.bytes, 0});
-            }
+        if (shared && i == 0) {
+            const int devices[2] = {0, mirror_device};
+            side.host            = make_host_kv_arena(devices, side.layout, side.host_bytes);
+        } else if (!shared) {
+            side.host = make_host_kv_arena(std::span<const int>(&side.device, 1), side.layout,
+                                           side.host_bytes);
         }
-        side.host  = std::make_unique<ElasticArena>(side.device, side.host_bytes, ranges,
-                                                    ElasticMemory::Host);
         side.arena = std::make_unique<DeviceArena>(side.bytes);
-        side.pool  = std::make_unique<DeviceKVPagePool>(side.arena->alloc_bytes(side.bytes),
-                                                        side.layout, side.host->span());
-        side.pool->set_host_backing(*side.host, 4, 4);
+        side.pool =
+            std::make_unique<DeviceKVPagePool>(side.arena->alloc_bytes(side.bytes), side.layout,
+                                               (shared ? sides[0] : side).host->span());
+        if (side.host) { side.pool->set_host_backing(*side.host, 4, 4); }
         CUDA_CHECK(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking));
     }
     CUDA_CHECK(cudaSetDevice(0));
@@ -381,7 +434,11 @@ void test_pool_host_backing(int mirror_device) {
                        DeviceKVMirror{.device = sides[1].device, .stream = sides[1].stream});
     const std::size_t page = 64 * 2048 * 2; // Host plane bytes per page
     const std::size_t g    = sides[0].host->granule();
-    check(pool.host_backed_pages() == 4 && sides[1].pool->host_backed_pages() == 4,
+    // A mirror without an arena of its own reports its whole extent: the origin's backing rules.
+    const auto mirror_backed = [&](std::uint32_t pages) {
+        return sides[1].pool->host_backed_pages() == (shared ? 64 : pages);
+    };
+    check(pool.host_backed_pages() == 4 && mirror_backed(4),
           "Host backing: one step backed on both ranks");
     check(pool.host_physical_bytes() == (4 * page + g - 1) / g * g,
           "Host backing: the RAM of one step (" + std::to_string(pool.host_physical_bytes()) + ")");
@@ -394,7 +451,7 @@ void test_pool_host_backing(int mirror_device) {
     uva_fill_async(host0 + page, 0x6B, page, sides[0].stream);
     CUDA_CHECK(cudaStreamSynchronize(sides[0].stream));
     pool.materialize(*reservation, 9, leases);
-    check(pool.host_backed_pages() == 12 && sides[1].pool->host_backed_pages() == 12,
+    check(pool.host_backed_pages() == 12 && mirror_backed(12),
           "Host backing: page 8 grows both ranks to 12 pages (" +
               std::to_string(pool.host_backed_pages()) + ", " +
               std::to_string(sides[1].pool->host_backed_pages()) + ")");
@@ -406,8 +463,7 @@ void test_pool_host_backing(int mirror_device) {
     pool.dematerialize(*reservation, 5, leases);
     const std::size_t before     = pool.host_physical_bytes();
     const std::uint32_t released = pool.trim_host_backing();
-    check(released == 32 && pool.host_backed_pages() == 8 &&
-              sides[1].pool->host_backed_pages() == 8,
+    check(released == 32 && pool.host_backed_pages() == 8 && mirror_backed(8),
           "Host backing: trim to the extent rounded to the step (released " +
               std::to_string(released) + ")");
     check(pool.host_physical_bytes() < before, "Host backing: the RAM goes back");
@@ -490,7 +546,9 @@ int main() {
         test_arena();
         test_pool_backing();
         test_host_arena();
-        test_pool_host_backing(count >= 2 ? 1 : 0);
+        if (count >= 2) { test_shared_host_arena(1); }
+        test_pool_host_backing(count >= 2 ? 1 : 0, false);
+        if (count >= 2) { test_pool_host_backing(1, true); }
         test_growth_failure();
         if (count >= 2) { test_cross_device_copy(); }
     } catch (const std::exception& e) {

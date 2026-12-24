@@ -49,13 +49,13 @@ struct GlimmerHeadBf16Output {
 // The sliced-K MMA at every width: its per-column reduction depends on the K-warp count only
 // (nvfp4_a16_sliced_k_mma.cuh, nvfp4_column_stable.cuh). Up to 16 columns eight K warps, so a
 // column has the same bits at every width up to 16: one column with one staged activation row and
-// four CTAs per SM, 2..8 columns a token tile of 8 over 32 rows, 9..16 a tile of 16 over 32 rows.
-// ninfer_glimmer_head_bench chain on an RTX 5070 Ti (64 calls in a CUDA graph over cold weights,
-// medians of 5), against 16-row CTAs at every width: CappedF32 C=1 455.66 -> 448.00 us, RawBf16
-// C=15 673.62 -> 579.90 us. Wider calls take four K warps (a partition of K into chains a quarter
-// as long as one accumulation over K, as the FP32 output needs) over 64-row tiles of 32 columns,
-// one stage and three CTAs per SM: 814 -> 603 us at 17 columns, 1679 -> 1305 us at 64 against two
-// stages, one CTA per SM and 64-column tiles beyond 32.
+// four CTAs per SM (CappedF32 448.00 us against 455.66 with 16-row CTAs; ninfer_glimmer_head_bench
+// chain on an RTX 5070 Ti, 64 calls in a CUDA graph over cold weights, medians of 5), 2..8 columns
+// a token tile of 8 over 32 rows, 9..15 a tile of 16 over 32 rows with 15 staged, 16 the same with
+// one stage. Wider calls take four K warps (a partition of K into chains a quarter as long as one
+// accumulation over K, as the FP32 output needs) over 64-row tiles of 32 columns, one stage and
+// three CTAs per SM: 814 -> 603 us at 17 columns, 1679 -> 1305 us at 64 against two stages, one CTA
+// per SM and 64-column tiles beyond 32.
 template <int Tokens, int MinBlocksPerSm, int RowTiles, int StageTokens = Tokens>
 using Narrow    = nvfp4_column_stable::Schedule<8, Tokens, MinBlocksPerSm, RowTiles, StageTokens>;
 using OneColumn = Nvfp4ScheduleInstance<Narrow<8, 4, 1, 1>, kGlimmerHidden, 1, true>;
@@ -72,8 +72,12 @@ void launch_routes(const Nvfp4A16Operands& p, Output output, cudaStream_t stream
     else if (p.tokens <= 8)
         launch_nvfp4_a16_sliced_k_mma<Nvfp4ScheduleInstance<Narrow<8, 2, 2>, kGlimmerHidden>>(
             p, output, epilogue, stream);
-    else if (p.tokens <= 16)
-        launch_nvfp4_a16_sliced_k_mma<Nvfp4ScheduleInstance<Narrow<16, 1, 2>, kGlimmerHidden>>(
+    else if (p.tokens <= 15)
+        launch_nvfp4_a16_sliced_k_mma<Nvfp4ScheduleInstance<Narrow<16, 2, 2, 15>, kGlimmerHidden>>(
+            p, output, epilogue, stream);
+    else if (p.tokens == 16)
+        launch_nvfp4_a16_sliced_k_mma<
+            Nvfp4ScheduleInstance<nvfp4_column_stable::OneStage<8, 16, 2, 2>, kGlimmerHidden>>(
             p, output, epilogue, stream);
     else
         launch_nvfp4_a16_sliced_k_mma<Wide>(p, output, epilogue, stream);

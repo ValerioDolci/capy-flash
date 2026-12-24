@@ -39,18 +39,24 @@ approval requirements beyond the user's instructions and the actual execution en
 ## Product and architecture
 
 capy-flash is a C++/CUDA inference engine built on NInfer (ninfer-tp2, renamed at v0.5.0) for two
-16 GB `sm_120a` boards without P2P, tensor-parallel (`--tp 2`). It serves Qwen3.8-Flash-Next
-(`Qwen4ExpForCausalLM`: NVFP4 routed experts in page-locked host RAM, missing experts computed on
-the CPU with AVX-512 VNNI or AVX2 (chosen at run time), n-gram (PLE) table read from disk), the dense Qwen3.8-27B
-(`Qwen3_5ForCausalLM`) and Inkling 2 Mini (`Inkling2LoopForConditionalGeneration`, its own
-family under `src/models/inkling2/`, two GPUs, up to 16 requests at a time with `--max-concurrency` and `--no-prefix-reuse`, images with `--vision` once `tools/capy_flash/add_vision.py` adds its tower to the text-only published artifact: `docs/maintainer/inkling2-model.md`) through
-the same Engine. It is tuned on 2x RTX 5070 Ti, Ryzen 9 9900X,
-96 GB DDR5; `--profile flash-next|27b` is the tested serving configuration of each Qwen model (Inkling 2 has
-none: its launcher `capy-serve-inkling2-mini.sh` passes the flags).
+16 GB `sm_120a` boards without P2P, tensor-parallel (`--tp 2`). It serves six models of four families
+through the same Engine:
 
-Generation uses one resident model, startup-fixed concurrency of one to eight requests (one for
-Flash-Next and Inkling 2), bounded FIFO ingress, no active-request preemption, and one compact decode batch per
-round. One GPU (`--tp 1`) remains supported for the models that fit it.
+| Family (`src/models/`) | Models | Reference |
+|---|---|---|
+| `qwen3_5` | Qwen3.8-27B (`Qwen3_5ForCausalLM`), dense; Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`): NVFP4 routed experts in page-locked host RAM, missing experts computed on the CPU with AVX-512 VNNI or AVX2 (chosen at run time), n-gram (PLE) table read from disk; Qwen4-35B-A3B (`Qwen4ExpForCausalLM`), experts on the GPUs | `docs/maintainer/qwen3_5-model.md`, `qwen4-exp-model.md` |
+| `inkling2` | Inkling 2 Mini, experts on the GPUs | `docs/maintainer/inkling2-model.md` |
+| `mistral5` | NemoChonk Nano (`Mistral5ForCausalLM`), routed experts in host RAM | `docs/maintainer/mistral5-model.md` |
+| `glimmer` | Muse Glimmer 1.5, dense | `docs/maintainer/glimmer-model.md` |
+
+It is tuned on 2x RTX 5070 Ti, Ryzen 9 9900X, 96 GB DDR5. `--profile NAME`
+(`src/serve/serve_profiles.cpp`) is the tested serving configuration of the Qwen models and Muse
+Glimmer; the launchers of Inkling 2 Mini and NemoChonk Nano (`tools/release/`) pass their flags.
+
+Generation uses one resident model, startup-fixed concurrency (up to eight requests on `qwen3_5` and
+`mistral5`, sixteen on `inkling2` and `glimmer`; one in most profiles), bounded FIFO ingress, no
+active-request preemption, and one compact decode batch per round.
+One GPU (`--tp 1`) remains supported for the models that fit it.
 Generation and offline CausalScoring use the same public `.ninfer` Engine route. Delivered
 capabilities and commands are documented in `README.md`, the product guides, and executable
 `--help`. New mathematical architectures, execution platforms, large-scale/preemptive continuous
@@ -70,7 +76,9 @@ Keep these ownership boundaries visible when selecting a design:
   semantics and finite execution composition. Immutable Model data owns selected weights and
   resources; native Parameters supply the actual operands to planning and Program execution.
   Program owns mutable state, workspace, context stores and CUDA Graphs. Programs share no mutable
-  state or device allocation.
+  state or device allocation. The Programs with paged KV share the code of the context store
+  (`src/models/context/`): its rules are written once, and a family supplies only the hooks of
+  `ContextStore`.
 - Converter recipes choose sources, formats, packing and per-input activation permissions. The
   loader validates, uploads and binds the stored representation. Native preparation, resource
   queries and execution enforce actual Op support; there is no whole-artifact capability registry.
@@ -79,9 +87,13 @@ Keep these ownership boundaries visible when selecting a design:
 
 Detailed model/runtime responsibilities and source ownership are defined in
 [Engine architecture](docs/maintainer/engine-architecture.md). Read the relevant boundary before
-changing it. Prefer explicit implementations for supported architectures. Do not introduce generic model
-graphs, family base classes, plugin discovery, string-driven execution, hidden device allocation,
-runtime weight repacking, or placeholders for hypothetical targets without a product requirement.
+changing it. Prefer explicit implementations for supported architectures: each family writes out its
+own mathematics. The Engine reaches a family through one interface (`runtime::EngineFamily`), chosen
+once at startup from the table in `src/models/families.cpp`; what families do identically is composed
+from `src/models/{context,frontend,lanes,vision}` and `src/text`. Do not introduce generic model graphs, base
+classes for a family's mathematics, plugin discovery or self-registration, string-driven execution,
+hidden device allocation, runtime weight repacking, or placeholders for hypothetical targets without a
+product requirement.
 
 ## Change consistency
 
@@ -193,9 +205,11 @@ Read the authority relevant to the current decision; this is not a mandatory rea
 |---|---|
 | Product capabilities and exact commands | `README.md`, executable `--help`; `docs/cli.md`, `docs/serving.md`, `docs/perplexity.md` |
 | Execution, model/runtime ownership, scheduling, transactions, graphs | `docs/maintainer/engine-architecture.md` |
+| A new model or model family: steps, files to touch, traps | `docs/maintainer/adding-a-model.md` |
 | Context resources, checkpoints, replicas; physical KV | `docs/maintainer/resource-scheduling-and-context-cache.md`; `docs/maintainer/paged-kv-cache.md` |
 | Artifact, layout, codec, conversion, or model mathematics | model/artifact references and conversion guide linked from `docs/README.md` |
 | Op contracts, implementation ownership, numerical/performance qualification | `docs/maintainer/op-development.md` |
+| Blocks shared by several models, their parameters, fused Ops | `docs/maintainer/block-specs.md` |
 | Test/benchmark commands and published performance | `tests/README.md`, `bench/README.md`, `README.md` (Benchmarks) |
 | In-tree C++ interface | `include/ninfer/engine.h`, `include/ninfer/types.h` |
 

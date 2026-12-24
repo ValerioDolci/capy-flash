@@ -841,9 +841,9 @@ rewritten while a replay is in flight.
 | Device page pools, reservations and execution tables | `src/core/paged_kv_cache.*` |
 | closed K/V data/scale plane schema | `src/core/paged_kv_storage.h` |
 | Host packed page layout and arena | `src/core/host_kv_arena.*` |
-| logical pages, references and address spaces | `src/models/qwen3_5/program/storage/kv_store.h` |
-| Host extent membership | `src/models/qwen3_5/program/storage/host_kv_store.h` |
-| Program-level KV transition | `src/models/qwen3_5/program/transactions/` |
+| logical pages, references and address spaces | `src/models/context/storage/kv_store.h` |
+| Host extent membership | `src/models/context/storage/host_kv_store.h` |
+| Program-level KV transition | `src/models/context/transactions/` |
 | model pool layout and capacity curve | `src/models/qwen3_5/program/planning/startup.cpp` |
 | public paged consumer views | `src/core/paged_kv_cache.h` |
 | growing-cache Ops | `include/ninfer/ops/`, `src/ops/` |

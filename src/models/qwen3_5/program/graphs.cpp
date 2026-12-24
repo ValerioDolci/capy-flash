@@ -1,5 +1,6 @@
 #include "models/qwen3_5/program/program_impl.h"
-#include "models/qwen3_5/program/context_work.h"
+#include "models/context/planning/context_work.h"
+#include "models/qwen3_5/program/attention_envelopes.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "core/nvtx.h"
@@ -18,101 +19,6 @@
 #include <vector>
 
 namespace ninfer::models::qwen3_5::detail {
-
-namespace {
-
-void validate_graph_profiles(const std::vector<GraphExecutionProfile>& profiles,
-                             std::uint32_t max_frontier, const char* label);
-
-std::size_t free_device_bytes(int device) {
-    const ScopedCurrentDevice scope(device);
-    std::size_t free_bytes  = 0;
-    std::size_t total_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    return free_bytes;
-}
-
-template <class Prepare, class Synchronize>
-void instantiate_graph_family(DecodeGraphFamily& family, const char* label, DeviceContext& device,
-                              Prepare&& prepare, Synchronize&& synchronize);
-
-void validate_graph_profiles(const std::vector<GraphExecutionProfile>& profiles,
-                             std::uint32_t max_frontier, const char* label) {
-    if (profiles.empty() || profiles.front().min != 0 || profiles.back().max != max_frontier) {
-        throw std::logic_error(std::string(label) + " CUDA Graph coverage has invalid endpoints");
-    }
-    for (std::size_t i = 0; i < profiles.size(); ++i) {
-        if (profiles[i].min > profiles[i].max ||
-            (i != 0 && profiles[i].min != profiles[i - 1].max + 1)) {
-            throw std::logic_error(std::string(label) + " CUDA Graph coverage has a gap");
-        }
-    }
-}
-
-// `synchronize` waits for every device a graph has nodes on: a tensor-parallel executable is
-// uploaded and launched from rank 0's stream as one unit, but its rank 1 nodes retire on rank 1.
-template <class Prepare, class Synchronize>
-void instantiate_graph_family(DecodeGraphFamily& family, const char* label, DeviceContext& device,
-                              Prepare&& prepare, Synchronize&& synchronize) {
-    if (family.profiles.empty()) {
-        throw std::logic_error(std::string(label) + " CUDA Graph family has no profiles");
-    }
-
-    for (std::size_t i = 0; i < family.profiles.size(); ++i) {
-        DecodeGraphProfile& profile = family.profiles[i];
-        if (!profile.definition.ready()) {
-            throw std::logic_error(std::string(label) + " CUDA Graph definition is empty");
-        }
-        const auto existing =
-            std::find_if(family.topologies.begin(), family.topologies.end(),
-                         [&](const DecodeGraphTopology& topology) {
-                             return topology.topology_class == profile.topology_class;
-                         });
-        if (existing != family.topologies.end()) { continue; }
-
-        family.topologies.emplace_back();
-        DecodeGraphTopology& topology = family.topologies.back();
-        topology.topology_class       = profile.topology_class;
-        topology.executable.instantiate(profile.definition);
-        topology.installed_profile = i;
-    }
-
-    const auto install_and_upload = [&](DecodeGraphTopology& topology, std::size_t profile_index) {
-        if (topology.installed_profile != profile_index) {
-            install_graph_definition(family, topology, profile_index);
-        }
-        topology.executable.upload(device.stream);
-        synchronize();
-    };
-
-    for (DecodeGraphTopology& topology : family.topologies) {
-        std::optional<std::size_t> first_profile;
-        for (std::size_t i = 0; i < family.profiles.size(); ++i) {
-            if (family.profiles[i].topology_class == topology.topology_class) {
-                if (!first_profile) {
-                    first_profile = i;
-                    install_and_upload(topology, i);
-
-                    DecodeGraphProfile& profile = family.profiles[i];
-                    prepare(profile.min_execution_frontier, profile.batch_size);
-                    synchronize();
-                    topology.executable.launch(device.stream);
-                    synchronize();
-                    continue;
-                }
-                install_and_upload(topology, i);
-            }
-        }
-        if (!first_profile) {
-            throw std::logic_error(std::string(label) + " CUDA Graph topology has no definitions");
-        }
-        if (topology.installed_profile != *first_profile) {
-            install_and_upload(topology, *first_profile);
-        }
-    }
-}
-
-} // namespace
 
 void ProgramImpl::prepare_graphs() {
     if (!use_cuda_graph) { return; }
@@ -669,6 +575,5 @@ void ProgramImpl::prepare_graphs() {
     }
     release_capture_rows(*text_kv_addresses, text_capture_allocations);
 }
-
 
 } // namespace ninfer::models::qwen3_5::detail

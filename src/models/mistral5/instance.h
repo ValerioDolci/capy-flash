@@ -4,17 +4,16 @@
 #include "models/mistral5/execution/program_parameters.h"
 #include "models/mistral5/model.h"
 #include "models/mistral5/program/runtime_types.h"
-#include "runtime/engine/context_cache/context_cost.h"
+#include "runtime/engine/engine_family.h"
 #include "runtime/engine/kv_capacity.h"
+#include "runtime/engine/model_startup.h"
 
-#include <filesystem>
 #include <memory>
 
 namespace ninfer::models::mistral5 {
 
 // The Mistral 5 model instance the common Engine cores run (runtime::EngineCore,
-// runtime::CausalScoreCore): the same members as runtime::ModelInstance over this family's
-// contract.
+// runtime::CausalScoreCore).
 struct ModelInstance {
     using ModelContract = RuntimeTypes;
 
@@ -35,19 +34,15 @@ struct ModelInstance {
     ModelInstance& operator=(const ModelInstance&) = delete;
 };
 
-struct ConstructedModel {
-    std::unique_ptr<ModelInstance> instance;
-    LoadSummary load;
-    runtime::ContextMachineCostModel context_cost;
-};
-
-// Whether `path` opens as an artifact whose Text component is Mistral 5 (config.h is_mistral5).
-// False for anything else, including a path that does not open: the other family then reports it.
-[[nodiscard]] bool is_mistral5_artifact(const std::filesystem::path& path) noexcept;
+using ConstructedModel = runtime::ConstructedModel<ModelInstance>;
 
 // Construction over every rank of `execution` from options normalized by
 // runtime::normalize_engine_options; execution.tp equals options.tp.
 [[nodiscard]] ConstructedModel construct_model(const EngineOptions& options,
                                                ExecutionContext& execution);
+
+// The Engine of a Mistral 5 artifact (models/families.cpp).
+[[nodiscard]] std::unique_ptr<runtime::EngineFamily> start_engine(const EngineOptions& options,
+                                                                  ExecutionContext& execution);
 
 } // namespace ninfer::models::mistral5

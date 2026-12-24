@@ -127,161 +127,37 @@ std::string render_tool_definition(const ToolDefinition& tool) {
     return Json{{"type", "function"}, {"function", std::move(function)}}.dump();
 }
 
-// The Qwen3.8 template raises on every effort but xhigh, medium, and low, and it lives in the
-// artifact, so the wider OpenAI and Anthropic vocabularies fold onto those tiers here rather than
-// in the template: high, max, and adaptive render as xhigh; minimal renders as low. The Qwen3.6
-// template ignores the effort.
-ninfer::ReasoningEffort qwen_reasoning_effort(RequestedReasoningEffort effort) noexcept {
-    switch (effort) {
-    case RequestedReasoningEffort::None:
-    case RequestedReasoningEffort::Off:
-        return ninfer::ReasoningEffort::None;
-    case RequestedReasoningEffort::Minimal:
-    case RequestedReasoningEffort::Low:
-        return ninfer::ReasoningEffort::Low;
-    case RequestedReasoningEffort::Medium:
-        return ninfer::ReasoningEffort::Medium;
-    case RequestedReasoningEffort::High:
-    case RequestedReasoningEffort::XHigh:
-    case RequestedReasoningEffort::Max:
-    case RequestedReasoningEffort::Adaptive:
-        break;
-    }
-    return ninfer::ReasoningEffort::XHigh;
-}
-
-// The Qwen4 template raises on every effort but xhigh, high, low and off (its default is high).
-// The protocol names fold onto those tiers upward, as for Qwen3.8: minimal renders as low, medium
-// and adaptive as high, max as xhigh; none and off disable thinking (the frontend renders off).
-ninfer::ReasoningEffort qwen4_reasoning_effort(RequestedReasoningEffort effort) noexcept {
-    switch (effort) {
-    case RequestedReasoningEffort::None:
-    case RequestedReasoningEffort::Off:
-        return ninfer::ReasoningEffort::None;
-    case RequestedReasoningEffort::Minimal:
-    case RequestedReasoningEffort::Low:
-        return ninfer::ReasoningEffort::Low;
-    case RequestedReasoningEffort::Medium:
-    case RequestedReasoningEffort::High:
-    case RequestedReasoningEffort::Adaptive:
-        return ninfer::ReasoningEffort::High;
-    case RequestedReasoningEffort::XHigh:
-    case RequestedReasoningEffort::Max:
-        break;
-    }
-    return ninfer::ReasoningEffort::XHigh;
-}
-
-// The Inkling 2 template maps every name to its own level, so the name passes as is. It has no
-// adaptive level: adaptive leaves the effort to the template's default (0.9) with thinking on.
+// What the model's template is asked for a protocol-level effort name; empty leaves the effort to
+// the template's default.
 std::optional<ninfer::ReasoningEffort>
-inkling2_reasoning_effort(RequestedReasoningEffort effort) noexcept {
+rendered_effort(RequestedReasoningEffort effort, const ninfer::ReasoningEffortMap& map) noexcept {
     switch (effort) {
     case RequestedReasoningEffort::None:
     case RequestedReasoningEffort::Off:
-        return ninfer::ReasoningEffort::None;
+        return map.none;
     case RequestedReasoningEffort::Minimal:
-        return ninfer::ReasoningEffort::Minimal;
+        return map.minimal;
     case RequestedReasoningEffort::Low:
-        return ninfer::ReasoningEffort::Low;
+        return map.low;
     case RequestedReasoningEffort::Medium:
-        return ninfer::ReasoningEffort::Medium;
+        return map.medium;
     case RequestedReasoningEffort::High:
-        return ninfer::ReasoningEffort::High;
+        return map.high;
     case RequestedReasoningEffort::XHigh:
-        return ninfer::ReasoningEffort::XHigh;
+        return map.xhigh;
     case RequestedReasoningEffort::Max:
-        return ninfer::ReasoningEffort::Max;
+        return map.max;
     case RequestedReasoningEffort::Adaptive:
         break;
     }
-    return std::nullopt;
-}
-
-// The Mistral 5 template takes low, high and max: none, minimal and off fold to low, medium to
-// high, xhigh to max; adaptive leaves the effort to the template's default.
-std::optional<ninfer::ReasoningEffort>
-mistral5_reasoning_effort(RequestedReasoningEffort effort) noexcept {
-    switch (effort) {
-    case RequestedReasoningEffort::None:
-    case RequestedReasoningEffort::Off:
-    case RequestedReasoningEffort::Minimal:
-    case RequestedReasoningEffort::Low:
-        return ninfer::ReasoningEffort::Low;
-    case RequestedReasoningEffort::Medium:
-    case RequestedReasoningEffort::High:
-        return ninfer::ReasoningEffort::High;
-    case RequestedReasoningEffort::XHigh:
-    case RequestedReasoningEffort::Max:
-        return ninfer::ReasoningEffort::Max;
-    case RequestedReasoningEffort::Adaptive:
-        break;
-    }
-    return std::nullopt;
-}
-
-// The Muse Glimmer template raises on every effort but low, medium, high and xhigh (its default is
-// xhigh): none, off and minimal fold to low (it has no thinking switch), max to xhigh; adaptive
-// leaves the effort to the template's default.
-std::optional<ninfer::ReasoningEffort>
-glimmer_reasoning_effort(RequestedReasoningEffort effort) noexcept {
-    switch (effort) {
-    case RequestedReasoningEffort::None:
-    case RequestedReasoningEffort::Off:
-    case RequestedReasoningEffort::Minimal:
-    case RequestedReasoningEffort::Low:
-        return ninfer::ReasoningEffort::Low;
-    case RequestedReasoningEffort::Medium:
-        return ninfer::ReasoningEffort::Medium;
-    case RequestedReasoningEffort::High:
-        return ninfer::ReasoningEffort::High;
-    case RequestedReasoningEffort::XHigh:
-    case RequestedReasoningEffort::Max:
-        return ninfer::ReasoningEffort::XHigh;
-    case RequestedReasoningEffort::Adaptive:
-        break;
-    }
-    return std::nullopt;
-}
-
-std::optional<ninfer::ReasoningEffort>
-family_reasoning_effort(RequestedReasoningEffort effort, ReasoningEffortFamily family) noexcept {
-    switch (family) {
-    case ReasoningEffortFamily::Qwen:
-        break;
-    case ReasoningEffortFamily::Qwen4:
-        return qwen4_reasoning_effort(effort);
-    case ReasoningEffortFamily::Inkling2:
-        return inkling2_reasoning_effort(effort);
-    case ReasoningEffortFamily::Mistral5:
-        return mistral5_reasoning_effort(effort);
-    case ReasoningEffortFamily::Glimmer:
-        return glimmer_reasoning_effort(effort);
-    }
-    return qwen_reasoning_effort(effort);
+    return map.adaptive;
 }
 
 } // namespace
 
-ReasoningEffortFamily reasoning_effort_family(ninfer::ChatFormat format) noexcept {
-    switch (format) {
-    case ninfer::ChatFormat::Qwen3_5:
-        break;
-    case ninfer::ChatFormat::Qwen4:
-        return ReasoningEffortFamily::Qwen4;
-    case ninfer::ChatFormat::Inkling2:
-        return ReasoningEffortFamily::Inkling2;
-    case ninfer::ChatFormat::Mistral5:
-        return ReasoningEffortFamily::Mistral5;
-    case ninfer::ChatFormat::Glimmer:
-        return ReasoningEffortFamily::Glimmer;
-    }
-    return ReasoningEffortFamily::Qwen;
-}
-
 ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& request,
                                                  const ServeOptions& server,
-                                                 ReasoningEffortFamily family) {
+                                                 const ninfer::ReasoningEffortMap& efforts) {
     using Json  = RequestJson;
     Json kwargs = request.chat_template_kwargs_json.empty()
                       ? Json::object()
@@ -332,7 +208,7 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
     }
     kwargs.erase("reasoning_effort");
     if (level) {
-        if (family != ReasoningEffortFamily::Inkling2)
+        if (!efforts.takes_number)
             invalid_prompt_option("this model takes a reasoning effort name, not a number",
                                   "reasoning_effort", "invalid_template_option");
         if (!(*level >= 0.0 && *level <= 0.99))
@@ -357,19 +233,18 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         result.reasoning_effort_level = level;
         kwargs["reasoning_effort"]    = *level;
     } else if (effort) {
-        result.reasoning_effort = family_reasoning_effort(*effort, family);
+        result.reasoning_effort = rendered_effort(*effort, efforts);
     }
-    // --default-reasoning-effort, for a thinking request that names no effort (or Inkling 2's
-    // adaptive, which leaves it to the default). It does not turn thinking on: enable_thinking
+    // --default-reasoning-effort, for a thinking request that names no effort (or adaptive,
+    // where the template leaves it to its default). It does not turn thinking on: enable_thinking
     // stays as resolved.
     if (!result.reasoning_effort && !result.reasoning_effort_level &&
         result.enable_thinking != false) {
-        if (server.default_reasoning_effort_level && family == ReasoningEffortFamily::Inkling2) {
+        if (server.default_reasoning_effort_level && efforts.takes_number) {
             result.reasoning_effort_level = server.default_reasoning_effort_level;
             kwargs["reasoning_effort"]    = *server.default_reasoning_effort_level;
         } else if (server.default_reasoning_effort) {
-            result.reasoning_effort =
-                family_reasoning_effort(*server.default_reasoning_effort, family);
+            result.reasoning_effort = rendered_effort(*server.default_reasoning_effort, efforts);
         }
     }
     result.chat_template_kwargs_json = kwargs.dump();

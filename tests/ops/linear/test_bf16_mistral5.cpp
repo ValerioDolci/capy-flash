@@ -1,8 +1,9 @@
-// Mistral 5 Nano BF16 shapes (src/ops/linear/bf16/shapes/mistral5.cu): through ops::linear, every
-// shape at decode, cutoff, tail and prefill widths against the FP64 product of the represented
-// operands under the BF16 A16 criterion of the Linear suite (tests/ops/linear/test_bf16_a16.cpp),
-// on sampled rows and columns; the registered route gives the generic route's bits at every T
-// (same per-element arithmetic, see mistral5.cu), also replayed from a captured graph.
+// Mistral 5 Nano BF16 shapes (src/ops/linear/bf16/shapes/mistral5.cu), and Muse Glimmer's image
+// adapter that shares their routes: through ops::linear, every shape at decode, cutoff, tail and
+// prefill widths against the FP64 product of the represented operands under the BF16 A16 criterion
+// of the Linear suite (tests/ops/linear/test_bf16_a16.cpp), on sampled rows and columns; the
+// registered route gives the generic route's bits at every T (same per-element arithmetic, see
+// mistral5.cu), also replayed from a captured graph.
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/tensor.h"
@@ -132,12 +133,12 @@ int main() {
         };
 
         // The text projections, then the vision tower's (q|k|v, output, gate|up, down, merger,
-        // adapter in and out).
-        constexpr Shape kShapes[]{{18528, 3072, 501U}, {9264, 3072, 503U}, {3072, 1536, 505U},
-                                  {3072, 768, 507U},   {768, 3072, 509U},  {132, 3072, 511U},
-                                  {6144, 2048, 513U},  {2048, 2048, 515U}, {12288, 2048, 517U},
-                                  {2048, 6144, 519U},  {2048, 8192, 521U}, {3072, 2048, 523U},
-                                  {3072, 3072, 525U}};
+        // adapter in and out), then Muse Glimmer's adapter (fc1, fc2) and projection.
+        constexpr Shape kShapes[]{
+            {18528, 3072, 501U}, {9264, 3072, 503U}, {3072, 1536, 505U}, {3072, 768, 507U},
+            {768, 3072, 509U},   {132, 3072, 511U},  {6144, 2048, 513U}, {2048, 2048, 515U},
+            {12288, 2048, 517U}, {2048, 6144, 519U}, {2048, 8192, 521U}, {3072, 2048, 523U},
+            {3072, 3072, 525U},  {4096, 6144, 527U}, {4096, 4096, 529U}, {6656, 4096, 531U}};
         cudaStream_t stream;
         cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
         int failures = 0;

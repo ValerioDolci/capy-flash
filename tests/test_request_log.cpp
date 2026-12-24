@@ -154,7 +154,7 @@ int main() {
     ninfer::LoadSummary load;
     load.architecture         = "Qwen3_5ForCausalLM";
     load.model_name           = "qwen3.6-27b";
-    load.chat_format          = ninfer::ChatFormat::Qwen4;
+    load.chat_format          = "qwen4";
     load.weight_formats       = {"q4_g64_fp16", "q8_g32_fp16"};
     load.load_seconds         = 1.234567890123;
     load.upload_seconds       = 0.345678901234;

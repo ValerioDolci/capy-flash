@@ -1,6 +1,8 @@
 #pragma once
 
+#include "models/frontend/turn_output.h"
 #include "models/inkling2/frontend/tokenizer.h"
+#include "text/utf8_stream.h"
 
 #include <ninfer/types.h>
 
@@ -10,26 +12,9 @@
 
 namespace ninfer::models::inkling2::frontend {
 
-// How the generated text ended. A tool call still open at ModelStop (the model's end-of-turn
-// token inside the call) is completed when its JSON parses; one open at Cut (token budget,
-// context limit, cancellation) stays ordinary content.
-enum class ToolCallRegionEnd : std::uint8_t {
-    ModelStop,
-    Cut,
-};
-
-struct OutputStep {
-    std::vector<OutputDelta> deltas;
-    // The token ends the turn: <|content_model_end_sampling|>, or the header of a message the
-    // model does not write (user, system, tool).
-    bool stop = false;
-};
-
-struct OutputTerminal {
-    std::vector<OutputDelta> deltas;
-    std::vector<GeneratedToolCall> tool_calls;
-    ToolCallParseDiagnostics diagnostics;
-};
+using models::OutputStep;
+using models::OutputTerminal;
+using models::ToolCallRegionEnd;
 
 // Channels of one generated Inkling 2 turn, token by token. The model writes a sequence of
 // messages, each `<|message_model|>[name]<|content_KIND|>body<|end_message|>`, and ends the turn
@@ -46,6 +31,8 @@ public:
     explicit OutputParser(const Tokenizer& tokenizer,
                           std::vector<std::string> filtered_out_tool_names = {});
 
+    // OutputStep::stop: <|content_model_end_sampling|>, or the header of a message the model does
+    // not write (user, system, tool).
     [[nodiscard]] OutputStep push(int token);
     [[nodiscard]] OutputTerminal finish(ToolCallRegionEnd end);
 
@@ -88,14 +75,13 @@ private:
 
     void open_body(Body body, std::vector<OutputDelta>& deltas);
     void close_body(std::vector<OutputDelta>& deltas, bool complete, ToolCallRegionEnd end);
-    void append(std::vector<OutputDelta>& deltas, OutputChannel channel, std::string text) const;
 
     const Tokenizer* tokenizer_;
     Ids ids_;
     std::vector<std::string> filtered_out_tool_names_;
     State state_ = State::Between;
     Body body_   = Body::Content;
-    TokenStreamDecoder text_;
+    text::Utf8Stream text_;
     std::string header_;
     std::string tool_body_;
     std::vector<GeneratedToolCall> tool_calls_;

@@ -5,10 +5,10 @@
 
 #include "core/device.h"
 #include "ops/common/math.h"
-#include "ops/linear/q4/q4_sliced_k_launch.cuh"
-#include "ops/linear/q4/q4_simt_launch.cuh"
+#include "ops/linear/rowsplit/rowsplit_sliced_k_launch.cuh"
+#include "ops/linear/rowsplit/rowsplit_simt_launch.cuh"
 #include "ops/linear/q4/q4_gemv_launch.cuh"
-#include "ops/linear/q5/q5_simt_launch.cuh"
+#include "ops/linear/q5/q5_direct_simt_launch.cuh"
 #include "ops/linear/q5/q5_gemv_launch.cuh"
 
 #include <cuda_bf16.h>
@@ -22,12 +22,12 @@ namespace {
 constexpr std::int32_t kSplitRow = 6144;
 constexpr std::int32_t kHidden   = 5120;
 
-using Q4AttnSimtR8T4Schedule = Q4A16SimtSchedule<8, 4, 1, 16, 2, Cache::ca, 1>;
+using Q4AttnSimtR8T4Schedule = RowSplitA16SimtSchedule<Q4RowSplit, 8, 4, 1, 16, 2, Cache::ca, 1>;
 
 void launch_q4_gemv(const Tensor& x, const Weight& weight, Tensor& q, Tensor& key,
                     cudaStream_t stream) {
     launch_q4_a16_gemv<q4_instances::GemvR1W8K5120>(
-        q4_linear_operands(x, weight),
+        rowsplit_linear_operands<Q4RowSplit>(x, weight),
         LinearBf16SplitOutput2<kSplitRow>{
             {static_cast<__nv_bfloat16*>(q.data),
              static_cast<std::int64_t>(q.nb[1] / sizeof(__nv_bfloat16)), 0},
@@ -39,8 +39,8 @@ void launch_q4_gemv(const Tensor& x, const Weight& weight, Tensor& q, Tensor& ke
 template <class Schedule>
 void launch_q4_simt(const Tensor& x, const Weight& weight, Tensor& q, Tensor& key,
                     cudaStream_t stream) {
-    launch_q4_a16_simt<Schedule>(
-        q4_linear_operands(x, weight),
+    launch_rowsplit_a16_simt<Schedule>(
+        rowsplit_linear_operands<Q4RowSplit>(x, weight),
         LinearBf16SplitOutput2<kSplitRow>{
             {static_cast<__nv_bfloat16*>(q.data),
              static_cast<std::int64_t>(q.nb[1] / sizeof(__nv_bfloat16)), 0},
@@ -52,10 +52,10 @@ void launch_q4_simt(const Tensor& x, const Weight& weight, Tensor& q, Tensor& ke
 template <std::int32_t Capacity>
 void launch_q4_sliced_exact(const Tensor& x, const Weight& weight, Tensor& q, Tensor& key,
                             cudaStream_t stream) {
-    using Schedule = Q4A16SlicedKMmaSchedule<16, (Capacity + 7) / 8 * 8, 8, 1, Cache::cg, Cache::ca,
-                                             6, kHidden, Capacity>;
-    launch_q4_a16_sliced_k_mma<Schedule>(
-        q4_linear_operands(x, weight),
+    using Schedule = RowSplitA16SlicedKMmaSchedule<Q4RowSplit, 16, (Capacity + 7) / 8 * 8, 8, 1, 6,
+                                                   kHidden, Capacity>;
+    launch_rowsplit_a16_sliced_k_mma<Schedule>(
+        rowsplit_linear_operands<Q4RowSplit>(x, weight),
         LinearBf16SplitOutput2<kSplitRow>{
             {static_cast<__nv_bfloat16*>(q.data),
              static_cast<std::int64_t>(q.nb[1] / sizeof(__nv_bfloat16)), 0},
@@ -135,16 +135,16 @@ auto q5_projection_output(Tensor& first, Tensor& second) {
 
 void launch_q5_gemv(const Tensor& x, const Weight& weight, Tensor& gate, Tensor& value,
                     cudaStream_t stream) {
-    launch_q5_a16_gemv<q5_instances::GemvR16W1G16S2XK5120>(q5_linear_operands(x, weight),
-                                                           q5_projection_output(gate, value),
-                                                           LinearIdentityEpilogue{}, stream);
+    launch_q5_a16_gemv<q5_instances::GemvR16W1G16S2XK5120>(
+        rowsplit_linear_operands<Q5RowSplit>(x, weight), q5_projection_output(gate, value),
+        LinearIdentityEpilogue{}, stream);
 }
 
 template <int Cols>
 void launch_q5_split4(const Tensor& x, const Weight& weight, Tensor& gate, Tensor& value,
                       cudaStream_t stream) {
     using Schedule = Q5A16DirectSimtSchedule<1, Cols, 4, 4, 10, kHidden, true>;
-    launch_q5_a16_direct_simt<Schedule>(q5_linear_operands(x, weight),
+    launch_q5_a16_direct_simt<Schedule>(rowsplit_linear_operands<Q5RowSplit>(x, weight),
                                         q5_projection_output(gate, value), LinearIdentityEpilogue{},
                                         stream);
 }
@@ -184,9 +184,10 @@ void launch_q5_split4_exact(const Tensor& x, const Weight& weight, Tensor& gate,
 template <int ColsPerTile>
 void launch_q5_simt(const Tensor& x, const Weight& weight, Tensor& gate, Tensor& value,
                     cudaStream_t stream) {
-    using Schedule = Q5A16SimtSchedule<8, ColsPerTile, 1, 16, 2, Cache::ca, 1>;
-    launch_q5_a16_simt<Schedule>(q5_linear_operands(x, weight), q5_projection_output(gate, value),
-                                 LinearIdentityEpilogue{}, stream);
+    using Schedule = RowSplitA16SimtSchedule<Q5RowSplit, 8, ColsPerTile, 1, 16, 2, Cache::ca, 1>;
+    launch_rowsplit_a16_simt<Schedule>(rowsplit_linear_operands<Q5RowSplit>(x, weight),
+                                       q5_projection_output(gate, value), LinearIdentityEpilogue{},
+                                       stream);
 }
 
 void launch_q5(const Tensor& x, const Weight& weight, Tensor& gate, Tensor& value,

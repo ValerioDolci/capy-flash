@@ -70,6 +70,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -373,17 +374,59 @@ private:
     // copies to compare.
     void capture_taps(Qwen4Taps& taps, std::int32_t layer, const RankTensors& x);
 
-    // Rank r's Linear; in planning its scratch over [first, last].
-    void linear(int r, const Tensor& x, const LinearParameters& p, Tensor& out);
+    // Rank r's Linear on `stream`; in planning its scratch over [first, last].
+    void linear(int r, const Tensor& x, const LinearParameters& p, Tensor& out,
+                cudaStream_t stream);
+
+    void linear(int r, const Tensor& x, const LinearParameters& p, Tensor& out) {
+        linear(r, x, p, out, s(r));
+    }
 
     // Copy of rows [row0, row0+rows) into `destination` [rows, T] (always a copy).
-    void copy_rows(int r, const Tensor& source, std::int32_t row0, std::int32_t rows,
-                   const Tensor& destination);
+    void copy_rows(const Tensor& source, std::int32_t row0, std::int32_t rows,
+                   const Tensor& destination, cudaStream_t stream);
 
     // Rows [row0, row0+rows) of a contiguous [R,T] matrix into `destination` [rows,T]; one column
     // is contiguous already and is returned as a view.
-    Tensor split_rows(int r, const Tensor& source, std::int32_t row0, std::int32_t rows,
-                      const Tensor& destination);
+    Tensor split_rows(const Tensor& source, std::int32_t row0, std::int32_t rows,
+                      const Tensor& destination, cudaStream_t stream);
+
+    // Consecutive row blocks of a contiguous [R,T] matrix, from row 0, into `parts` ([rows,T]
+    // each) in one launch; one column becomes views, as split_rows().
+    void split_parts(const Tensor& source, std::span<Tensor> parts, cudaStream_t stream);
+
+    // ---- Decode branches -----------------------------------------------------------------------
+    // Work of a narrow decode window that the next kernels of the main stream do not read runs on
+    // the rank's side stream (tp2/gdn_gating_overlap.h) beside them: the generic GDN gating beside
+    // the input projection, the QSA indexer, index append and selection beside the q|k|gate|v
+    // projection and the K/V append, the shared expert beside the router and the routed experts.
+    // Same kernels and operands, so the same bits. One branch per rank at a time; its operands stay
+    // allocated until join_branch().
+    static constexpr std::int32_t kBranchMaxColumns = 16;
+
+    // Whether a branch of these Linears can fork: a tp 2 decode window of at most
+    // kBranchMaxColumns columns, and no Linear takes scratch (the main stream reuses the arena
+    // while the branch runs).
+    [[nodiscard]] bool can_branch(std::initializer_list<const LinearParameters*> linears) const;
+
+    // Forks rank r's side stream after the work issued so far on its main stream, and returns it.
+    [[nodiscard]] cudaStream_t fork_branch(int r);
+
+    // The branch's work is all issued.
+    void close_branch(int r);
+
+    // Rank r's main stream waits for its open branch (none: nothing).
+    void join_branch(int r);
+
+    // Where the hyper-connection forward can branch: rank r's side stream reads the weights of `p`
+    // into L2 (ops::l2_preload) after the work issued so far on the main stream, beside the kernels
+    // that run before `p`. No kernel waits for it but the side stream's next branch and
+    // join_preloads().
+    void preload(int r, const LinearParameters& p);
+
+    // The main streams wait for preloads no branch was issued after: a captured forward leaves no
+    // side work unjoined.
+    void join_preloads();
 
     // ---- Closing projections and the tp 2 exchanges (text_forward/projection.h) ----------------
     // A block's closing row-parallel projection (mixer output or dense FFN down): at one device a
@@ -554,12 +597,28 @@ private:
     [[nodiscard]] bool kv_in_host() const;
 
     struct QsaBuffers;
+    struct QsaColumns;
+
+    // Rank r's column operands (positions, valid counts) shaped for the QSA Ops.
+    [[nodiscard]] QsaColumns qsa_columns(int r) const;
 
     // Allocates one call's operands on every rank (`attend` false: append only).
     QsaBuffers qsa_buffers(std::size_t layer, bool attend);
 
-    // Rank r's QSA after the projections: q/k norm and RoPE, the K/V and index append and, when
-    // `attend`, the selection, the attention and the output gate.
+    // Rank r's indexer: its projection, split into the query rows and the raw key. In a narrow
+    // decode window the index append and the selection follow it on the rank's side stream (a
+    // decode branch), beside the q|k|gate|v projection, the q/k norms, RoPE and the K/V append,
+    // which read none of it.
+    void qsa_indexer(std::size_t layer, int r, const Tensor& x, QsaBuffers& b,
+                     std::uint32_t kv_layer, bool attend);
+
+    // Rank r's selection of the visible keys (operands `b`) on `stream`.
+    void qsa_choose(std::size_t layer, int r, QsaBuffers& b, std::uint32_t kv_layer,
+                    cudaStream_t stream);
+
+    // Rank r's QSA after the projections: q/k norm and RoPE, the K/V append and, when `attend`,
+    // the attention over the selection and the output gate; outside a branch also the index append
+    // and the selection.
     void qsa_rank(std::size_t layer, int r, QsaBuffers& b, std::uint32_t kv_layer, bool attend);
 
     // Rank r's attention over the selected blocks: from the paged KV, or from the Host planes
@@ -584,8 +643,9 @@ private:
              const RankTensors& staging);
 
     // The input norm (plain residual) into `h` and the gating controls (decay, beta).
-    void gdn_controls(std::size_t layer, const RankTensors& in, RankTensors& h, RankTensors& decay,
-                      RankTensors& beta);
+    // `control` holds the generic route's a|b projection until the recurrence.
+    void gdn_controls(std::size_t layer, const RankTensors& in, RankTensors& h,
+                      RankTensors& control, RankTensors& decay, RankTensors& beta);
 
     // The generic GDN input projection (one Linear) and its convolution; `zs` receives the z the
     // output norm reads (a view of the projection for one column).
@@ -707,10 +767,10 @@ private:
     const TextConfig& config_;
     std::array<Rank, 2> r_;
     std::array<const Qwen4MtpParameters*, 2> mtp_{};
-    // The GDN gating forked onto side streams (gdn_controls), joined before the
-    // recurrence reads g/beta (gdn_join_gating); null when not forked.
-    GdnGatingOverlap* gating_fork_ = nullptr;
-    void gdn_join_gating();
+    // Ranks whose side stream holds a branch the main stream has not joined yet.
+    std::array<bool, 2> branched_{};
+    // Ranks whose side stream ends in a preload.
+    std::array<bool, 2> preloading_{};
     int width_ = 1;
     ForwardCollectives tp_;
     std::int32_t first_ = 1;

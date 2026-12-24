@@ -126,14 +126,21 @@ void M5RoutedExpertRuntime::construct(ProgramImpl& program, const RoutedExpertOp
                    stderr);
         offload.prompt_tokens = static_cast<std::int32_t>(program.prefill_chunk);
         offload.text_layers   = layers - (mtp ? 1 : 0);
+        if (ranks == 2) { // the chunks whose exchanges have lanes
+            offload.prompt_pass_chunks =
+                std::min(offload.prompt_pass_chunks,
+                         static_cast<std::int32_t>(execution::kPassOverlapChunks));
+        }
         if (prompt.base_chunk > 0) {
             // Chunks wider than the base chunk run on slot-pool memory lent for the prompt.
             prompt_                        = prompt;
             offload.base_chunk             = prompt.base_chunk;
             offload.prompt_workspace_bytes = static_cast<std::int64_t>(prompt.steps.back().bytes);
             for (const execution::PromptWorkspacePlan::Step& step : prompt.steps) {
-                offload.prompt_workspace_steps.emplace_back(step.columns,
-                                                            static_cast<std::int64_t>(step.bytes));
+                offload.prompt_workspace_steps.push_back(
+                    {.columns          = step.columns,
+                     .bytes            = static_cast<std::int64_t>(step.bytes),
+                     .pass_chunk_bytes = static_cast<std::int64_t>(step.pass_chunk_bytes)});
             }
         }
         apply_freeze(offload, freeze);

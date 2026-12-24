@@ -27,6 +27,11 @@ public:
         return fed && fed->to == frontier && (fed->from == 0 || frontier - fed->from >= window_);
     }
 
+    // The first position a lane must be fed for a round at `frontier` to find all it reads.
+    [[nodiscard]] std::uint32_t reads_from(std::uint32_t frontier) const noexcept {
+        return frontier > window_ ? frontier - window_ : 0U;
+    }
+
     // The last position the lane was fed, plus one.
     [[nodiscard]] std::uint32_t end(std::uint32_t lane) const {
         const std::optional<Run>& fed = lanes_.at(lane);

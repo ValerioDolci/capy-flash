@@ -4,28 +4,25 @@
 // computes, with the bits of the call in one piece.
 //
 // The call's T columns are two halves, A = [0, split) and B = [split, T) (Half: column windows of
-// the call's tensors). Outside the attention every value is per column but the post-attention and
-// post-FFN convolution tails of each visit's slot, which B reads as A advanced them, as in two
-// consecutive calls. Each visit runs as steps on its halves' lanes of the split exchange
-// (allreduce_sum_begin / allreduce_sum_finish):
-//   inputs A, inputs B   each closes its half's previous visit (close_half below), then the
-//                        attention inputs of its columns;
-//   attention            the attention of the whole call (projections, K/V convolutions, the
-//                        attention itself: the Op of the call in one piece, whose tiles and key
-//                        passes a half-width call would use less well);
-//   output A, output B   each rank's output projection of the half's columns, then the BF16
-//                        all-reduce of y begun on the half's lane;
-//   FFN A, FFN B         each finishes its lane (y complete), then the post-attention
-//                        convolution, the FP32 residual, the FFN input mix, gate and norm, the
-//                        router and the bank(s) into the rank's FP32 partial, its BF16 rounding,
-//                        and begins the BF16 all-reduce of the MoE output on the lane (moe()'s
-//                        prefill-width exchange);
-//   close h              finishes the lane, then the post-FFN convolution and the BF16 visit
-//                        output.
-// So y of B moves during FFN A, the MoE output of A during FFN B, that of B during the next
-// visit's inputs A; y of A only during output B. Each step issues the Ops visit() issues at the
-// half's width (a wide call has no fused steps; the overlap runs without records), and a tap
-// receives each point of a half once it is complete, as the half's columns.
+// the call's tensors), and run as two consecutive calls would: the attention of B reads the K/V
+// and the convolution tails A left, the post-attention and post-FFN convolutions of B the tails A
+// advanced; every other value is per column. Each visit runs as steps on its halves' lanes of the
+// split exchange (allreduce_sum_begin / allreduce_sum_finish):
+//   attention A, attention B   each closes its half's previous visit (close_half below), then the
+//                              attention inputs, the attention and each rank's output projection
+//                              of its columns, and begins the BF16 all-reduce of y on its lane;
+//   FFN A, FFN B               each finishes its lane (y complete), then the post-attention
+//                              convolution, the FP32 residual, the FFN input mix, gate and norm,
+//                              the router and the bank(s) into the rank's FP32 partial, its BF16
+//                              rounding, and begins the BF16 all-reduce of the MoE output on the
+//                              lane (moe()'s prefill-width exchange);
+//   close h                    finishes the lane, then the post-FFN convolution and the BF16 visit
+//                              output.
+// So y of A moves during attention B, y of B during FFN A, the MoE output of A during FFN B and
+// that of B during the next visit's attention A: every exchange has the other half's compute beside
+// it. Each step issues the Ops visit() issues at the half's width (a wide call has no fused steps;
+// the overlap runs without records), and a tap receives each point of a half once it is complete,
+// as the half's columns.
 //
 // Member definitions of Forward (forward.h), included only by forward.cpp.
 
@@ -38,6 +35,7 @@
 #include "ninfer/ops/rmsnorm_f32.h"
 
 #include <array>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::inkling2::execution {
@@ -67,6 +65,7 @@ struct Forward<Arena>::Half {
     Open open           = Open::None;
     std::uint32_t visit = 0; // the visit whose MoE is open, and its output's columns
     RankTensors out;
+    std::array<Tensor, 2> positions; // the ranks' positions of the half's columns
 };
 
 template <class Arena>
@@ -104,6 +103,9 @@ auto Forward<Arena>::halves(std::int32_t split) -> std::array<Half, 2> {
         half.sum      = window(sum, half);
         half.staging  = window(staging, half);
         half.residual = window(residual, half);
+        for (int r = 0; kExecute && r < width_; ++r) {
+            half.positions[at(r)] = r_[at(r)].positions->slice(0, half.first, half.count);
+        }
     }
     return out;
 }
@@ -113,9 +115,14 @@ template <class Body>
 void Forward<Arena>::on_half(Half& half, Body&& body) {
     const std::int32_t T     = T_;
     const std::int32_t first = first_position_;
-    const auto restore       = [&] {
+    std::array<const Tensor*, 2> positions{};
+    for (int r = 0; r < width_; ++r) {
+        positions[at(r)] = std::exchange(r_[at(r)].positions, &half.positions[at(r)]);
+    }
+    const auto restore = [&] {
         T_              = T;
         first_position_ = first;
+        for (int r = 0; r < width_; ++r) { r_[at(r)].positions = positions[at(r)]; }
     };
     T_              = half.count;
     first_position_ = first + half.first;
@@ -134,7 +141,7 @@ void Forward<Arena>::visit_halves(std::uint32_t index, Block& b, const RankTenso
                                   std::array<Half, 2>& halves) {
     const Visit& v  = config_.visits[index];
     const auto held = scopes();
-    // The halves' messages live from their inputs step to their FFN step.
+    // The halves' messages live from their attention step to their FFN step.
     std::array<RankTensors, 2> messages;
     if (v.messages) {
         for (int h = 0; h < 2; ++h) {
@@ -162,34 +169,12 @@ void Forward<Arena>::visit_halves(std::uint32_t index, Block& b, const RankTenso
             view.messages         = &view.messages_storage;
         }
     };
-    {
-        const auto attention_scope = scopes();
-        const std::int32_t H       = hidden();
-        std::array<RankTensors, 3> xin;
-        for (auto& t : xin) { t = alloc(DType::BF16, {H, T_}); }
-        for (int h = 0; h < 2; ++h) {
-            Block view;
-            std::vector<RankTensors> windows;
-            columns(h, view, windows);
-            Half& half = halves[at(h)];
-            on_half(half, [&] { half_inputs(index, view, x, captured, xin, half); });
-        }
-        auto o = alloc(DType::BF16, {static_cast<std::int32_t>(rc().query_width()), T_});
-        each([&](int r) { attention_rank(index, r, xin, o[at(r)]); });
-        // linear_row_parallel by halves, each all-reduce begun on its half's lane.
-        for (Half& half : halves) {
-            on_half(half, [&] {
-                const auto oh = window(o, half);
-                each([&](int r) {
-                    linear(r, oh[at(r)], layer(r, v.layer).attention.output, half.sum[at(r)]);
-                });
-                if constexpr (kExecute) {
-                    ops::allreduce_sum_begin(half.sum, half.staging, *tp_.execution, *tp_.events,
-                                             half.lane);
-                }
-                half.open = Half::Open::Attention;
-            });
-        }
+    for (int h = 0; h < 2; ++h) {
+        Block view;
+        std::vector<RankTensors> windows;
+        columns(h, view, windows);
+        Half& half = halves[at(h)];
+        on_half(half, [&] { half_attention(index, view, x, captured, half); });
     }
     if (v.block_boundary) { b.states.push_back(&x); }
     for (int h = 0; h < 2; ++h) {
@@ -202,9 +187,8 @@ void Forward<Arena>::visit_halves(std::uint32_t index, Block& b, const RankTenso
 }
 
 template <class Arena>
-void Forward<Arena>::half_inputs(std::uint32_t index, Block& b, const RankTensors& x,
-                                 RankTensors* captured, std::array<RankTensors, 3>& xin,
-                                 Half& half) {
+void Forward<Arena>::half_attention(std::uint32_t index, Block& b, const RankTensors& x,
+                                    RankTensors* captured, Half& half) {
     close_half(half);
     const auto held = scopes();
     const auto in   = window(x, half);
@@ -217,14 +201,20 @@ void Forward<Arena>::half_inputs(std::uint32_t index, Block& b, const RankTensor
             }
         });
     }
-    std::array<RankTensors, 3> columns{window(xin[0], half), window(xin[1], half),
-                                       window(xin[2], half)};
-    attention_inputs(index, b, in, columns);
-    // One input for all three: the whole call's inputs share it too.
-    if (columns[1][0].data == columns[0][0].data) {
-        xin[1] = xin[0];
-        xin[2] = xin[0];
+    std::array<RankTensors, 3> xin;
+    for (auto& t : xin) { t = alloc(DType::BF16, {hidden(), T_}); }
+    attention_inputs(index, b, in, xin);
+    // linear_row_parallel, its all-reduce begun on the half's lane.
+    auto o = alloc(DType::BF16, {static_cast<std::int32_t>(rc().query_width()), T_});
+    each([&](int r) {
+        attention_rank(index, r, xin, o[at(r)]);
+        linear(r, o[at(r)], layer(r, config_.visits[index].layer).attention.output,
+               half.sum[at(r)]);
+    });
+    if constexpr (kExecute) {
+        ops::allreduce_sum_begin(half.sum, half.staging, *tp_.execution, *tp_.events, half.lane);
     }
+    half.open = Half::Open::Attention;
 }
 
 template <class Arena>

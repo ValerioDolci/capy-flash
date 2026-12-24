@@ -8,11 +8,13 @@ add_library(ninfer_runtime_support STATIC
 ninfer_internal_includes(ninfer_runtime_support)
 target_link_libraries(ninfer_runtime_support PUBLIC ninfer_core PRIVATE ninfer::json)
 
-# Public Engine and common contracts; model execution remains in the model layer.
+# Public Engine and common contracts; model execution remains in the model layer, which adds the
+# sources that instantiate the common Engine cores (src/models/CMakeLists.txt).
 add_library(ninfer_engine STATIC
-  engine/model_instance.cpp
   contract/sampling.cpp
   engine/engine.cpp
+  engine/engine_options.cpp
+  engine/model_startup.cpp
 )
 ninfer_internal_includes(ninfer_engine)
 target_include_directories(ninfer_engine PUBLIC ${PROJECT_SOURCE_DIR}/include)
@@ -26,6 +28,3 @@ target_link_libraries(ninfer_engine PRIVATE
   ninfer_media_decode
   ninfer_vision_frontend)
 add_library(ninfer::engine ALIAS ninfer_engine)
-include(${PROJECT_SOURCE_DIR}/src/models/inkling2/engine_sources.cmake)
-include(${PROJECT_SOURCE_DIR}/src/models/mistral5/engine_sources.cmake)
-include(${PROJECT_SOURCE_DIR}/src/models/glimmer/engine_sources.cmake)

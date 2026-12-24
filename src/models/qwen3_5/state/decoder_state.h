@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/elastic_arena.h"
+#include "core/kv_staging.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
 #include "ninfer/ops/sparse_attention.h"
@@ -58,17 +59,7 @@ struct QsaStagingLayout {
     TensorRegion v_pages;
     std::optional<TensorRegion> k_scale_pages;
     std::optional<TensorRegion> v_scale_pages;
-    TensorRegion block_table; // identity I32 [pages, 1]
-    TensorRegion table_row;   // I32 [table_rows] = 0
-    TensorRegion tags;
-    TensorRegion claims;
-    TensorRegion counters;
-    TensorRegion row_starts;
-    TensorRegion stats;
-    std::int32_t layers          = 0;
-    std::int32_t table_rows      = 1;
-    std::int32_t cache_blocks    = 0;
-    std::int32_t overflow_blocks = 0;
+    KvStagingLayout state;
 };
 
 struct PagedKVCacheLayout {

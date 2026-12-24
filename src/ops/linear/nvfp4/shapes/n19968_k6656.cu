@@ -4,10 +4,7 @@ namespace ninfer::ops::detail {
 // Hidden 6656, FFN 19968: one TP2 rank's gate|up (9984 + 9984 rows). A16 up to 16 columns, with the
 // sliced-K MMA of 8 K warps at every width (nvfp4_column_stable), so a column has the same bits at
 // every width up to 16 (decode, verification, batched lanes, prefill blocks), under AllowA4 and
-// AllowA4Decode too: one column with 16-row CTAs, 2..16 columns 32-row CTAs (nvfp4_gate_up_6656,
-// shared with linear_swiglu).
-// ninfer_glimmer_head_bench chain on an RTX 5070 Ti (64 calls in a CUDA graph over cold weights,
-// medians of 5), against 16-row CTAs at every width: T=16 135.39 -> 109.48 us, T=1 90.77 us.
+// AllowA4Decode too: the schedules of nvfp4_gate_up_6656, shared with linear_swiglu.
 // AllowA4 from 17 columns. One cold quantize + GEMM on the same card (medians of 5 x 9): the 32x64
 // MMA tile to 32 columns (94 us against 106 for 32x128), the 64x128 tile to 64, then the TMA GEMM
 // with 128-column tiles to 640 (111 us at 96 columns against 119 for the 128x128 MMA, 182 at 384

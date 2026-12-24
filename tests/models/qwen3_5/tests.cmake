@@ -183,7 +183,7 @@ ninfer_add_test(ninfer_qwen3_5_kv_pool_full_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_kv_pool_full.cpp"
   LIBRARIES ninfer_engine ninfer_model_loading
   WRAP _ZN6ninfer16DeviceKVPagePool18resize_reservationERNS_23DeviceKVPageReservationEj
-       _ZN6ninfer6models7qwen3_57Program28progress_context_transactionENS_7runtime20CancellationFlagViewE)
+       _ZN6ninfer6models7context7Program28progress_context_transactionENS_7runtime20CancellationFlagViewE)
 set_tests_properties(
   ninfer_qwen3_5_kv_pool_full_test
   PROPERTIES SKIP_RETURN_CODE 77)

@@ -14,6 +14,7 @@ namespace {
 
 constexpr std::int32_t kTextHeadDim = 256;
 constexpr std::int32_t kVisionDim   = 72;
+constexpr std::int32_t kVisionDim96 = 96;
 
 std::int64_t numel_allow_zero(const Tensor& tensor, const char* label) {
     bool zero      = false;
@@ -97,6 +98,19 @@ void require_model_mode(int axes, int rotary_dim, std::int32_t head_dim) {
     }
 }
 
+// The D96 Vision mode has the packed 16Q/16K kernel only.
+void require_vision96(float theta, const Tensor& q, const Tensor& k) {
+    if (theta != 10'000.0F || q.ne[1] != 16 || k.ne[1] != 16) {
+        throw std::invalid_argument("rope: 2-D Vision mode at D96 requires theta 1e4 and 16 Q and "
+                                    "16 K heads");
+    }
+    for (const Tensor* tensor : {&q, &k}) {
+        if (reinterpret_cast<std::uintptr_t>(tensor->data) % 4 != 0 || tensor->nb[2] % 4 != 0) {
+            throw std::invalid_argument("rope: 2-D Vision mode at D96 requires 4-byte-aligned q/k");
+        }
+    }
+}
+
 } // namespace
 
 void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tensor& k,
@@ -110,10 +124,15 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tenso
     (void)numel_allow_zero(k, "k");
     const std::int32_t tokens   = q.ne[2];
     const int axes              = position_axes(positions, tokens);
-    const std::int32_t head_dim = axes == 2 ? kVisionDim : q.ne[0];
+    const bool vision96         = axes == 2 && rotary_dim == kVisionDim96;
+    const std::int32_t head_dim = vision96 ? kVisionDim96 : axes == 2 ? kVisionDim : q.ne[0];
     const std::int32_t q_heads  = q.ne[1];
     const std::int32_t k_heads  = k.ne[1];
-    require_model_mode(axes, rotary_dim, head_dim);
+    if (vision96) {
+        require_vision96(theta, q, k);
+    } else {
+        require_model_mode(axes, rotary_dim, head_dim);
+    }
     require_tensor_layout(q, "q", head_dim, q_heads, tokens);
     require_tensor_layout(k, "k", head_dim, k_heads, tokens);
     if (q_numel == 0) { return; }
@@ -141,76 +160,50 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x, cudaS
     detail::rope_single_launch(positions, rotary_dim, theta, x, stream);
 }
 
-void rope_axial_2d(const Tensor& positions, float theta, Tensor& q, Tensor& k,
-                   cudaStream_t stream) {
-    constexpr std::int32_t kHeadDim = 64;
+namespace {
+
+template <typename Grid>
+void rope_grid(const char* op, const Tensor& positions, float theta, Tensor& q, Tensor& k,
+               cudaStream_t stream) {
+    constexpr std::int32_t kHeadDim = Grid::kHeadDim;
     constexpr std::int32_t kHeads   = 16;
-    if (!(theta > 0.0F) || !std::isfinite(theta)) {
-        throw std::invalid_argument("rope_axial_2d: theta must be positive and finite");
-    }
+    const auto require              = [op](bool ok, const char* what) {
+        if (!ok) { throw std::invalid_argument(std::string(op) + ": " + what); }
+    };
+    require(theta > 0.0F && std::isfinite(theta), "theta must be positive and finite");
     const std::int32_t tokens = q.ne[2];
-    if (positions.dtype != DType::I32 || positions.ne[0] != tokens || positions.ne[1] != 2 ||
-        positions.ne[2] != 1 || positions.ne[3] != 1 || tokens <= 0) {
-        throw std::invalid_argument("rope_axial_2d: positions must be I32 [T,2] with T >= 1");
-    }
+    require(positions.dtype == DType::I32 && positions.ne[0] == tokens && positions.ne[1] == 2 &&
+                positions.ne[2] == 1 && positions.ne[3] == 1 && tokens > 0,
+            "positions must be I32 [T,2] with T >= 1");
     require_positions_storage(positions);
     for (const Tensor* tensor : {&q, &k}) {
-        if (tensor->dtype != DType::BF16 || tensor->ne[0] != kHeadDim || tensor->ne[1] != kHeads ||
-            tensor->ne[2] != tokens || tensor->ne[3] != 1) {
-            throw std::invalid_argument("rope_axial_2d: q/k must be BF16 [64,16,T]");
-        }
-        if (tensor->nb[0] != 2 || tensor->nb[1] != 2 * kHeadDim ||
-            tensor->nb[2] < 2 * kHeadDim * kHeads || tensor->nb[2] % 4 != 0) {
-            throw std::invalid_argument("rope_axial_2d: invalid q/k strides");
-        }
-        if (tensor->data == nullptr || reinterpret_cast<std::uintptr_t>(tensor->data) % 4 != 0) {
-            throw std::invalid_argument("rope_axial_2d: q/k data must be non-null and 4-byte "
-                                        "aligned");
-        }
+        require(tensor->dtype == DType::BF16 && tensor->ne[0] == kHeadDim &&
+                    tensor->ne[1] == kHeads && tensor->ne[2] == tokens && tensor->ne[3] == 1,
+                "q/k must be BF16 [head_dim,16,T]");
+        require(tensor->nb[0] == 2 && tensor->nb[1] == 2 * kHeadDim &&
+                    tensor->nb[2] >= 2 * kHeadDim * kHeads && tensor->nb[2] % 4 == 0,
+                "invalid q/k strides");
+        require(tensor->data != nullptr && reinterpret_cast<std::uintptr_t>(tensor->data) % 4 == 0,
+                "q/k data must be non-null and 4-byte aligned");
         // The bytes from the first token's row to the end of the last one's.
         const std::size_t span = static_cast<std::size_t>(tokens - 1) * tensor->nb[2] +
                                  std::size_t{2} * kHeadDim * kHeads;
-        if (detail::overlaps(positions.data, positions.bytes(), tensor->data, span)) {
-            throw std::invalid_argument("rope_axial_2d: positions must not overlap q or k");
-        }
+        require(!detail::overlaps(positions.data, positions.bytes(), tensor->data, span),
+                "positions must not overlap q or k");
     }
-    detail::rope_axial_2d_launch(positions, theta, q, k, stream);
+    detail::rope_grid_launch<Grid>(positions, theta, q, k, stream);
+}
+
+} // namespace
+
+void rope_axial_2d(const Tensor& positions, float theta, Tensor& q, Tensor& k,
+                   cudaStream_t stream) {
+    rope_grid<detail::RopeAxialGrid>("rope_axial_2d", positions, theta, q, k, stream);
 }
 
 void rope_pixtral_2d(const Tensor& positions, float theta, Tensor& q, Tensor& k,
                      cudaStream_t stream) {
-    constexpr std::int32_t kHeadDim = 128;
-    constexpr std::int32_t kHeads   = 16;
-    if (!(theta > 0.0F) || !std::isfinite(theta)) {
-        throw std::invalid_argument("rope_pixtral_2d: theta must be positive and finite");
-    }
-    const std::int32_t tokens = q.ne[2];
-    if (positions.dtype != DType::I32 || positions.ne[0] != tokens || positions.ne[1] != 2 ||
-        positions.ne[2] != 1 || positions.ne[3] != 1 || tokens <= 0) {
-        throw std::invalid_argument("rope_pixtral_2d: positions must be I32 [T,2] with T >= 1");
-    }
-    require_positions_storage(positions);
-    for (const Tensor* tensor : {&q, &k}) {
-        if (tensor->dtype != DType::BF16 || tensor->ne[0] != kHeadDim || tensor->ne[1] != kHeads ||
-            tensor->ne[2] != tokens || tensor->ne[3] != 1) {
-            throw std::invalid_argument("rope_pixtral_2d: q/k must be BF16 [128,16,T]");
-        }
-        if (tensor->nb[0] != 2 || tensor->nb[1] != 2 * kHeadDim ||
-            tensor->nb[2] < 2 * kHeadDim * kHeads || tensor->nb[2] % 4 != 0) {
-            throw std::invalid_argument("rope_pixtral_2d: invalid q/k strides");
-        }
-        if (tensor->data == nullptr || reinterpret_cast<std::uintptr_t>(tensor->data) % 4 != 0) {
-            throw std::invalid_argument("rope_pixtral_2d: q/k data must be non-null and 4-byte "
-                                        "aligned");
-        }
-        // The bytes from the first token's row to the end of the last one's.
-        const std::size_t span = static_cast<std::size_t>(tokens - 1) * tensor->nb[2] +
-                                 std::size_t{2} * kHeadDim * kHeads;
-        if (detail::overlaps(positions.data, positions.bytes(), tensor->data, span)) {
-            throw std::invalid_argument("rope_pixtral_2d: positions must not overlap q or k");
-        }
-    }
-    detail::rope_pixtral_2d_launch(positions, theta, q, k, stream);
+    rope_grid<detail::RopePixtralGrid>("rope_pixtral_2d", positions, theta, q, k, stream);
 }
 
 } // namespace ninfer::ops

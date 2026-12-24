@@ -60,8 +60,9 @@ struct CausalAttentionExecutionEnvelope {
 /**
  * Packed block-diagonal dense, non-causal attention over equal-length segments.
  *
- * The registered profiles are Hq=Hkv=16 with D=72, scale=1/sqrt(72), D=64, scale=1/8, and D=128,
- * scale=1/sqrt(128) (Mistral 5's Pixtral tower).
+ * The registered profiles are Hq=Hkv=16 with D=72, scale=1/sqrt(72), D=64, scale=1/8, D=96,
+ * scale=1/sqrt(96) (Muse Glimmer's image tower), and D=128, scale=1/sqrt(128) (Mistral 5's Pixtral
+ * tower).
  * q/k/v are BF16 [D,16,T] with contiguous feature and head dimensions; their token stride may be
  * padded. out is contiguous BF16 [D,16,T]. T is divisible by segment_length and consecutive ranges
  * [s*segment_length,(s+1)*segment_length) are independent segments: each query attends every key

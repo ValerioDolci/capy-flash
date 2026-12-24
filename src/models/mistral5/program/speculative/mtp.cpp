@@ -1,5 +1,5 @@
 #include "ninfer/ops/speculative_round.h"
-#include "models/mistral5/program/graph_execution.h"
+#include "models/context/graph_execution.h"
 #include "models/mistral5/program/internal.h"
 #include "models/mistral5/program/context.h"
 #include "models/mistral5/program/tp2/mtp_bridge_tp2.h"

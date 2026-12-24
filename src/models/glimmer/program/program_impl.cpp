@@ -24,14 +24,10 @@ nanoseconds_between(std::chrono::steady_clock::time_point begin,
     return count > 0 ? static_cast<std::uint64_t>(count) : 0;
 }
 
-void require_unconstrained(runtime::TokenMaskProvider* masks, std::size_t rows) {
-    if (masks == nullptr) { return; }
-    for (std::size_t row = 0; row < rows; ++row) {
-        if (masks->constrained(row)) {
-            throw RequestError(RequestErrorKind::UnsupportedOutputCombination,
-                               "Glimmer does not support output constraints");
-        }
-    }
+// The prefill's images past `reused` tokens, each encoded once.
+[[nodiscard]] vision::PrefillVisionWork suffix_vision_work(const std::vector<vision::Item>& items,
+                                                           std::uint32_t reused) {
+    return vision::suffix_work(items, vision::suffix_uses(items, reused, false));
 }
 
 [[nodiscard]] std::uint32_t missing(std::uint64_t needed, std::uint64_t held) noexcept {
@@ -92,27 +88,14 @@ ProgramImpl::ProgramImpl(SequencePlanImpl plan, std::unique_ptr<ProgramExecution
     }
 }
 
-std::vector<PrefixDigest> prefix_digests(std::span<const TokenId> tokens) {
-    std::vector<PrefixDigest> out(tokens.size() + 1U);
-    PrefixDigest digest{0x6a09e667f3bcc909ULL, 0xbb67ae8584caa73bULL};
-    const auto mix = [&digest](std::uint64_t word) {
-        digest[0] = digest[0] * 0x100000001b3ULL + word + 1U;
-        digest[1] = (digest[1] ^ (word + 0x9e3779b97f4a7c15ULL)) * 0xff51afd7ed558ccdULL;
-    };
-    out[0] = digest;
-    for (std::size_t i = 0; i < tokens.size(); ++i) {
-        mix(static_cast<std::uint64_t>(static_cast<std::uint32_t>(tokens[i])));
-        out[i + 1] = digest;
-    }
-    return out;
-}
-
 runtime::PrefillWork prompt_work(std::uint32_t from, std::uint32_t to, std::uint32_t cut,
-                                 std::uint32_t chunk) noexcept {
+                                 std::uint32_t chunk,
+                                 const vision::PrefillVisionWork& vision) noexcept {
     if (cut <= from || cut >= to) {
-        return runtime::make_prefill_work(from, to - from, 0, 0, chunk);
+        return runtime::make_prefill_work(from, to - from, vision.items, vision.patches, chunk);
     }
-    runtime::PrefillWork out        = runtime::make_prefill_work(from, cut - from, 0, 0, chunk);
+    runtime::PrefillWork out =
+        runtime::make_prefill_work(from, cut - from, vision.items, vision.patches, chunk);
     const runtime::PrefillWork rest = runtime::make_prefill_work(cut, to - cut, 0, 0, chunk);
     out.chunks += rest.chunks;
     out.tokens += rest.tokens;
@@ -148,18 +131,23 @@ std::uint32_t ProgramImpl::cut_of(const PreparedPrompt& prompt) const {
 }
 
 std::uint64_t ProgramImpl::service_work(const runtime::RequestPlanSummary& summary,
-                                        std::uint32_t cut) const {
-    // One scheduler quantum per prefill chunk of the suffix and per decode round after the
-    // prefill's token.
+                                        std::uint32_t cut,
+                                        const vision::PrefillVisionWork& vision) const {
+    // One scheduler quantum per call over the suffix, at most as many as the narrowest calls make
+    // (prompt_call), and per decode round after the prefill's token. A call that reads an image's
+    // rows ends where the next image's rows begin (vision::PrefillSession::prepare_chunk), so every
+    // image the suffix reads may add one.
     return prompt_work(summary.reusable_prompt_tokens, summary.prompt_tokens, cut,
-                       plan_.layout.prefill_chunk)
+                       std::min(plan_.layout.prefill_chunk, kSharedPrefillTokens), vision)
                .chunks +
+           vision.items +
            (summary.effective_output_tokens == 0 ? 0ULL : summary.effective_output_tokens - 1ULL);
 }
 
 RequestBasePlan ProgramImpl::plan_request(const PreparedPrompt& prompt,
                                           const runtime::ResolvedExecutionOptions& options) {
-    const std::span<const TokenId> tokens = prompt.token_ids();
+    const std::span<const TokenId> tokens  = prompt.token_ids();
+    const std::vector<vision::Item>& items = PreparedPromptAccess::view(prompt).vision_items;
     if (tokens.empty()) { throw std::invalid_argument("prompt must contain tokens"); }
     if (tokens.size() > plan_.layout.capacity) {
         throw std::invalid_argument("prompt exceeds configured context capacity");
@@ -178,8 +166,8 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPrompt& prompt,
     out.publish_continuation    = plan_.layout.context_cache && options.allow_prefix_reuse &&
                                PreparedPromptAccess::view(prompt).identity.reusable;
     base->cut               = cut_of(prompt);
-    base->cut_work          = prompt_work(0, base->cut, 0, plan_.layout.prefill_chunk);
-    out.service_work_quanta = service_work(out, base->cut);
+    base->cut_work          = prompt_work(0, base->cut, 0, plan_.layout.prefill_chunk, {});
+    out.service_work_quanta = service_work(out, base->cut, suffix_vision_work(items, 0));
     base->sampling          = options.sampling;
     // A one-token answer is a probe or a warm-up, not a conversation's turn: kept while there is
     // room, it is the first to go.
@@ -188,7 +176,7 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPrompt& prompt,
     }
     if (plan_.layout.context_cache && options.allow_prefix_reuse &&
         PreparedPromptAccess::view(prompt).identity.reusable) {
-        base->digests = prefix_digests(tokens);
+        base->digests = vision::prefix_digests(tokens, items);
         const SharedCandidateEvidence evidence =
             leading_evidence(PreparedPromptAccess::view(prompt));
         if (base->cut != 0 && evidence != SharedCandidateEvidence::None) {
@@ -206,6 +194,9 @@ std::vector<float> ProgramImpl::causal_score(PreparedPrompt&& prompt, std::uint3
     if (tokens.size() < 2 || tokens.size() > plan_.layout.capacity || first_target == 0 ||
         first_target >= tokens.size()) {
         throw std::invalid_argument("causal score window is invalid");
+    }
+    if (!PreparedPromptAccess::view(prompt).vision_items.empty()) {
+        throw std::invalid_argument("Glimmer scores text prompts only");
     }
     if (transaction_ ||
         std::any_of(lanes_.begin(), lanes_.end(), [](const Lane& lane) { return lane.occupied; })) {
@@ -234,7 +225,7 @@ ProgramImpl::assessment(const AdmissionCandidateImpl& admission) const {
                                : runtime::PrivateSourceMode::ConsumeToActive;
     identity.machine_work.remaining_prefill_work =
         prompt_work(summary.reusable_prompt_tokens, summary.prompt_tokens, admission.cut,
-                    plan_.layout.prefill_chunk);
+                    plan_.layout.prefill_chunk, admission.vision);
     identity.machine_work.reused_prompt_tokens = summary.reusable_prompt_tokens;
     identity.pressure_may_change_machine_work  = false;
     identity.expandable                        = false;
@@ -355,21 +346,24 @@ std::uint32_t ProgramImpl::obtainable_images() const noexcept {
 }
 
 CheckpointSummary ProgramImpl::checkpoint(std::span<const TokenId> tokens,
+                                          const std::vector<vision::Item>& items,
                                           runtime::CheckpointKind kind,
                                           std::uint32_t ordinal) const {
-    const auto frontier = static_cast<std::uint32_t>(tokens.size());
+    const auto frontier                     = static_cast<std::uint32_t>(tokens.size());
+    const vision::PrefillVisionWork rebuilt = vision::rebuild_work(items, frontier);
     CheckpointSummary out;
     out.ref   = runtime::CheckpointRef{.kind = kind, .frontier = frontier, .ordinal = ordinal};
     out.scope = kind == runtime::CheckpointKind::SharedStablePrefix
                     ? runtime::CheckpointScope::Shared
                     : runtime::CheckpointScope::Private;
-    out.shortlist_key   = PrefixShortlistKey{.digests      = prefix_digests(tokens).back(),
-                                             .frontier     = frontier,
-                                             .identity_tag = kPrefixIdentityTag};
+    out.shortlist_key = PrefixShortlistKey{.digests  = vision::prefix_digests(tokens, items).back(),
+                                           .frontier = frontier,
+                                           .identity_tag = kPrefixIdentityTag};
     out.state_residency = runtime::ReplicaResidency::DeviceOnly;
     out.required_kv =
         TargetKVRequirement{.main_frontier = frontier, .main_pages = pages_of(frontier)};
-    out.rebuild_work = runtime::make_prefill_work(0, frontier, 0, 0, plan_.layout.prefill_chunk);
+    out.rebuild_work = runtime::make_prefill_work(0, frontier, rebuilt.items, rebuilt.patches,
+                                                  plan_.layout.prefill_chunk);
     return out;
 }
 
@@ -377,11 +371,12 @@ ContinuationSummary ProgramImpl::resident_summary(const Resident& resident) cons
     const std::span<const TokenId> tokens = resident.tokens;
     ContinuationSummary out;
     if (resident.endpoint()) {
-        out.endpoint = checkpoint(tokens, runtime::CheckpointKind::SessionEndpoint, 0);
+        out.endpoint =
+            checkpoint(tokens, resident.vision_items, runtime::CheckpointKind::SessionEndpoint, 0);
     }
     if (resident.anchor != 0) {
-        out.long_anchors.push_back(
-            checkpoint(tokens.first(resident.anchor), runtime::CheckpointKind::LongAnchor, 1));
+        out.long_anchors.push_back(checkpoint(tokens.first(resident.anchor), resident.vision_items,
+                                              runtime::CheckpointKind::LongAnchor, 1));
     }
     return out;
 }
@@ -516,11 +511,25 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_admission(
     if (destination.value >= lanes_.size()) {
         throw std::logic_error("admission destination lane is out of range");
     }
-    auto candidate         = std::make_unique<AdmissionCandidateImpl>();
-    candidate->summary     = base.summary();
-    candidate->destination = destination;
-    candidate->sampling    = base.impl_->sampling;
-    candidate->cut         = base.impl_->cut;
+    auto candidate                         = std::make_unique<AdmissionCandidateImpl>();
+    candidate->summary                     = base.summary();
+    candidate->destination                 = destination;
+    candidate->sampling                    = base.impl_->sampling;
+    candidate->cut                         = base.impl_->cut;
+    const std::vector<vision::Item>& items = PreparedPromptAccess::view(prompt).vision_items;
+    // From `source` of owner `generation`, whose first `frontier` tokens the prompt reuses.
+    const auto start_from = [&](AdmissionSource kind, std::uint64_t generation,
+                                std::uint32_t frontier, PrefixReusePath path) {
+        candidate->source            = kind;
+        candidate->source_generation = generation;
+        candidate->frontier          = frontier;
+        candidate->vision            = suffix_vision_work(items, frontier);
+        candidate->summary.reusable_prompt_tokens =
+            std::min(frontier, candidate->summary.prompt_tokens - 1U);
+        candidate->summary.prefix_reuse_path = path;
+        candidate->summary.service_work_quanta =
+            service_work(candidate->summary, candidate->cut, candidate->vision);
+    };
     if (!base.impl_->context_cache.opportunities.empty()) {
         candidate->evidence = base.impl_->context_cache.opportunities.front().evidence;
     }
@@ -542,6 +551,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_admission(
         candidate->identity.expandable      = lane_free && others;
     };
     if (source == nullptr && shared_source == nullptr && !checkpoint) {
+        candidate->vision = suffix_vision_work(items, 0);
         assess();
         return AdmissionCandidate(std::move(candidate));
     }
@@ -559,11 +569,8 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_admission(
             !std::equal(block->tokens.begin(), block->tokens.end(), tokens.begin())) {
             return std::nullopt;
         }
-        candidate->summary.reusable_prompt_tokens = candidate->cut;
-        candidate->summary.prefix_reuse_path      = PrefixReusePath::SharedStablePrefix;
-        candidate->summary.service_work_quanta = service_work(candidate->summary, candidate->cut);
-        candidate->source                      = AdmissionSource::Block;
-        candidate->source_generation           = block->generation;
+        start_from(AdmissionSource::Block, block->generation, candidate->cut,
+                   PrefixReusePath::SharedStablePrefix);
         assess();
         return AdmissionCandidate(std::move(candidate));
     }
@@ -582,17 +589,17 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_admission(
     } else {
         return std::nullopt;
     }
-    if (frontier == 0 || frontier >= tokens.size() ||
-        !std::equal(tokens.begin(), tokens.begin() + frontier, resident->tokens.begin())) {
+    // The whole prompt again needs what followed its last token.
+    const bool again =
+        frontier == tokens.size() && frontier > 1U && resident->end.frontier == frontier;
+    if (frontier == 0 || (frontier >= tokens.size() && !again) ||
+        !std::equal(tokens.begin(), tokens.begin() + frontier, resident->tokens.begin()) ||
+        !vision::same_covered_items(items, resident->vision_items, frontier)) {
         return std::nullopt;
     }
-    candidate->summary.reusable_prompt_tokens = frontier;
-    candidate->summary.prefix_reuse_path      = kind == AdmissionSource::Endpoint
-                                                    ? PrefixReusePath::PrivateEndpoint
-                                                    : PrefixReusePath::PrivateLongAnchor;
-    candidate->summary.service_work_quanta    = service_work(candidate->summary, candidate->cut);
-    candidate->source                         = kind;
-    candidate->source_generation              = resident->generation;
+    start_from(kind, resident->generation, frontier,
+               kind == AdmissionSource::Endpoint ? PrefixReusePath::PrivateEndpoint
+                                                 : PrefixReusePath::PrivateLongAnchor);
     assess();
     return AdmissionCandidate(std::move(candidate));
 }
@@ -606,10 +613,16 @@ ProgramImpl::pressure_owners(std::span<const ContinuationHandle* const> private_
         shared_owners.size() != shared_owner_ids.size()) {
         throw std::logic_error("Glimmer pressure planning inputs are invalid");
     }
-    using Checkpoint   = PressurePlanningSessionImpl::Owner::Checkpoint;
-    const auto prefill = [&](std::uint32_t from, std::uint32_t to) {
-        return Checkpoint::Recovery{{.prefill = runtime::make_prefill_work(
-                                         from, to - from, 0, 0, plan_.layout.prefill_chunk)}};
+    using Checkpoint = PressurePlanningSessionImpl::Owner::Checkpoint;
+    // The prefill of tokens [from, to), with the images of `items` that end among them.
+    const auto prefill = [&](const std::vector<vision::Item>& items, std::uint32_t from,
+                             std::uint32_t to) {
+        const vision::PrefillVisionWork before = vision::rebuild_work(items, from);
+        const vision::PrefillVisionWork all    = vision::rebuild_work(items, to);
+        return Checkpoint::Recovery{
+            {.prefill = runtime::make_prefill_work(from, to - from, all.items - before.items,
+                                                   all.patches - before.patches,
+                                                   plan_.layout.prefill_chunk)}};
     };
     const Checkpoint::Recovery kept{{}};
     std::vector<PressurePlanningSessionImpl::Owner> owners;
@@ -627,26 +640,27 @@ ProgramImpl::pressure_owners(std::span<const ContinuationHandle* const> private_
         // is read again from its end.
         const Block* block = block_of(resident->block.block);
         owner.block        = block != nullptr ? block->generation : 0U;
+        const auto& items  = resident->vision_items;
         const auto lost    = [&](std::uint32_t to) {
-            return prefill(block != nullptr ? std::uint32_t(block->tokens.size()) : 0U, to);
+            return prefill(items, block != nullptr ? std::uint32_t(block->tokens.size()) : 0U, to);
         };
         if (resident->endpoint()) {
             owner.checkpoints.push_back(
                 {.ref           = {.kind     = runtime::CheckpointKind::SessionEndpoint,
                                    .frontier = resident->executed()},
-                 .from_anchor   = prefill(resident->anchor, resident->executed()),
+                 .from_anchor   = prefill(items, resident->anchor, resident->executed()),
                  .from_endpoint = kept,
                  .from_block    = lost(resident->executed()),
-                 .from_root     = prefill(0, resident->executed())});
+                 .from_root     = prefill(items, 0, resident->executed())});
         }
         if (resident->anchor != 0) {
             owner.checkpoints.push_back({.ref = {.kind     = runtime::CheckpointKind::LongAnchor,
                                                  .frontier = resident->anchor,
                                                  .ordinal  = 1},
                                          .from_anchor   = kept,
-                                         .from_endpoint = prefill(0, resident->anchor),
+                                         .from_endpoint = prefill(items, 0, resident->anchor),
                                          .from_block    = lost(resident->anchor),
-                                         .from_root     = prefill(0, resident->anchor)});
+                                         .from_root     = prefill(items, 0, resident->anchor)});
         }
         owners.push_back(std::move(owner));
     }
@@ -662,7 +676,7 @@ ProgramImpl::pressure_owners(std::span<const ContinuationHandle* const> private_
         owner.shared     = true;
         owner.checkpoints.push_back(
             {.ref       = {.kind = runtime::CheckpointKind::SharedStablePrefix, .frontier = end},
-             .from_root = prefill(0, end)});
+             .from_root = prefill({}, 0, end)});
         owners.push_back(std::move(owner));
     }
     return owners;
@@ -793,6 +807,7 @@ void ProgramImpl::apply_claims(std::span<const ResidentClaim> claims,
         if (resident.lane && resident.lane != lane) {
             free_image(resident.anchor_image);
             resident.anchor = 0;
+            resident.end    = {};
         } else {
             free_image(resident.endpoint_image);
             resident.lane.reset();
@@ -817,9 +832,20 @@ ProgramImpl::progress_context_transaction(runtime::CancellationFlagView cancella
         result.source = MaterializationSourceResult{.mode = runtime::PrivateSourceMode::Retain};
     }
     // The transaction was reserved with everything it needs (fit()): nothing below runs short.
-    const std::uint32_t index  = open.lane.value;
-    const std::uint32_t reused = plan.summary.reusable_prompt_tokens;
-    const bool commit          = !cancellation.requested();
+    const std::uint32_t index    = open.lane.value;
+    const std::uint32_t frontier = plan.frontier;
+    const bool commit            = !cancellation.requested();
+    // The images the prefill reads past the reused tokens, encoded as its chunks reach them.
+    const PreparedPromptData& data = PreparedPromptAccess::view(open.prompt);
+    std::unique_ptr<VisionPrefill> vision_prefill;
+    if (std::vector<vision::UseSpan> uses = vision::suffix_uses(data.vision_items, frontier, false);
+        commit && !uses.empty()) {
+        vision_prefill = std::make_unique<VisionPrefill>(
+            VisionPrefill{.items = data.vision_items, .payloads = data.media_payloads});
+        vision_prefill->session =
+            execution_->start_vision(vision_prefill->items, vision_prefill->payloads,
+                                     data.token_ids.size(), std::move(uses));
+    }
     apply_claims(plan.claims, index, commit, result.victims, result.shared_victims);
     if (!commit) {
         result.status = runtime::ContextTransactionStatus::Aborted;
@@ -852,6 +878,7 @@ ProgramImpl::progress_context_transaction(runtime::CancellationFlagView cancella
     }
     const bool takes_anchor = plan.summary.publish_continuation && obtainable_images() > 0;
     BlockUse shared;
+    PromptEnd end;
     if (block != nullptr) {
         execution_->restore_image(index, *block->image);
         execution_->attach_shared(index, block->pages);
@@ -868,6 +895,7 @@ ProgramImpl::progress_context_transaction(runtime::CancellationFlagView cancella
                                                  : *source->endpoint_image);
         }
         execution_->attach_pages(index, std::move(source->pages));
+        if (frontier == plan.summary.prompt_tokens) { end = std::move(source->end); }
         drop_resident(source->generation);
     }
     std::uint32_t kv_pages = 0;
@@ -878,8 +906,8 @@ ProgramImpl::progress_context_transaction(runtime::CancellationFlagView cancella
         }
         kv_pages = pages_of(positions);
     }
-    if (block != nullptr && reused % plan_.layout.page_tokens != 0) {
-        execution_->restore_page(index, reused / plan_.layout.page_tokens, *block->image);
+    if (block != nullptr && frontier % plan_.layout.page_tokens != 0) {
+        execution_->restore_page(index, frontier / plan_.layout.page_tokens, *block->image);
     }
     Lane& lane                            = lanes_.at(index);
     const std::span<const TokenId> prompt = open.prompt.token_ids();
@@ -888,20 +916,23 @@ ProgramImpl::progress_context_transaction(runtime::CancellationFlagView cancella
     lane.epoch                            = next_epoch_++;
     lane.tokens.assign(prompt.begin(), prompt.end());
     lane.tokens.reserve(prompt.size() + plan.summary.effective_output_tokens);
-    lane.prompt_tokens = static_cast<std::uint32_t>(prompt.size());
-    lane.prefilled     = reused;
-    lane.executed      = reused;
-    lane.reused        = reused;
-    lane.path          = plan.summary.prefix_reuse_path;
-    lane.summary       = plan.summary;
-    lane.sampling      = plan.sampling;
-    lane.kv_pages      = kv_pages;
-    lane.block         = shared;
-    lane.cut           = plan.cut;
-    lane.capture       = plan.capture && reused < plan.cut && shared.block == 0;
-    lane.evidence      = plan.evidence;
+    lane.prompt_tokens  = static_cast<std::uint32_t>(prompt.size());
+    lane.prefilled      = plan.summary.reusable_prompt_tokens;
+    lane.executed       = frontier;
+    lane.reused         = plan.summary.reusable_prompt_tokens;
+    lane.end            = std::move(end);
+    lane.path           = plan.summary.prefix_reuse_path;
+    lane.summary        = plan.summary;
+    lane.sampling       = plan.sampling;
+    lane.kv_pages       = kv_pages;
+    lane.block          = shared;
+    lane.cut            = plan.cut;
+    lane.capture        = plan.capture && frontier < plan.cut && shared.block == 0;
+    lane.evidence       = plan.evidence;
+    lane.vision_items   = data.vision_items;
+    lane.vision_prefill = std::move(vision_prefill);
     if (takes_anchor) { lane.anchor_image = take_image(); }
-    if (const std::uint32_t K = execution_->draft_tokens(); K > 0) {
+    if (const std::uint32_t K = most_drafts(); K > 0) {
         lane.speculative =
             SpeculativeStats{.backend               = plan_.layout.draft_backend,
                              .enabled               = true,
@@ -958,7 +989,7 @@ CaptureAssessment ProgramImpl::inspect_capture(const CaptureOffer& offer,
         throw std::logic_error("capture sharing or replacement is invalid");
     }
     const CheckpointSummary end =
-        checkpoint(std::span<const TokenId>(lane->tokens).first(lane->prefilled),
+        checkpoint(std::span<const TokenId>(lane->tokens).first(lane->prefilled), {},
                    runtime::CheckpointKind::SharedStablePrefix, 0);
     auto details       = std::make_shared<CaptureAssessmentImpl>();
     details->candidate = {.lane        = Access::lane(offer).value,
@@ -1035,7 +1066,7 @@ ActiveCaptureResult ProgramImpl::progress_capture(runtime::CancellationFlagView 
     block.generation = next_generation_++;
     block.tokens.assign(lane.tokens.begin(), lane.tokens.begin() + std::ptrdiff_t(end));
     SharedPrefixSummary summary{
-        .checkpoint = checkpoint(block.tokens, runtime::CheckpointKind::SharedStablePrefix, 0),
+        .checkpoint = checkpoint(block.tokens, {}, runtime::CheckpointKind::SharedStablePrefix, 0),
         .active_references = 1};
     blocks_.reserve(blocks_.size() + 1U);
     block.image = take_image();
@@ -1057,7 +1088,7 @@ ActiveCaptureResult ProgramImpl::progress_capture(runtime::CancellationFlagView 
 PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
                                              runtime::ExecutionTiming* failed_timing,
                                              runtime::TokenMaskProvider* masks) {
-    require_unconstrained(masks, 1);
+    constraints_.bind(masks, 1);
     Lane* lane = lane_of(sequence);
     if (lane == nullptr || lane->poisoned || lane->prefilled >= lane->prompt_tokens) {
         throw std::logic_error("prefill sequence is not prefilling");
@@ -1065,15 +1096,43 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
     const std::uint32_t index = Access::lane(sequence).value;
     // A leading block ends a chunk, whether anybody shares it or not: the request that starts from
     // it reads the rest in the same chunks, and so computes the same bits.
-    const std::uint32_t end   = lane->prefilled < lane->cut ? lane->cut : lane->prompt_tokens;
-    const std::uint32_t chunk = std::min(plan_.layout.prefill_chunk, end - lane->prefilled);
-    const auto begin          = Clock::now();
+    const std::uint32_t end = lane->prefilled < lane->cut ? lane->cut : lane->prompt_tokens;
+    // Wide calls when no other lane is running, and past the last image: a call ends where one
+    // begins.
+    const bool alone =
+        !lane->vision_prefill && std::none_of(lanes_.begin(), lanes_.end(), [&](const Lane& other) {
+            return &other != lane && other.occupied;
+        });
+    std::uint32_t chunk = prompt_call(end - lane->prefilled, plan_.layout.prefill_chunk, alone);
+    if (lane->vision_prefill) {
+        // Each rank's workspace holds the merged embeddings of one image at a time.
+        for (const Lane& other : lanes_) {
+            if (&other != lane && other.vision_prefill &&
+                other.vision_prefill->session->active_handoff_bytes() != 0) {
+                throw std::logic_error("Glimmer prefills the images of one prompt at a time");
+            }
+        }
+    }
+    // The prompt asked again: every token has run, and its last one counts as read here.
+    const bool again = lane->executed == lane->prompt_tokens;
+    const auto begin = Clock::now();
     std::optional<TokenId> selected;
     try {
-        selected = execution_->prefill(
-            index, std::span<const TokenId>(lane->tokens).subspan(lane->prefilled, chunk),
-            lane->prefilled,
-            lane->prefilled + chunk == lane->prompt_tokens ? &lane->sampling : nullptr);
+        // A chunk with an image ends before the next image's rows (PrefillSession::prepare_chunk).
+        std::optional<vision::Chunk> images;
+        if (lane->vision_prefill) {
+            images = lane->vision_prefill->session->prepare_chunk(lane->prefilled, chunk);
+            chunk  = static_cast<std::uint32_t>(images->length);
+        }
+        const bool ends = lane->prefilled + chunk == lane->prompt_tokens;
+        selected =
+            again
+                ? execution_->choose(lane->end, lane->sampling, constraints_[0])
+                : execution_->prefill(
+                      index, std::span<const TokenId>(lane->tokens).subspan(lane->prefilled, chunk),
+                      lane->prefilled, ends ? &lane->sampling : nullptr,
+                      images ? &*images : nullptr, constraints_[0],
+                      ends && lane->summary.publish_continuation ? &lane->end : nullptr, end);
     } catch (...) {
         if (failed_timing != nullptr) {
             failed_timing->device_wait_ns = nanoseconds_between(begin, Clock::now());
@@ -1085,6 +1144,16 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
     lane->prefilled += chunk;
     lane->executed = lane->prefilled;
     lane->timings.prefill_seconds += seconds_between(begin, finished);
+    if (lane->vision_prefill) {
+        lane->vision_prefill->session->release_encoded_payloads();
+        if (last) {
+            // The encode's device time, apart from the prefill's.
+            lane->timings.vision_seconds = lane->vision_prefill->session->elapsed_seconds();
+            lane->timings.prefill_seconds =
+                std::max(0.0, lane->timings.prefill_seconds - lane->timings.vision_seconds);
+            lane->vision_prefill.reset();
+        }
+    }
     if (last && lane->anchor_image) {
         // The prompt anchor: the state after the prompt, before any generated token.
         execution_->save_image(index, *lane->anchor_image);
@@ -1112,10 +1181,8 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
         pending_.row_counts[0]   = 1;
         pending_.prefill[0]      = true;
         const SequenceHandle row = sequence;
-        progress.pending.emplace(Access::make_pending(
-            this, pending_.transaction, std::span<const SequenceHandle>(&row, 1),
-            std::span<const TokenId>(pending_.tokens.data(), 1),
-            std::span<const std::int32_t>(pending_.row_counts.data(), 1), 1, progress.timing));
+        progress.pending.emplace(
+            make_pending(std::span<const SequenceHandle>(&row, 1), 1, progress.timing));
     }
     return progress;
 }
@@ -1126,8 +1193,10 @@ ProgramImpl::speculative_extent(const Lane& lane,
     // A row with forced tokens to execute takes an ordinary step (like the Qwen backends' rows
     // they cannot speculate). Any other row, greedy or sampled, verifies up to K drafts within its
     // token budget (the round licenses at most extent + 1) and with the round's K + 1 positions
-    // inside the context.
-    const std::uint32_t K = execution_->draft_tokens();
+    // inside the context. With --adaptive-draft K is the lane's choice of the two blocks, the
+    // shorter one near the context's end.
+    std::uint32_t K = lane.choice.deep() ? most_drafts() : execution_->draft_tokens();
+    if (lane.executed + K + 1U > plan_.layout.capacity) { K = execution_->draft_tokens(); }
     if (K == 0 || !execution_->drafts(std::uint32_t(&lane - lanes_.data()), lane.executed) ||
         lane.tokens.size() != std::size_t(lane.executed) + 1U ||
         lane.executed + K + 1U > plan_.layout.capacity) {
@@ -1153,6 +1222,22 @@ void ProgramImpl::record_round(std::size_t row, Lane& lane, std::uint32_t extent
     for (std::uint32_t i = 0; i < accepted; ++i) { stats.accepted_per_position[i] += 1; }
 }
 
+PendingBatch ProgramImpl::make_pending(std::span<const SequenceHandle> sequences,
+                                       std::uint32_t row_stride, runtime::ExecutionTiming timing) {
+    PendingBatch batch = Access::make_pending(
+        this, pending_.transaction, sequences,
+        std::span<const TokenId>(pending_.tokens.data(), sequences.size() * row_stride),
+        std::span<const std::int32_t>(pending_.row_counts.data(), sequences.size()), row_stride,
+        timing);
+    for (std::size_t row = 0; row < sequences.size(); ++row) {
+        if (const runtime::RowConstraint* constraint = constraints_[row]) {
+            Access::set_constraint_failed(
+                batch, row, constraint->dead_end(std::size_t(pending_.row_counts[row])));
+        }
+    }
+    return batch;
+}
+
 PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
                                  std::span<const runtime::RoundBudget> budgets,
                                  runtime::ExecutionTiming* failed_timing,
@@ -1161,10 +1246,10 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
         sequences.size() > kMaximumEngineConcurrency) {
         throw std::logic_error("decode round membership is invalid");
     }
-    require_unconstrained(masks, sequences.size());
+    constraints_.bind(masks, sequences.size());
     pending_              = Pending{};
     pending_.transaction  = next_transaction_++;
-    const std::uint32_t K = execution_->draft_tokens();
+    const std::uint32_t K = most_drafts();
     pending_.row_stride   = K + 1U;
     const auto begin      = Clock::now();
     if (sequences.size() > 1) { return decode_rows(sequences, budgets, begin, failed_timing); }
@@ -1184,6 +1269,8 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
         // --spec auto: the kind of step whose time teaches the step costs; not a round that
         // first catches up after ordinary steps, nor a step over forced tokens.
         const bool chooses = plan_.layout.draft_backend == SpeculativeBackend::Auto;
+        // The width of a round, too, is chosen by what the lane's rounds gave and took.
+        const bool learns = chooses || plan_.layout.adaptive_drafts > 0;
         std::optional<StepKind> timed;
         const std::uint32_t position = lane->executed;
         try {
@@ -1192,6 +1279,7 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
                 extent.reset();
             }
             if (extent) {
+                std::uint32_t verified = *extent;
                 const RoundRow round{
                     .lane     = Access::lane(sequences[row]).value,
                     .anchor   = lane->tokens.back(),
@@ -1199,16 +1287,23 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
                     .extent   = *extent,
                     .select   = &lane->sampling,
                     .generated =
-                        std::span<const TokenId>(lane->tokens).subspan(lane->prompt_tokens)};
+                        std::span<const TokenId>(lane->tokens).subspan(lane->prompt_tokens),
+                    .constraint = constraints_[row],
+                    .price      = lane->choice.price(position, costs_[0]),
+                    .verified   = &verified};
                 const std::vector<TokenId> licensed = execution_->speculate({&round, 1}).front();
-                record_round(row, *lane, *extent, licensed);
-                if (chooses) {
+                record_round(row, *lane, verified, licensed);
+                if (learns) {
                     lane->choice.observe(static_cast<std::uint32_t>(licensed.size()) - 1U);
-                    if (!lane->after_steps) { timed = StepKind::Round; }
+                    // The cost table's rounds are those of --draft-tokens drafts, all verified.
+                    const std::uint32_t full = execution_->draft_tokens();
+                    const bool whole =
+                        plan_.layout.adaptive_drafts == 0 || (*extent <= full && verified == full);
+                    if (!lane->after_steps && whole) { timed = StepKind::Round; }
                     lane->after_steps = false;
                 }
             } else {
-                if (chooses) {
+                if (learns) {
                     if (lane->tokens.size() == std::size_t(lane->executed) + 1U) {
                         timed = StepKind::Ordinary;
                     }
@@ -1218,7 +1313,8 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
                     Access::lane(sequences[row]).value,
                     std::span<const TokenId>(lane->tokens).subspan(lane->executed), lane->executed,
                     lane->sampling,
-                    std::span<const TokenId>(lane->tokens).subspan(lane->prompt_tokens));
+                    std::span<const TokenId>(lane->tokens).subspan(lane->prompt_tokens),
+                    constraints_[row]);
                 lane->executed           = static_cast<std::uint32_t>(lane->tokens.size());
                 pending_.row_counts[row] = 1;
                 if (K > 0) {
@@ -1239,11 +1335,7 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences,
     }
     runtime::ExecutionTiming timing;
     timing.device_wait_ns = nanoseconds_between(begin, Clock::now());
-    return Access::make_pending(
-        this, pending_.transaction, sequences,
-        std::span<const TokenId>(pending_.tokens.data(), sequences.size() * pending_.row_stride),
-        std::span<const std::int32_t>(pending_.row_counts.data(), sequences.size()),
-        pending_.row_stride, timing);
+    return make_pending(sequences, pending_.row_stride, timing);
 }
 
 std::vector<ProgramImpl::StepRow> ProgramImpl::take_round(std::vector<StepRow>& rows) {
@@ -1290,12 +1382,13 @@ void ProgramImpl::draft_together(std::span<const StepRow> rows) {
     bool timed              = chooses; // not a round that first catches up after ordinary steps
     for (const StepRow& row : rows) {
         const Lane& lane = *row.lane;
-        round.push_back({.lane      = row.index,
-                         .anchor    = lane.tokens.back(),
-                         .frontier  = lane.executed,
-                         .extent    = row.extent,
-                         .select    = &lane.sampling,
-                         .generated = std::span(lane.tokens).subspan(lane.prompt_tokens)});
+        round.push_back({.lane       = row.index,
+                         .anchor     = lane.tokens.back(),
+                         .frontier   = lane.executed,
+                         .extent     = row.extent,
+                         .select     = &lane.sampling,
+                         .generated  = std::span(lane.tokens).subspan(lane.prompt_tokens),
+                         .constraint = constraints_[row.row]});
         positions += lane.executed;
         timed = timed && !lane.after_steps;
     }
@@ -1325,6 +1418,7 @@ void ProgramImpl::step_together(std::span<const StepRow> rows) {
     std::vector<TokenId> tokens;
     std::vector<const ResolvedSamplingParameters*> select;
     std::vector<std::span<const TokenId>> generated;
+    std::vector<runtime::RowConstraint*> constraints;
     std::uint64_t sum = 0;
     for (const StepRow& row : rows) {
         const Lane& lane = *row.lane;
@@ -1333,11 +1427,12 @@ void ProgramImpl::step_together(std::span<const StepRow> rows) {
         positions.push_back(lane.executed);
         select.push_back(&lane.sampling);
         generated.push_back(std::span(lane.tokens).subspan(lane.prompt_tokens));
+        constraints.push_back(constraints_[row.row]);
         sum += lane.executed;
     }
     const auto begin = Clock::now();
     const std::vector<TokenId> step =
-        execution_->decode_rows(lanes, tokens, positions, select, generated);
+        execution_->decode_rows(lanes, tokens, positions, select, generated, constraints);
     const double seconds = seconds_between(begin, Clock::now());
     for (std::size_t i = 0; i < rows.size(); ++i) {
         Lane& lane = *rows[i].lane;
@@ -1399,9 +1494,9 @@ PendingBatch ProgramImpl::decode_rows(std::span<const SequenceHandle> sequences,
             }
             const auto row_begin = Clock::now();
             const std::span<const TokenId> tokens(lane->tokens);
-            const TokenId token =
-                execution_->decode(index, tokens.subspan(lane->executed), lane->executed,
-                                   lane->sampling, tokens.subspan(lane->prompt_tokens));
+            const TokenId token = execution_->decode(
+                index, tokens.subspan(lane->executed), lane->executed, lane->sampling,
+                tokens.subspan(lane->prompt_tokens), constraints_[row]);
             record_step(row, *lane, token, seconds_between(row_begin, Clock::now()));
         }
         const std::vector<StepRow> round = take_round(rows);
@@ -1413,11 +1508,7 @@ PendingBatch ProgramImpl::decode_rows(std::span<const SequenceHandle> sequences,
     }
     runtime::ExecutionTiming timing;
     timing.device_wait_ns = nanoseconds_between(begin, Clock::now());
-    return Access::make_pending(
-        this, pending_.transaction, sequences,
-        std::span<const TokenId>(pending_.tokens.data(), sequences.size() * pending_.row_stride),
-        std::span<const std::int32_t>(pending_.row_counts.data(), sequences.size()),
-        pending_.row_stride, timing);
+    return make_pending(sequences, pending_.row_stride, timing);
 }
 
 runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
@@ -1539,10 +1630,15 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
             resident.generation = next_generation_++;
             resident.tokens.assign(lane->tokens.begin(),
                                    lane->tokens.begin() + std::ptrdiff_t(lane->executed));
-            resident.lane   = Access::lane(sequence).value;
-            resident.anchor = lane->anchor < lane->executed ? lane->anchor : 0;
-            resident.block  = lane->block;
-            result.summary  = resident_summary(resident);
+            resident.lane         = Access::lane(sequence).value;
+            resident.anchor       = lane->anchor < lane->executed ? lane->anchor : 0;
+            resident.block        = lane->block;
+            resident.vision_items = std::move(lane->vision_items);
+            if (lane->end.frontier == resident.executed() ||
+                (resident.anchor != 0 && lane->end.frontier == resident.anchor)) {
+                resident.end = std::move(lane->end);
+            }
+            result.summary = resident_summary(resident);
             residents_.reserve(residents_.size() + 1U);
             // Nothing below throws. An image taken at the endpoint itself is the endpoint's.
             if (lane->anchor != 0) {
@@ -1600,9 +1696,9 @@ ProgramImpl::device_kv_lease_settlement_tokens(SequenceHandle sequence,
     // A step from the last token writes the drafts' positions too: the answer may go on for as
     // many tokens as leave the last step inside the pages.
     const std::uint64_t held  = std::uint64_t(lane->kv_pages) * plan_.layout.page_tokens + 1U;
-    const std::uint64_t used  = std::uint64_t(lane->tokens.size()) + execution_->draft_tokens();
+    const std::uint64_t used  = std::uint64_t(lane->tokens.size()) + most_drafts();
     const std::uint32_t slack = held > used ? std::uint32_t(held - used) : 0U;
-    const std::uint32_t step  = execution_->draft_tokens() + 1U;
+    const std::uint32_t step  = most_drafts() + 1U;
     const std::uint32_t after = forced_tokens == 0 ? 0U : forced_tokens + 1U;
     // Pages may still come back while one more step fits: the bound, which cannot be lifted, waits.
     if (slack > step + after) { return std::nullopt; }
@@ -1689,7 +1785,7 @@ std::uint32_t ProgramImpl::pages_of(std::uint32_t positions) const noexcept {
 std::uint32_t ProgramImpl::request_positions(std::uint32_t prompt_tokens,
                                              std::uint32_t output_tokens) const noexcept {
     const std::uint64_t positions =
-        std::uint64_t(prompt_tokens) + output_tokens + execution_->draft_tokens() + 1U;
+        std::uint64_t(prompt_tokens) + output_tokens + most_drafts() + 1U;
     return std::uint32_t(std::min<std::uint64_t>(positions, plan_.layout.capacity));
 }
 
@@ -1704,7 +1800,7 @@ ProgramImpl::admission_positions(const runtime::RequestPlanSummary& summary) con
 
 std::uint32_t ProgramImpl::step_positions(const Lane& lane) const noexcept {
     // The tokens not executed yet, or a round from the last of them.
-    const std::uint64_t positions = std::uint64_t(lane.tokens.size()) + execution_->draft_tokens();
+    const std::uint64_t positions = std::uint64_t(lane.tokens.size()) + most_drafts();
     return std::uint32_t(std::min<std::uint64_t>(positions, plan_.layout.capacity));
 }
 
@@ -1713,7 +1809,7 @@ std::uint32_t ProgramImpl::secure_positions(const Lane& lane) const noexcept {
     const std::uint64_t most =
         request_positions(lane.prompt_tokens, lane.summary.effective_output_tokens);
     const std::uint64_t secure =
-        std::uint64_t(step) + execution_->draft_tokens() + 1U + plan_.layout.page_tokens;
+        std::uint64_t(step) + most_drafts() + 1U + plan_.layout.page_tokens;
     return std::max(step, std::uint32_t(std::min(most, secure)));
 }
 
@@ -1801,6 +1897,15 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     out.kv_capacity             = plan_.kv_capacity;
     out.kv_capacity_page_groups = plan_.main_page_groups;
     out.device_state_slots      = plan_.layout.image_slots;
+    if (out.vision_workspace) {
+        for (const Lane& lane : lanes_) {
+            if (lane.vision_prefill) {
+                out.vision_workspace->handoff_active_bytes =
+                    std::max(out.vision_workspace->handoff_active_bytes,
+                             lane.vision_prefill->session->active_handoff_bytes());
+            }
+        }
+    }
     return out;
 }
 

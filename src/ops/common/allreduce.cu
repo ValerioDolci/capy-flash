@@ -151,8 +151,13 @@ PeerLanes* eager_peer_lanes(const ExecutionContext& ec, const PeerEvents& events
 PeerMailbox* detail::captured_mailbox_for(std::size_t bytes, const ExecutionContext& ec,
                                           const PeerEvents& events) {
     PeerMailbox* mailbox = events.mailbox();
+    if (mailbox == nullptr || (bytes % 16) != 0 || bytes > mailbox->max_bytes()) { return nullptr; }
+    return capturing_mailbox(ec, events);
+}
+
+PeerMailbox* detail::capturing_mailbox(const ExecutionContext& ec, const PeerEvents& events) {
+    PeerMailbox* mailbox = events.mailbox();
     if (mailbox == nullptr || events.staged_only() || !mailbox->serves(ec)) { return nullptr; }
-    if ((bytes % 16) != 0 || bytes > mailbox->max_bytes()) { return nullptr; }
     unsigned long long capture[2] = {0, 0};
     for (int rank = 0; rank < 2; ++rank) {
         const DeviceContext& local = *ec.dev[rank];
@@ -351,9 +356,9 @@ void detail::require_allreduce_sum_arguments(const std::array<Tensor, 2>& buffer
 }
 
 namespace {
-// On a pair without peer access the prefill exchange's host-to-device leg is read by a kernel, off
-// the copy engine (NINFER_TP_XIN_KERNEL=0 keeps the copy; with peer access the copy stays as it
-// is). A GPU's host-to-device copies run
+// On a pair without peer access the prefill exchange's host-to-device leg (and with read_by_kernel
+// every exchange's) is read by a kernel, off the copy engine (NINFER_TP_XIN_KERNEL=0 keeps the
+// copy; with peer access the copy stays as it is). A GPU's host-to-device copies run
 // one after another from a single queue (an 8 MiB copy issued during a 512 MiB upload on another
 // stream finishes with the upload: 16.6 ms instead of 0.31 ms, whatever the stream priority or the
 // upload's piece size), so in a streamed prefill each exchange copy waits behind the next layer's
@@ -421,7 +426,7 @@ cudaStream_t create_receive_stream(bool by_kernel) {
 } // namespace
 
 HostExchange::HostExchange(const ExecutionContext& ec, const Capacity& capacity,
-                           std::size_t chunk_bytes)
+                           std::size_t chunk_bytes, bool read_by_kernel)
     : chunk_bytes_(chunk_bytes) {
     require_two_devices(ec, "HostExchange: requires an ExecutionContext with two distinct devices");
     require(chunk_bytes_ > 0 && chunk_bytes_ % 256 == 0,
@@ -461,6 +466,7 @@ HostExchange::HostExchange(const ExecutionContext& ec, const Capacity& capacity,
     const CurrentDeviceGuard guard;
     receive_by_kernel_ =
         xin_kernel_enabled() && !pair_can_access_peer(ec.dev[0]->device, ec.dev[1]->device);
+    calls_by_kernel_ = read_by_kernel && receive_by_kernel_;
     for (int rank = 0; rank < 2; ++rank) {
         devices_[static_cast<std::size_t>(rank)] = ec.dev[rank]->device;
         CurrentDeviceGuard::set(ec.dev[rank]->device);
@@ -470,8 +476,9 @@ HostExchange::HostExchange(const ExecutionContext& ec, const Capacity& capacity,
         receive_[r]  = create_receive_stream(receive_by_kernel_);
         CUDA_CHECK(cudaEventCreateWithFlags(&begun_[r], cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&received_[r], cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&pulled_[r], cudaEventDisableTiming));
         CUDA_CHECK(cudaStreamCreateWithFlags(&lane_send_[r], cudaStreamNonBlocking));
-        CUDA_CHECK(cudaStreamCreateWithFlags(&lane_receive_[r], cudaStreamNonBlocking));
+        lane_receive_[r] = create_receive_stream(calls_by_kernel_);
         for (Lane& lane : lanes_) {
             CUDA_CHECK(cudaEventCreateWithFlags(&lane.begun[r], cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&lane.received[r], cudaEventDisableTiming));
@@ -496,7 +503,7 @@ HostExchange::~HostExchange() {
         for (cudaEvent_t e : group_ready_[rank]) { (void)cudaEventDestroy(e); }
         for (cudaEvent_t e : pipe_chunk_[rank]) { (void)cudaEventDestroy(e); }
         for (cudaEvent_t e : group_arrived_[rank]) { (void)cudaEventDestroy(e); }
-        for (cudaEvent_t e : {begun_[rank], received_[rank]}) {
+        for (cudaEvent_t e : {begun_[rank], received_[rank], pulled_[rank]}) {
             if (e != nullptr) { (void)cudaEventDestroy(e); }
         }
         for (cudaStream_t s : {lane_send_[rank], lane_receive_[rank]}) {
@@ -572,19 +579,28 @@ void HostExchange::pull(const std::array<const void*, 2>& source,
             CUDA_CHECK(cudaEventRecord(chunk_done_[r][c], side_[r]));
         }
     }
-    // Leg 2, both ranks: the peer's host buffer -> own staging, on the rank's stream, chunk by
-    // chunk behind the peer's events (the two legs of a pair overlap on two different links).
+    // Leg 2, both ranks: the peer's host buffer -> own staging, on the rank's stream (read by
+    // kernel: on its receive stream, which the rank's stream then waits for), chunk by chunk behind
+    // the peer's events (the two legs of a pair overlap on two different links).
     for (int rank = 0; rank < 2; ++rank) {
         const auto r    = static_cast<std::size_t>(rank);
         const auto peer = static_cast<std::size_t>(1 - rank);
         CurrentDeviceGuard::set(ec.dev[rank]->device);
-        const cudaStream_t stream = ec.dev[rank]->stream;
+        const cudaStream_t stream = calls_by_kernel_ ? receive_[r] : ec.dev[rank]->stream;
+        // The destination is free where the rank's operand is ready.
+        if (calls_by_kernel_) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream, events.inputs_ready(rank), 0));
+        }
         for (std::size_t c = 0; c < chunks; ++c) {
             const std::size_t offset = c * chunk_bytes_;
             const std::size_t n      = std::min(chunk_bytes_, bytes - offset);
             CUDA_CHECK(cudaStreamWaitEvent(stream, chunk_done_[peer][c], 0));
-            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(destination[r]) + offset,
-                                       host_[peer] + offset, n, cudaMemcpyHostToDevice, stream));
+            receive_to_device(static_cast<std::byte*>(destination[r]) + offset,
+                              host_[peer] + offset, n, stream, calls_by_kernel_);
+        }
+        if (calls_by_kernel_) {
+            CUDA_CHECK(cudaEventRecord(pulled_[r], stream));
+            CUDA_CHECK(cudaStreamWaitEvent(ec.dev[rank]->stream, pulled_[r], 0));
         }
     }
 }
@@ -1054,8 +1070,8 @@ void HostExchange::sum_begin(int lane_index, const std::array<Tensor, 2>& buffer
             const std::size_t offset = c * kLaneChunkBytes;
             const std::size_t n      = std::min(kLaneChunkBytes, bytes - offset);
             CUDA_CHECK(cudaStreamWaitEvent(lane_receive_[r], lane.chunk_done[peer][c], 0));
-            CUDA_CHECK(cudaMemcpyAsync(destination + offset, lane.host[peer] + offset, n,
-                                       cudaMemcpyHostToDevice, lane_receive_[r]));
+            receive_to_device(destination + offset, lane.host[peer] + offset, n, lane_receive_[r],
+                              calls_by_kernel_);
         }
         CUDA_CHECK(cudaEventRecord(lane.received[r], lane_receive_[r]));
     }
@@ -1246,9 +1262,10 @@ bool allreduce_sum_split_available(const ExecutionContext& ec, const PeerEvents&
     return eager_host_exchange(ec, events) != nullptr;
 }
 
-void allreduce_sum_begin(const std::array<Tensor, 2>& buffer, const std::array<Tensor, 2>& staging,
-                         const ExecutionContext& ec, const PeerEvents& events, int lane) {
-    detail::require_allreduce_sum_arguments(buffer, staging, ec, events);
+namespace {
+// Opens `lane` of the pair's eager split transport on checked operands of either dtype.
+void begin_split(const std::array<Tensor, 2>& buffer, const std::array<Tensor, 2>& staging,
+                 const ExecutionContext& ec, const PeerEvents& events, int lane) {
     PeerLanes* lanes = nullptr;
     {
         const CurrentDeviceGuard guard;
@@ -1266,6 +1283,13 @@ void allreduce_sum_begin(const std::array<Tensor, 2>& buffer, const std::array<T
     require(exchange != nullptr,
             "allreduce_sum_begin: needs an eager HostExchange and uncaptured streams");
     exchange->sum_begin(lane, buffer, staging, ec);
+}
+} // namespace
+
+void allreduce_sum_begin(const std::array<Tensor, 2>& buffer, const std::array<Tensor, 2>& staging,
+                         const ExecutionContext& ec, const PeerEvents& events, int lane) {
+    detail::require_allreduce_sum_arguments(buffer, staging, ec, events);
+    begin_split(buffer, staging, ec, events, lane);
 }
 
 void allreduce_sum_finish(const ExecutionContext& ec, const PeerEvents& events, int lane) {
@@ -1350,9 +1374,62 @@ void allreduce_sum(const std::array<Tensor, 2>& buffer, const std::array<Tensor,
     }
 }
 
-void allreduce_sum_f32(const std::array<Tensor, 2>& partial, const std::array<Tensor, 2>& staging,
-                       const std::array<Tensor, 2>* bf16_out, const ExecutionContext& ec,
-                       const PeerEvents& events) {
+void peer_send(int source_rank, std::span<const PeerCopy> ranges, const ExecutionContext& ec,
+               const PeerEvents& events) {
+    require_two_devices(ec, "peer_send: requires an ExecutionContext with two distinct devices");
+    require(source_rank == 0 || source_rank == 1, "peer_send: the source rank must be 0 or 1");
+    require(events.live(), "peer_send: events must be live");
+    std::size_t total = 0;
+    for (const PeerCopy& range : ranges) {
+        require(range.source != nullptr && range.destination != nullptr && range.bytes != 0,
+                "peer_send: a range needs a source, a destination and bytes");
+        require((range.bytes % 4) == 0 &&
+                    (reinterpret_cast<std::uintptr_t>(range.source) % 4) == 0 &&
+                    (reinterpret_cast<std::uintptr_t>(range.destination) % 4) == 0,
+                "peer_send: ranges are whole, aligned 4-byte words");
+        total += range.bytes;
+    }
+    if (total == 0) { return; }
+
+    const CurrentDeviceGuard guard;
+    const int target_rank       = 1 - source_rank;
+    const DeviceContext& source = *ec.dev[source_rank];
+    const DeviceContext& target = *ec.dev[target_rank];
+    PeerMailbox* mailbox        = nullptr;
+    if (ranges.size() <= PeerMailbox::kMessageRanges && total <= PeerMailbox::kMessageBytes) {
+        mailbox = detail::captured_mailbox_for((total + 15) / 16 * 16, ec, events);
+    }
+    if (mailbox != nullptr && total <= mailbox->slot_bytes()) {
+        const int slot = mailbox->take_capture_slot(total);
+        for (int rank = 0; rank < 2; ++rank) {
+            std::array<PeerMessageRange, PeerMailbox::kMessageRanges> own{};
+            for (std::size_t i = 0; i < ranges.size(); ++i) {
+                own[i] = {rank == source_rank ? const_cast<void*>(ranges[i].source)
+                                              : ranges[i].destination,
+                          ranges[i].bytes};
+            }
+            const DeviceContext& local = *ec.dev[rank];
+            CurrentDeviceGuard::set(local.device);
+            mailbox->enqueue_message(rank, slot, rank == source_rank,
+                                     std::span(own).first(ranges.size()), local.stream);
+        }
+        return;
+    }
+    CurrentDeviceGuard::set(source.device);
+    CUDA_CHECK(cudaEventRecord(events.inputs_ready(source_rank), source.stream));
+    CurrentDeviceGuard::set(target.device);
+    CUDA_CHECK(cudaStreamWaitEvent(target.stream, events.inputs_ready(source_rank), 0));
+    for (const PeerCopy& range : ranges) {
+        CUDA_CHECK(::ninfer::memcpy_device_async(range.destination, range.source, range.bytes,
+                                                 target.stream));
+    }
+}
+
+namespace {
+void require_sum_f32_arguments(const std::array<Tensor, 2>& partial,
+                               const std::array<Tensor, 2>& staging,
+                               const std::array<Tensor, 2>* bf16_out, const ExecutionContext& ec,
+                               const PeerEvents& events) {
     require_two_devices(
         ec, "allreduce_sum_f32: requires an ExecutionContext with two distinct devices");
     for (int rank = 0; rank < 2; ++rank) {
@@ -1384,6 +1461,86 @@ void allreduce_sum_f32(const std::array<Tensor, 2>& partial, const std::array<Te
         }
     }
     require(events.live(), "allreduce_sum_f32: events must be live");
+}
+} // namespace
+
+void allgather_halves(const std::array<Tensor, 2>& buffer, const ExecutionContext& ec,
+                      const PeerEvents& events) {
+    require_two_devices(ec,
+                        "allgather_halves: requires an ExecutionContext with two distinct devices");
+    for (int rank = 0; rank < 2; ++rank) {
+        require(buffer[rank].data != nullptr && buffer[rank].is_contiguous() &&
+                    buffer[rank].dtype == buffer[0].dtype,
+                "allgather_halves: buffers must be contiguous, non-null and of one dtype");
+        for (int d = 0; d < 4; ++d) {
+            require(buffer[rank].ne[d] == buffer[0].ne[d] && (d < 2 || buffer[rank].ne[d] == 1),
+                    "allgather_halves: both buffers must have one shape [rows, columns]");
+        }
+    }
+    require(buffer[0].ne[1] % 2 == 0, "allgather_halves: the columns must be even");
+    require(events.live(), "allgather_halves: events must be live");
+    const std::size_t half = buffer[0].bytes() / 2;
+    if (half == 0) { return; }
+    // Rank r contributes half r and receives the other one in place.
+    std::array<const void*, 2> source{};
+    std::array<void*, 2> destination{};
+    for (std::size_t r = 0; r < 2; ++r) {
+        auto* data     = static_cast<std::byte*>(buffer[r].data);
+        source[r]      = data + r * half;
+        destination[r] = data + (1 - r) * half;
+    }
+    const CurrentDeviceGuard guard;
+    for (int rank = 0; rank < 2; ++rank) {
+        const DeviceContext& local = *ec.dev[rank];
+        CurrentDeviceGuard::set(local.device);
+        CUDA_CHECK(cudaEventRecord(events.inputs_ready(rank), local.stream));
+    }
+    HostExchange* exchange = eager_host_exchange(ec, events);
+    if (exchange != nullptr) { exchange->pull(source, destination, half, ec, events); }
+    for (int rank = 0; rank < 2; ++rank) {
+        const auto r               = static_cast<std::size_t>(rank);
+        const DeviceContext& local = *ec.dev[rank];
+        CurrentDeviceGuard::set(local.device);
+        if (exchange == nullptr) {
+            CUDA_CHECK(cudaStreamWaitEvent(local.stream, events.inputs_ready(1 - rank), 0));
+            CUDA_CHECK(pull_peer(destination[r], source[1 - r], half, local.stream));
+        }
+        CUDA_CHECK(cudaEventRecord(events.pull_done(rank), local.stream));
+    }
+    // The peer has read this rank's half: the caller may overwrite the buffer.
+    for (int rank = 0; rank < 2; ++rank) {
+        const DeviceContext& local = *ec.dev[rank];
+        CurrentDeviceGuard::set(local.device);
+        CUDA_CHECK(cudaStreamWaitEvent(local.stream, events.pull_done(1 - rank), 0));
+    }
+}
+
+void allreduce_sum_f32_begin(const std::array<Tensor, 2>& partial,
+                             const std::array<Tensor, 2>& staging, const ExecutionContext& ec,
+                             const PeerEvents& events, int lane) {
+    require_sum_f32_arguments(partial, staging, nullptr, ec, events);
+    begin_split(partial, staging, ec, events, lane);
+}
+
+void allreduce_sum_f32_finish(const std::array<Tensor, 2>& partial,
+                              const std::array<Tensor, 2>& staging, const ExecutionContext& ec,
+                              const PeerEvents& events, int lane) {
+    require_sum_f32_arguments(partial, staging, nullptr, ec, events);
+    allreduce_sum_receive(ec, events, lane);
+    const CurrentDeviceGuard guard;
+    for (int rank = 0; rank < 2; ++rank) {
+        const DeviceContext& local = *ec.dev[rank];
+        CurrentDeviceGuard::set(local.device);
+        allreduce_f32_combine(static_cast<float*>(partial[rank].data),
+                              static_cast<const float*>(staging[rank].data), nullptr,
+                              partial[rank].numel(), local.stream);
+    }
+}
+
+void allreduce_sum_f32(const std::array<Tensor, 2>& partial, const std::array<Tensor, 2>& staging,
+                       const std::array<Tensor, 2>* bf16_out, const ExecutionContext& ec,
+                       const PeerEvents& events) {
+    require_sum_f32_arguments(partial, staging, bf16_out, ec, events);
     const std::size_t count = partial[0].numel();
     const std::size_t bytes = count * sizeof(float);
     if (bytes == 0) { return; }

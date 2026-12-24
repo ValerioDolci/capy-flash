@@ -205,7 +205,7 @@ int main(int argc, char** argv) {
                                     : -1;
                         }
                     }
-                    const h::HostRelu2Job job{T, kTopK, x.data(), ids.data(), w.data(), out.data()};
+                    const h::HostMoeJob job{T, kTopK, x.data(), ids.data(), w.data(), out.data()};
                     const auto t0 = std::chrono::steady_clock::now();
                     executor.run(banks[static_cast<std::size_t>(layer)]->view, job);
                     const auto t1 = std::chrono::steady_clock::now();

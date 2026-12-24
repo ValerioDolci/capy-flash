@@ -1,3 +1,4 @@
+#include "models/qwen3_5/chat_format.h"
 #include "models/qwen3_5/frontend/frontend.h"
 #include "runtime/contract/sampling.h"
 #include "serve/generation_service.h"
@@ -58,7 +59,8 @@ OpenAIChatRequest parse(Json body) { return parse_chat_completion_request(body, 
 
 ResolvedPromptSemantics semantics(const GenerationRequest& request) {
     ServeOptions server;
-    return resolve_prompt_semantics(request, server, ReasoningEffortFamily::Qwen);
+    return resolve_prompt_semantics(request, server,
+                                    ninfer::models::qwen3_5::kQwen3_5ReasoningEfforts);
 }
 
 ninfer::PromptInput prompt(const GenerationRequest& request) {

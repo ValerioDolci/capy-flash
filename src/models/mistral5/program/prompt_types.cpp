@@ -16,9 +16,8 @@ Frontend make_model_frontend(const FrontendResources& resources, const EngineOpt
          .media_preprocess_threads            = options.media_preprocess_threads,
          .max_item_vision_tokens = options.max_vision_tokens.value_or(kDefaultMaxVisionTokens),
          .max_prompt_vision_tokens =
-             options.max_prompt_vision_tokens.value_or(kDefaultMaxPromptVisionTokens)});
+             options.max_prompt_vision_tokens.value_or(kDefaultMaxPromptVisionTokens),
+         .constraint_limits = options.constraint_limits});
 }
-
-ChatFormat model_chat_format() noexcept { return ChatFormat::Mistral5; }
 
 } // namespace ninfer::models::mistral5

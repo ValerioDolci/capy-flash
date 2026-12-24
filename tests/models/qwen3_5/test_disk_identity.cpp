@@ -2,7 +2,7 @@
 // another conversation's KV and gives a wrong answer without any error, so: pictures of the same
 // size must differ, a text-only prompt must keep its token stream (the blocks and files of every
 // conversation saved before media support), and a frontier inside a Vision item must be refused.
-#include "models/qwen3_5/program/storage/disk_identity.h"
+#include "models/context/storage/disk_identity.h"
 #include "models/vision/prefill_plan.h"
 
 #include <algorithm>
@@ -15,9 +15,9 @@
 
 namespace {
 
-namespace q      = ninfer::models::qwen3_5;
-namespace vision = ninfer::models::vision;
-using q::detail::disk_identity;
+namespace context = ninfer::models::context;
+namespace vision  = ninfer::models::vision;
+using context::disk_identity;
 using vision::splits_item;
 using ninfer::TokenId;
 

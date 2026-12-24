@@ -1,8 +1,9 @@
-// The reasoning effort of a Muse Glimmer request (ReasoningEffortFamily::Glimmer): every protocol
+// The reasoning effort of a Muse Glimmer request (models/glimmer/chat_format.h): every protocol
 // name resolves to one of the template's efforts low, medium, high and xhigh, or to its default
 // for adaptive; none and off also turn thinking off (the frontend renders that as low); a number
 // is rejected. One row per protocol name. CPU only.
 
+#include "models/glimmer/chat_format.h"
 #include "serve/serve_options.h"
 #include "serve/translate.h"
 
@@ -38,7 +39,7 @@ std::string describe(std::optional<ReasoningEffort> effort) {
 // The code of the ApiException that resolving the request throws, empty if none.
 std::string resolution_error(const GenerationRequest& request, const ServeOptions& server) {
     try {
-        (void)resolve_prompt_semantics(request, server, ReasoningEffortFamily::Glimmer);
+        (void)resolve_prompt_semantics(request, server, ninfer::models::glimmer::kReasoningEfforts);
     } catch (const ApiException& error) { return error.error().code; }
     return {};
 }
@@ -53,11 +54,6 @@ struct Row {
 } // namespace
 
 int main() {
-    check(ninfer::chat_format_name(ninfer::ChatFormat::Glimmer) == "glimmer",
-          "chat format name is not glimmer");
-    check(reasoning_effort_family(ninfer::ChatFormat::Glimmer) == ReasoningEffortFamily::Glimmer,
-          "the Glimmer chat format does not select the Glimmer effort family");
-
     const ServeOptions defaults = parse({"ninfer-serve", "model.ninfer"});
     const std::vector<Row> rows{
         {"none", RequestedReasoningEffort::None, ReasoningEffort::Low, false},
@@ -81,8 +77,8 @@ int main() {
             std::string(R"({"reasoning_effort":")") + row.name + R"("})";
         for (const auto& [request, how] :
              {std::pair{&typed, "typed"}, std::pair{&nested, "chat_template_kwargs"}}) {
-            const auto semantics =
-                resolve_prompt_semantics(*request, defaults, ReasoningEffortFamily::Glimmer);
+            const auto semantics = resolve_prompt_semantics(
+                *request, defaults, ninfer::models::glimmer::kReasoningEfforts);
             check(semantics.reasoning_effort == row.effort,
                   std::string(row.name) + " (" + how + ") resolves to " +
                       describe(semantics.reasoning_effort) + ", want " + describe(row.effort));
@@ -99,7 +95,7 @@ int main() {
         request.max_tokens   = 1;
         const auto semantics = resolve_prompt_semantics(
             request, parse({"ninfer-serve", "model.ninfer", "--default-reasoning-effort", "max"}),
-            ReasoningEffortFamily::Glimmer);
+            ninfer::models::glimmer::kReasoningEfforts);
         check(semantics.reasoning_effort == ReasoningEffort::XHigh,
               "--default-reasoning-effort max does not resolve to xhigh");
     }
@@ -109,7 +105,7 @@ int main() {
         request.max_tokens      = 1;
         request.enable_thinking = false;
         const auto semantics =
-            resolve_prompt_semantics(request, defaults, ReasoningEffortFamily::Glimmer);
+            resolve_prompt_semantics(request, defaults, ninfer::models::glimmer::kReasoningEfforts);
         check(!semantics.reasoning_effort && semantics.enable_thinking == false,
               "enable_thinking=false gained an effort");
     }

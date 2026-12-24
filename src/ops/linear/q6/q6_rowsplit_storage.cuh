@@ -70,6 +70,22 @@ struct Q6MmaDecodeAtom {
         }
     }
 
+    // The two unscaled weights of a code byte, the pair-th of the two behind a byte of high bits.
+    static __device__ __forceinline__ unsigned integer_pair(std::uint8_t code, std::uint8_t high,
+                                                            int pair) {
+        const int shift = pair * 4;
+        const int q0    = ((int(code & 15) | (((high >> shift) & 3) << 4)) ^ 32) - 32;
+        const int q1    = ((int(code >> 4) | (((high >> (shift + 2)) & 3) << 4)) ^ 32) - 32;
+
+        union {
+            __nv_bfloat162 value;
+            unsigned bits;
+        } result;
+
+        result.value = __floats2bfloat162_rn(float(q0), float(q1));
+        return result.bits;
+    }
+
     static __device__ __forceinline__ __nv_bfloat162 decode_pair(const std::uint8_t* staged_codes,
                                                                  const std::uint8_t* staged_high,
                                                                  const std::uint8_t* scale_ptr,

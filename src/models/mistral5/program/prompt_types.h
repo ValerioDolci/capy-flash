@@ -14,7 +14,4 @@ namespace ninfer::models::mistral5 {
 [[nodiscard]] Frontend make_model_frontend(const FrontendResources& resources,
                                            const EngineOptions& options);
 
-// The chat format LoadSummary names.
-[[nodiscard]] ChatFormat model_chat_format() noexcept;
-
 } // namespace ninfer::models::mistral5

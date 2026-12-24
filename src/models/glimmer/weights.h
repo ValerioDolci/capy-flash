@@ -48,6 +48,20 @@ namespace ninfer::models::glimmer {
 //   candidate_selector/hidden_projection [r,H] @ final_hidden; candidate_selector/
 //     predecessor_codebook, successor_codebook [V,r]
 
+// The image tower (component vision, VisionConfig; <i> its layer, Hv its width, Fv its MLP width, P
+// the projector's), BF16 as the checkpoint stores it. Under vision/:
+//
+//   patch_embedding [Hv, 1176] @ patch_input (frame, channel, row, column); position_embedding
+//     [32 * 32, Hv], row-major over (row, column); pre_norm_weight, pre_norm_bias [Hv]
+//   layers/<i>/norm1_weight, norm1_bias, norm2_weight, norm2_bias [Hv]
+//   layers/<i>/attention/query, key, value [Hv,Hv]: one parent @ attention_input, and their _bias
+//     [Hv] another; attention/output [Hv,Hv] @ attention_output, output_bias [Hv]
+//   layers/<i>/mlp/fc1 [Fv,Hv] @ mlp_input, fc1_bias [Fv]; mlp/fc2 [Hv,Fv] @ mlp_activation,
+//     fc2_bias [Hv]
+//   post_norm_weight, post_norm_bias [Hv]; adapter/fc1 [P, 4 Hv] @ adapter/input, whose columns are
+//     the 2x2 block's patches in raster order, k * Hv + d; adapter/fc2 [P,P] @ adapter/activation;
+//     projection [H,P] @ adapter/output
+
 struct WeightId {
     std::size_t index                          = std::numeric_limits<std::size_t>::max();
     friend bool operator==(WeightId, WeightId) = default;
@@ -113,8 +127,24 @@ struct DFlash2Weights {
     WeightId hidden_projection, predecessor_codebook, successor_codebook;
 };
 
+struct VisionLayerWeights {
+    WeightId norm1_weight, norm1_bias;
+    WeightId query, key, value, query_bias, key_bias, value_bias;
+    WeightId output, output_bias;
+    WeightId norm2_weight, norm2_bias;
+    WeightId fc1, fc1_bias, fc2, fc2_bias;
+};
+
+struct VisionWeights {
+    WeightId patch_embedding, position_embedding, pre_norm_weight, pre_norm_bias;
+    std::vector<VisionLayerWeights> layers;
+    WeightId post_norm_weight, post_norm_bias;
+    WeightId adapter_fc1, adapter_fc2, projection;
+};
+
 struct ModelWeights {
     TextWeights text;
+    std::optional<VisionWeights> vision; // with options.vision
     // With LoadOptions::dflash2() on an artifact with the dflash2 component.
     std::optional<DFlash2Weights> dflash2;
 };

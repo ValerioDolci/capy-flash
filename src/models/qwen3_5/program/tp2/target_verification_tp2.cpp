@@ -9,9 +9,12 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <span>
+#include <utility>
 
 namespace ninfer::models::qwen3_5::execution {
 
@@ -115,15 +118,20 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
     card.set_peer_feature_sink(nullptr);
     accept_verified_drafts(execution, continuation_hidden_store, frame);
 
-    // Rank 1 reads the accepted counts across devices once rank 0's acceptance is complete. The
-    // copy is a pull on rank 1's stream over unified addressing, as the collectives' transfers.
-    const DeviceContext& rank1    = *execution.tp->execution->dev[1];
-    const ops::PeerEvents& events = *execution.tp->events;
-    CUDA_CHECK(cudaEventRecord(events.inputs_ready(0), execution.device.stream));
+    // Rank 1 receives rank 0's acceptance: the accepted counts and whatever else its view binds.
+    std::array<ops::PeerCopy, 4> accepted;
+    std::size_t copies = 0;
+    for (const auto& [source, destination] :
+         {std::pair{frame.accepted_drafts, peer.accepted_drafts},
+          std::pair{frame.anchors, peer.anchors}, std::pair{frame.frontiers, peer.frontiers},
+          std::pair{frame.licensed_counts, peer.licensed_counts}}) {
+        if (destination.data == nullptr) { continue; }
+        accepted[copies++] = {source.data, destination.data, source.bytes()};
+    }
+    ops::peer_send(0, std::span(accepted).first(copies), *execution.tp->execution,
+                   *execution.tp->events);
+    const DeviceContext& rank1 = *execution.tp->execution->dev[1];
     const ScopedCurrentDevice scope(rank1.device);
-    CUDA_CHECK(cudaStreamWaitEvent(rank1.stream, events.inputs_ready(0), 0));
-    CUDA_CHECK(::ninfer::memcpy_device_async(peer.accepted_drafts.data, frame.accepted_drafts.data,
-                                             frame.accepted_drafts.bytes(), rank1.stream));
     ops::speculative_select_accepted_hidden(peer.target_hidden, peer.accepted_drafts,
                                             peer.selected_hidden, rank1.stream);
     ops::scatter(peer.selected_hidden, peer.state_destination_slots, peer_continuation_hidden_store,

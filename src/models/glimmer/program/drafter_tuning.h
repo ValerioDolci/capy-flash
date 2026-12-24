@@ -24,21 +24,49 @@ inline constexpr std::uint32_t kProbeRounds = 3;
 inline constexpr double kMargin     = 0.0;
 inline constexpr double kProbeShare = 0.01;
 
-// Milliseconds of a round (K = 7) and of a fed ordinary step at a context: the shape between the
-// knots; the startup timing and the measured steps scale it.
+// Milliseconds of a round that verifies kCostDrafts drafts, of a fed ordinary step and of one more
+// verified draft of a round at a context: the shape between the knots; the startup timing and the
+// measured steps scale it.
 struct CostKnot {
     std::uint32_t context;
     double round;
     double step;
+    double column;
 };
 
+inline constexpr std::uint32_t kCostDrafts = 7;
+
 inline constexpr std::array<CostKnot, 6> kCosts{{
-    {2048, 15.9, 10.5},
-    {16384, 16.3, 10.6},
-    {65536, 17.0, 11.0},
-    {262144, 19.8, 12.6},
-    {524288, 23.5, 14.7},
-    {1048576, 30.9, 19.0},
+    {2048, 15.9, 10.5, 0.23},
+    {16384, 16.3, 10.6, 0.25},
+    {65536, 17.0, 11.0, 0.34},
+    {262144, 19.8, 12.6, 0.69},
+    {524288, 23.5, 14.7, 1.16},
+    {1048576, 30.9, 19.0, 2.1},
 }};
+
+// The chance that a draft is kept when the ones before it are (speculative/width.h), logistic in
+//   bias + lead min(lead, kLeadCap) + log_least log(least lead so far)
+//        + first (the block's first draft) + place / (its place, from 1)
+// with leads below kLeadFloor taken as that.
+struct KeepChance {
+    double bias;
+    double lead;
+    double log_least;
+    double first;
+    double place;
+};
+
+inline constexpr double kLeadFloor = 1e-3;
+inline constexpr double kLeadCap   = 12.0;
+// Leads of draws with the text's noise (at the request's temperature), and of greedy choices.
+inline constexpr KeepChance kSampledKeep{-0.372, 0.571, 0.151, 0.775, -0.983};
+inline constexpr KeepChance kGreedyKeep{-0.047, 0.559, 0.121, 0.748, -1.237};
+
+// With --adaptive-draft: the block of N drafts instead of K while the lane's fast mean of accepted
+// drafts per round (from kFastPrior, each round weighing kFastWeight) is at least kDeepMean.
+inline constexpr double kFastPrior  = 3.0;
+inline constexpr double kFastWeight = 0.3;
+inline constexpr double kDeepMean   = 3.0;
 
 } // namespace ninfer::models::glimmer::detail::tuning

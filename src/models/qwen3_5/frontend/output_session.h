@@ -1,4 +1,5 @@
 #pragma once
+#include "models/output_constraint.h"
 #include "ninfer/types.h"
 #include "runtime/contract/request.h"
 #include <array>
@@ -10,10 +11,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-namespace ninfer::text {
-class GrammarSession;
-}
 
 namespace ninfer::models::qwen3_5 {
 namespace frontend {
@@ -114,7 +111,7 @@ private:
                   ThinkingControlOptions thinking,
                   std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
                   std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
-                  std::unique_ptr<text::GrammarSession> grammar = {});
+                  OutputMatcher matcher = {});
     std::unique_ptr<Impl> impl_;
 
     friend class Frontend;

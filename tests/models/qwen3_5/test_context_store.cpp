@@ -1,9 +1,9 @@
 #include "core/device.h"
-#include "models/qwen3_5/program/storage/host_kv_store.h"
-#include "models/qwen3_5/program/storage/kv_store.h"
-#include "models/qwen3_5/program/storage/state_store.h"
+#include "models/context/storage/host_kv_store.h"
+#include "models/context/storage/kv_store.h"
+#include "models/context/storage/state_store.h"
 
-#include "models/qwen3_5/state/state_image.h"
+#include "models/context/storage/state_image.h"
 
 #include <cuda_runtime.h>
 
@@ -17,8 +17,7 @@
 
 namespace {
 
-namespace q36   = ninfer::models::qwen3_5;
-namespace store = ninfer::models::qwen3_5::detail;
+namespace store = ninfer::models::context;
 
 int failures = 0;
 
@@ -43,7 +42,7 @@ std::vector<std::int32_t> read_block_table(const ninfer::KVExecutionTablePool& t
 }
 
 void test_state_store(ninfer::DeviceContext& device) {
-    q36::StateImageSpec spec{
+    store::StateImageSpec spec{
         .linear =
             {
                 .layers         = 1,
@@ -57,13 +56,13 @@ void test_state_store(ninfer::DeviceContext& device) {
             },
         .hidden = 8,
         .dflash_local =
-            q36::DFlashLocalStateSpec{.layers = 1, .capacity = 8, .kv_heads = 2, .head_dim = 4},
+            store::DFlashLocalStateSpec{.layers = 1, .capacity = 8, .kv_heads = 2, .head_dim = 4},
     };
     ninfer::LayoutBuilder builder;
-    const q36::StateImageDeviceLayout layout = q36::plan_state_image_device_pool(builder, spec);
+    const store::StateImageDeviceLayout layout = store::plan_state_image_device_pool(builder, spec);
     ninfer::DeviceArena arena(builder.finish(256));
-    q36::StateImageDevicePool physical({arena.base(), arena.capacity()}, layout);
-    q36::HostStatePool host(layout.host, 2);
+    store::StateImageDevicePool physical({arena.base(), arena.capacity()}, layout);
+    store::HostStatePool host(layout.host, 2);
     store::StateImageStore images(
         physical, &host, static_cast<std::uint32_t>(physical.slot_count()) + host.capacity());
 

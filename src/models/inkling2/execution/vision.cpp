@@ -3,23 +3,27 @@
 #include "core/device.h"
 #include "core/layout.h"
 #include "core/nvtx.h"
+#include "models/vision/encoder_block.h"
 #include "ninfer/ops/add_bias.h"
 #include "ninfer/ops/gelu.h"
-#include "ninfer/ops/layer_norm.h"
 #include "ninfer/ops/linear.h"
-#include "ninfer/ops/rope.h"
-#include "ninfer/ops/scaled_residual_add.h"
-#include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/vision_pos_embed.h"
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
 
 namespace ninfer::models::inkling2::execution {
 namespace {
+
+constexpr vision::EncoderBlockSpec kBlock{
+    .norm       = vision::EncoderNorm::Layer,
+    .projection = vision::EncoderProjection::Biased,
+    .rope       = vision::EncoderRope::Axial,
+    .activation = vision::EncoderActivation::GeluExact,
+    .residual   = vision::EncoderResidual::Scaled,
+};
 
 // The tower's workspace for P patches (R = 1 + P rows), all of it tensors: the projections take
 // no scratch. The residual and the RoPE positions live through the whole encode; the embeddings
@@ -98,11 +102,6 @@ void upload(const void* source, const Tensor& destination, cudaStream_t stream) 
                                cudaMemcpyHostToDevice, stream));
 }
 
-// `wide`'s storage as a contiguous BF16 [rows, columns].
-Tensor rows_of(const Tensor& wide, std::int32_t rows, std::int32_t columns) {
-    return Tensor(wide.data, DType::BF16, {rows, columns});
-}
-
 } // namespace
 
 vision::WorkspacePlan plan_vision_workspace(const VisionConfig& config,
@@ -124,9 +123,6 @@ void encode_image(const VisionConfig& config, const VisionParameters& parameters
     nvtx::ScopedRange encode_range(nvtx::Name::VisionEncode, nvtx::Category::Vision, P);
     const TowerLayout layout = tower_layout(config, P);
     const std::int32_t R     = dimension(P + 1, "row count");
-    const std::int32_t Hv    = dimension(config.hidden_size, "width");
-    const std::int32_t D     = dimension(config.head_dim(), "head width");
-    const std::int32_t heads = dimension(config.num_heads, "head count");
     const auto merged        = static_cast<std::size_t>(P / merge_area(config));
     if (parameters.layers.size() != config.depth || patches.size() != P * config.patch_features() ||
         control.positions.size() != 2 * static_cast<std::size_t>(R) ||
@@ -166,45 +162,39 @@ void encode_image(const VisionConfig& config, const VisionParameters& parameters
         ops::linear(rows, parameters.patch_embedding.weight, patch_rows, stream);
         ops::vision_pos_embed_add(parameters.position_embedding, taps, weights, patch_rows, stream);
         captured("embed", 0, embedded);
-        ops::layer_norm(embedded, parameters.pre_norm_weight, parameters.pre_norm_bias, eps, x,
-                        stream);
+        vision::encoder_norm<kBlock>(
+            embedded, {parameters.pre_norm_weight, parameters.pre_norm_bias}, eps, x, stream);
         captured("pre_norm", 0, x);
     }
-    Tensor branch            = layout.branch.bind(workspace);
-    const Tensor wide        = layout.wide.bind(workspace);
-    const float scale        = static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
-    const std::size_t stride = static_cast<std::size_t>(Hv) * 2;
+    Tensor branch     = layout.branch.bind(workspace);
+    const Tensor wide = layout.wide.bind(workspace);
+    const vision::EncoderBlockGeometry geometry{
+        .width      = dimension(config.hidden_size, "width"),
+        .heads      = dimension(config.num_heads, "head count"),
+        .mlp_width  = dimension(config.intermediate_size, "MLP width"),
+        .norm_eps   = eps,
+        .rope_theta = config.rope_theta,
+    };
+    const auto linear = [](const LinearParameters& projection, const Tensor& bias) {
+        return vision::EncoderLinearOperands{.weight = projection.weight, .bias = bias};
+    };
+    const vision::AttentionRun whole{0, R, R};
     for (std::size_t index = 0; index < parameters.layers.size(); ++index) {
         nvtx::ScopedRange layer_range(nvtx::Name::VisionLayer, nvtx::Category::Vision, index);
         const VisionLayerParameters& block = parameters.layers[index];
-        {
-            nvtx::ScopedRange attention_range(nvtx::Name::VisionAttention,
-                                              nvtx::Category::Attention, index);
-            ops::layer_norm(x, block.norm1_weight, block.norm1_bias, eps, branch, stream);
-            Tensor qkv = rows_of(wide, 3 * Hv, R);
-            ops::linear(branch, block.qkv.weight, block.qkv_bias, qkv, stream);
-            // q, k and v: the three [D, heads] blocks of every q|k|v column.
-            auto* base = static_cast<unsigned char*>(qkv.data);
-            Tensor q(base, DType::BF16, {D, heads, R});
-            Tensor k(base + stride, DType::BF16, {D, heads, R});
-            Tensor v(base + 2 * stride, DType::BF16, {D, heads, R});
-            q.nb[2] = k.nb[2] = v.nb[2] = qkv.nb[1];
-            ops::rope_axial_2d(position, config.rope_theta, q, k, stream);
-            Tensor attended = branch.view({D, heads, R});
-            ops::packed_softmax_attention(q, k, v, {D, heads, heads}, scale, R, attended, stream);
-            Tensor projected = rows_of(wide, Hv, R);
-            ops::linear(branch, block.output.weight, block.output_bias, projected, stream);
-            ops::scaled_residual_add(block.layer_scale1, projected, x, stream);
-        }
-        {
-            nvtx::ScopedRange mlp_range(nvtx::Name::VisionMlp, nvtx::Category::PostMixer, index);
-            ops::layer_norm(x, block.norm2_weight, block.norm2_bias, eps, branch, stream);
-            Tensor up = rows_of(wide, dimension(config.intermediate_size, "MLP width"), R);
-            ops::linear(branch, block.fc1.weight, block.fc1_bias, up, stream);
-            ops::gelu(up, ops::GeluMode::Exact, stream);
-            ops::linear(up, block.fc2.weight, block.fc2_bias, branch, stream);
-            ops::scaled_residual_add(block.layer_scale2, branch, x, stream);
-        }
+        vision::encoder_attention<kBlock>(geometry,
+                                          {.norm   = {block.norm1_weight, block.norm1_bias},
+                                           .qkv    = linear(block.qkv, block.qkv_bias),
+                                           .output = linear(block.output, block.output_bias),
+                                           .scale  = block.layer_scale1},
+                                          position, {&whole, 1}, x, branch, wide.data, index,
+                                          stream);
+        vision::encoder_mlp<kBlock>(geometry,
+                                    {.norm  = {block.norm2_weight, block.norm2_bias},
+                                     .up    = linear(block.fc1, block.fc1_bias),
+                                     .down  = linear(block.fc2, block.fc2_bias),
+                                     .scale = block.layer_scale2},
+                                    x, branch, wide.data, index, stream);
         captured("block", static_cast<std::int32_t>(index), x);
     }
     {

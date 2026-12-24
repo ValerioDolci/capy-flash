@@ -32,8 +32,7 @@ bool valid_tool_name(std::string_view name) {
 
 OutputParser::OutputParser(const Tokenizer& tokenizer,
                            std::vector<std::string> filtered_out_tool_names)
-    : tokenizer_(&tokenizer), filtered_out_tool_names_(std::move(filtered_out_tool_names)),
-      text_(tokenizer) {
+    : tokenizer_(&tokenizer), filtered_out_tool_names_(std::move(filtered_out_tool_names)) {
     ids_.message_model    = require_added_token(tokenizer, "<|message_model|>");
     ids_.message_user     = require_added_token(tokenizer, "<|message_user|>");
     ids_.message_system   = require_added_token(tokenizer, "<|message_system|>");
@@ -47,20 +46,10 @@ OutputParser::OutputParser(const Tokenizer& tokenizer,
     ids_.invoke_tool_json = require_added_token(tokenizer, "<|content_invoke_tool_json|>");
 }
 
-void OutputParser::append(std::vector<OutputDelta>& deltas, OutputChannel channel,
-                          std::string text) const {
-    if (text.empty()) { return; }
-    if (!deltas.empty() && deltas.back().channel == channel) {
-        deltas.back().text += text;
-    } else {
-        deltas.push_back(OutputDelta{.channel = channel, .text = std::move(text)});
-    }
-}
-
 void OutputParser::open_body(Body body, std::vector<OutputDelta>& deltas) {
     if (state_ == State::Body) { close_body(deltas, false, ToolCallRegionEnd::ModelStop); }
     // Text written outside a message body was published as content; finish its last character.
-    append(deltas, OutputChannel::Content, text_.finish());
+    append_delta(deltas, OutputChannel::Content, text_.finish());
     state_ = State::Body;
     body_  = body;
     if (body == Body::ToolCall) {
@@ -76,18 +65,19 @@ void OutputParser::close_body(std::vector<OutputDelta>& deltas, bool complete,
     // The header repeats the tool name of a call; the JSON body is authoritative.
     header_.clear();
     if (body_ != Body::ToolCall) {
-        append(deltas, body_ == Body::Reasoning ? OutputChannel::Reasoning : OutputChannel::Content,
-               text_.finish());
+        append_delta(deltas,
+                     body_ == Body::Reasoning ? OutputChannel::Reasoning : OutputChannel::Content,
+                     text_.finish());
         return;
     }
     const auto fallback = [&](ToolCallParseFallbackReason reason) {
         if (diagnostics_.fallback_reason == ToolCallParseFallbackReason::None) {
             diagnostics_.fallback_reason = reason;
         }
-        TokenStreamDecoder text(*tokenizer_);
-        std::string content = text.push_bytes(tool_body_);
+        text::Utf8Stream text;
+        std::string content = text.push(tool_body_);
         content += text.finish();
-        append(deltas, OutputChannel::Content, std::move(content));
+        append_delta(deltas, OutputChannel::Content, std::move(content));
     };
     if (!complete && end == ToolCallRegionEnd::Cut) {
         fallback(ToolCallParseFallbackReason::MalformedStructure);
@@ -122,14 +112,14 @@ OutputStep OutputParser::push(int token) {
     if (token == ids_.end_sampling || token == ids_.message_user || token == ids_.message_system ||
         token == ids_.message_tool) {
         close_body(step.deltas, false, ToolCallRegionEnd::ModelStop);
-        append(step.deltas, OutputChannel::Content, text_.finish());
+        append_delta(step.deltas, OutputChannel::Content, text_.finish());
         stopped_  = true;
         step.stop = true;
         return step;
     }
     if (token == ids_.message_model) {
         close_body(step.deltas, false, ToolCallRegionEnd::ModelStop);
-        append(step.deltas, OutputChannel::Content, text_.finish());
+        append_delta(step.deltas, OutputChannel::Content, text_.finish());
         state_ = State::Header;
         header_.clear();
         return step;
@@ -152,23 +142,23 @@ OutputStep OutputParser::push(int token) {
         open_body(Body::ToolCall, step.deltas);
         return step;
     }
-    const DecodedTokenView decoded = tokenizer_->decoded_token(token);
+    const text::DecodedTokenView decoded = tokenizer_->decoded_token(token);
     if (decoded.special) { return step; } // other control tokens carry no text
     switch (state_) {
     case State::Header:
         header_.append(decoded.bytes);
         break;
     case State::Between:
-        append(step.deltas, OutputChannel::Content, text_.push_bytes(decoded.bytes));
+        append_delta(step.deltas, OutputChannel::Content, text_.push(decoded.bytes));
         break;
     case State::Body:
         if (body_ == Body::ToolCall) {
             tool_body_.append(decoded.bytes);
         } else if (body_ == Body::Reasoning) {
             ++reasoning_tokens_;
-            append(step.deltas, OutputChannel::Reasoning, text_.push_bytes(decoded.bytes));
+            append_delta(step.deltas, OutputChannel::Reasoning, text_.push(decoded.bytes));
         } else {
-            append(step.deltas, OutputChannel::Content, text_.push_bytes(decoded.bytes));
+            append_delta(step.deltas, OutputChannel::Content, text_.push(decoded.bytes));
         }
         break;
     }
@@ -180,7 +170,7 @@ OutputTerminal OutputParser::finish(ToolCallRegionEnd end) {
     finished_ = true;
     OutputTerminal terminal;
     close_body(terminal.deltas, false, end);
-    append(terminal.deltas, OutputChannel::Content, text_.finish());
+    append_delta(terminal.deltas, OutputChannel::Content, text_.finish());
     terminal.tool_calls  = std::move(tool_calls_);
     terminal.diagnostics = diagnostics_;
     return terminal;

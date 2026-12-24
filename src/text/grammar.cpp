@@ -13,12 +13,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #if defined(__GLIBC__)
@@ -107,6 +109,13 @@ xgrammar::Grammar choice_grammar(const std::vector<std::string>& choices) {
         builder.Get(builder.AddRuleWithHint("root", builder.AddChoices(alternatives))));
 }
 
+xgrammar::Grammar fsm_grammar(const xgrammar::FSMWithStartEnd& fsm) {
+    xgrammar::GrammarBuilder builder;
+    const auto value =
+        builder.AddRuleRef(builder.AddRuleWithHint("reasoning", builder.AddByteFSM(fsm)));
+    return xgrammar::GrammarNormalizer::Apply(builder.Get(builder.AddRuleWithHint("root", value)));
+}
+
 // Reasoning frame: any bytes through the FIRST complete delimiter, as the deterministic
 // string-matching (KMP) automaton of the delimiter whose only end state has no outgoing edge.
 // - First occurrence: the frame ends exactly where OutputSession closes the reasoning channel, so
@@ -143,11 +152,117 @@ xgrammar::Grammar reasoning_prefix(std::string_view delimiter) {
             low = high + 1;
         }
     }
-    xgrammar::GrammarBuilder builder;
-    const auto value = builder.AddRuleRef(builder.AddRuleWithHint(
-        "reasoning",
-        builder.AddByteFSM(xgrammar::FSMWithStartEnd(fsm, 0, {static_cast<std::int32_t>(size)}))));
-    return xgrammar::GrammarNormalizer::Apply(builder.Get(builder.AddRuleWithHint("root", value)));
+    return fsm_grammar(xgrammar::FSMWithStartEnd(fsm, 0, {static_cast<std::int32_t>(size)}));
+}
+
+constexpr char kControlByte = '\xff';
+
+// Whether the frame's messages are delimited by control tokens (control_spelling), as opposed to a
+// reasoning text that ends at a delimiter spelled in ordinary bytes.
+bool has_messages(const TurnFrame& frame) {
+    return !frame.reasoning_open.empty() || !frame.content_open.empty() || !frame.opened.empty();
+}
+
+void validate_frame(const TurnFrame& frame) {
+    const auto require = [](bool condition) {
+        if (!condition) throw std::logic_error("invalid turn frame");
+    };
+    if (!has_messages(frame)) {
+        require(frame.in_reasoning != frame.reasoning_close.empty());
+        return;
+    }
+    require(frame.reasoning_close.empty() || frame.reasoning_close.front() == kControlByte);
+    require(frame.reasoning_open.empty() || !frame.reasoning_close.empty());
+    require(!frame.in_reasoning || (!frame.reasoning_close.empty() && frame.opened.empty()));
+    require(frame.content_open.starts_with(frame.opened));
+    require(frame.reasoning_open.empty() || frame.reasoning_open.starts_with(frame.opened));
+}
+
+// Everything a turn writes before its content when control tokens delimit its messages. The
+// reasoning text is any bytes but the control byte; a message has the frame's openings and no
+// other.
+xgrammar::Grammar message_prefix(const TurnFrame& frame) {
+    constexpr int kControl = static_cast<unsigned char>(kControlByte);
+    xgrammar::FSM fsm;
+    const auto edge = [&](int from, int to, char byte) {
+        const int value = static_cast<unsigned char>(byte);
+        fsm.AddEdge(from, to, value, value);
+    };
+    // The states of `text` from `from` on: the state after each of its bytes, the last one `to`.
+    const auto chain = [&](int from, std::string_view text, int to) {
+        std::vector<int> states{from};
+        for (std::size_t index = 0; index < text.size(); ++index) {
+            const int next = index + 1 == text.size() ? to : fsm.AddState();
+            edge(states.back(), next, text[index]);
+            states.push_back(next);
+        }
+        return states;
+    };
+    const int between = fsm.AddState();
+    const int content = fsm.AddState();
+    // Without a content_open the content follows the reasoning at once, or starts the turn.
+    const int closed = frame.content_open.empty() ? content : between;
+    std::vector<int> ends{content};
+    if (closed == content) { ends.push_back(between); }
+    std::vector<std::pair<std::string_view, std::vector<int>>> openings;
+    if (!frame.content_open.empty()) {
+        openings.emplace_back(frame.content_open, chain(between, frame.content_open, content));
+    }
+    int body = -1;
+    if (!frame.reasoning_close.empty()) {
+        body = fsm.AddState();
+        fsm.AddEdge(body, body, 0, kControl - 1);
+        const std::vector<int> close = chain(body, frame.reasoning_close, closed);
+        if (!frame.reasoning_open.empty()) {
+            openings.emplace_back(frame.reasoning_open, chain(between, frame.reasoning_open, body));
+        }
+        // The forced close of a thinking budget is legal wherever the budget may end: inside an
+        // opening, or after an opening that the model closed itself.
+        if (!frame.content_open.empty()) { edge(between, close[1], frame.reasoning_close.front()); }
+        for (const auto& [text, states] : openings) {
+            for (std::size_t index = 1; index + 1 < states.size(); ++index) {
+                // Between two tokens: not in the middle of a control token.
+                if (text[index - 1] != kControlByte) {
+                    edge(states[index], close[1], frame.reasoning_close.front());
+                }
+            }
+        }
+    }
+    auto deterministic =
+        xgrammar::FSMWithStartEnd(fsm, frame.in_reasoning ? body : between, std::move(ends))
+            .ToDFA();
+    if (deterministic.IsErr()) throw std::logic_error("invalid turn frame");
+    xgrammar::FSMWithStartEnd prefix = std::move(deterministic).Unwrap();
+    int start                        = prefix.GetStart();
+    for (const char byte : frame.opened) {
+        start = prefix.GetFsm().GetNextState(start, static_cast<unsigned char>(byte));
+        if (start < 0) throw std::logic_error("invalid turn frame");
+    }
+    prefix.SetStartState(start);
+    return fsm_grammar(prefix);
+}
+
+// `content` inside the turn.
+xgrammar::Grammar framed(const TurnFrame& frame, const xgrammar::Grammar& content) {
+    std::vector<xgrammar::Grammar> parts;
+    if (has_messages(frame)) {
+        parts.push_back(message_prefix(frame));
+    } else if (!frame.reasoning_close.empty()) {
+        parts.push_back(reasoning_prefix(frame.reasoning_close));
+    }
+    parts.push_back(content);
+    if (!frame.content_close.empty()) {
+        xgrammar::GrammarBuilder builder;
+        parts.push_back(xgrammar::GrammarNormalizer::Apply(builder.Get(
+            builder.AddRuleWithHint("root", builder.AddByteString(frame.content_close)))));
+    }
+    return parts.size() == 1 ? content : xgrammar::Grammar::Concat(parts);
+}
+
+// The shortest text from the frame's start to its content.
+std::string shortest_prefix(const TurnFrame& frame) {
+    return frame.in_reasoning ? frame.reasoning_close + frame.content_open
+                              : frame.content_open.substr(frame.opened.size());
 }
 
 void validate(const xgrammar::Grammar& grammar, const std::vector<std::string>& vocab,
@@ -160,7 +275,10 @@ void validate(const xgrammar::Grammar& grammar, const std::vector<std::string>& 
                 "GBNF rules cannot set budgets, captures, lazy matching or temperature");
         }
     }
-    using Type = xgrammar::Grammar::Impl::GrammarExprType;
+    // Control tokens delimit the messages: the content can neither name one nor admit them all but
+    // the named ones.
+    const bool controls = std::find(vocab.begin(), vocab.end(), control_spelling(0)) != vocab.end();
+    using Type          = xgrammar::Grammar::Impl::GrammarExprType;
     for (int i = 0; i < grammar->NumGrammarExprs(); ++i) {
         const auto expression = grammar->GetGrammarExpr(i);
         if (expression.type == Type::kTagDispatch || expression.type == Type::kTokenTagDispatch ||
@@ -168,9 +286,13 @@ void validate(const xgrammar::Grammar& grammar, const std::vector<std::string>& 
             expression.type == Type::kSubstring) {
             throw std::invalid_argument("grammar uses an extension outside the GBNF contract");
         }
+        if (expression.type == Type::kExcludeToken && controls) {
+            throw std::invalid_argument("GBNF token exclusions are not supported for this model");
+        }
         if (expression.type == Type::kToken || expression.type == Type::kExcludeToken) {
             for (int id : expression) {
                 if (id < 0 || static_cast<std::size_t>(id) >= vocab.size() || vocab[id].empty() ||
+                    (controls && vocab[id].starts_with(kControlByte)) ||
                     std::find(eos.begin(), eos.end(), id) != eos.end()) {
                     throw std::invalid_argument(
                         "GBNF token references must name ordinary vocabulary tokens");
@@ -251,18 +373,29 @@ void release_compilation_memory() {
 #endif
 }
 
-// M4: a language without any first token (an empty character class, [^\s\S]...) is rejected
-// here instead of failing after the prefill. Only the content language is probed: with thinking
-// the probe first crosses the canonical reasoning close.
-bool accepts_no_output(const xgrammar::CompiledGrammar& compiled, std::string_view close,
-                       std::size_t words) {
+// A language without any first token (an empty character class, [^\s\S]...) is rejected
+// here instead of failing after the prefill. Only the content language is probed: the probe first
+// crosses the frame, `prefix`. A control token there is no first token of the content, for it may
+// open a reasoning message, unless it begins `content_close`: the content may be empty.
+bool accepts_no_output(const xgrammar::CompiledGrammar& compiled, const std::string& prefix,
+                       std::string_view content_close, const std::vector<std::string>& vocab) {
     xgrammar::GrammarMatcher probe(compiled);
-    if (!close.empty() && !probe.AcceptString(std::string(close))) return false;
+    if (!prefix.empty() && !probe.AcceptString(prefix)) return false;
+    const std::size_t words = (vocab.size() + 31) / 32;
     std::vector<std::uint32_t> mask(words, 0U);
     std::int64_t shape[] = {1, static_cast<std::int64_t>(words)};
     DLTensor tensor{mask.data(), {kDLCPU, 0}, 2, {kDLInt, 32, 1}, shape, nullptr, 0};
     probe.FillNextTokenBitmask(&tensor);
-    return std::all_of(mask.begin(), mask.end(), [](std::uint32_t word) { return word == 0; });
+    for (std::size_t word = 0; word < words; ++word) {
+        for (std::uint32_t bits = mask[word]; bits != 0; bits &= bits - 1U) {
+            const std::size_t id = word * 32 + static_cast<std::size_t>(std::countr_zero(bits));
+            if (id >= vocab.size() || !vocab[id].starts_with(kControlByte) ||
+                content_close.starts_with(vocab[id])) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 } // namespace
 
@@ -392,9 +525,24 @@ GrammarCompiler::GrammarCompiler(std::vector<std::string> vocab, std::vector<std
 
 GrammarCompiler::~GrammarCompiler() = default;
 
+std::string control_spelling(std::size_t index) {
+    if (index > 253) throw std::logic_error("too many control tokens in a grammar vocabulary");
+    return {kControlByte, static_cast<char>(index + 1)};
+}
+
 std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint& constraint,
-                                                         std::string_view close,
+                                                         std::string_view reasoning_close,
                                                          std::string_view continuation) {
+    return compile_turn(constraint,
+                        TurnFrame{.reasoning_close = std::string(reasoning_close),
+                                  .in_reasoning    = !reasoning_close.empty()},
+                        continuation);
+}
+
+std::unique_ptr<GrammarSession> GrammarCompiler::compile_turn(const OutputConstraint& constraint,
+                                                              const TurnFrame& frame,
+                                                              std::string_view continuation) {
+    validate_frame(frame);
     const auto error_kind = constraint_error_kind(constraint.kind);
     const auto& limits    = impl_->limits;
     const auto started    = Clock::now();
@@ -426,8 +574,12 @@ std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint&
             throw std::invalid_argument("literal alternatives require a choice constraint");
         }
         std::string key = std::to_string(static_cast<int>(constraint.kind)) + ":" +
-                          std::to_string(close.size()) + ":" + std::string(close) +
-                          constraint.source;
+                          (frame.in_reasoning ? "r" : "");
+        for (const std::string* part : {&frame.reasoning_open, &frame.reasoning_close,
+                                        &frame.content_open, &frame.content_close, &frame.opened}) {
+            key += std::to_string(part->size()) + ":" + *part;
+        }
+        key += constraint.source;
         for (const auto& value : choices) key += std::to_string(value.size()) + ":" + value;
         std::optional<xgrammar::ScopedWorkDeadline> work;
         if (deadline) work.emplace(*deadline);
@@ -463,16 +615,15 @@ std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint&
                     }
                 }();
                 if (work) work->Check();
-                if (!close.empty())
-                    grammar = xgrammar::Grammar::Concat({reasoning_prefix(close), grammar});
-                return grammar;
+                return framed(frame, grammar);
             },
             &access);
         auto session =
             std::make_unique<GrammarSession::Impl>(compiled, static_cast<int>(impl_->vocab.size()));
         session->observed.cache = cache_access(access);
         session->limits         = limits;
-        if (accepts_no_output(compiled, close, session->words)) {
+        if (accepts_no_output(compiled, shortest_prefix(frame), frame.content_close,
+                              impl_->vocab)) {
             throw RequestError(constraint.kind == OutputConstraintKind::JsonSchema
                                    ? RequestErrorKind::UnsatisfiableJsonSchema
                                    : error_kind,

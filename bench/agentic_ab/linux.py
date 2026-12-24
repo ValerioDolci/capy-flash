@@ -47,7 +47,7 @@ import analyze
 import runner
 import workload
 
-# The shipped 27B profile (--profile 27b, src/serve/serve_options.cpp) plus --lm-head-draft, as the
+# The shipped 27B profile (--profile 27b, src/serve/serve_profiles.cpp) plus --lm-head-draft, as the
 # benchmarks run it. Written out, so every arm runs these flags whatever profile table its build has.
 PROD = (
     "--tp 2 --devices 0,1 --kv-dtype int8 --max-context 196608 --device-state-slots 4 "

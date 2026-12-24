@@ -22,10 +22,10 @@ void set_peer_feature_sink(DFlashFeatureSink* sink) noexcept { peer_feature_sink
 
 // --- tp == 2 speculative forms --------------------------------------------------------------
 // Rank 1's control tensors are its own copies of rank 0's values (the Program uploads the same
-// host ingress record to both ranks and derives the rest with the same Ops). Token ids a Qwen3.5
-// MTP call embeds are rank 0's alone: rank 0's half of the MTP input projection contracts the
-// token embedding and rank 1's the target hidden. Sampling, acceptance and the winning draft
-// ids are rank 0's, and so are the logits: rank 0 alone gathers them, into its own frames.
+// host ingress record to both ranks and derives the rest with the same Ops). A Qwen3.5 MTP call
+// reads rank 0's token ids alone: rank 0's half of the MTP input projection contracts the token
+// embedding and rank 1's the target hidden. Sampling, acceptance and the winning draft ids are
+// rank 0's, and so are the logits: rank 0 alone gathers them, into its own frames.
 
 // Verification with ReplaySSM records (GdnStateAction::RecordForReplay) on each rank. Both
 // ranks keep their normalized hidden [H,W,B]; rank 0's `logits` receive the complete [V,W,B]
@@ -39,7 +39,8 @@ void target_verify_batch(const RankTensors& ids, const RankTensors& cache_positi
                          const RankTensors& linear_state_source_slots,
                          ops::CausalAttentionExecutionEnvelope envelope, const RankTensors& hidden,
                          Tensor& logits, Tensor& target_tokens, DFlashFeatureSink* sink = nullptr);
-void mtp_forward_decode_batch(const Tensor& ids, const RankTensors& hidden,
+// `ids[1]` may be null: a Qwen4Exp call, whose ranks both embed the ids, then sends rank 0's.
+void mtp_forward_decode_batch(const RankTensors& ids, const RankTensors& hidden,
                               const RankTensors& cache_positions, const RankTensors& rope_positions,
                               const RankTensors& valid_columns, const RankTensors& kv_table_rows,
                               ops::CausalAttentionExecutionEnvelope envelope,

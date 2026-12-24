@@ -79,7 +79,8 @@ struct Parent {
         if (mxfp8) {
             const std::uint8_t code = payload[static_cast<std::size_t>(row * cols + col)];
             const std::uint8_t exponent =
-                payload[geometry.scale_offset + static_cast<std::size_t>(row * (cols / 32) + col / 32)];
+                payload[geometry.scale_offset +
+                        static_cast<std::size_t>(row * (cols / 32) + col / 32)];
             return std::ldexp(static_cast<double>(e4m3_decode(code)), exponent - 127);
         }
         if (!nvfp4) {
@@ -122,10 +123,12 @@ std::unique_ptr<Parent> make_parent(bool nvfp4, int rows, int cols, int divisors
         const std::size_t count = static_cast<std::size_t>(rows) * cols;
         for (std::size_t i = 0; i < count; ++i) {
             const std::uint64_t r = splitmix(state);
-            p->payload[i] = static_cast<std::uint8_t>(((r & 1U) << 7) | ((r >> 1) % 9) << 3 | ((r >> 8) & 7U));
+            p->payload[i] =
+                static_cast<std::uint8_t>(((r & 1U) << 7) | ((r >> 1) % 9) << 3 | ((r >> 8) & 7U));
         }
         for (std::size_t i = 0; i < count / 32; ++i) {
-            p->payload[p->geometry.scale_offset + i] = static_cast<std::uint8_t>(118 + splitmix(state) % 4);
+            p->payload[p->geometry.scale_offset + i] =
+                static_cast<std::uint8_t>(118 + splitmix(state) % 4);
         }
     } else if (nvfp4) {
         const std::size_t code_bytes = static_cast<std::size_t>(rows) * cols / 2;
@@ -196,8 +199,8 @@ struct BankConfig {
     int view_first      = 0;
     int bank_experts    = 0;
     int first_expert    = 0;
-    int total_experts   = 0; // routing id range
-    int gate_up_sources = 1; // divisors per expert in gate_up (1, or 2 = gate and up apart)
+    int total_experts   = 0;     // routing id range
+    int gate_up_sources = 1;     // divisors per expert in gate_up (1, or 2 = gate and up apart)
     bool mxfp8          = false; // MXFP8 planes (nvfp4 ignored)
 };
 
@@ -552,6 +555,26 @@ int check_two_banks(bool nvfp4, int hidden, int intermediate, int experts, int t
     return mismatches != 0 ? 1 : 0;
 }
 
+// Eight positions and the same eight followed by eight empty ones are the same sum: the packed Down
+// of eight positions must give the bits of the one that walks every position.
+int check_padded_positions(const Bank& b, int tokens, std::uint32_t seed) {
+    constexpr int kPositions = 8;
+    const Routing narrow     = make_routing(b.config, tokens, kPositions, seed, true);
+    Routing padded           = narrow;
+    padded.ids.assign(narrow.ids.size() * 2, -1);
+    padded.weights.assign(narrow.weights.size() * 2, 0.5F);
+    for (std::size_t i = 0; i < narrow.ids.size(); ++i) {
+        const std::size_t at = i / kPositions * kPositions * 2 + i % kPositions;
+        padded.ids[at]       = narrow.ids[i];
+        padded.weights[at]   = narrow.weights[i];
+    }
+    const RunResult x       = run_op(b, narrow, tokens, kPositions, false);
+    const RunResult y       = run_op(b, padded, tokens, 2 * kPositions, false);
+    const std::string label = b.config.label + " T=" + std::to_string(tokens) + " padded ";
+    return verify_exact((label + "store").c_str(), x.store, y.store) +
+           verify_exact((label + "accumulate").c_str(), x.accumulated, y.accumulated);
+}
+
 } // namespace
 
 int main() {
@@ -581,6 +604,15 @@ int main() {
         }
         failures += check_two_banks(true, 512, 256, 16, 16, 14);
         failures += check_two_banks(false, 512, 256, 16, 16, 15);
+        // H 2048, F 512: the kernels of NVFP4 rows of 2048 and 512 columns.
+        {
+            Bank b = make_bank({"nvfp4 2048x512", true, 2048, 512, 16, 0, 16, 16, 32, 2}, 16);
+            for (const int t : {1, 4, 16}) {
+                const auto seed = 1600U + static_cast<std::uint32_t>(t);
+                failures += check(b, t, 8, 0, true, t == 4, seed);
+                failures += check_padded_positions(b, t, seed);
+            }
+        }
         // Real geometry: H 2304, F 1152, 128 experts, top-8.
         {
             Bank b =

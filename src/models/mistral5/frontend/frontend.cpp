@@ -2,15 +2,18 @@
 #include "models/vision/media_cache.h"
 #include "models/mistral5/frontend/frontend.h"
 
+#include "models/frontend/prompt_checks.h"
 #include "models/mistral5/frontend/chat_template.h"
 #include "models/mistral5/frontend/prepared_prompt.h"
 #include "models/mistral5/frontend/tokenizer.h"
+#include "models/mistral5/frontend/turn.h"
 #include "text/script_mask.h"
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -29,71 +32,6 @@ namespace {
 
 namespace fi = frontend;
 using Clock  = std::chrono::steady_clock;
-
-void check_preparation_control(const PreparationControl& control,
-                               std::string_view stage = "preparation") {
-    if (control.cancellation.requested()) {
-        throw RequestError(RequestErrorKind::Cancelled,
-                           "inference request was cancelled during " + std::string(stage));
-    }
-    if (control.deadline != Clock::time_point{} && Clock::now() >= control.deadline) {
-        throw RequestError(RequestErrorKind::QueueTimeout,
-                           "inference request expired during " + std::string(stage));
-    }
-}
-
-[[noreturn]] void throw_context_length_exceeded(std::size_t prompt_tokens,
-                                                std::uint32_t max_context, bool at_least = false) {
-    throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                       context_length_message(prompt_tokens, max_context, at_least));
-}
-
-std::uint32_t checked_token_count(std::size_t count) {
-    if (count > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::overflow_error("prompt token count exceeds uint32_t");
-    }
-    return static_cast<std::uint32_t>(count);
-}
-
-StopPolicy merge_stop_policy(const fi::Tokenizer& tokenizer, const StopPolicy& caller) {
-    StopPolicy result;
-    result.publish_stop_token = caller.publish_stop_token;
-    const auto append_token   = [&](TokenId token) {
-        if (!tokenizer.is_valid_token(token)) {
-            throw std::invalid_argument("stop token id is outside the checkpoint vocabulary: " +
-                                          std::to_string(token));
-        }
-        if (std::find(result.token_ids.begin(), result.token_ids.end(), token) ==
-            result.token_ids.end()) {
-            result.token_ids.push_back(token);
-        }
-    };
-    if (caller.include_model_defaults) {
-        for (const int token : tokenizer.default_stop_token_ids()) { append_token(token); }
-    }
-    for (const TokenId token : caller.token_ids) { append_token(token); }
-    for (const StopString& stop : caller.strings) {
-        if (stop.text.empty()) { throw std::invalid_argument("stop string must not be empty"); }
-        (void)text::unicode_internal::utf8_codepoints(stop.text, "stop string");
-        const auto duplicate =
-            std::find_if(result.strings.begin(), result.strings.end(), [&](const StopString& s) {
-                return s.text == stop.text && s.channel == stop.channel &&
-                       s.include_in_output == stop.include_in_output;
-            });
-        if (duplicate == result.strings.end()) { result.strings.push_back(stop); }
-    }
-    return result;
-}
-
-void validate_tool_choice(const ToolChoice& tool_choice) {
-    if (tool_choice.mode == ToolChoiceMode::Required || tool_choice.allowed_names ||
-        !tool_choice.parallel || tool_choice.constraints != ToolConstraintMode::Automatic) {
-        throw RequestError(RequestErrorKind::InvalidToolConstraint,
-                           "tool_choice selection, cardinality and strict tool constraints are not "
-                           "supported for Mistral 5",
-                           {}, RequestErrorSource::Tools);
-    }
-}
 
 std::optional<std::uint32_t> leading_instruction_boundary(std::span<const ChatRole> roles) {
     std::uint32_t leading = 0;
@@ -448,6 +386,11 @@ public:
         think_open       = {tokenizer->require_special_token("[THINK]")};
         think_close      = {tokenizer->require_special_token("[/THINK]")};
         thinking_control = std::make_shared<const std::vector<TokenId>>(think_close);
+        constraints      = std::make_shared<const ConstraintCompiler>(
+            [tokenizer = tokenizer, open = think_open.front(), close = think_close.front()] {
+                return constraint_vocabulary(*tokenizer, {}, std::array{open, close});
+            },
+            defaults.token_ids, options.constraint_limits);
     }
 
     std::shared_ptr<const fi::Tokenizer> tokenizer;
@@ -457,39 +400,20 @@ public:
     std::vector<TokenId> think_close;
     // The thinking budget's control: [/THINK], after which the reply goes on as content.
     std::shared_ptr<const std::vector<TokenId>> thinking_control;
+    // Structured output: built lazily on the first constrained request.
+    std::shared_ptr<const ConstraintCompiler> constraints;
     std::uint32_t max_context                = 0;
     bool prefill_splits_at_rewrite_frontiers = true;
     vision::MediaLimits media_limits;
     vision::MediaFamily media_family;
     std::shared_ptr<vision::MediaPreprocessCache> media_cache;
 
-    // The media parts of `messages` in message and part order (user messages only).
+    // The images of `messages`, checked against the prompt's input limits.
     [[nodiscard]] std::vector<vision::MediaInput>
     media_inputs(std::vector<ChatMessage>& messages) const {
-        std::vector<vision::MediaInput> inputs;
-        for (ChatMessage& message : messages) {
-            for (MessagePart& part : message.parts) {
-                if (part.kind != MessagePartKind::Media) { continue; }
-                if (!media_cache) {
-                    throw std::invalid_argument("Vision is disabled for this Engine");
-                }
-                if (message.role != ChatRole::User) {
-                    throw std::invalid_argument("Mistral 5 takes images in user messages only");
-                }
-                inputs.push_back(vision::MediaInput{
-                    .modality      = part.media.kind == MediaKind::Image ? vision::Modality::Image
-                                                                         : vision::Modality::Video,
-                    .bytes         = &part.media.bytes,
-                    .resize_policy = part.media.image_resize_policy,
-                });
-            }
-        }
-        if (!inputs.empty()) {
-            try {
-                vision::check_media_inputs(inputs, media_limits);
-            } catch (const vision::MediaError& error) { vision::throw_request_error(error); }
-        }
-        return inputs;
+        static constexpr std::array kRoles{ChatRole::User};
+        return vision::message_media(messages, kRoles, "Mistral 5",
+                                     media_cache ? &media_limits : nullptr);
     }
 };
 
@@ -505,70 +429,14 @@ image_grids(std::span<const vision::Item> items) {
     return out;
 }
 
-PromptPreparationStats media_preparation_stats(const vision::MediaStats& media) {
-    return PromptPreparationStats{
-        .media_preprocess_seconds      = media.media_preprocess_seconds,
-        .media_preprocess_work_seconds = media.media_preprocess_work_seconds,
-        .media_items                   = media.media_items,
-        .media_bytes                   = media.media_bytes,
-        .raw_patches                   = media.raw_patches,
-        .vision_tokens                 = media.vision_tokens,
-        .patch_bytes                   = media.patch_bytes,
-        .media_cache_hits              = media.media_cache_hits,
-        .media_cache_misses            = media.media_cache_misses,
-        .media_singleflight_waits      = media.media_singleflight_waits,
-        .built_patch_bytes             = media.built_patch_bytes,
-        .reused_patch_bytes            = media.reused_patch_bytes,
-    };
+// A token prompt carries no state: the empty one.
+const ChatPromptState& chat_prompt_state(const PreparedPromptData& prompt) {
+    static const ChatPromptState empty;
+    return prompt.frontend_state ? static_cast<const ChatPromptState&>(*prompt.frontend_state)
+                                 : empty;
 }
 
 } // namespace
-
-PreparedPrompt::PreparedPrompt() noexcept = default;
-
-PreparedPrompt::PreparedPrompt(std::unique_ptr<PreparedPromptData> data) noexcept
-    : data_(std::move(data)) {}
-
-PreparedPrompt::~PreparedPrompt()                                    = default;
-PreparedPrompt::PreparedPrompt(PreparedPrompt&&) noexcept            = default;
-PreparedPrompt& PreparedPrompt::operator=(PreparedPrompt&&) noexcept = default;
-
-PromptSummary PreparedPrompt::summary() const {
-    if (data_ == nullptr) { throw std::logic_error("prepared prompt is empty"); }
-    return PromptSummary{.starts_in_reasoning = data_->starts_in_reasoning,
-                         .prompt_tokens       = checked_token_count(data_->token_ids.size()),
-                         .has_media           = !data_->vision_items.empty()};
-}
-
-PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
-    if (data_ == nullptr) { return {}; }
-    PromptPreparationStats out = media_preparation_stats(data_->prepare.media);
-    out.seconds                = data_->prepare.seconds;
-    out.tokenize_seconds       = data_->prepare.tokenize_seconds;
-    return out;
-}
-
-std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
-    return data_ != nullptr ? std::span<const TokenId>(data_->token_ids)
-                            : std::span<const TokenId>{};
-}
-
-PreparedPrompt::operator bool() const noexcept { return data_ != nullptr; }
-
-const PreparedPromptData& PreparedPromptAccess::view(const PreparedPrompt& prompt) {
-    if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
-    return *prompt.data_;
-}
-
-PreparedPromptData PreparedPromptAccess::take(PreparedPrompt&& prompt) {
-    if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
-    auto data = std::move(prompt.data_);
-    return std::move(*data);
-}
-
-PreparedPrompt PreparedPromptAccess::wrap(PreparedPromptData&& data) {
-    return PreparedPrompt(std::make_unique<PreparedPromptData>(std::move(data)));
-}
 
 Frontend::Frontend(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
 
@@ -583,7 +451,7 @@ Frontend make_frontend(const FrontendResources& resources, FrontendOptions optio
 }
 
 PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& control) const {
-    check_preparation_control(control);
+    vision::check_preparation_control(control);
     const auto start              = Clock::now();
     const PromptOptions& options  = input.options;
     ContextCacheHints cache_hints = std::move(input.context_cache);
@@ -682,6 +550,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     auto prepared                         = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result            = *prepared;
     result.has_active_tools               = !options.tool_jsons.empty();
+    auto chat_state                       = std::make_shared<ChatPromptState>();
+    chat_state->chat                      = true;
     std::vector<vision::MediaInput> media = impl_->media_inputs(input.messages);
     std::vector<std::pair<std::uint32_t, std::uint32_t>> grids;
     if (!media.empty()) {
@@ -691,7 +561,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                                       impl_->media_family, *impl_->media_cache, control);
             result.vision_items   = std::move(set.items);
             result.media_payloads = std::move(set.payloads);
-            result.prepare.media  = set.stats;
+            static_cast<PromptPreparationStats&>(result.prepare) =
+                vision::preparation_stats(set.stats);
         } catch (const vision::MediaError& error) { vision::throw_request_error(error); }
         grids = image_grids(result.vision_items);
     }
@@ -710,7 +581,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     fi::EncodedChat encoded = fi::encode_chat(*impl_->tokenizer, input.messages, encode_options);
     result.prepare.tokenize_seconds =
         std::chrono::duration<double>(Clock::now() - tokenize_started).count();
-    check_preparation_control(control, "tokenization");
+    vision::check_preparation_control(control, "tokenization");
     if (encoded.ids.size() > impl_->max_context) {
         // Tokenization stopped past the limit: count on, up to four times it, for the message.
         const std::size_t bound   = std::size_t{impl_->max_context} * 4U;
@@ -747,13 +618,15 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         cache_boundaries, engine_tool_marker_index, leading_boundary, declared_message_ends,
         prompt_tokens);
     place_capture_points(result, leading_end, markers_inside_message, anchors_at_boundary);
-    result.filtered_out_tool_names = options.filtered_out_tool_names;
-    result.prepare.seconds         = std::chrono::duration<double>(Clock::now() - start).count();
+    chat_state->filtered_out_tool_names = options.filtered_out_tool_names;
+    result.frontend_state               = std::move(chat_state);
+    result.may_open_reasoning           = !result.continuation;
+    result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
-    check_preparation_control(control);
+    vision::check_preparation_control(control);
     const PromptOptions& options          = input.options;
     std::vector<vision::MediaInput> media = impl_->media_inputs(input.messages);
     std::vector<std::pair<std::uint32_t, std::uint32_t>> grids;
@@ -773,7 +646,7 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
     };
     const std::uint32_t count = checked_token_count(
         fi::encode_chat(*impl_->tokenizer, input.messages, encode_options).ids.size());
-    check_preparation_control(control, "tokenization");
+    vision::check_preparation_control(control, "tokenization");
     return count;
 }
 
@@ -802,7 +675,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
 PreparedPrompt Frontend::prepare_continuation(PromptInput input, std::span<const TokenId> appended,
                                               const PreparationControl& control) const {
     PreparedPrompt prompt    = prepare(std::move(input), control);
-    PreparedPromptData& data = *prompt.data_;
+    PreparedPromptData& data = PreparedPromptAccess::edit(prompt);
     if (appended.size() > impl_->max_context ||
         data.token_ids.size() > impl_->max_context - appended.size()) {
         throw_context_length_exceeded(appended.size() + data.token_ids.size(), impl_->max_context);
@@ -814,11 +687,14 @@ PreparedPrompt Frontend::prepare_continuation(PromptInput input, std::span<const
         }
     }
     data.token_ids.insert(data.token_ids.end(), appended.begin(), appended.end());
-    data.resume_tokens.assign(appended.begin(), appended.end());
+    auto chat_state = std::make_shared<ChatPromptState>(chat_prompt_state(data));
+    chat_state->resume_tokens.assign(appended.begin(), appended.end());
+    data.frontend_state = std::move(chat_state);
     // The chat prompt's capture points sit mid-conversation here, where a conversation has no
     // sampling hidden: none is offered as a reuse candidate (Qwen 3.5's prepare_continuation).
     data.context_cache.opportunities.clear();
     data.starts_in_reasoning = false;
+    data.may_open_reasoning  = false;
     data.continuation        = true;
     return prompt;
 }
@@ -849,7 +725,7 @@ Frontend::script_token_mask(std::span<const MaskedScript> scripts) const {
         tokenizer.vocab_size(), scripts, [&](std::size_t id) -> std::optional<std::string_view> {
             const auto token = static_cast<int>(id);
             if (!tokenizer.is_valid_token(token)) { return std::nullopt; }
-            const fi::DecodedTokenView decoded = tokenizer.decoded_token(token);
+            const text::DecodedTokenView decoded = tokenizer.decoded_token(token);
             if (decoded.special) { return std::nullopt; }
             return decoded.bytes;
         });
@@ -866,17 +742,31 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const ThinkingControlOptions& thinking,
                                             const std::optional<OutputConstraint>& constraint,
                                             const ToolChoice& tool_choice) const {
-    if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
-    if (constraint) {
-        throw RequestError(RequestErrorKind::UnsupportedOutputCombination,
-                           "structured output is not supported for Mistral 5");
-    }
+    const PreparedPromptData& data = PreparedPromptAccess::view(prompt);
+    const ChatPromptState& state   = chat_prompt_state(data);
     validate_tool_choice(tool_choice);
+    OutputMatcher matcher;
+    if (constraint) {
+        require_constrainable(data.has_active_tools, data.continuation, caller_stop, output);
+        // [THINK]reasoning[/THINK], if the model reasons, then the content; after a token prompt
+        // the content alone.
+        text::TurnFrame frame;
+        if (state.chat) {
+            frame.reasoning_open  = text::control_spelling(0);
+            frame.reasoning_close = text::control_spelling(1);
+        }
+        matcher = OutputMatcher(impl_->constraints->compile(*constraint, frame));
+    }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     if (output.raw) { policy.publish_stop_token = true; }
-    return OutputSession(impl_->tokenizer, std::move(policy), output, thinking,
-                         impl_->thinking_control, prompt.data_->filtered_out_tool_names,
-                         prompt.data_->resume_tokens);
+    return OutputSession::begin({.tokenizer = impl_->tokenizer,
+                                 .turn = fi::Turn(*impl_->tokenizer, state.filtered_out_tool_names),
+                                 .policy                  = std::move(policy),
+                                 .raw                     = output.raw,
+                                 .thinking_budget         = thinking.budget,
+                                 .thinking_control_tokens = impl_->thinking_control,
+                                 .resume_tokens           = state.resume_tokens,
+                                 .matcher                 = std::move(matcher)});
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

@@ -14,4 +14,4 @@ set_source_files_properties(
   "${CMAKE_CURRENT_LIST_DIR}/host_relu2_avx2.cpp"
   PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 target_link_libraries(ninfer_ops PUBLIC ninfer_host_relu2)
-target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/host_relu2_mailbox.cu")
+target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/host_relu2_service.cpp")

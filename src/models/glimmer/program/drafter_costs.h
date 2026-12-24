@@ -29,6 +29,9 @@ public:
 
     // Milliseconds of a step of `kind` at context `position`.
     [[nodiscard]] double ms(StepKind kind, std::uint32_t position) const noexcept;
+    // Milliseconds that one more verified draft adds to a round of one row at context `position`:
+    // the table's, at the scale of the rounds.
+    [[nodiscard]] double column_ms(std::uint32_t position) const noexcept;
     // A step of `kind` at `position` took `ms`.
     void observe(StepKind kind, std::uint32_t position, double ms) noexcept;
     // Before any measurement (the execution's startup timing): `kind` costs `ms` at `position`.
@@ -40,6 +43,7 @@ private:
 
     [[nodiscard]] static double table(StepKind kind, std::uint32_t position) noexcept;
     [[nodiscard]] double knot_scale(std::size_t kind, std::size_t knot) const noexcept;
+    [[nodiscard]] double scale(StepKind kind, std::uint32_t position) const noexcept;
 
     std::array<std::array<double, kKnots>, kKinds> knot_{};
     std::array<std::array<bool, kKnots>, kKinds> seen_{};

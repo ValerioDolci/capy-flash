@@ -1,5 +1,5 @@
 #include "core/device.h"
-#include "models/qwen3_5/state/state_image.h"
+#include "models/context/storage/state_image.h"
 
 #include <cuda_runtime.h>
 
@@ -13,7 +13,7 @@
 
 namespace {
 
-namespace q36 = ninfer::models::qwen3_5;
+namespace context = ninfer::models::context;
 
 int failures = 0;
 
@@ -28,12 +28,12 @@ bool cuda_unavailable(cudaError_t error) {
 }
 
 struct PlannedPool {
-    q36::StateImageDeviceLayout layout;
+    context::StateImageDeviceLayout layout;
     std::size_t bytes = 0;
 };
 
 PlannedPool plan_pool(bool dflash, std::int32_t slots = 4, bool dflash2 = false, bool ple = false) {
-    q36::StateImageSpec spec{
+    context::StateImageSpec spec{
         .linear =
             {
                 .layers         = 2,
@@ -49,17 +49,17 @@ PlannedPool plan_pool(bool dflash, std::int32_t slots = 4, bool dflash2 = false,
     };
     if (dflash) {
         spec.dflash_local = dflash2
-                                ? q36::DFlashLocalStateSpec{.layers   = 5,
-                                                            .capacity = 2048,
-                                                            .kv_heads = 8,
-                                                            .head_dim = 128}
-                                : q36::DFlashLocalStateSpec{
+                                ? context::DFlashLocalStateSpec{.layers   = 5,
+                                                                .capacity = 2048,
+                                                                .kv_heads = 8,
+                                                                .head_dim = 128}
+                                : context::DFlashLocalStateSpec{
                                       .layers = 2, .capacity = 17, .kv_heads = 2, .head_dim = 4};
     }
     // Qwen4Exp PLE convolution history: (kernel-1)*dilation = 9 columns of 5 channels.
-    if (ple) { spec.ple = q36::PleStateSpec{.layers = 1, .rows = 45}; }
+    if (ple) { spec.ple = context::PleStateSpec{.layers = 1, .rows = 45}; }
     ninfer::LayoutBuilder builder;
-    q36::StateImageDeviceLayout layout = q36::plan_state_image_device_pool(builder, spec);
+    context::StateImageDeviceLayout layout = context::plan_state_image_device_pool(builder, spec);
     return {.layout = std::move(layout), .bytes = builder.finish(256)};
 }
 
@@ -79,7 +79,7 @@ void expect_bytes(const ninfer::Tensor& tensor, unsigned char expected, std::str
     }
 }
 
-void fill_slot(q36::StateImageDevicePool& pool, std::int32_t slot, unsigned char base) {
+void fill_slot(context::StateImageDevicePool& pool, std::int32_t slot, unsigned char base) {
     for (std::uint32_t layer = 0; layer < pool.linear().layer_count(); ++layer) {
         set_bytes(pool.linear().conv_slot(layer, slot), static_cast<unsigned char>(base + layer));
         set_bytes(pool.linear().recurrent_slot(layer, slot),
@@ -102,7 +102,7 @@ void fill_slot(q36::StateImageDevicePool& pool, std::int32_t slot, unsigned char
     CUDA_CHECK(cudaDeviceSynchronize());
 }
 
-void expect_slot(q36::StateImageDevicePool& pool, std::int32_t slot, unsigned char base,
+void expect_slot(context::StateImageDevicePool& pool, std::int32_t slot, unsigned char base,
                  std::string_view label) {
     for (std::uint32_t layer = 0; layer < pool.linear().layer_count(); ++layer) {
         expect_bytes(pool.linear().conv_slot(layer, slot), static_cast<unsigned char>(base + layer),
@@ -127,7 +127,8 @@ void expect_slot(q36::StateImageDevicePool& pool, std::int32_t slot, unsigned ch
     }
 }
 
-void expect_zero_slot(q36::StateImageDevicePool& pool, std::int32_t slot, std::string_view label) {
+void expect_zero_slot(context::StateImageDevicePool& pool, std::int32_t slot,
+                      std::string_view label) {
     for (std::uint32_t layer = 0; layer < pool.linear().layer_count(); ++layer) {
         expect_bytes(pool.linear().conv_slot(layer, slot), 0, label);
         expect_bytes(pool.linear().recurrent_slot(layer, slot), 0, label);
@@ -149,16 +150,16 @@ void test_host_roundtrip(bool dflash, ninfer::DeviceContext& device, bool dflash
                          bool ple = false) {
     PlannedPool planned = plan_pool(dflash, 2, dflash2, ple);
     if (dflash2) {
-        expect(q36::dflash_local_transfer_work(planned.layout.host).payload_bytes ==
+        expect(context::dflash_local_transfer_work(planned.layout.host).payload_bytes ==
                    40ULL * 1024 * 1024,
                "DFlash2 local snapshot must transfer exactly 40 MiB");
     }
     ninfer::DeviceArena arena(planned.bytes);
-    q36::StateImageDevicePool pool({arena.base(), arena.capacity()}, planned.layout);
+    context::StateImageDevicePool pool({arena.base(), arena.capacity()}, planned.layout);
     fill_slot(pool, 0, dflash ? 0x19 : 0x25);
     pool.zero_slot(1, device.stream);
 
-    q36::HostStatePool host(planned.layout.host, 1);
+    context::HostStatePool host(planned.layout.host, 1);
     const auto handle = host.allocate();
     expect(handle.has_value(), "HostStatePool allocates its fixed slot");
     expect(!host.allocate().has_value(), "HostStatePool reports capacity exhaustion");
@@ -171,7 +172,7 @@ void test_host_roundtrip(bool dflash, ninfer::DeviceContext& device, bool dflash
     expect_slot(pool, 1, dflash ? 0x19 : 0x25,
                 dflash ? "DFlash Host roundtrip" : "common Host roundtrip");
 
-    const q36::HostStateSlotHandle stale = *handle;
+    const context::HostStateSlotHandle stale = *handle;
     expect(host.release(stale), "HostStatePool releases a live handle");
     expect(host.occupied() == 0, "HostStatePool occupied count after release");
     bool stale_view_rejected = false;
@@ -193,13 +194,13 @@ void test_mirrored_host_roundtrip(ninfer::DeviceContext& device, bool dflash, bo
     PlannedPool mirror_plan = plan_pool(false, 2, false, ple);
     ninfer::DeviceArena origin_arena(origin_plan.bytes);
     ninfer::DeviceArena mirror_arena(mirror_plan.bytes);
-    q36::StateImageDevicePool origin({origin_arena.base(), origin_arena.capacity()},
-                                     origin_plan.layout);
-    q36::StateImageDevicePool mirror({mirror_arena.base(), mirror_arena.capacity()},
-                                     mirror_plan.layout);
+    context::StateImageDevicePool origin({origin_arena.base(), origin_arena.capacity()},
+                                         origin_plan.layout);
+    context::StateImageDevicePool mirror({mirror_arena.base(), mirror_arena.capacity()},
+                                         mirror_plan.layout);
     ninfer::CudaCompletionEvent order(device);
     origin.attach_mirror(mirror, device.device, device.stream, device.transfer_stream, &order);
-    const q36::StateImageHostLayout& paired = origin.host_layout();
+    const context::StateImageHostLayout& paired = origin.host_layout();
     expect(paired.peer_offset == origin_plan.layout.host.image_bytes &&
                paired.peer_bytes == mirror_plan.layout.host.image_bytes &&
                paired.image_bytes == paired.peer_offset + paired.peer_bytes,
@@ -211,14 +212,14 @@ void test_mirrored_host_roundtrip(ninfer::DeviceContext& device, bool dflash, bo
     CUDA_CHECK(cudaDeviceSynchronize());
     expect_zero_slot(mirror, 1, "mirrored zero_slot replayed on rank 1");
 
-    q36::HostStatePool single(origin_plan.layout.host, 1);
+    context::HostStatePool single(origin_plan.layout.host, 1);
     bool single_rejected = false;
     try {
         origin.copy_to_host(0, single.writable_view(*single.allocate()), device.transfer_stream);
     } catch (const std::invalid_argument&) { single_rejected = true; }
     expect(single_rejected, "mirrored StateImage rejects a one-rank Host image");
 
-    q36::HostStatePool host(paired, 1);
+    context::HostStatePool host(paired, 1);
     const auto handle = host.allocate();
     origin.copy_to_host(0, host.writable_view(*handle), device.transfer_stream);
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -242,7 +243,7 @@ int main() {
     ninfer::DeviceContext device(0);
     PlannedPool planned = plan_pool(true);
     ninfer::DeviceArena arena(planned.bytes);
-    q36::StateImageDevicePool pool({arena.base(), arena.capacity()}, planned.layout);
+    context::StateImageDevicePool pool({arena.base(), arena.capacity()}, planned.layout);
 
     expect(pool.slot_count() == 4, "StateImage slot count");
     expect(pool.linear().layer_count() == 2, "StateImage Linear Attention layer count");
@@ -252,7 +253,7 @@ int main() {
     expect(pool.dflash_local() != nullptr && pool.dflash_local()->layer_count() == 2 &&
                pool.dflash_local()->lane_capacity() == 4,
            "StateImage DFlash local geometry");
-    const q36::StateImageDeviceSlotView complete = pool.slot_view(0);
+    const context::StateImageDeviceSlotView complete = pool.slot_view(0);
     expect(complete.linear.layers == 2 && complete.continuation_hidden.ne[0] == 7 &&
                complete.dflash_local && complete.dflash_local->layers == 2,
            "StateImage slot view exposes every fixed component");
@@ -277,14 +278,14 @@ int main() {
     {
         PlannedPool ple_planned = plan_pool(false, 4, false, true);
         ninfer::DeviceArena ple_arena(ple_planned.bytes);
-        q36::StateImageDevicePool ple_pool({ple_arena.base(), ple_arena.capacity()},
-                                           ple_planned.layout);
+        context::StateImageDevicePool ple_pool({ple_arena.base(), ple_arena.capacity()},
+                                               ple_planned.layout);
         expect(ple_pool.ple_layers() == 1 && ple_pool.ple_states(0).ne[0] == 45 &&
                    ple_pool.ple_states(0).ne[1] == 4 && ple_pool.ple_states(0).is_contiguous(),
                "StateImage PLE geometry");
         const auto common = plan_pool(false, 4);
-        expect(q36::state_image_transfer_work(ple_planned.layout.host).payload_bytes ==
-                   q36::state_image_transfer_work(common.layout.host).payload_bytes + 45U * 2U,
+        expect(context::state_image_transfer_work(ple_planned.layout.host).payload_bytes ==
+                   context::state_image_transfer_work(common.layout.host).payload_bytes + 45U * 2U,
                "StateImage transfer work counts the PLE history of one image");
         fill_slot(ple_pool, 0, 0x13);
         fill_slot(ple_pool, 1, 0x61);

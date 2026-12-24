@@ -4,12 +4,18 @@
 // tools/ref_gl/frontend_fixtures.py) in engine steps of 1 and 7 tokens against vLLM's
 // MuseGlimmerToolParser, stop tokens (<|end_of_text|>, <|eot|>, not <|eom|>), stop strings inside
 // a step, the thinking budget and its close, preview/discard/commit, continuation, the reasoning
-// guard tokens and the sampling defaults. Needs the files of a Muse Glimmer checkpoint in
-// NINFER_TEST_GLIMMER_TOKENIZER_DIR; skips (77) without them. CPU only. One section runs alone
-// with its name as the first argument (preparation, turns, sessions, contract).
+// guard tokens and the sampling defaults; prompts with images against the reference processor's ids
+// (vision_fixture.json, tools/ref_gl/vision_fixture.py), the image refusals and the media budgets;
+// structured output.
+// Needs the files of a Muse Glimmer checkpoint in NINFER_TEST_GLIMMER_TOKENIZER_DIR; skips (77)
+// without them. CPU only. One section runs alone with its name as the first argument (preparation,
+// turns, sessions, contract, images, constraints).
 
+#include "models/constrained_output.h"
 #include "models/glimmer/frontend/frontend.h"
 #include "models/glimmer/frontend/prepared_prompt.h"
+#include "models/glimmer/frontend/tokenizer.h"
+#include "models/glimmer/vision_fixture.h"
 
 #include <nlohmann/json.hpp>
 
@@ -68,8 +74,10 @@ ChatRole parse_role(const std::string& role) {
 }
 
 // The fixture conversation as the server's prompt input. Without its own current_date it gets
-// the date the reference rendered with (strftime_now at the fixture's timestamp).
-PromptInput prompt_input(const Json& item, std::time_t timestamp) {
+// the date the reference rendered with (strftime_now at the fixture's timestamp). An image part
+// names an image of vision_fixture.json, `images`.
+PromptInput prompt_input(const Json& item, std::time_t timestamp,
+                         const nlohmann::json* images = nullptr) {
     PromptInput input;
     for (const Json& source : item.at("messages")) {
         ChatMessage message;
@@ -80,7 +88,14 @@ PromptInput prompt_input(const Json& item, std::time_t timestamp) {
                 message.parts.push_back({.text = content.get<std::string>()});
             } else {
                 for (const Json& part : content) {
-                    message.parts.push_back({.text = part.at("text").get<std::string>()});
+                    if (part.value("type", "text") != "image") {
+                        message.parts.push_back({.text = part.at("text").get<std::string>()});
+                        continue;
+                    }
+                    message.parts.push_back(
+                        {.kind  = ninfer::MessagePartKind::Media,
+                         .media = {.bytes = glimmer_vision_fixture::image_bytes(
+                                       *images, part.at("name").get<std::string>())}});
                 }
             }
         }
@@ -110,13 +125,14 @@ PromptInput prompt_input(const Json& item, std::time_t timestamp) {
     return input;
 }
 
-void preparation(const gl::Frontend& frontend, const Json& fixture) {
-    const auto timestamp  = fixture.at("timestamp").get<std::time_t>();
+void preparation(const gl::Frontend& frontend, const Json& fixture,
+                 const nlohmann::json* images = nullptr) {
+    const auto timestamp  = fixture.value("timestamp", std::time_t{0});
     std::size_t identical = 0;
     std::size_t frontiers = 0;
     for (const Json& item : fixture.at("conversations")) {
         const std::string name = item.at("name").get<std::string>();
-        PromptInput input      = prompt_input(item, timestamp);
+        PromptInput input      = prompt_input(item, timestamp, images);
         const auto want        = item.at("ids").get<std::vector<TokenId>>();
         check(frontend.count_tokens(input) == want.size(), name + ": count_tokens");
         const auto prompt = frontend.prepare(input);
@@ -125,7 +141,7 @@ void preparation(const gl::Frontend& frontend, const Json& fixture) {
         if (ids == want) { ++identical; }
         const auto summary = prompt.summary();
         check(summary.starts_in_reasoning && summary.prompt_tokens == want.size() &&
-                  !summary.has_media,
+                  summary.has_media == (images != nullptr),
               name + ": summary");
         // Every frontier is where the prompt of that many messages puts its generation prompt.
         const auto& data      = gl::PreparedPromptAccess::view(prompt);
@@ -451,12 +467,6 @@ void contract(const gl::Frontend& frontend) {
     };
     expect_error(
         [&] {
-            (void)frontend.make_output_session(prompt, {}, {}, {},
-                                               ninfer::OutputConstraint::grammar("root ::= \"a\""));
-        },
-        RequestErrorKind::UnsupportedOutputCombination, "grammar");
-    expect_error(
-        [&] {
             (void)frontend.make_output_session(prompt, {}, {}, {}, {},
                                                {.mode = ninfer::ToolChoiceMode::Required});
         },
@@ -506,6 +516,139 @@ void contract(const gl::Frontend& frontend) {
     std::cout << "contract: stops, guard tokens, sampling defaults, refusals\n";
 }
 
+using MakeFrontend = std::function<gl::Frontend(const gl::FrontendOptions&)>;
+
+// Prompts with images: the items' spans between their delimiters and their payloads, then the
+// refusals and the media budgets. Their ids and frontiers are preparation()'s.
+void images(const MakeFrontend& make) {
+    constexpr TokenId kImageStart = 200'080;
+    constexpr TokenId kImageEnd   = 200'081;
+    constexpr TokenId kPatch      = 200'092;
+    const nlohmann::json fixture  = glimmer_vision_fixture::fixture();
+    const Json conversations      = Json::parse(fixture.at("conversations").dump());
+    const gl::Frontend frontend   = make({.max_context = 4096, .vision_enabled = true});
+    preparation(frontend, Json{{"conversations", conversations}}, &fixture);
+    for (const Json& item : conversations) {
+        const std::string name = item.at("name").get<std::string>();
+        const auto prompt      = frontend.prepare(prompt_input(item, 0, &fixture));
+        const auto& data       = gl::PreparedPromptAccess::view(prompt);
+        const auto& ids        = data.token_ids;
+        std::vector<std::string> names;
+        for (const Json& message : item.at("messages")) {
+            if (!message.at("content").is_array()) { continue; }
+            for (const Json& part : message.at("content")) {
+                if (part.at("type") == "image") { names.push_back(part.at("name")); }
+            }
+        }
+        check(data.vision_items.size() == names.size() &&
+                  data.media_payloads.size() == names.size(),
+              name + ": one item and payload per image");
+        std::size_t cursor = 0;
+        for (std::size_t k = 0; k < names.size() && k < data.vision_items.size(); ++k) {
+            const auto& image = data.vision_items[k];
+            const auto grid   = glimmer_vision_fixture::image_entry(fixture, names[k])
+                                  .at("grid")
+                                  .get<std::vector<std::int32_t>>();
+            const auto rows    = static_cast<std::size_t>(grid[0]) * grid[1] / 4;
+            const auto opening = std::find(ids.begin() + static_cast<std::ptrdiff_t>(cursor),
+                                           ids.end(), kImageStart);
+            const auto begin   = static_cast<std::size_t>(opening - ids.begin()) + 1;
+            check(image.token_spans.size() == 1 && image.token_spans[0].begin == begin &&
+                      image.token_spans[0].count == rows && begin + rows < ids.size() &&
+                      std::count(ids.begin() + static_cast<std::ptrdiff_t>(begin),
+                                 ids.begin() + static_cast<std::ptrdiff_t>(begin + rows),
+                                 kPatch) == static_cast<std::ptrdiff_t>(rows) &&
+                      ids[begin + rows] == kImageEnd,
+                  name + ": span of image " + std::to_string(k));
+            check(image.patch_count == 4 * rows &&
+                      data.media_payloads[k]->patch_elements == 4 * rows * 1176,
+                  name + ": payload of image " + std::to_string(k));
+            cursor = begin + rows;
+        }
+    }
+
+    // count_tokens refuses what preparation refuses, except a prompt over the context.
+    const auto refused = [&](const gl::Frontend& with, const PromptInput& input,
+                             RequestErrorKind kind, const std::string& text,
+                             const std::string& what) {
+        for (const bool count : {false, true}) {
+            if (count && kind == RequestErrorKind::ContextLengthExceeded) { continue; }
+            try {
+                if (count) {
+                    (void)with.count_tokens(input);
+                } else {
+                    (void)with.prepare(input);
+                }
+                check(false, what + " accepted");
+            } catch (const RequestError& error) {
+                check(error.kind() == kind &&
+                          std::string(error.what()).find(text) != std::string::npos,
+                      what + ": " + error.what());
+            }
+        }
+    };
+    const PromptInput one = prompt_input(conversations.at(0), 0, &fixture); // 16 image tokens
+    refused(make({.max_context = 4096, .vision_enabled = true, .max_prompt_vision_tokens = 15}),
+            one, RequestErrorKind::MediaBudgetExceeded, "--max-prompt-vision-tokens",
+            "16 image tokens over 15");
+    const gl::Frontend small_items =
+        make({.max_context = 4096, .vision_enabled = true, .max_item_vision_tokens = 9});
+    PromptInput oversized = one;
+    oversized.messages[0].parts[0].media.image_resize_policy =
+        ninfer::ImageResizePolicy::RejectOversized;
+    refused(small_items, oversized, RequestErrorKind::InvalidMedia, "--max-vision-tokens",
+            "an image over the ceiling with RejectOversized");
+    check(small_items.count_tokens(one) + 7 == frontend.count_tokens(one) &&
+              small_items.prepare(one).token_ids().size() == small_items.count_tokens(one),
+          "Downsize within 9 tokens per image");
+    PromptInput video                     = one;
+    video.messages[0].parts[0].media.kind = ninfer::MediaKind::Video;
+    refused(frontend, video, RequestErrorKind::InvalidMedia, "video", "video");
+    // Over the context only once expanded: the text fits, the image's tokens do not.
+    refused(make({.max_context = frontend.count_tokens(one) - 1, .vision_enabled = true}), one,
+            RequestErrorKind::ContextLengthExceeded, "too long",
+            "expanded prompt over the context");
+    std::string assistant;
+    try {
+        PromptInput history      = one;
+        history.messages[0].role = ChatRole::Assistant;
+        (void)frontend.prepare(history);
+    } catch (const std::invalid_argument& error) { assistant = error.what(); }
+    check(assistant.find("user and tool") != std::string::npos,
+          "an image in an assistant message: " + assistant);
+    std::cout << "images: spans, payloads, refusals, budgets\n";
+}
+
+// Structured output (tests/models/constrained_output.h).
+void constraints(const gl::Frontend& frontend, const gl::frontend::Tokenizer& tokenizer) {
+    const auto prompt = [&](bool tools) {
+        PromptInput input;
+        input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Una città."}}});
+        if (tools) {
+            input.options.tool_jsons.push_back(
+                R"({"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}})");
+        }
+        return frontend.prepare(input);
+    };
+    constrained_output::Suite<gl::Frontend, gl::PreparedPrompt>(
+        frontend,
+        {.reasoning_open  = " to=self<|message|>",
+         .reasoning_again = "<|start|>assistant to=self<|message|>",
+         .reasoning_close = "<|eom|>",
+         .content_open    = " to=user<|message|>",
+         .content_after   = "<|start|>assistant to=user<|message|>",
+         .content_close   = "",
+         .foreign         = {"<|message|>", " to=lookup<|message|>", "<|eot|>", "{"},
+         .marks           = {{"<|start|>", tokenizer.added_token_id("<|start|>").value()},
+                             {"<|message|>", tokenizer.added_token_id("<|message|>").value()},
+                             {"<|eom|>", kEom},
+                             {"<|eot|>", kEot}},
+         .opening_as_text = " to=user<|message|>",
+         .eos             = kEot},
+        tokenizer.vocab_size(), prompt, check)
+        .run();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -522,18 +665,28 @@ int main(int argc, char** argv) {
         const std::string tokenizer_config_json  = read_file(dir + "/tokenizer_config.json");
         const std::string generation_config_json = read_file(dir + "/generation_config.json");
         const std::string chat_template_jinja    = read_file(dir + "/chat_template.jinja");
-        const gl::Frontend frontend =
-            gl::make_frontend({.tokenizer_json         = tokenizer_json,
-                               .tokenizer_config_json  = tokenizer_config_json,
-                               .chat_template_jinja    = chat_template_jinja,
-                               .generation_config_json = generation_config_json},
-                              {.max_context = 8'192});
-        const Json fixture = Json::parse(read_file(std::string(NINFER_SOURCE_DIR) +
-                                                   "/tests/models/glimmer/frontend_fixture.json"));
+        const MakeFrontend make                  = [&](const gl::FrontendOptions& options) {
+            return gl::Frontend::load({.tokenizer_json         = tokenizer_json,
+                                                        .tokenizer_config_json  = tokenizer_config_json,
+                                                        .chat_template_jinja    = chat_template_jinja,
+                                                        .generation_config_json = generation_config_json},
+                                                       options);
+        };
+        const gl::Frontend frontend = make({.max_context = 8'192});
+        const Json fixture          = Json::parse(read_file(std::string(NINFER_SOURCE_DIR) +
+                                                            "/tests/models/glimmer/frontend_fixture.json"));
         if (runs("preparation")) { preparation(frontend, fixture); }
         if (runs("turns")) { turns(frontend, fixture); }
         if (runs("sessions")) { sessions(frontend); }
         if (runs("contract")) { contract(frontend); }
+        if (runs("images")) { images(make); }
+        if (runs("constraints")) {
+            constraints(frontend, gl::frontend::Tokenizer(
+                                      gl::frontend::kTokenizerRules,
+                                      {.tokenizer_json         = tokenizer_json,
+                                       .tokenizer_config_json  = tokenizer_config_json,
+                                       .generation_config_json = generation_config_json}));
+        }
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
         return 1;
@@ -542,6 +695,7 @@ int main(int argc, char** argv) {
         std::cerr << failures << " check(s) failed\n";
         return 1;
     }
-    std::cout << "glimmer frontend contract: preparation, turns, sessions and contract passed\n";
+    std::cout << "glimmer frontend contract: preparation, turns, sessions, contract, images and "
+                 "constraints passed\n";
     return 0;
 }

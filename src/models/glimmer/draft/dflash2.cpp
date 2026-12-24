@@ -95,8 +95,9 @@ struct DFlash2Drafter::Rank {
     Tensor pairs;           // FP32 [2, 16, kMaxProposals, ranks]: the candidates' exchange
     Tensor ids, values;     // I32 / FP32 [16, kMaxProposals]: the merged candidates
     Tensor proposal_q;      // FP32 [16, kMaxProposals]: the selector's distribution (not read)
-    // The selector's (16-byte aligned) operands: I32 [kMaxRows], [kMaxRows], [kMaxProposals].
-    Tensor anchor, base, drafts;
+    // The selector's (16-byte aligned) operands: I32 [kMaxRows], [kMaxRows], [kMaxProposals] and
+    // FP32 [kMaxProposals].
+    Tensor anchor, base, drafts, leads;
     std::unique_ptr<WorkspaceArena> work;
 
     Tensor buffer(DType dtype, std::initializer_list<std::int32_t> shape, std::size_t& total) {
@@ -165,6 +166,7 @@ DFlash2Drafter::DFlash2Drafter(const DFlash2Config& config, std::array<DFlash2Ra
         own.anchor       = own.buffer(DType::I32, {kMaxRows}, total);
         own.base         = own.buffer(DType::I32, {kMaxRows}, total);
         own.drafts       = own.buffer(DType::I32, {kMaxProposals}, total);
+        own.leads        = own.buffer(DType::FP32, {kMaxProposals}, total);
         const auto rows  = d.target->text.head_rows;
         workspace_bytes_ = workspace_for(config, *d.config, rows, max_width, lanes_);
         own.work         = std::make_unique<WorkspaceArena>(workspace_bytes_);
@@ -200,7 +202,7 @@ std::size_t DFlash2Drafter::planned_bytes(const DFlash2Config& config, const DFl
         config.feature_width() * 2 *
             (std::size_t(max_width) + std::size_t(kLaneColumns) * std::size_t(kept_lanes(lanes))) +
         H * (G + B) * 2 + std::size_t(std::max(max_width, kLaneColumns)) * 4 + B * 4 + 8 +
-        2 * kCandidates * G * 2 * 4 + 3 * kCandidates * G * 4 + 2 * R * 4 + G * 4;
+        2 * kCandidates * G * 2 * 4 + 3 * kCandidates * G * 4 + 2 * R * 4 + 2 * G * 4;
     return state + workspace_for(config, rank, rows, max_width, lanes);
 }
 
@@ -626,11 +628,17 @@ void DFlash2Drafter::propose(const DFlash2Round& round) {
                                                  bases.bytes(), s));
         Tensor out_drafts(own.drafts.data, DType::I32, {K, rows});
         Tensor q(own.proposal_q.data, DType::FP32, {kCandidates, K, rows});
+        Tensor leads(own.leads.data, DType::FP32, {K, rows});
+        const bool led = r == 0 && round.leads.data != nullptr;
         ops::candidate_selector_path(
             ids.view({kCandidates, K, rows}), values.view({kCandidates, K, rows}),
             projected.view({rank, K, rows}), anchors, p.predecessor_codebook, p.successor_codebook,
-            bases, round.draw[at(r)], out_drafts, q, *own.work, s,
-            ops::CandidateDraw::SharedGumbel);
+            bases, round.draw[at(r)], out_drafts, q, *own.work, s, ops::CandidateDraw::SharedGumbel,
+            led ? &leads : nullptr);
+        if (led) {
+            CUDA_CHECK(
+                ::ninfer::memcpy_device_async(round.leads.data, leads.data, std::size_t(G) * 4, s));
+        }
         CUDA_CHECK(::ninfer::memcpy_device_async(round.drafts[at(r)].data, own.drafts.data,
                                                  std::size_t(G) * 4, s));
     });

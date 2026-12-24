@@ -7,6 +7,6 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                                     const Tensor& anchors, const Tensor& predecessor_codebook,
                                     const Tensor& successor_codebook, const Tensor& base_positions,
                                     const SamplingConfig* configs, CandidateDraw draw,
-                                    Tensor& drafts, Tensor& proposal_q,
+                                    Tensor& drafts, Tensor& proposal_q, float* leads,
                                     const SelectorWorkspace& workspace, cudaStream_t stream);
 }

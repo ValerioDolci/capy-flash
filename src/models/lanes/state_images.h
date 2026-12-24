@@ -1,0 +1,59 @@
+#pragma once
+
+#include "ninfer/types.h"
+#include "runtime/contract/resources.h"
+#include "runtime/engine/kv_capacity.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace ninfer::models::lanes {
+
+// Device memory per rank that the context cache's state images leave free, and what the first one
+// may leave when there is no more: without any image a conversation is kept only until another
+// request takes its lane.
+inline constexpr std::size_t kStateImageHeadroomBytes      = std::size_t{192} << 20;
+inline constexpr std::size_t kFirstStateImageHeadroomBytes = std::size_t{64} << 20;
+
+// The startup's memory: the KV pool and the context cache's state images beside it. The pool's
+// reservation holds the images.
+struct ContextMemory {
+    runtime::KvCapacityResolution pool;
+    std::uint32_t images = 0;
+};
+
+// Resolves the KV pool and as many of the `asked` images of `image_bytes` per rank as fit: beside
+// an explicit pool in the memory it leaves; before an automatic one, which would leave none, in
+// what its smallest size leaves. A pool that fits without images is never refused for them: there
+// are fewer, down to none.
+[[nodiscard]] inline ContextMemory
+resolve_context_memory(const KvCapacityPolicy& policy, const runtime::SequenceCapacityCurve& curve,
+                       std::span<const std::size_t> available_bytes_per_rank,
+                       std::size_t image_bytes, std::uint32_t asked) {
+    ContextMemory out{
+        .pool = runtime::resolve_kv_capacity_symmetric(policy, curve, available_bytes_per_rank)};
+    if (image_bytes == 0) { return out; }
+    const std::size_t spare =
+        policy.mode == KvCapacityMode::Automatic
+            ? out.pool.available_after_weights_bytes - out.pool.minimum_runtime_reservation_bytes
+            : out.pool.planned_slack_bytes;
+    const auto beside = [&](std::size_t headroom) {
+        const std::size_t kept = std::max(headroom, out.pool.automatic_headroom_bytes);
+        return spare > kept ? (spare - kept) / image_bytes : 0U;
+    };
+    const std::size_t first = std::min<std::size_t>(beside(kFirstStateImageHeadroomBytes), 1U);
+    out.images              = static_cast<std::uint32_t>(
+        std::min<std::size_t>(asked, std::max(first, beside(kStateImageHeadroomBytes))));
+    const std::size_t bytes = out.images * image_bytes;
+    std::vector<std::size_t> left(available_bytes_per_rank.begin(), available_bytes_per_rank.end());
+    for (std::size_t& rank : left) { rank -= bytes; }
+    out.pool = runtime::resolve_kv_capacity_symmetric(policy, curve, left);
+    out.pool.available_after_weights_bytes += bytes;
+    out.pool.runtime_reservation_bytes += bytes;
+    return out;
+}
+
+} // namespace ninfer::models::lanes

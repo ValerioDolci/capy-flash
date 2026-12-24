@@ -36,6 +36,13 @@ bool DrafterChoice::choose(std::span<const Row> rows, std::uint32_t frontier,
     return drafts;
 }
 
+speculative::WidthPrice DrafterChoice::price(std::uint32_t frontier,
+                                             const StepCosts& costs) const noexcept {
+    return {.token_ms  = std::min(costs.ms(StepKind::Round, frontier) / (1.0 + mean_),
+                                  costs.ms(StepKind::Ordinary, frontier)),
+            .column_ms = costs.column_ms(frontier)};
+}
+
 void DrafterChoice::take(bool round, double step_ms) {
     if (round) {
         plain_ms_ = 0.0;
@@ -46,10 +53,15 @@ void DrafterChoice::take(bool round, double step_ms) {
     }
 }
 
-void DrafterChoice::observe(std::uint32_t accepted) { average(double(accepted)); }
+void DrafterChoice::observe(std::uint32_t accepted) {
+    average(double(accepted));
+    fast_ += tuning::kFastWeight * (double(accepted) - fast_);
+}
 
 void DrafterChoice::observe(std::uint32_t accepted, std::uint32_t extent) {
-    average(accepted < extent ? double(accepted) : std::max(double(accepted), mean_));
+    const double taken = double(accepted);
+    average(accepted < extent ? taken : std::max(taken, mean_));
+    fast_ += tuning::kFastWeight * ((accepted < extent ? taken : std::max(taken, fast_)) - fast_);
 }
 
 void DrafterChoice::average(double accepted) {

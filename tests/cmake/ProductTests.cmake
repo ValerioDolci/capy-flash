@@ -112,6 +112,6 @@ ninfer_add_test(ninfer_serve_tp_transport_recovery_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_serve_tp_transport_recovery_real.cpp"
   LIBRARIES ninfer_serve ninfer_product_logging CUDA::cudart
   WRAP _ZNK6ninfer3ops11PeerMailbox13hang_reportedEv
-       _ZN6ninfer6models7qwen3_57Program22recover_peer_transportB5cxx11Ev)
+       _ZN6ninfer6models7context7Program22recover_peer_transportB5cxx11Ev)
 set_tests_properties(ninfer_serve_tp_transport_recovery_real_test PROPERTIES SKIP_RETURN_CODE 77)
 

@@ -2,10 +2,11 @@
 
 // Implements: include/ninfer/ops/rope.h
 // Fixed matches: BF16 Qwen3.6 Text 24Q/4K and 16Q/2K at D/R=256/64, DFlash 32Q/8K at
-// D/R=128/128, plus packed Vision 16Q/16K at D/R=72/72. One CTA owns one token and shares its
-// rotary coefficients across heads.
+// D/R=128/128, plus packed Vision 16Q/16K at D/R=72/72 and 96/96. One CTA owns one token and shares
+// its rotary coefficients across heads.
 
 #include "ops/common/dflash_rope.cuh"
+#include "ops/common/pdl_launch.cuh"
 #include "ops/kernel/text_rope_yarn.cuh"
 
 #include <cuda_bf16.h>
@@ -20,6 +21,7 @@ enum class RopeKernelMode : std::int32_t {
     DflashText1D,
     TextMrope,
     Vision2D,
+    Vision2D96,
 };
 
 inline constexpr int kRopeMaxHalf = 128;
@@ -41,11 +43,23 @@ static __device__ __constant__ float kVisionRopeInvFrequency[18] = {
     4.641588834e-04F, 2.782559402e-04F, 1.668100537e-04F,
 };
 
+// theta^(-2i/48) at theta 1e4.
+static __device__ __constant__ float kVision96RopeInvFrequency[24] = {
+    1.000000000e+00F, 6.812920691e-01F, 4.641588834e-01F, 3.162277660e-01F, 2.154434690e-01F,
+    1.467799268e-01F, 1.000000000e-01F, 6.812920691e-02F, 4.641588834e-02F, 3.162277660e-02F,
+    2.154434690e-02F, 1.467799268e-02F, 1.000000000e-02F, 6.812920691e-03F, 4.641588834e-03F,
+    3.162277660e-03F, 2.154434690e-03F, 1.467799268e-03F, 1.000000000e-03F, 6.812920691e-04F,
+    4.641588834e-04F, 3.162277660e-04F, 2.154434690e-04F, 1.467799268e-04F,
+};
+
 template <RopeKernelMode Mode>
 __device__ __forceinline__ void fixed_axis_frequency(int pair, int* axis, float* frequency) {
     if constexpr (Mode == RopeKernelMode::Vision2D) {
         *axis      = pair / 18;
         *frequency = kVisionRopeInvFrequency[pair % 18];
+    } else if constexpr (Mode == RopeKernelMode::Vision2D96) {
+        *axis      = pair / 24;
+        *frequency = kVision96RopeInvFrequency[pair % 24];
     } else {
         *axis      = text_rope_axis(Mode == RopeKernelMode::TextMrope ? 3 : 1, pair);
         *frequency = kTextRopeInvFrequency[pair];
@@ -94,10 +108,13 @@ template <RopeKernelMode Mode, int QHeads, int KHeads, bool Yarn = false>
 __global__ void rope_fixed_kernel(const std::int32_t* positions, __nv_bfloat16* q, __nv_bfloat16* k,
                                   std::int32_t tokens, std::int64_t q_token_stride,
                                   std::int64_t k_token_stride) {
+    detail::pdl_enter();
     constexpr int kHeadDim = Mode == RopeKernelMode::Vision2D       ? 72
+                             : Mode == RopeKernelMode::Vision2D96   ? 96
                              : Mode == RopeKernelMode::DflashText1D ? 128
                                                                     : 256;
     constexpr int kHalf    = Mode == RopeKernelMode::Vision2D       ? 36
+                             : Mode == RopeKernelMode::Vision2D96   ? 48
                              : Mode == RopeKernelMode::DflashText1D ? 64
                                                                     : 32;
     const int token        = static_cast<int>(blockIdx.x);
@@ -192,6 +209,7 @@ rope_generic_kernel(const std::int32_t* positions, std::int32_t axes, __nv_bfloa
                     __nv_bfloat16* k, std::int32_t head_dim, std::int32_t rotary_dim, float theta,
                     std::int32_t q_heads, std::int32_t k_heads, std::int32_t tokens,
                     std::int64_t q_token_stride, std::int64_t k_token_stride) {
+    detail::pdl_enter();
     const int token = static_cast<int>(blockIdx.x);
     if (token >= tokens) { return; }
     const int half = rotary_dim / 2;

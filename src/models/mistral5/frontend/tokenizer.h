@@ -1,6 +1,6 @@
 #pragma once
 
-#include "text/utf8_stream.h"
+#include "text/decoded_token.h"
 
 #include <array>
 #include <cstddef>
@@ -20,16 +20,6 @@ struct EncodeOptions {
     // never does (client text spelling one stays text), so the chat template leaves it off.
     bool parse_special_tokens = false;
     std::size_t max_tokens    = std::numeric_limits<std::size_t>::max();
-};
-
-struct DecodeOptions {
-    bool skip_special_tokens = false;
-    std::vector<int> stop_token_ids;
-};
-
-struct DecodedTokenView {
-    std::string_view bytes;
-    bool special = false;
 };
 
 // The reasoning_effort field of tekken.json's model_settings_builder: the efforts the checkpoint
@@ -60,8 +50,9 @@ public:
     // Appends the ordinary-text tokens of `text` to `ids`; false once `ids` holds max_tokens.
     bool append(std::vector<int>& ids, std::string_view text,
                 std::size_t max_tokens = std::numeric_limits<std::size_t>::max()) const;
-    [[nodiscard]] std::string decode(std::span<const int> ids, DecodeOptions options = {}) const;
-    [[nodiscard]] DecodedTokenView decoded_token(int id) const;
+    [[nodiscard]] std::string decode(std::span<const int> ids,
+                                     text::DecodeOptions options = {}) const;
+    [[nodiscard]] text::DecodedTokenView decoded_token(int id) const;
     [[nodiscard]] std::string_view decode_token_bytes(int id,
                                                       bool skip_special_tokens = false) const;
 
@@ -108,25 +99,6 @@ private:
     int eos_id_ = -1;
     std::vector<int> default_stop_token_ids_;
     ReasoningEffortSettings reasoning_effort_;
-};
-
-// Streaming detokenization: token bytes are appended as they are generated and only complete
-// UTF-8 sequences are returned. A sequence split across tokens is held until its last byte
-// arrives; a malformed sequence becomes U+FFFD (one per maximal subpart), as does an incomplete
-// one at finish().
-class TokenStreamDecoder {
-public:
-    explicit TokenStreamDecoder(const Tokenizer& tokenizer) : tokenizer_(&tokenizer) {}
-
-    [[nodiscard]] std::string push(int id, bool skip_special_tokens = false);
-    [[nodiscard]] std::string push_bytes(std::string_view bytes);
-    [[nodiscard]] std::string finish();
-
-    [[nodiscard]] bool pending() const noexcept { return utf8_.pending(); }
-
-private:
-    const Tokenizer* tokenizer_;
-    text::Utf8Stream utf8_;
 };
 
 } // namespace ninfer::models::mistral5::frontend

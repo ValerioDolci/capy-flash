@@ -1,7 +1,6 @@
 #include "models/qwen3_5/program/program_impl.h"
-#include "artifact/host_residency.h"
 #include "ninfer/ops/ple.h"
-#include "models/qwen3_5/program/context_work.h"
+#include "models/context/planning/context_work.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/execution/linear.h"
@@ -38,51 +37,46 @@ static_assert(std::is_nothrow_move_assignable_v<SpeculativeStats>);
 
 namespace {
 
-// The Host tiers are pinned at startup and the kernel cannot page them
-// out. Pinning more than the machine can spare does not fail here but later, as an OOM kill of
-// the server or of something else (Qwen3.8-Flash-Next already pins its routed experts). Refuse
-// to start when the tiers would leave less than max(4 GiB, 5 % of RAM) available, and say how
-// much fits. NINFER_HOST_TIER_RAM_GUARD=0 disables the check.
-void require_host_tier_fits_ram(std::uint64_t state_bytes, std::uint64_t kv_bytes) {
-    const std::uint64_t pinned = state_bytes + kv_bytes;
-    if (pinned == 0) { return; }
-    if (const char* guard = std::getenv("NINFER_HOST_TIER_RAM_GUARD");
-        guard != nullptr && std::string_view(guard) == "0") {
-        return;
-    }
-    // Free CMA counts in MemAvailable but cannot be page-locked.
-    const artifact::HostMemInfo memory = artifact::read_host_meminfo();
-    const std::uint64_t available =
-        memory.available > memory.cma_free ? memory.available - memory.cma_free : 0;
-    if (memory.available == 0 || memory.total == 0) { return; }
-    const std::uint64_t reserve = std::max<std::uint64_t>(4ULL << 30, memory.total / 20U);
-    if (available >= pinned + reserve) { return; }
-    const std::uint64_t fits =
-        available > reserve + state_bytes ? available - reserve - state_bytes : 0;
-    using artifact::gib_text;
-    throw std::invalid_argument(
-        "the Host context tiers would pin " + gib_text(pinned) + " of RAM (state " +
-        gib_text(state_bytes) + ", KV " + gib_text(kv_bytes) + ") but only " + gib_text(available) +
-        " are available outside CMA and " + gib_text(reserve) +
-        " must stay free: lower --host-kv-mib (at most " + std::to_string(fits >> 20) +
-        " MiB with these state slots) or --host-state-slots, or set "
-        "NINFER_HOST_TIER_RAM_GUARD=0 to skip this check");
-}
-
-std::uint32_t normalized_private_capacity(const ContextCacheOptions& options);
-
-std::uint32_t normalized_private_capacity(const ContextCacheOptions& options) {
-    if (!options.max_private_continuations || *options.max_private_continuations == 0) {
-        throw std::logic_error("Qwen3.5 context cache private capacity is not normalized");
-    }
-    return *options.max_private_continuations;
-}
-
 // Both ranks of a tensor-parallel Program start from zeroed persistent and workspace arenas, so
 // the two ranks' KV pages, StateImages and scratch hold identical bytes before their first
 // write. A single-device Program's arenas start undefined, as every owner fills what it reads.
 ZeroFill tensor_parallel_zero_fill(const SequencePlanImpl& plan) noexcept {
     return plan.peer_persistent ? ZeroFill::Yes : ZeroFill::No;
+}
+
+// The text model reads three-axis positions, its MTP layer the item column, and a chunk holds one
+// media item.
+FamilyTraits family_traits(const SequencePlanImpl& plan) {
+    FamilyTraits traits;
+    traits.geometry             = PromptGeometry::MRoPE;
+    traits.mtp_reads_media      = true;
+    traits.media_splits_prefill = true;
+    traits.saves_media          = true;
+    traits.identity_tag         = static_cast<std::uint32_t>(plan.inputs.proposal_head) << 8U;
+    traits.disk_key = "head=" + std::to_string(static_cast<int>(plan.inputs.proposal_head)) +
+                      ";qwen4=" + (plan.persistent.qwen4 ? "1" : "0");
+    return traits;
+}
+
+ContextStoreOptions store_options(const SequencePlanImpl& plan) {
+    return ContextStoreOptions{
+        .capacity               = plan.inputs.capacity,
+        .kv_capacity            = plan.kv_capacity,
+        .max_concurrency        = plan.inputs.max_concurrency,
+        .context_cache          = plan.inputs.context_cache,
+        .prefill_chunk          = plan.prefill_chunk,
+        .kv_lease_window_tokens = plan.inputs.kv_lease_window_tokens,
+        .draft_window           = plan.inputs.draft_window,
+        .mtp_drafts =
+            plan.inputs.mtp_drafts != 0 ? plan.inputs.mtp_drafts : plan.inputs.draft_window,
+        .speculative_backend = plan.inputs.speculative_backend,
+        .kv_storage          = plan.inputs.kv_storage,
+        .causal_scoring      = plan.inputs.causal_scoring,
+    };
+}
+
+DeviceContext* peer_device_of(ExecutionContext* execution) noexcept {
+    return execution != nullptr && execution->dev[1] ? &*execution->dev[1] : nullptr;
 }
 
 } // namespace
@@ -100,25 +94,18 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                          DeviceContext& device_in, const StartupObserver& startup_observer,
                          ExecutionContext* execution_in,
                          const execution::Parameters* peer_parameters_in)
-    : parameters(parameters_in), device(device_in), capacity(plan.inputs.capacity),
+    : ContextStore(family_traits(plan), store_options(plan), device_in,
+                   peer_device_of(execution_in)),
+      parameters(parameters_in),
       prompt_vision_tokens(std::min(plan.inputs.capacity, plan.inputs.max_prompt_vision_tokens)),
-      kv_capacity(plan.kv_capacity), max_concurrency(plan.inputs.max_concurrency),
-      context_cache(plan.inputs.context_cache),
-      continuation_capacity(normalized_private_capacity(plan.inputs.context_cache)),
-      shared_prefix_capacity(plan.inputs.context_cache.max_shared_prefixes.value_or(0)),
-      prefill_chunk(plan.prefill_chunk), qwen4_prompt_base_chunk(plan.qwen4_base_chunk),
-      kv_lease_window_tokens(plan.inputs.kv_lease_window_tokens),
-      draft_window(plan.inputs.draft_window),
-      mtp_drafts(plan.inputs.mtp_drafts != 0 ? plan.inputs.mtp_drafts : plan.inputs.draft_window),
+      qwen4_prompt_base_chunk(plan.qwen4_base_chunk),
       mtp_base_width((plan.inputs.mtp_base_drafts != 0 ? plan.inputs.mtp_base_drafts
                       : plan.inputs.mtp_drafts != 0    ? plan.inputs.mtp_drafts
                                                        : plan.inputs.draft_window) +
                      1U),
-      round_columns(plan.inputs.round_columns),
-      speculative_backend(plan.inputs.speculative_backend), kv_storage(plan.inputs.kv_storage),
-      proposal_head(plan.inputs.proposal_head), vision_enabled(plan.inputs.features.vision),
-      vision_rank(plan.inputs.features.vision_rank), use_cuda_graph(plan.inputs.use_cuda_graph),
-      causal_scoring(plan.inputs.causal_scoring),
+      round_columns(plan.inputs.round_columns), proposal_head(plan.inputs.proposal_head),
+      vision_enabled(plan.inputs.features.vision), vision_rank(plan.inputs.features.vision_rank),
+      use_cuda_graph(plan.inputs.use_cuda_graph),
       kv_payload_bytes(plan.persistent.kv_payload_bytes),
       graph_allowance_bytes(plan.graph_allowance_bytes), workspace_plan(plan.workspace),
       elastic_arena(make_elastic_arena(plan, plan.persistent, device_in.device)),
@@ -126,8 +113,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       workspace_storage(plan.workspace.rank_capacity(0, plan.inputs.features.vision_rank),
                         tensor_parallel_zero_fill(plan)),
       work(DeviceSpan{workspace_storage.base(), plan.workspace.general_capacity}),
-      continuation_states(continuation_capacity), continuation_slots(continuation_capacity),
-      shared_prefix_states(shared_prefix_capacity), shared_prefix_slots(shared_prefix_capacity),
       round_host(plan.inputs.causal_scoring
                      ? std::nullopt
                      : std::make_optional<PinnedHostBuffer>(sizeof(TokenId))),
@@ -147,11 +132,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                       ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::DFlashDecodeIngress) +
                                                              sizeof(qwen3_5::DFlashDecodeEgress) +
                                                              sizeof(qwen3_5::DFlashPrefillIngress))
-                      : std::nullopt),
-      context_source_ready_(device_in), context_completion_(device_in),
-      context_transfer_timers_{CudaEventTimer(device_in, device_in.transfer_stream),
-                               CudaEventTimer(device_in, device_in.transfer_stream),
-                               CudaEventTimer(device_in, device_in.transfer_stream)} {
+                      : std::nullopt) {
     if (&parameters != plan.inputs.parameters ||
         parameters.model.options() != plan.inputs.features) {
         throw std::invalid_argument("Program parameters do not match the frozen sequence plan");
@@ -166,83 +147,21 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     construct_tensor_parallel(plan, execution_in, peer_parameters_in);
     const DeviceSpan backing = persistent.alloc_bytes(plan.persistent.bytes, 256);
-    if (!plan.inputs.context_cache.max_private_continuations ||
-        !plan.inputs.context_cache.max_shared_prefixes) {
-        throw std::logic_error("Qwen3.5 context cache options are not normalized");
-    }
-    const std::uint64_t address_capacity64 =
-        static_cast<std::uint64_t>(*plan.inputs.context_cache.max_private_continuations) +
-        *plan.inputs.context_cache.max_shared_prefixes;
-    if (address_capacity64 == 0 || address_capacity64 > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::overflow_error("Qwen3.5 KV address-space capacity exceeds uint32");
-    }
-    // One unpublished descriptor is reserved for the single in-flight active-capture snapshot.
-    // Published private/shared address spaces remain bounded by P + S; the transaction slot lets a
-    // full shared catalog replace one entry without releasing the old checkpoint before the new
-    // snapshot has been prepared.
-    if (address_capacity64 == std::numeric_limits<std::uint32_t>::max()) {
-        throw std::overflow_error("Qwen3.5 KV transaction address capacity exceeds uint32");
-    }
-    const auto address_capacity      = static_cast<std::uint32_t>(address_capacity64 + 1U);
-    const auto logical_page_capacity = [&](const DeviceKVPagePool& pool) {
-        const HostKVPageLayout host_layout =
-            plan_host_kv_page_layout(pool.geometry(), pool.host_replicas());
-        const std::uint64_t host_pages =
-            plan.inputs.context_cache.host_kv_capacity_bytes / host_layout.page_stride;
-        const std::uint64_t total = static_cast<std::uint64_t>(pool.capacity_pages()) + host_pages;
-        if (total > std::numeric_limits<std::uint32_t>::max()) {
-            throw std::overflow_error("Qwen3.5 logical KV page capacity exceeds uint32");
-        }
-        return static_cast<std::uint32_t>(total);
-    };
-
-    decoder = std::make_unique<qwen3_5::DecoderState>(
+    decoder                  = std::make_unique<qwen3_5::DecoderState>(
         device.device, backing, plan.persistent.decoder,
         elastic_arena ? elastic_arena->span() : DeviceSpan{});
     state_images =
         std::make_unique<qwen3_5::StateImageDevicePool>(backing, plan.persistent.state_images);
     // Mirrors first: a mirrored pool's Host records hold both ranks' halves, so every Host layout
-    // and logical capacity below depends on them.
+    // and logical capacity of the store depends on them.
     if (peer) { attach_tensor_parallel_mirrors(); }
-    text_host_kv_page_stride =
-        plan_host_kv_page_layout(decoder->text_kv.page_pool().geometry(),
-                                 decoder->text_kv.page_pool().host_replicas())
-            .page_stride;
-    text_kv_pages = std::make_unique<LogicalKVPageStore>(
-        decoder->text_kv.page_pool(), logical_page_capacity(decoder->text_kv.page_pool()));
-    text_kv_addresses = std::make_unique<KVAddressSpaceStore>(
-        *text_kv_pages, decoder->text_kv.execution_tables(), address_capacity,
-        decoder->text_kv.execution_tables().logical_page_capacity());
-    require_host_tier_fits_ram(static_cast<std::uint64_t>(state_images->host_layout().image_bytes) *
-                                   plan.inputs.context_cache.host_state_slots,
-                               plan.inputs.context_cache.host_kv_capacity_bytes);
-    if (plan.inputs.context_cache.host_state_slots != 0) {
-        const std::uint64_t host_state_bytes =
-            static_cast<std::uint64_t>(state_images->host_layout().image_bytes) *
-            plan.inputs.context_cache.host_state_slots;
-        StartupPhaseScope host_state_phase(startup_observer, StartupPhase::HostStatePin,
-                                           StartupProgressUnit::Bytes, host_state_bytes);
-        host_state_images = std::make_unique<qwen3_5::HostStatePool>(
-            state_images->host_layout(), plan.inputs.context_cache.host_state_slots);
-        host_state_phase.complete(host_state_bytes, host_state_bytes);
+    {
+        qwen3_5::PagedKVCache* backend = backend_kv_cache();
+        open_stores({&decoder->text_kv.page_pool(), &decoder->text_kv.execution_tables()},
+                    backend != nullptr ? KVPool{&backend->page_pool(), &backend->execution_tables()}
+                                       : KVPool{},
+                    startup_observer);
     }
-    const std::uint64_t logical_state_capacity =
-        static_cast<std::uint64_t>(state_images->slot_count()) +
-        plan.inputs.context_cache.host_state_slots;
-    if (logical_state_capacity > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::overflow_error("Qwen3.5 logical StateImage capacity exceeds uint32");
-    }
-    state_store = std::make_unique<StateImageStore>(
-        *state_images, host_state_images.get(), static_cast<std::uint32_t>(logical_state_capacity));
-    pressure_private_owner_scratch_.resize(continuation_capacity);
-    pressure_shared_owner_scratch_.resize(shared_prefix_capacity);
-    pressure_private_drop_scratch_.resize(continuation_capacity);
-    const std::size_t pressure_checkpoint_capacity =
-        2U + context_cache.max_long_anchors_per_continuation.value_or(0U);
-    for (auto& dropped : pressure_private_drop_scratch_) {
-        dropped.reserve(pressure_checkpoint_capacity);
-    }
-    pressure_state_scratch_.reserve(static_cast<std::size_t>(logical_state_capacity));
     if (plan.persistent.replay_records) {
         replay_records.emplace(backing, *plan.persistent.replay_records);
         replay_fold.emplace(*replay_records, state_images->linear().all_layers_view());
@@ -322,55 +241,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (dflash.has_value() != plan.inputs.features.dflash2()) {
         throw std::logic_error("DFlash state does not match the frozen sequence plan");
     }
-    if (qwen3_5::PagedKVCache* backend = backend_kv_cache()) {
-        backend_host_kv_page_stride = plan_host_kv_page_layout(backend->page_pool().geometry(),
-                                                               backend->page_pool().host_replicas())
-                                          .page_stride;
-        backend_kv_pages = std::make_unique<LogicalKVPageStore>(
-            backend->page_pool(), logical_page_capacity(backend->page_pool()));
-        backend_kv_addresses = std::make_unique<KVAddressSpaceStore>(
-            *backend_kv_pages, backend->execution_tables(), address_capacity,
-            backend->execution_tables().logical_page_capacity());
-    }
-    pressure_text_page_scratch_.resize(text_kv_pages->capacity());
-    pressure_text_selected_pages_.reserve(text_kv_pages->capacity());
-    if (backend_kv_pages) {
-        pressure_backend_page_scratch_.resize(backend_kv_pages->capacity());
-        pressure_backend_selected_pages_.reserve(backend_kv_pages->capacity());
-    }
-    if (plan.inputs.context_cache.host_kv_capacity_bytes != 0) {
-        std::vector<HostKVPageLayout> layouts;
-        layouts.push_back(plan_host_kv_page_layout(decoder->text_kv.page_pool().geometry(),
-                                                   decoder->text_kv.page_pool().host_replicas()));
-        if (const qwen3_5::PagedKVCache* backend = backend_kv_cache()) {
-            HostKVPageLayout backend_layout = plan_host_kv_page_layout(
-                backend->page_pool().geometry(), backend->page_pool().host_replicas());
-            if (backend_layout != layouts.front()) { layouts.push_back(std::move(backend_layout)); }
-        }
-        StartupPhaseScope host_kv_phase(
-            startup_observer, StartupPhase::HostKvPin, StartupProgressUnit::Bytes,
-            static_cast<std::uint64_t>(plan.inputs.context_cache.host_kv_capacity_bytes));
-        host_kv_arena = std::make_unique<HostKVArena>(
-            plan.inputs.context_cache.host_kv_capacity_bytes,
-            std::span<const HostKVPageLayout>(layouts.data(), layouts.size()));
-        host_kv_phase.complete(
-            static_cast<std::uint64_t>(plan.inputs.context_cache.host_kv_capacity_bytes),
-            static_cast<std::uint64_t>(plan.inputs.context_cache.host_kv_capacity_bytes));
-        std::size_t minimum_stride = layouts.front().page_stride;
-        for (const HostKVPageLayout& layout : layouts) {
-            minimum_stride = std::min(minimum_stride, layout.page_stride);
-        }
-        const std::size_t extent_capacity =
-            plan.inputs.context_cache.host_kv_capacity_bytes / minimum_stride;
-        if (extent_capacity > std::numeric_limits<std::uint32_t>::max()) {
-            throw std::overflow_error("Qwen3.5 Host KV extent capacity exceeds uint32");
-        }
-        if (extent_capacity != 0) {
-            host_kv_extents = std::make_unique<HostKVExtentStore>(
-                *host_kv_arena, static_cast<std::uint32_t>(extent_capacity));
-        }
-    }
-
     io = qwen3_5::RoundState(backing, plan.persistent.round);
     if (io.mtp.has_value() != (speculative_backend == SpeculativeBackend::Mtp)) {
         throw std::logic_error("round-state MTP extension does not match the sequence plan");
@@ -399,29 +269,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         sampling_config = plan.persistent.sampling_config->bind(backing);
     }
     if (plan.persistent.grammar_masks) {
-        // Structured output: the pinned twin of the lane slots, then one staged prefill config
-        // per lane (program/grammar_masks.cpp).
-        grammar_masks_device = plan.persistent.grammar_masks->bind(backing);
-        grammar_masks_host.emplace(grammar_staged_config_offset(grammar_masks_device.bytes()) +
-                                   kMaximumConcurrency * sizeof(ops::SamplingConfig));
+        grammar_masks.bind_slots(plan.persistent.grammar_masks->bind(backing));
     }
     if (plan.persistent.script_mask) {
-        script_mask_device = plan.persistent.script_mask->bind(backing);
+        grammar_masks.bind_script(plan.persistent.script_mask->bind(backing));
     }
-    active_continuations.fill(continuation_capacity);
-    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) { lane_epochs[lane] = 1; }
-    for (std::uint32_t index = 0; index < continuation_capacity; ++index) {
-        SequenceState& sequence = continuation_states[index];
-        sequence.ledger.reserve(static_cast<std::size_t>(capacity) + 1ULL);
-        sequence.prefix_identity.reserve(static_cast<std::size_t>(capacity) + 1ULL);
-        sequence.prefix_digests.reserve(static_cast<std::size_t>(capacity) + 1ULL);
-        sequence.long_anchors.reserve(context_cache.max_long_anchors_per_continuation.value_or(0));
-        // One retained shared resume source can coexist with every fixed per-request candidate.
-        sequence.shared_prefix_references.reserve(8U);
-    }
-    materialization_ledger_.reserve(static_cast<std::size_t>(capacity) + 1ULL);
-    materialization_identity_.reserve(static_cast<std::size_t>(capacity) + 1ULL);
-    materialization_prefix_digests_.reserve(static_cast<std::size_t>(capacity) + 1ULL);
 
     set_device_i32(io.text_kv_table_row, 0);
     if (!causal_scoring) { set_device_i32(io.backend_kv_table_row, 0); }
@@ -829,36 +681,6 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
     }
 }
 
-void ProgramImpl::start_context_transfer_timer(runtime::ContextResourceClass resource) {
-    context_transfer_timers_[context_resource_index(resource)].start();
-}
-
-void ProgramImpl::stop_context_transfer_timer(runtime::ContextResourceClass resource) {
-    context_transfer_timers_[context_resource_index(resource)].record_stop();
-}
-
-runtime::ContextTransferObservation ProgramImpl::context_transfer_observation(
-    runtime::ContextResourceClass resource, runtime::ContextTransferDirection direction,
-    TransferWork work, std::uint32_t page_count, std::uint64_t state_images) const {
-    const double elapsed_ns =
-        static_cast<double>(
-            context_transfer_timers_[context_resource_index(resource)].elapsed_ms()) *
-        1'000'000.0;
-    const std::uint64_t measured_ns =
-        elapsed_ns >= static_cast<double>(std::numeric_limits<std::uint64_t>::max())
-            ? std::numeric_limits<std::uint64_t>::max()
-            : std::max<std::uint64_t>(1, static_cast<std::uint64_t>(elapsed_ns + 0.5));
-    return runtime::ContextTransferObservation{
-        .resource  = resource,
-        .direction = direction,
-        .units =
-            resource == runtime::ContextResourceClass::State ? state_images : work.payload_bytes,
-        .page_count = page_count,
-        .work       = work,
-        .elapsed_ns = measured_ns,
-    };
-}
-
 MemorySummary ProgramImpl::memory_summary() const noexcept {
     MemorySummary out;
     out.device          = device.device;
@@ -943,5 +765,8 @@ void ProgramImpl::reset_memory_peaks() noexcept {
     }
 }
 
+bool ProgramImpl::sampling_bypass_hooks() const noexcept {
+    return validation && validation->bypasses_sampling();
+}
 
 } // namespace ninfer::models::qwen3_5::detail

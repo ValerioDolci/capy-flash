@@ -15,7 +15,10 @@
 // tokens,
 //    each bounded by the drafts it verifies, so a row that accepts nothing still drafts beside one
 //    that accepts, and rows that verify none do not; a probe waits for the row that drafted last;
-//    a round of fewer drafts never lowers the mean of a row that accepted them all.
+//    a round of fewer drafts never lowers the mean of a row that accepted them all;
+// 6. what an adaptive round weighs its drafts with: a token at the time of the lane's better step,
+//    a column at the table's price times the rounds' scale; and its block: the long one while the
+//    lane's last rounds accepted many drafts.
 
 #include "models/glimmer/program/drafter_choice.h"
 
@@ -197,6 +200,38 @@ int main() {
             require(near(good.mean(), before), "three drafts of three lower a mean of 5");
             good.observe(2, 3);
             require(good.mean() < before, "two drafts of three do not lower it");
+        }
+        {
+            StepCosts costs;
+            require(near(costs.column_ms(shortest), kCosts.front().column) &&
+                        near(costs.column_ms(longest), kCosts.back().column),
+                    "an unmeasured column costs the table's");
+            costs.calibrate(StepKind::Round, shortest, 2.0 * kCosts.front().round);
+            costs.calibrate(StepKind::Ordinary, shortest, kCosts.front().step);
+            require(near(costs.column_ms(shortest), 2.0 * kCosts.front().column),
+                    "a column does not follow the scale of the rounds");
+            DrafterChoice good, bad;
+            for (int i = 0; i < 400; ++i) {
+                good.observe(7);
+                bad.observe(0);
+            }
+            require(near(good.price(shortest, costs).token_ms,
+                         costs.ms(StepKind::Round, shortest) / (1.0 + good.mean())) &&
+                        near(bad.price(shortest, costs).token_ms,
+                             costs.ms(StepKind::Ordinary, shortest)) &&
+                        near(good.price(shortest, costs).column_ms, costs.column_ms(shortest)),
+                    "a round's drafts are not weighed at the time of the lane's better step");
+        }
+        {
+            DrafterChoice lane;
+            require(lane.deep(), "a request starts with the long block");
+            for (int i = 0; i < 3; ++i) { lane.observe(1); }
+            require(!lane.deep(), "a few poor rounds take the short block");
+            for (int i = 0; i < 4; ++i) { lane.observe(7); }
+            require(lane.deep(), "a few good rounds take the long block again");
+            const DrafterChoice before = lane;
+            lane.observe(2, 2);
+            require(lane.deep() == before.deep(), "all of a short extent does not end the block");
         }
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());

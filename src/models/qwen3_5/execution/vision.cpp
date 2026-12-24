@@ -5,17 +5,13 @@
 #include "core/layout.h"
 #include "core/nvtx.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "models/vision/encoder_block.h"
 #include "ninfer/ops/add_bias.h"
 #include "ninfer/ops/gelu.h"
-#include "ninfer/ops/layer_norm.h"
 #include "ninfer/ops/linear.h"
-#include "ninfer/ops/residual_add.h"
-#include "ninfer/ops/rope.h"
-#include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/vision_pos_embed.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -27,6 +23,15 @@
 
 namespace ninfer::models::qwen3_5::execution {
 namespace {
+
+constexpr vision::EncoderBlockSpec kBlock{
+    .norm       = vision::EncoderNorm::Layer,
+    .projection = vision::EncoderProjection::PolicyThenBias,
+    .rope       = vision::EncoderRope::RotateHalf,
+    .activation = vision::EncoderActivation::GeluTanh,
+    .residual   = vision::EncoderResidual::Plain,
+};
+constexpr float kNormEps = 1.0e-6F;
 
 std::size_t checked_mul(std::size_t a, std::size_t b, const char* label) {
     if (b != 0 && a > std::numeric_limits<std::size_t>::max() / b) {
@@ -41,11 +46,8 @@ struct VisionWorkspaceLayout {
     TensorRegion pos_weights;
     TensorRegion x;
     TensorRegion patch_bf16;
-    TensorRegion attended;
     TensorRegion qkv;
     TensorRegion attention_norm;
-    TensorRegion projected;
-    TensorRegion mlp_down;
     TensorRegion mlp_up;
     TensorRegion mlp_norm;
     TensorRegion normalized;
@@ -135,12 +137,8 @@ VisionWorkspaceLayout build_workspace_layout(const VisionConfig& config,
             out.qkv = add(DType::BF16, {3 * dimension(config.hidden_size), patches}, "vision QKV");
             out.attention_norm     = add(DType::BF16, {dimension(config.hidden_size), patches},
                                          "vision attention norm/attended");
-            out.attended           = out.attention_norm;
             out.qkv_scratch        = scratch(qkv_bytes, "QKV scratch");
             out.projection_scratch = scratch(projection_bytes, "attention output scratch");
-            out.projected =
-                alias_tensor(out.qkv, DType::BF16, {dimension(config.hidden_size), patches},
-                             "attention projection output");
         }
         {
             auto mlp_scope = builder.scope();
@@ -148,7 +146,6 @@ VisionWorkspaceLayout build_workspace_layout(const VisionConfig& config,
                 add(DType::BF16, {dimension(config.intermediate_size), patches}, "vision MLP up");
             out.mlp_norm =
                 add(DType::BF16, {dimension(config.hidden_size), patches}, "vision MLP norm/down");
-            out.mlp_down     = out.mlp_norm;
             out.up_scratch   = scratch(up_bytes, "MLP up scratch");
             out.down_scratch = scratch(down_bytes, "MLP down scratch");
         }
@@ -283,79 +280,48 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             {dimension(config_.hidden_size), dimension(config_.num_position_embeddings)});
         ops::vision_pos_embed_add(position_table, pos_indices, pos_weights, x, stream);
     }
+    const vision::EncoderBlockGeometry geometry{
+        .width      = dimension(config_.hidden_size),
+        .heads      = dimension(config_.num_heads),
+        .mlp_width  = dimension(config_.intermediate_size),
+        .norm_eps   = kNormEps,
+        .rope_theta = 10'000.0F,
+    };
+    const auto linear = [&](const LinearParameters& p, const Tensor& bias,
+                            const LayoutRegion& region) {
+        return vision::EncoderLinearOperands{
+            .weight = p.weight, .bias = bias, .policy = p.policy, .scratch = region.bind(backing)};
+    };
+    const Tensor qkv      = layout.qkv.bind(backing);
+    Tensor attention_norm = layout.attention_norm.bind(backing);
+    const Tensor mlp_up   = layout.mlp_up.bind(backing);
+    Tensor mlp_norm       = layout.mlp_norm.bind(backing);
+    const vision::AttentionRun frames{0, patches, control.segment_length};
     for (std::size_t layer = 0; layer < parameters_.layers.size(); ++layer) {
         nvtx::ScopedRange layer_range(nvtx::Name::VisionLayer, nvtx::Category::Vision,
                                       static_cast<std::uint64_t>(layer));
         const auto& block = parameters_.layers[layer];
-        {
-            nvtx::ScopedRange attention_range(nvtx::Name::VisionAttention,
-                                              nvtx::Category::Attention,
-                                              static_cast<std::uint64_t>(layer));
-            Tensor attended = layout.attended.bind(backing);
-            {
-                Tensor qkv = layout.qkv.bind(backing);
-                {
-                    Tensor h = layout.attention_norm.bind(backing);
-                    ops::layer_norm(x, block.norm1.weight, block.norm1.bias, 1.0e-6F, h, stream);
-                    project(h, block.qkv, qkv, layout.qkv_scratch);
-                }
-                ops::add_bias(block.qkv_bias, qkv, stream);
-                const std::int32_t plane      = dimension(config_.hidden_size);
-                const std::size_t plane_bytes = static_cast<std::size_t>(plane) * 2;
-                Tensor q(qkv.data, DType::BF16,
-                         {dimension(config_.hidden_size / config_.num_heads),
-                          dimension(config_.num_heads), patches});
-                Tensor k(static_cast<unsigned char*>(qkv.data) + plane_bytes, DType::BF16,
-                         {dimension(config_.hidden_size / config_.num_heads),
-                          dimension(config_.num_heads), patches});
-                Tensor v(static_cast<unsigned char*>(qkv.data) + 2 * plane_bytes, DType::BF16,
-                         {dimension(config_.hidden_size / config_.num_heads),
-                          dimension(config_.num_heads), patches});
-                q.nb[2] = qkv.nb[1];
-                k.nb[2] = qkv.nb[1];
-                v.nb[2] = qkv.nb[1];
-                ops::rope(position_ids, dimension(config_.hidden_size / config_.num_heads),
-                          10'000.0F, q, k, stream);
-                Tensor attended_heads =
-                    attended.view({dimension(config_.hidden_size / config_.num_heads),
-                                   dimension(config_.num_heads), patches});
-                ops::packed_softmax_attention(
-                    q, k, v,
-                    {dimension(config_.hidden_size / config_.num_heads),
-                     dimension(config_.num_heads), dimension(config_.num_heads)},
-                    static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.hidden_size /
-                                                                           config_.num_heads))),
-                    control.segment_length, attended_heads, stream);
-            }
-            Tensor projected = layout.projected.bind(backing);
-            project(attended, block.output, projected, layout.projection_scratch);
-            ops::add_bias(block.output_bias, projected, stream);
-            ops::residual_add(projected, x, stream);
-        }
-        {
-            nvtx::ScopedRange mlp_range(nvtx::Name::VisionMlp, nvtx::Category::PostMixer,
-                                        static_cast<std::uint64_t>(layer));
-            Tensor down = layout.mlp_down.bind(backing);
-            Tensor up   = layout.mlp_up.bind(backing);
-            {
-                Tensor h = layout.mlp_norm.bind(backing);
-                ops::layer_norm(x, block.norm2.weight, block.norm2.bias, 1.0e-6F, h, stream);
-                project(h, block.fc1, up, layout.up_scratch);
-            }
-            ops::add_bias(block.fc1_bias, up, stream);
-            ops::gelu(up, ops::GeluMode::Tanh, stream);
-            project(up, block.fc2, down, layout.down_scratch);
-            ops::add_bias(block.fc2_bias, down, stream);
-            ops::residual_add(down, x, stream);
-        }
+        vision::encoder_attention<kBlock>(
+            geometry,
+            {.norm   = {block.norm1.weight, block.norm1.bias},
+             .qkv    = linear(block.qkv, block.qkv_bias, layout.qkv_scratch),
+             .output = linear(block.output, block.output_bias, layout.projection_scratch)},
+            position_ids, {&frames, 1}, x, attention_norm, qkv.data, layer, stream);
+        vision::encoder_mlp<kBlock>(
+            geometry,
+            {.norm = {block.norm2.weight, block.norm2.bias},
+             .up   = linear(block.fc1, block.fc1_bias, layout.up_scratch),
+             .down = linear(block.fc2, block.fc2_bias, layout.down_scratch)},
+            x, mlp_norm, mlp_up.data, layer, stream);
     }
 
     {
         nvtx::ScopedRange merge_range(nvtx::Name::VisionMerge, nvtx::Category::Vision,
                                       static_cast<std::uint64_t>(tokens64));
         Tensor normalized = layout.normalized.bind(backing);
-        ops::layer_norm(x, parameters_.merger_norm.weight, parameters_.merger_norm.bias, 1.0e-6F,
-                        normalized, stream);
+        vision::encoder_norm<kBlock>(x,
+                                     {parameters_.merger_norm.weight, parameters_.merger_norm.bias},
+                                     kNormEps, normalized, stream);
         Tensor merged = normalized.view({dimension(config_.merger_width()), tokens});
         Tensor hidden = layout.merger_hidden.bind(backing);
         project(merged, parameters_.merger_fc1, hidden, layout.merger_first_scratch);

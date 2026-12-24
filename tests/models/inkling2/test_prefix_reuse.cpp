@@ -14,6 +14,9 @@
 //   (ii)  anchor:   request 3 = request 1's prompt + a different continuation (the client's
 //                   re-rendered assistant turn without the reasoning) + a tail
 //   (iii) no common prefix: an unrelated request evicts the resident sequence and starts from root
+//   (iv)  the same prompt again, greedy and sampled, also after an answer of one token: it starts
+//         at the prompt's end with the bits of the first time, so it generates the cold tokens
+//         whatever the blocks (on an Engine of its own, blocks of 1024)
 //
 // With --spec K the Program decodes by speculative rounds with the artifact's drafter (--spec mtp
 // --draft-tokens K; with --dflash2 1 its DFlash2 drafter, --spec dflash2; with --auto 1 both,
@@ -84,10 +87,13 @@ struct Turn {
     double prefill_seconds = 0.0;
 };
 
-Turn run(Engine& engine, const std::vector<TokenId>& prompt, bool allow_reuse, const char* label) {
+// With `seed` the answer is sampled at temperature 1.
+Turn run(Engine& engine, const std::vector<TokenId>& prompt, bool allow_reuse, const char* label,
+         std::uint32_t output = 64, std::optional<std::uint64_t> seed = std::nullopt) {
     RequestOptions options;
-    options.execution.sampling.temperature    = 0.0F;
-    options.execution.requested_output_tokens = 64;
+    options.execution.sampling.temperature    = seed ? 1.0F : 0.0F;
+    options.execution.sampling.seed           = seed;
+    options.execution.requested_output_tokens = output;
     options.execution.allow_prefix_reuse      = allow_reuse;
     GenerationResult result =
         engine.generate(engine.prepare_tokens(prompt), std::move(options), nullptr);
@@ -100,6 +106,37 @@ Turn run(Engine& engine, const std::vector<TokenId>& prompt, bool allow_reuse, c
                 label, prompt.size(), out.reused, prompt.size() - out.reused,
                 static_cast<int>(out.path), out.generated.size(), out.prefill_seconds);
     return out;
+}
+
+void asked_again(Engine& engine) {
+    std::string text;
+    for (int i = 0; i < 90; ++i) {
+        text += "Entry " + std::to_string(i) + ": item " + std::to_string(i * 37 % 97) +
+                " moved to shelf " + std::to_string(i * 53 % 89) + ".\n";
+    }
+    const std::vector<TokenId> prompt =
+        chat(engine, text + "On which shelves are the first three items?");
+    const auto at_end = [&](const Turn& turn, PrefixReusePath path, const Turn& cold,
+                            const std::string& what) {
+        check(turn.path == path && turn.reused == prompt.size() - 1U,
+              "(iv) " + what + " starts at the prompt's end (" +
+                  std::to_string(prompt.size() - 1U) + " tokens)");
+        check(turn.generated == cold.generated, "(iv) " + what + " generates the cold tokens");
+    };
+    const Turn cold     = run(engine, prompt, false, "cold"),
+               dice     = run(engine, prompt, false, "sampled cold", 64, 7),
+               dice_two = run(engine, prompt, false, "sampled cold", 64, 8);
+    check(dice.generated != dice_two.generated, "(iv) the seeds draw other tokens");
+    (void)run(engine, prompt, true, "one token", 1);
+    at_end(run(engine, prompt, true, "after one"), PrefixReusePath::PrivateEndpoint, cold,
+           "after an answer of one token");
+    at_end(run(engine, prompt, true, "again"), PrefixReusePath::PrivateLongAnchor, cold, "again");
+    at_end(run(engine, prompt, true, "sampled", 64, 7), PrefixReusePath::PrivateLongAnchor, dice,
+           "sampled after greedy");
+    at_end(run(engine, prompt, true, "sampled", 64, 8), PrefixReusePath::PrivateLongAnchor,
+           dice_two, "another seed");
+    at_end(run(engine, prompt, true, "again"), PrefixReusePath::PrivateLongAnchor, cold,
+           "greedy after sampled");
 }
 
 } // namespace
@@ -165,6 +202,12 @@ int main(int argc, char** argv) {
         options.speculative.draft_tokens = draft_tokens;
     }
     strict_bits = prefill_chunk == 1;
+    {
+        EngineOptions wide = options;
+        wide.prefill_chunk = 1024;
+        Engine engine(wide);
+        asked_again(engine);
+    }
     Engine engine(options);
 
     const std::vector<TokenId> p1 = chat(engine, "Explain in two sentences why the sky is blue.");

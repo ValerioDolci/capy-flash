@@ -136,11 +136,19 @@ struct ForwardState {
                         M5RoutedExperts::workspace_bytes(g, last));
 }
 
-// The routed stream R of one rank and its two events (created on the rank's device).
+// A pass of prompt chunks overlaps its exchanges (Forward::run_pass) up to this many chunks of up
+// to this many columns: chunk i's X0 and X2 take lane i of the split all-reduce, its X1 lane
+// kPassOverlapChunks + i.
+inline constexpr std::size_t kPassOverlapChunks   = 2;
+inline constexpr std::int32_t kPassOverlapColumns = 16384;
+
+// The routed stream R of one rank and its events (created on the rank's device).
 struct RoutedStream {
     cudaStream_t stream        = nullptr;
     cudaEvent_t shortcut_ready = nullptr; // recorded on M after the shortcut read
     cudaEvent_t routed_ready   = nullptr; // recorded on R after the routed partial
+    // routed_ready of each chunk of a pass whose exchanges overlap (Forward::run_pass).
+    std::array<cudaEvent_t, kPassOverlapChunks> pass_ready{};
 };
 
 // One rank's operands. `config` is the rank's geometry (shard_text_config at tp 2). At tp 2 the
@@ -164,6 +172,34 @@ struct ForwardCollectives {
     const ExecutionContext* execution = nullptr;
     const ops::PeerEvents* events     = nullptr;
 };
+
+// At tp 2 a prompt chunk of at least this many columns over at least this many visible keys splits
+// the DSA selection, which both ranks need whole and which grows with the visible keys: each rank
+// selects for half the columns and the halves are exchanged (ops::allgather_halves). A column's
+// selection depends on that column alone, so it is the one the whole chunk's call makes.
+inline constexpr std::int32_t kSplitSelectionColumns = 1024;
+inline constexpr std::uint32_t kSplitSelectionKeys   = 16384;
+
+// Bytes per column of the widest all-reduce of a prompt chunk, BF16 [H,T] or the FP32 [L,T] routed
+// partial: what a HostExchange's one-call buffers are sized for (host_exchange_capacity). A chunk
+// whose half selection, I32 [top_k, T/2], does not fit in them is not split.
+[[nodiscard]] constexpr std::size_t exchange_column_bytes(const TextConfig& config) noexcept {
+    return std::max(static_cast<std::size_t>(config.hidden_size) * sizeof(std::uint16_t),
+                    static_cast<std::size_t>(config.expert_latent) * sizeof(float));
+}
+
+// One prompt chunk of a pass (Forward::run_pass): each rank's columns, ids I32 [T] and x_final
+// BF16 [H,T].
+struct PassChunk {
+    std::array<ForwardColumns, 2> columns;
+    std::array<Tensor, 2> ids, x_final;
+};
+
+// Bytes of M's arena each chunk of a pass after the first adds, for chunks of up to `columns`
+// columns: its own operands (TextContext::prefill_chunk) and what stays live between its blocks
+// (run_pass, at tp 2 with overlapped exchanges).
+[[nodiscard]] std::size_t prompt_pass_chunk_bytes(const TextConfig& config, std::int32_t columns,
+                                                  int tp);
 
 template <class Arena>
 class Forward {
@@ -189,6 +225,17 @@ public:
 
     // One device.
     void run(const Tensor& ids, Tensor& x_final);
+
+    // Consecutive prompt chunks, block by block: each block runs every chunk in order before the
+    // next block does. Every call has the operands and the width it has when the chunks run one
+    // after the other with run() (a chunk's K/V and GDP state at a block depend on the earlier
+    // chunks' at that block only), so the results are the same, and an expert backend that copies a
+    // layer's experts for a call copies them once for all the chunks.
+    // At tp 2 with the split all-reduce (ops::allreduce_sum_split_available) a block runs in three
+    // parts, each for every chunk before the next part: the mixer, the FFN, the join. A chunk's X0
+    // moves while the other chunks' mixers compute, its X2 and X1 while their FFNs do; the next
+    // part of the chunk that reads the sum waits for it on M. Same Ops, same operands, same bits.
+    void run_pass(std::span<PassChunk> chunks);
 
 private:
     // ---- Operands and arenas (forward/core.h) -------------------------------------------------
@@ -259,8 +306,11 @@ private:
                       const Tensor& destination);
 
     // At tp 2 one BF16 all-reduce of `x` (the ranks' row-parallel partials) on M; nothing at one
-    // device.
+    // device. In a pass with overlapped exchanges it begins on the chunk's lane, and settle()
+    // completes it before the chunk's next part.
     void exchange(RankTensors& x, const RankTensors& staging);
+    void settle();
+    [[nodiscard]] bool overlaps(std::span<const PassChunk> chunks) const;
 
     // Rank r's intermediate `name` of block b to the taps that want it (ForwardTaps), read on
     // the stream that wrote it (`routed`: R).
@@ -330,12 +380,24 @@ private:
     };
 
     Buffers buffers();
+    // The first `columns` columns of every buffer.
+    [[nodiscard]] Buffers narrow(const Buffers& buffers, std::int32_t columns) const;
+    // Block b in its three parts: the residual step, the routed experts on R and the mixer with X0;
+    // the FFN read and the shared expert or dense FFN with X2, then the wait for R and X1; the
+    // latent norm and the up projection of the routed experts' sum.
     void run_block(std::size_t b, Residual& residual, Buffers& buffers);
+    void mixer_part(std::size_t b, Residual& residual, Buffers& buffers);
+    void ffn_part(std::size_t b, Residual& residual, Buffers& buffers);
+    void join_part(std::size_t b, Residual& residual, Buffers& buffers);
     void gdp_mixer(std::size_t b, const RankTensors& x, RankTensors& u, const RankTensors& staging);
     void dsa_mixer(std::size_t b, const RankTensors& x, RankTensors& u, const RankTensors& staging);
+    // Whether each rank selects the keys of half the chunk's columns (kSplitSelectionColumns).
+    [[nodiscard]] bool splits_selection() const;
     // R1-R2 on R: router and latent down projection of the shortcut, the routed partial.
     void moe_routed(std::size_t b, Buffers& buffers);
-    // The join on M: X1 at tp 2, the latent norm and the up projection into buffers.routed.
+    // The join on M: the wait for R and X1 at tp 2 (begun on the chunk's lane in a pass with
+    // overlapped exchanges); then the latent norm and the up projection into buffers.routed.
+    void moe_exchange(std::size_t b, Buffers& buffers);
     void moe_join(std::size_t b, Buffers& buffers);
     // tp 2: tells each rank's expert backend that MoE block b's routed all-reduce (X1) is
     // enqueued on M (M5RoutedExperts::exchanged).
@@ -351,6 +413,13 @@ private:
     ForwardCollectives tp_;
     std::int32_t first_ = 1;
     std::int32_t last_  = 1;
+    int lane_           = -1; // the lane of the chunk's split exchanges; -1: one-call exchanges
+    // Begun exchanges of each chunk: X0 or X2 (lane i), X1 (partial_lane(i)).
+    std::array<bool, kPassOverlapChunks> open_{}, partial_open_{};
+
+    [[nodiscard]] static constexpr int partial_lane(int lane) {
+        return lane + static_cast<int>(kPassOverlapChunks);
+    }
 };
 
 extern template class Forward<WorkspaceArena>;

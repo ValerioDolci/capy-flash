@@ -58,8 +58,7 @@ bool valid_tool_name(std::string_view name) {
 
 OutputParser::OutputParser(const Tokenizer& tokenizer,
                            std::vector<std::string> filtered_out_tool_names)
-    : tokenizer_(&tokenizer), filtered_out_tool_names_(std::move(filtered_out_tool_names)),
-      text_(tokenizer) {
+    : tokenizer_(&tokenizer), filtered_out_tool_names_(std::move(filtered_out_tool_names)) {
     ids_.bos          = tokenizer.bos_id();
     ids_.eos          = tokenizer.eos_id();
     ids_.think        = tokenizer.require_special_token("[THINK]");
@@ -74,16 +73,6 @@ OutputParser::OutputParser(const Tokenizer& tokenizer,
     ids_.settings     = tokenizer.require_special_token("[MODEL_SETTINGS]");
 }
 
-void OutputParser::append(std::vector<OutputDelta>& deltas, OutputChannel channel,
-                          std::string text) {
-    if (text.empty()) { return; }
-    if (!deltas.empty() && deltas.back().channel == channel) {
-        deltas.back().text += text;
-    } else {
-        deltas.push_back(OutputDelta{.channel = channel, .text = std::move(text)});
-    }
-}
-
 void OutputParser::content_text(std::vector<OutputDelta>& deltas, std::string text) {
     if (text.empty()) { return; }
     if (!content_seen_) {
@@ -96,7 +85,7 @@ void OutputParser::content_text(std::vector<OutputDelta>& deltas, std::string te
         held_space_   = {};
         content_seen_ = true;
     }
-    append(deltas, OutputChannel::Content, std::move(text));
+    append_delta(deltas, OutputChannel::Content, std::move(text));
 }
 
 void OutputParser::reasoning_text(std::vector<OutputDelta>& deltas, std::string text) {
@@ -107,7 +96,7 @@ void OutputParser::reasoning_text(std::vector<OutputDelta>& deltas, std::string 
     const std::size_t cut   = begin == end ? 0 : end;
     reasoning_space_        = combined.substr(cut);
     combined.resize(cut);
-    append(deltas, OutputChannel::Reasoning, std::move(combined));
+    append_delta(deltas, OutputChannel::Reasoning, std::move(combined));
 }
 
 void OutputParser::flush_text(std::vector<OutputDelta>& deltas) {
@@ -142,7 +131,7 @@ void OutputParser::close_call(std::vector<OutputDelta>& deltas, ToolCallRegionEn
         }
         std::string text = valid_utf8(name_ + arguments_);
         if (!text.empty()) { content_seen_ = true; }
-        append(deltas, OutputChannel::Content, std::move(text));
+        append_delta(deltas, OutputChannel::Content, std::move(text));
     };
     if (end == ToolCallRegionEnd::Cut) {
         fallback(ToolCallParseFallbackReason::MalformedStructure);
@@ -215,15 +204,15 @@ OutputStep OutputParser::push(int token) {
         if (state_ == State::ToolName) { state_ = State::ToolCallId; }
         return step;
     }
-    const DecodedTokenView decoded = tokenizer_->decoded_token(token);
+    const text::DecodedTokenView decoded = tokenizer_->decoded_token(token);
     if (decoded.special) { return step; } // other control tokens carry no text
     switch (state_) {
     case State::Content:
-        content_text(step.deltas, text_.push_bytes(decoded.bytes));
+        content_text(step.deltas, text_.push(decoded.bytes));
         break;
     case State::Reasoning:
         ++reasoning_tokens_;
-        reasoning_text(step.deltas, text_.push_bytes(decoded.bytes));
+        reasoning_text(step.deltas, text_.push(decoded.bytes));
         break;
     case State::ToolName: {
         const std::size_t brace = decoded.bytes.find('{');
@@ -255,7 +244,7 @@ OutputTerminal OutputParser::finish(ToolCallRegionEnd end) {
         flush_text(terminal.deltas);
     }
     if (!diagnostics_.marker_seen) {
-        append(terminal.deltas, OutputChannel::Content, std::move(held_space_));
+        append_delta(terminal.deltas, OutputChannel::Content, std::move(held_space_));
     }
     held_space_.clear();
     reasoning_space_.clear();

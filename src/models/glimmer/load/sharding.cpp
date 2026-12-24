@@ -102,6 +102,7 @@ LogicalShard shard_rule(std::string_view name, const artifact::Shape& shape, con
     const bool codebook = name == "dflash2/candidate_selector/predecessor_codebook" ||
                           name == "dflash2/candidate_selector/successor_codebook";
     if (options.embedding_host && (embedding || codebook)) { return whole(ShardAxis::HostMapped); }
+    if (name.starts_with("vision/")) { return whole(ShardAxis::HostMapped); }
     const int tp = options.tp;
     if (tp == 1) { return {}; }
     if (name.starts_with("dflash2/")) { return dflash2_shard(name, shape, tp); }
@@ -125,6 +126,10 @@ LogicalShard shard_rule(std::string_view name, const artifact::Shape& shape, con
 void validate_tp(const LoadOptions& options) {
     if (options.tp < 1 || options.tp > static_cast<int>(artifact::kMaximumDevices)) {
         throw std::invalid_argument("tensor parallelism must be 1 or 2");
+    }
+    if (options.vision_rank < 0 || options.vision_rank >= options.tp ||
+        (!options.vision && options.vision_rank != 0)) {
+        throw std::invalid_argument("Glimmer vision rank must be one of the devices");
     }
 }
 
@@ -152,7 +157,7 @@ parent_placements(std::span<const PendingWeight> weights, std::size_t object_cou
 
 void install_shard_resolver(artifact::Binder& binder, std::span<const PendingWeight> weights,
                             const TextConfig& config, const LoadOptions& options) {
-    if (options.tp == 1 && !options.embedding_host) { return; }
+    if (options.tp == 1 && !options.embedding_host && !options.vision) { return; }
     artifact::install_shard_resolver(
         binder, options.tp,
         [&](std::size_t object_count, const artifact::GeometryLookup& geometry) {

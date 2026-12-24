@@ -369,15 +369,6 @@ bool has_markup(std::string_view text) {
            text.find(kInvokeOpen) != std::string_view::npos;
 }
 
-void append(std::vector<OutputDelta>& deltas, OutputChannel channel, std::string text) {
-    if (text.empty()) { return; }
-    if (!deltas.empty() && deltas.back().channel == channel) {
-        deltas.back().text += text;
-    } else {
-        deltas.push_back(OutputDelta{.channel = channel, .text = std::move(text)});
-    }
-}
-
 } // namespace
 
 void SharedText::append(std::string_view text) {
@@ -538,7 +529,7 @@ void OutputParser::parse_calls(std::vector<OutputDelta>& fallback, bool& emitted
             if (diagnostics_.fallback_reason == ToolCallParseFallbackReason::None) {
                 diagnostics_.fallback_reason = ToolCallParseFallbackReason::FilteredTool;
             }
-            append(fallback, OutputChannel::Content, std::string(calls[index].text));
+            append_delta(fallback, OutputChannel::Content, std::string(calls[index].text));
             continue;
         }
         tool_calls_.push_back(call);
@@ -556,9 +547,9 @@ void OutputParser::push(std::string_view text) {
     advance();
 }
 
-OutputStep OutputParser::emit() {
+std::vector<OutputDelta> OutputParser::emit() {
     if (finished_) { throw std::logic_error("Muse Glimmer output parser emitted after finish"); }
-    OutputStep step;
+    std::vector<OutputDelta> deltas;
     // vLLM parses the calls on the delta that completes a </atem:invoke>.
     const std::size_t overlap = kInvokeClose.size() - 1;
     const std::size_t window  = emitted_size_ >= overlap ? emitted_size_ - overlap : 0;
@@ -570,25 +561,25 @@ OutputStep OutputParser::emit() {
     const std::size_t reasoning = visible_size(Channel::Reasoning, true);
     const std::size_t content   = visible_size(Channel::Content, true);
     if (reasoning <= streamed_reasoning_ && content <= streamed_content_ && !emitted) {
-        return step;
+        return deltas;
     }
     if (reasoning > streamed_reasoning_) {
         std::string piece = visible(Channel::Reasoning, streamed_reasoning_);
         piece.resize(reasoning - streamed_reasoning_);
-        append(step.deltas, OutputChannel::Reasoning, std::move(piece));
+        append_delta(deltas, OutputChannel::Reasoning, std::move(piece));
     }
     if (content > streamed_content_) {
         std::string piece = visible(Channel::Content, streamed_content_);
         piece.resize(content - streamed_content_);
-        append(step.deltas, OutputChannel::Content, std::move(piece));
+        append_delta(deltas, OutputChannel::Content, std::move(piece));
     }
     // As vLLM's cursors, these follow the visible text, also back when it shrinks.
     streamed_reasoning_ = reasoning;
     streamed_content_   = content;
     for (OutputDelta& delta : fallback) {
-        append(step.deltas, delta.channel, std::move(delta.text));
+        append_delta(deltas, delta.channel, std::move(delta.text));
     }
-    return step;
+    return deltas;
 }
 
 OutputTerminal OutputParser::finish() {
@@ -602,16 +593,16 @@ OutputTerminal OutputParser::finish() {
     }
     const std::size_t reasoning = visible_size(Channel::Reasoning, false);
     if (reasoning > streamed_reasoning_) {
-        append(terminal.deltas, OutputChannel::Reasoning,
-               visible(Channel::Reasoning, streamed_reasoning_));
+        append_delta(terminal.deltas, OutputChannel::Reasoning,
+                     visible(Channel::Reasoning, streamed_reasoning_));
     }
     if (!header_seen_) {
         // Text without any header is content (vLLM's extract_tool_calls).
-        append(terminal.deltas, OutputChannel::Content,
-               std::string(text_.view().substr(std::min(streamed_content_, text_.size()))));
+        append_delta(terminal.deltas, OutputChannel::Content,
+                     std::string(text_.view().substr(std::min(streamed_content_, text_.size()))));
     } else if (visible_size(Channel::Content, false) > streamed_content_) {
-        append(terminal.deltas, OutputChannel::Content,
-               visible(Channel::Content, streamed_content_));
+        append_delta(terminal.deltas, OutputChannel::Content,
+                     visible(Channel::Content, streamed_content_));
     }
     terminal.tool_calls  = std::move(tool_calls_);
     terminal.diagnostics = diagnostics_;

@@ -4,8 +4,9 @@ add_subdirectory(artifact)
 add_subdirectory(text)
 add_subdirectory(media)
 add_subdirectory(ops)
-add_subdirectory(models)
 add_subdirectory(runtime)
+# After runtime: the model families add their Programs and instances to ninfer_engine.
+add_subdirectory(models)
 
 if(NINFER_BUILD_PRODUCT_SUPPORT)
   add_subdirectory(product)

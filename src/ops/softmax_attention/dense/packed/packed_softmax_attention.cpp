@@ -1,6 +1,7 @@
 #include "ninfer/ops/softmax_attention.h"
 
 #include "ops/softmax_attention/dense/packed/launch.h"
+#include "ops/softmax_attention/dense/packed/profile.h"
 
 #include <cmath>
 #include <cstdint>
@@ -10,17 +11,14 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr std::int32_t kHeads = 16;
-
 void require_profile(AttentionHeadGeometry geometry, float scale, const char* op) {
-    if (!valid_attention_head_geometry(geometry) ||
-        (geometry.head_dim != 72 && geometry.head_dim != 64 && geometry.head_dim != 128) ||
-        geometry.query_heads != kHeads || geometry.kv_heads != kHeads) {
+    float expected = 0.0F;
+    if (!valid_attention_head_geometry(geometry) || geometry.query_heads != kPackedAttentionHeads ||
+        geometry.kv_heads != kPackedAttentionHeads ||
+        !dispatch_packed_attention_head(
+            geometry.head_dim, [&]<int D>() { expected = PackedAttentionHead<D>::kScale; })) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
-    const float expected = geometry.head_dim == 64    ? 0.125f
-                           : geometry.head_dim == 128 ? 0.08838834764831844055f
-                                                      : 0.11785113019775792073f;
     if (!std::isfinite(scale) || std::abs(scale - expected) > 1.0e-7f) {
         throw std::invalid_argument(std::string(op) + ": scale must be 1/sqrt(head_dim)");
     }
@@ -28,13 +26,13 @@ void require_profile(AttentionHeadGeometry geometry, float scale, const char* op
 
 void require_qkv(const Tensor& tensor, std::int32_t head_dim, std::int32_t tokens, const char* op,
                  const char* name) {
-    if (tensor.dtype != DType::BF16 || tensor.ne[0] != head_dim || tensor.ne[1] != kHeads ||
-        tensor.ne[2] != tokens || tensor.ne[3] != 1) {
+    if (tensor.dtype != DType::BF16 || tensor.ne[0] != head_dim ||
+        tensor.ne[1] != kPackedAttentionHeads || tensor.ne[2] != tokens || tensor.ne[3] != 1) {
         throw std::invalid_argument(std::string(op) + ": invalid " + name + " shape");
     }
     constexpr std::int64_t elem = 2;
     if (tensor.nb[0] != elem || tensor.nb[1] != elem * head_dim ||
-        tensor.nb[2] < elem * head_dim * kHeads || (tensor.nb[2] % elem) != 0) {
+        tensor.nb[2] < elem * head_dim * kPackedAttentionHeads || (tensor.nb[2] % elem) != 0) {
         throw std::invalid_argument(std::string(op) + ": invalid " + name + " strides");
     }
     if (tensor.data == nullptr) {

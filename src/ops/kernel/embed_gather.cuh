@@ -192,28 +192,8 @@ __launch_bounds__(Threads) __global__
     }
 }
 
-__launch_bounds__(32) __global__
-    void embed_gather_q8_grouped_2048_kernel(const std::int32_t* ids, const std::uint8_t* codes,
-                                             const std::uint8_t* scales, __nv_bfloat16* out) {
-    const std::int32_t t   = static_cast<std::int32_t>(blockIdx.x) / kEmbedGatherQ8Groups;
-    const std::int32_t g   = static_cast<std::int32_t>(blockIdx.x) - t * kEmbedGatherQ8Groups;
-    const std::int32_t row = ids[t];
-    const std::int64_t group_index = static_cast<std::int64_t>(row) * kEmbedGatherQ8Groups + g;
-
-    int scale_bits = 0;
-    if (threadIdx.x == 0) {
-        scale_bits = static_cast<int>(scales[group_index * 2]) |
-                     (static_cast<int>(scales[group_index * 2 + 1]) << 8);
-    }
-    scale_bits        = __shfl_sync(0xffffffffu, scale_bits, 0);
-    const float scale = __half2float(__ushort_as_half(static_cast<std::uint16_t>(scale_bits)));
-    const auto code   = static_cast<std::int8_t>(
-        codes[group_index * kEmbedGatherQ8Group + static_cast<std::int32_t>(threadIdx.x)]);
-    const std::int64_t out_idx = static_cast<std::int64_t>(t) * kEmbedGatherQ8D +
-                                 static_cast<std::int64_t>(g) * kEmbedGatherQ8Group + threadIdx.x;
-    out[out_idx] = __float2bfloat16(static_cast<float>(code) * scale);
-}
-
+// One block per token whose loads are all in flight together: the table may sit in mapped host
+// memory (--embedding-host), where every dependent load is a PCIe round trip.
 __launch_bounds__(256) __global__
     void embed_gather_q8_row_2048_kernel(const std::int32_t* ids, const std::uint8_t* codes,
                                          const std::uint8_t* scales, __nv_bfloat16* out) {

@@ -77,6 +77,8 @@ void TextForward<Arena>::moe_route_shared(std::size_t layer, const RankTensors& 
     each([&](int r) {
         const std::size_t i         = at(r);
         const Qwen4MoeParameters& p = block(r, layer).moe();
+        const bool branch           = p.shared && can_branch({&p.shared->gate_up, &p.shared->down});
+        const cudaStream_t shared_stream = branch ? fork_branch(r) : s(r);
         if constexpr (kExecute) {
             // Verify / MTP columns past a lane's valid count route nothing (never committed:
             // no CPU expert work, no cache-policy accesses). The MTP alignment routes only
@@ -97,12 +99,14 @@ void TextForward<Arena>::moe_route_shared(std::size_t layer, const RankTensors& 
             if (routed_bytes != 0) { (void)work(r).alloc_bytes(routed_bytes); }
         }
         if (p.shared) {
-            linear(r, x[i], p.shared->gate_up, b.gate_up[i]);
+            linear(r, x[i], p.shared->gate_up, b.gate_up[i], shared_stream);
             if constexpr (kExecute) {
                 ops::silu_mul(b.gate_up[i].slice(0, 0, shared_w),
-                              b.gate_up[i].slice(0, shared_w, shared_w), b.activation[i], s(r));
+                              b.gate_up[i].slice(0, shared_w, shared_w), b.activation[i],
+                              shared_stream);
             }
-            linear(r, b.activation[i], p.shared->down, b.shared[i]);
+            linear(r, b.activation[i], p.shared->down, b.shared[i], shared_stream);
+            if (branch) { close_branch(r); }
         }
     });
 }
@@ -154,6 +158,7 @@ void TextForward<Arena>::moe_combine(std::size_t layer, const RankTensors& x, Mo
             } else if (pipe != nullptr) {
                 if (groups.done < T) { ready(groups.done, T - groups.done); }
             } else if (p.shared) {
+                join_branch(r);
                 ops::moe_accumulate_shared(b.gate[i], b.shared[i], b.partial[i], s(r));
             }
         });

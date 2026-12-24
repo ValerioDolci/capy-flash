@@ -2,6 +2,7 @@
 
 #include "core/layout.h"
 #include "core/tensor.h"
+#include "models/context/draft_limits.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/types.h"
 
@@ -16,10 +17,8 @@ struct DraftShortlistHead;
 
 namespace ninfer::models::mistral5 {
 
-// Columns of a verified MTP window past its anchor: the MTP's own drafts (--draft-tokens, at most
-// 5) or a prompt-lookup window.
-inline constexpr std::uint32_t kMtpDecodeMaximumDrafts = 7;
-inline constexpr std::uint32_t kMtpDecodeMaximumWidth  = kMtpDecodeMaximumDrafts + 1;
+using context::kMtpDecodeMaximumDrafts;
+inline constexpr std::uint32_t kMtpDecodeMaximumWidth = kMtpDecodeMaximumDrafts + 1;
 // The MTP layer's own drafts per round (--draft-tokens).
 inline constexpr std::uint32_t kMtpMaximumProposalDrafts = 5;
 // GDP replay records and their folds by verified width (index = columns) of an MTP round.

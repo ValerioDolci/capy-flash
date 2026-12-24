@@ -162,6 +162,50 @@ int main() {
                           .empty(),
                       "smaller request hint named a request that does not fit");
 
+    // A refused capacity names what fits: a smaller explicit capacity first, else the smaller
+    // requests, planned with an explicit capacity equal to their context or with the automatic one.
+    // The Program is 1000 bytes + 10 per page of KV, one request at 384 tokens needing 1060.
+    {
+        const auto hint = [&](const ninfer::KvCapacityPolicy& policy, std::size_t budget,
+                              std::uint32_t lanes) {
+            const auto curve_at = [](std::uint32_t requests, std::uint32_t context) {
+                const std::uint32_t pages = (context + 63U) / 64U;
+                return ninfer::runtime::SequenceCapacityCurve{
+                    .main_page_tokens                     = 64,
+                    .minimum_main_page_groups             = pages,
+                    .maximum_main_page_groups             = pages * requests,
+                    .minimum_device_reservation_bytes     = 1000U + 10U * pages,
+                    .bytes_per_additional_main_page_group = 10,
+                };
+            };
+            const std::array<std::size_t, 2> budgets{10000, budget};
+            return ninfer::runtime::kv_capacity_hint(
+                policy, curve_at(lanes, 384), budgets, lanes, 384,
+                [&](const ninfer::KvCapacityPolicy& candidate, std::uint32_t requests,
+                    std::uint32_t context) {
+                    failures += check(candidate.mode == policy.mode &&
+                                          (candidate.mode == ninfer::KvCapacityMode::Automatic ||
+                                           candidate.explicit_tokens == context),
+                                      "KV capacity hint planned a candidate with another capacity");
+                    (void)ninfer::runtime::resolve_kv_capacity_symmetric(
+                        candidate, curve_at(requests, context), budgets);
+                });
+        };
+        const auto exactly = ninfer::KvCapacityPolicy::explicit_capacity;
+        failures += check(hint(exactly(768), 1090, 2) == "; at most --kv-capacity 576 fits",
+                          "KV capacity hint did not prefer a smaller explicit capacity");
+        failures += check(hint(exactly(384), 1045, 1) ==
+                              "; --max-concurrency 1 fits up to --max-context 256, with "
+                              "--kv-capacity equal to --max-context",
+                          "KV capacity hint did not name the context of an explicit capacity");
+        failures += check(hint(ninfer::KvCapacityPolicy::automatic(0), 1045, 1) ==
+                              "; --max-concurrency 1 fits up to --max-context 256",
+                          "KV capacity hint did not name the context of an automatic capacity");
+        failures +=
+            check(hint(exactly(1024), 1200, 1).empty() && hint(exactly(384), 1000, 1).empty(),
+                  "KV capacity hint named a request that does not help");
+    }
+
     // An automatic prefill chunk: the widest candidate whose plan fits, each effective width
     // (capped at max_context) planned once, the narrowest when none fits.
     {

@@ -1255,8 +1255,8 @@ Qwen4OffloadExperts::Qwen4OffloadExperts(std::span<const Qwen4ExpertBank> banks,
         tracing ? static_cast<std::int64_t>(text_layers_) +
                       static_cast<std::int64_t>(layers_ - text_layers_) * kExtraLayerCalls
                 : 0;
-    mailbox_ =
-        std::make_unique<ops::host::HostMoeMailbox>(std::move(config), std::move(host_layers));
+    mailbox_ = std::make_unique<ops::host::HostMoeMailbox>(
+        std::move(config), ops::host::host_moe_service(std::move(host_layers)));
     // The validation aid decides the residency by the prompt windows.
     if (options_.freeze_after_prompt) { options_.keep_decode_residency = false; }
     served_at_begin_.assign(static_cast<std::size_t>(layers_), 0);

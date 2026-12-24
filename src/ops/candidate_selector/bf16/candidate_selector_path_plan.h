@@ -32,5 +32,5 @@ void candidate_selector_path_dispatch(const Tensor& candidate_ids, const Tensor&
                                       const Tensor& successor_codebook,
                                       const Tensor& base_positions, const SamplingConfig* configs,
                                       CandidateDraw draw, Tensor& drafts, Tensor& proposal_q,
-                                      WorkspaceArena& workspace, cudaStream_t stream);
+                                      float* leads, WorkspaceArena& workspace, cudaStream_t stream);
 } // namespace ninfer::ops::detail

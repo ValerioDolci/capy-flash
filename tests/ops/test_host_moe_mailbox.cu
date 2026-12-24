@@ -123,7 +123,7 @@ void table_and_slices(HostMoeMailboxConfig cfg, const std::vector<HostExpertLaye
     CK(cudaMalloc(&dids, nr * 4));
     CK(cudaMalloc(&dtable, static_cast<std::size_t>(L) * E * 4));
     CK(ninfer::try_copy_to_device(dx, xs.data(), nx * 2));
-    HostMoeMailbox mailbox(cfg, layers);
+    HostMoeMailbox mailbox(cfg, host_moe_service(layers));
     cudaStream_t s;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     cudaGraph_t graph;
@@ -361,7 +361,7 @@ void split_shares(HostMoeMailboxConfig cfg, const LayerData& data, const std::ve
     cfg.layers           = 1;
     cfg.route_log_tokens = T;
     cfg.trace_capacity   = 0;
-    HostMoeMailbox mailbox(cfg, {layer});
+    HostMoeMailbox mailbox(cfg, host_moe_service({layer}));
     const nops::MoeSlotPool bank{
         .gate_up_codes  = {layer.gate_up.codes, nops::kMoeFlashNext.gate_up_code_bytes()},
         .gate_up_scales = {layer.gate_up.scales, nops::kMoeFlashNext.gate_up_scale_bytes()},
@@ -752,7 +752,7 @@ void idle_wake(const HostMoeMailboxConfig& cfg, const std::vector<HostExpertLaye
     CK(ninfer::try_copy_to_device(dalpha, r.alpha.data(), nr * 4));
     CK(cudaDeviceSynchronize());
     {
-        HostMoeMailbox mailbox(cfg, layers);
+        HostMoeMailbox mailbox(cfg, host_moe_service(layers));
         cudaStream_t s;
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         auto capture = [&](int n_layers) {
@@ -854,7 +854,7 @@ int main() {
     CK(ninfer::try_copy_to_device(dx, x.data(), nx * 2));
 
     {
-        HostMoeMailbox mailbox(cfg, layers);
+        HostMoeMailbox mailbox(cfg, host_moe_service(layers));
         cudaStream_t s;
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         cudaGraph_t graph;

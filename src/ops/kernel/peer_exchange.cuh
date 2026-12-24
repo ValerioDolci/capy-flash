@@ -89,6 +89,29 @@ union PeerVecF32 {
     float4 value;
 };
 
+// Waits until the peer's release line `line` reaches `target` (HANG GUARD above), with acquire
+// loads. Returns 0 when the poller gave up.
+__device__ __forceinline__ int peer_poll(std::uint32_t* line, std::uint32_t target,
+                                         std::uint32_t* hang, std::uint32_t spin_limit,
+                                         std::uint32_t sleep_ns) {
+    using SystemWord = cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system>;
+    const SystemWord flag(*line);
+    const SystemWord fault(*hang);
+    std::uint32_t seen  = flag.load(cuda::memory_order_acquire);
+    std::uint32_t spins = 0;
+    while (static_cast<std::int32_t>(seen - target) < 0) {
+        __nanosleep(sleep_ns);
+        ++spins;
+        if (spins % kPeerHangProbe == 0u &&
+            (spins > spin_limit || fault.load(cuda::memory_order_relaxed) != 0u)) {
+            fault.store(1u, cuda::memory_order_relaxed);
+            return 0;
+        }
+        seen = flag.load(cuda::memory_order_acquire);
+    }
+    return 1;
+}
+
 // One warp lane of the pipelined protocol, for any kernel that exchanges FP32 data with the peer
 // at the pipelined geometry (warp `warp` owns vectors warp*32*G + j*32 + lane, j < G, and one
 // release line / epoch of the slot): publishes `mine` (the warp's vectors, already in registers),
@@ -114,21 +137,8 @@ peer_exchange_lane(int warp, int lane, const PeerVec (&mine)[G], PeerVec (&peer)
     if (lane == 0) {
         const std::uint32_t target = epochs[warp] + 1u;
         SystemWord(mine_flags[warp * kPeerFlagStride]).store(target, cuda::memory_order_release);
-        const SystemWord flag(peer_flags[warp * kPeerFlagStride]);
-        const SystemWord fault(*hang);
-        std::uint32_t seen  = flag.load(cuda::memory_order_acquire);
-        std::uint32_t spins = 0;
-        while (static_cast<std::int32_t>(seen - target) < 0) {
-            __nanosleep(sleep_ns);
-            ++spins;
-            if (spins % kPeerHangProbe == 0u &&
-                (spins > spin_limit || fault.load(cuda::memory_order_relaxed) != 0u)) {
-                fault.store(1u, cuda::memory_order_relaxed);
-                published = 0;
-                break;
-            }
-            seen = flag.load(cuda::memory_order_acquire);
-        }
+        published =
+            peer_poll(&peer_flags[warp * kPeerFlagStride], target, hang, spin_limit, sleep_ns);
         epochs[warp] = target;
     }
     __syncwarp();
@@ -288,14 +298,17 @@ __global__ __launch_bounds__(256) void peer_exchange_pipelined_kernel(
     const PeerVecBf16* peer_payload, std::uint32_t* peer_flags, std::uint32_t* epochs,
     std::uint32_t* hang, int vecs, PeerPipelinedTuningT<R> tuning) {
     using SystemWord = cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system>;
-    // With tuning.release_dependents a programmatic dependent may start while the exchange waits
-    // on the peer (the next hyper-connection mixer requests its weights then); it must not
-    // read the exchanged data before its dependency wait.
-    if (tuning.release_dependents && threadIdx.x == 0) { pdl::trigger_dependents(); }
     if (tuning.prefetch.ranges > 0 && static_cast<int>(blockIdx.x) >= tuning.prefetch.first_block) {
         peer_prefetch_l2(tuning.prefetch); // block-uniform: a prefetching block exchanges nothing
         return;
     }
+    // A dependent launch: the operand is the previous kernel's output.
+    pdl::wait_for_dependencies();
+    // With tuning.release_dependents a programmatic dependent may start while the exchange waits
+    // on the peer (the next hyper-connection mixer requests its weights then); it must not read
+    // the exchanged data before its dependency wait. Released after the wait above: the dependent
+    // overlaps this exchange only, never the kernel before it.
+    if (tuning.release_dependents && threadIdx.x == 0) { pdl::trigger_dependents(); }
 
     const int lane = static_cast<int>(threadIdx.x & 31u);
     const int warp = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
@@ -423,11 +436,12 @@ __global__ __launch_bounds__(256) void peer_exchange_pipelined_f32_kernel(
     PeerVec* partial, PeerVec* mine_payload, std::uint32_t* mine_flags, const PeerVec* peer_payload,
     std::uint32_t* peer_flags, std::uint32_t* epochs, std::uint32_t* hang, int vecs,
     __nv_bfloat16* bf16_out, PeerPipelinedTuningT<R> tuning) {
-    if (tuning.release_dependents && threadIdx.x == 0) { pdl::trigger_dependents(); } // as above
     if (tuning.prefetch.ranges > 0 && static_cast<int>(blockIdx.x) >= tuning.prefetch.first_block) {
         peer_prefetch_l2(tuning.prefetch);
         return;
     }
+    pdl::wait_for_dependencies();
+    if (tuning.release_dependents && threadIdx.x == 0) { pdl::trigger_dependents(); } // as above
     const int lane = static_cast<int>(threadIdx.x & 31u);
     const int warp = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
     const int base = warp * (32 * G) + lane;
@@ -453,6 +467,162 @@ __global__ __launch_bounds__(256) void peer_exchange_pipelined_f32_kernel(
         partial[v]           = sum.raw;
         if (bf16_out != nullptr) {
             reinterpret_cast<uint2*>(bf16_out)[v] = peer_pack_bf16x4(sum.value);
+        }
+    }
+}
+
+// One rank's half of a message: a few short ranges of 32-bit words carried from one rank to the
+// other in one warp lane of a slot (ops::peer_send). The exchange stays two-way -- the receiver
+// publishes zeros -- so each rank observes the peer's flag of this slot and the SLOT REUSE argument
+// above holds for a message as for a sum. One block of one warp: the sender gathers its ranges back
+// to back into the lane's vectors, the receiver scatters them into its own.
+inline constexpr int kPeerMessageRanges        = 4;
+inline constexpr std::size_t kPeerMessageBytes = 32 * kPeerPipelinedVecsPerLane * sizeof(PeerVec);
+
+struct PeerMessage {
+    std::uint32_t* data[kPeerMessageRanges] = {}; // this rank's: read by the sender, else written
+    std::int32_t words[kPeerMessageRanges]  = {};
+    std::int32_t ranges                     = 0;
+    bool sends                              = false;
+    bool release_dependents                 = false; // PeerMailbox::set_release_dependents
+};
+
+// The address of the message's word `index`; null past its last one.
+__device__ __forceinline__ std::uint32_t* peer_message_word(const PeerMessage& message, int index) {
+    for (int r = 0; r < message.ranges; ++r) {
+        if (index < message.words[r]) { return message.data[r] + index; }
+        index -= message.words[r];
+    }
+    return nullptr;
+}
+
+__global__ __launch_bounds__(32) void peer_message_kernel(
+    PeerMessage message, PeerVec* mine_payload, std::uint32_t* mine_flags,
+    const PeerVec* peer_payload, std::uint32_t* peer_flags, std::uint32_t* epochs,
+    std::uint32_t* hang, int vecs) {
+    constexpr int G    = kPeerPipelinedVecsPerLane;
+    constexpr int kVec = static_cast<int>(sizeof(PeerVec) / sizeof(std::uint32_t));
+    pdl::wait_for_dependencies();
+    if (message.release_dependents && threadIdx.x == 0) { pdl::trigger_dependents(); }
+    const int lane = static_cast<int>(threadIdx.x);
+
+    union Words {
+        PeerVec vec;
+        std::uint32_t word[kVec];
+    };
+
+    PeerVec mine[G] = {};
+    PeerVec peer[G] = {};
+    if (message.sends) {
+        for (int j = 0; j < G; ++j) {
+            Words out{};
+            for (int w = 0; w < kVec; ++w) {
+                const std::uint32_t* from = peer_message_word(message, (j * 32 + lane) * kVec + w);
+                if (from != nullptr) { out.word[w] = *from; }
+            }
+            mine[j] = out.vec;
+        }
+    }
+    if (!peer_exchange_lane<G>(0, lane, mine, peer, mine_payload, mine_flags, peer_payload,
+                               peer_flags, epochs, hang, vecs, kPeerSpinLimit, kPeerPollSleepNs) ||
+        message.sends) {
+        return;
+    }
+    for (int j = 0; j < G; ++j) {
+        Words in;
+        in.vec = peer[j];
+        for (int w = 0; w < kVec; ++w) {
+            std::uint32_t* to = peer_message_word(message, (j * 32 + lane) * kVec + w);
+            if (to != nullptr) { *to = in.word[w]; }
+        }
+    }
+}
+
+// GATHER. A block of rank 1's device memory streamed to rank 0 through a pinned slab of its own
+// (PeerMailbox::reserve_gather), rank 0 reading each lane while rank 1 still writes the later ones:
+// a driver copy without peer access writes the whole block to the host before it starts to read
+// it back. A lane is one block of kPeerGatherThreads threads with kPeerGatherVecs vectors each
+// (16 KiB), one release line and one epoch per rank, published and awaited as a warp lane of the
+// exchange. It is one-way, so nothing here keeps rank 1 from overwriting a lane rank 0 still
+// reads: the caller orders rank 1's stream behind rank 0's half.
+inline constexpr int kPeerGatherThreads  = 128;
+inline constexpr int kPeerGatherVecs     = 8;
+inline constexpr int kPeerGatherLaneVecs = kPeerGatherThreads * kPeerGatherVecs;
+
+__global__ __launch_bounds__(kPeerGatherThreads) void peer_gather_publish_kernel(
+    const PeerVec* block, PeerVec* payload, std::uint32_t* flags, std::uint32_t* epochs,
+    std::int32_t vecs) {
+    using SystemWord = cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system>;
+    pdl::wait_for_dependencies();
+    const auto lane = static_cast<int>(blockIdx.x);
+    const int base  = lane * kPeerGatherLaneVecs + static_cast<int>(threadIdx.x);
+    PeerVec held[kPeerGatherVecs];
+#pragma unroll
+    for (int j = 0; j < kPeerGatherVecs; ++j) {
+        const int v = base + j * kPeerGatherThreads;
+        if (v < vecs) { held[j] = block[v]; }
+    }
+#pragma unroll
+    for (int j = 0; j < kPeerGatherVecs; ++j) {
+        const int v = base + j * kPeerGatherThreads;
+        if (v < vecs) { payload[v] = held[j]; }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const std::uint32_t target = epochs[lane] + 1u;
+        SystemWord(flags[lane * kPeerFlagStride]).store(target, cuda::memory_order_release);
+        epochs[lane] = target;
+    }
+}
+
+// Rank 0's half: out = [own; peer] per column, sizes in vectors. The first `lanes` blocks await and
+// place the peer's rows, the others copy this rank's own.
+struct PeerGatherRows {
+    const PeerVec* own;
+    const PeerVec* payload;
+    PeerVec* out;
+    std::uint32_t* flags;
+    std::uint32_t* epochs;
+    std::uint32_t* hang;
+    std::int32_t own_rows;
+    std::int32_t peer_rows;
+    std::int32_t columns;
+    std::int32_t lanes;
+};
+
+__global__
+__launch_bounds__(kPeerGatherThreads) void peer_gather_rows_kernel(PeerGatherRows gather) {
+    pdl::wait_for_dependencies();
+    const auto block  = static_cast<int>(blockIdx.x);
+    const bool remote = block < gather.lanes;
+    const int lane    = remote ? block : block - gather.lanes;
+    if (remote) {
+        int arrived = 1;
+        if (threadIdx.x == 0) {
+            const std::uint32_t target = gather.epochs[lane] + 1u;
+            arrived = peer_poll(&gather.flags[lane * kPeerFlagStride], target, gather.hang,
+                                kPeerSpinLimit, kPeerPollSleepNs);
+            gather.epochs[lane] = target;
+        }
+        if (__syncthreads_and(arrived) == 0) { return; }
+    }
+    const int rows     = remote ? gather.peer_rows : gather.own_rows;
+    const int first    = remote ? gather.own_rows : 0;
+    const int vecs     = rows * gather.columns;
+    const int out_rows = gather.own_rows + gather.peer_rows;
+    const int base     = lane * kPeerGatherLaneVecs + static_cast<int>(threadIdx.x);
+    PeerVec held[kPeerGatherVecs];
+#pragma unroll
+    for (int j = 0; j < kPeerGatherVecs; ++j) {
+        const int v = base + j * kPeerGatherThreads;
+        if (v < vecs) { held[j] = remote ? __ldcv(&gather.payload[v]) : gather.own[v]; }
+    }
+#pragma unroll
+    for (int j = 0; j < kPeerGatherVecs; ++j) {
+        const int v = base + j * kPeerGatherThreads;
+        if (v < vecs) {
+            const int column                                          = v / rows;
+            gather.out[column * out_rows + first + v - column * rows] = held[j];
         }
     }
 }

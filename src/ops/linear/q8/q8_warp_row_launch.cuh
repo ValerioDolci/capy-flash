@@ -20,11 +20,11 @@ void launch_q8_a16_warp_row(const Q8LinearOperands& operands, Output output, Epi
     const bool full_slice = pairs % W == 0 && pairs / W * 2 == Schedule::kPhases * 8;
     const dim3 grid(div_up(operands.rows, Schedule::kBlockRows));
     const auto launch = [&]<int Tokens, bool FullSlice>() {
-        q8_a16_warp_row_kernel<Schedule, Tokens, FullSlice, Output, Epilogue>
-            <<<grid, Schedule::kThreads, 0, stream>>>(operands.x, operands.codes, operands.scales,
-                                                      output, epilogue, operands.rows, operands.k,
-                                                      operands.padded_k);
-        CUDA_CHECK(cudaGetLastError());
+        launch_maybe_dependent(
+            true, grid, dim3(Schedule::kThreads), 0, stream,
+            q8_a16_warp_row_kernel<Schedule, Tokens, FullSlice, Output, Epilogue>, operands.x,
+            operands.codes, operands.scales, output, epilogue, operands.rows, operands.k,
+            operands.padded_k);
     };
     const auto launch_tokens = [&]<int Tokens>() {
         if constexpr (Tokens <= Schedule::kTokenCapacity) {

@@ -5,7 +5,7 @@
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
 #include "core/device.h" // CUDA_CHECK
-#include "ops/linear/q4/q4_sliced_k_launch.cuh"
+#include "ops/linear/rowsplit/rowsplit_sliced_k_launch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -69,10 +69,10 @@ void launch_small_t_active(const Tensor& x, const Weight& w, Tensor& out, cudaSt
                                : ActiveCols <= 24 ? 3
                                                   : 2;
     using Schedule =
-        Q4A16SlicedKMmaSchedule<16, (ActiveCols + 7) / 8 * 8, 8, 1, Cache::cg, Cache::ca,
-                                kMinBlocks, kK, ActiveCols, Q4SlicedKReduction::Pairwise>;
-    launch_q4_a16_sliced_k_mma<Schedule>(
-        q4_linear_operands(x, w),
+        RowSplitA16SlicedKMmaSchedule<Q4RowSplit, 16, (ActiveCols + 7) / 8 * 8, 8, 1, kMinBlocks,
+                                      kK, ActiveCols, RowSplitSlicedKReduction::Pairwise>;
+    launch_rowsplit_a16_sliced_k_mma<Schedule>(
+        rowsplit_linear_operands<Q4RowSplit>(x, w),
         LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), kIntermediate},
         Q4SwiGluSmallTEpilogue{}, stream, Q4SwiGluSmallTRows{});
 }

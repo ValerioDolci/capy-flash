@@ -1,7 +1,14 @@
 #pragma once
 
+#include "models/glimmer/program/speculative/width.h"
+#include "models/prompt_end.h"
+#include "models/vision/prefill_plan.h"
+#include "models/vision/prefill_session.h"
+#include "models/vision/prompt_media.h"
 #include "ninfer/types.h"
+#include "runtime/contract/row_constraint.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -12,9 +19,13 @@ namespace ninfer {
 struct ExecutionContext;
 }
 
+namespace ninfer::models::lanes {
+struct TpTransportStatus;
+}
+
 namespace ninfer::models::glimmer {
 
-struct TpTransportStatus;
+using lanes::TpTransportStatus;
 
 namespace execution {
 class Parameters;
@@ -35,7 +46,10 @@ struct StartupCost {
 
 // One row of a speculative round: `anchor` (the last committed token of the lane's sequence, not
 // yet executed) at position `frontier`, `extent` of the round's drafts to verify, and how the row's
-// tokens are chosen: `select` with the penalty history `generated`.
+// tokens are chosen: `select` with the penalty history `generated`, among the tokens `constraint`
+// (optional) admits. With --adaptive-draft N the extent of a round of one row reaches N; the round
+// drafts N tokens when it is above the K of --draft-tokens, else K, verifies as many of the extent
+// as pay at `price` and writes the count to `verified` (optional).
 struct RoundRow {
     std::uint32_t lane                       = 0;
     TokenId anchor                           = 0;
@@ -43,6 +57,9 @@ struct RoundRow {
     std::uint32_t extent                     = 0;
     const ResolvedSamplingParameters* select = nullptr;
     std::span<const TokenId> generated;
+    runtime::RowConstraint* constraint = nullptr;
+    speculative::WidthPrice price;
+    std::uint32_t* verified = nullptr;
 };
 
 // The model execution the Program drives: per-lane KV state, the forward over prompt chunks and
@@ -88,12 +105,14 @@ public:
                                       std::uint32_t frontier) const noexcept = 0;
     // One ordinary decode step of every row in one forward: row b runs tokens[b] at positions[b]
     // on lane lanes[b] (distinct lanes, each with its last committed token not yet executed) and
-    // returns the token chosen from its logits with select[b] and the penalty history generated[b].
+    // returns the token chosen from its logits with select[b] and the penalty history generated[b],
+    // among those constraints[b] admits (null, or no constraints at all: every token).
     [[nodiscard]] virtual std::vector<TokenId>
     decode_rows(std::span<const std::uint32_t> lanes, std::span<const TokenId> tokens,
                 std::span<const std::uint32_t> positions,
                 std::span<const ResolvedSamplingParameters* const> select,
-                std::span<const std::span<const TokenId>> generated) = 0;
+                std::span<const std::span<const TokenId>> generated,
+                std::span<runtime::RowConstraint* const> constraints = {}) = 0;
     // State image `image` (below SequenceLayout::image_slots) of lane `lane` after its last call:
     // what a position-ordered resume cannot rebuild from the global K/V (the lane's local rings
     // and its drafter's context), copied on every rank. The drafter first consumes the lane's
@@ -108,18 +127,41 @@ public:
     virtual void save_page(std::uint32_t lane, std::uint32_t page, std::uint32_t image)    = 0;
     virtual void restore_page(std::uint32_t lane, std::uint32_t page, std::uint32_t image) = 0;
     // Runs tokens [position, position + tokens.size()) of the lane through the forward. With
-    // `select`, returns the token chosen from the logits of the last one.
+    // `select`, returns the token chosen from the logits of the last one, among those `constraint`
+    // (optional) admits, and with `end` also leaves there what those logits are. With `vision`, the
+    // tokens' Vision chunk (PrefillSession::prepare_chunk), the rows of its image among the tokens
+    // take the image's merged embeddings. `drafted_at` is the next frontier, at or after these
+    // tokens' end, where the lane may be drafted or an image of it taken: the drafter is fed only
+    // the window of positions it reads there (0: every token).
     [[nodiscard]] virtual std::optional<TokenId>
     prefill(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
-            const ResolvedSamplingParameters* select) = 0;
+            const ResolvedSamplingParameters* select, const vision::Chunk* vision = nullptr,
+            runtime::RowConstraint* constraint = nullptr, PromptEnd* end = nullptr,
+            std::uint32_t drafted_at = 0) = 0;
+    // The token prefill() returns, with `select` and `constraint`, after the prompt that left
+    // `end`. No lane changes.
+    [[nodiscard]] virtual TokenId choose(const PromptEnd& end,
+                                         const ResolvedSamplingParameters& select,
+                                         runtime::RowConstraint* constraint) = 0;
+    // With the image tower (SequenceLayout::vision): the Vision prefill of a prompt of
+    // `prompt_tokens` tokens whose images are `items` with their `payloads` (both kept by the
+    // caller while the session lives) and whose prefill reads the images of `uses`. The tower
+    // encodes each image on the encoding rank over that rank's workspace when the first chunk that
+    // reads it runs; at tp 2 the other rank receives the merged embeddings.
+    [[nodiscard]] virtual std::unique_ptr<vision::PrefillSession>
+    start_vision(const std::vector<vision::Item>& items,
+                 std::vector<std::shared_ptr<const vision::Payload>>& payloads,
+                 std::size_t prompt_tokens, std::vector<vision::UseSpan> uses) = 0;
     // Runs the lane's committed tokens not yet executed (the last generated one, after forced
     // control tokens all of them) from `position` and returns the token chosen from the logits of
-    // the last; `generated` are the lane's committed output tokens (the penalties' counts).
+    // the last, among those `constraint` (optional) admits; `generated` are the lane's committed
+    // output tokens (the penalties' counts).
     [[nodiscard]] virtual TokenId decode(std::uint32_t lane, std::span<const TokenId> tokens,
                                          std::uint32_t position,
                                          const ResolvedSamplingParameters& select,
-                                         std::span<const TokenId> generated) = 0;
-    // The drafts per speculative round of one row, 0 without a drafter.
+                                         std::span<const TokenId> generated,
+                                         runtime::RowConstraint* constraint = nullptr) = 0;
+    // The drafts per speculative round (--draft-tokens), 0 without a drafter.
     [[nodiscard]] virtual std::uint32_t draft_tokens() const noexcept = 0;
     // With --spec auto and CUDA Graphs: the startup's timings for every number of rows a round may
     // have, at the cost table's contexts that fit the capacity (and the pool, a sequence per row)
@@ -127,11 +169,12 @@ public:
     [[nodiscard]] virtual std::vector<StartupCost> startup_costs() const = 0;
     // One speculative round of every row in one call (distinct lanes, at most
     // speculative::kMaxRows): each row's first `extent` (0 ..
-    // speculative::round_drafts(draft_tokens(), rows)) proposals of the drafter are verified, and
-    // the round writes round_drafts() + 1 positions of every row. Returns each row's licensed
-    // tokens (accepted proposals, then the correction or bonus), all executed except the last,
-    // which is the row's next anchor. The drafter's context follows. Each token is the one an
-    // ordinary decode step draws there (the same logits, history and draw).
+    // speculative::round_drafts(draft_tokens(), rows), or one row's with --adaptive-draft:
+    // RoundRow) proposals of the drafter are verified, and the round writes the drafts + 1
+    // positions of every row. Returns each row's licensed tokens (accepted proposals, then the
+    // correction or bonus), all executed except the last, which is the row's next anchor. The
+    // drafter's context follows. Each token is the one an ordinary decode step draws there (the
+    // same logits, history and draw).
     [[nodiscard]] virtual std::vector<std::vector<TokenId>>
     speculate(std::span<const RoundRow> rows) = 0;
     // After speculate(), when only the first `committed` tokens licensed to the lane are kept: its

@@ -164,8 +164,8 @@ because requests can explicitly enable thinking. Anthropic
 Add `--default-thinking-budget 512` to the startup command to cap model-origin thinking at 512
 tokens for every thinking-enabled request.
 
-With no budget (none in the request and no `--default-thinking-budget`), a request that starts in
-thinking keeps an answer reserve: its thinking closes, as at a budget, `--answer-reserve N` tokens
+With no budget (none in the request and no `--default-thinking-budget`), a reply that may think
+keeps an answer reserve: its thinking closes, as at a budget, `--answer-reserve N` tokens
 (default 8000) before its output limit, the smaller of `max_tokens` and the context left after the
 prompt. The reserve is at most half the limit, and a limit under 256 tokens gets none. With
 `max_tokens` 32000 the thinking stops at 24000 tokens; with 4096, at 2048. `--no-answer-reserve`

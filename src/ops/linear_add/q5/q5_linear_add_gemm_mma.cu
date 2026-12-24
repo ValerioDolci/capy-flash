@@ -6,7 +6,7 @@
 #include "ops/common/bf16_vector.cuh"
 #include "ops/common/math.h"
 #include "ops/common/token_slices.h"
-#include "ops/linear/q5/q5_mma_launch.cuh"
+#include "ops/linear/rowsplit/rowsplit_mma_launch.cuh"
 
 #include <cuda_bf16.h>
 
@@ -86,8 +86,8 @@ struct Q5LinearAddTileEpilogue {
 
 template <class Schedule>
 void launch_route(const Tensor& x, const Weight& w, Tensor& residual_out, cudaStream_t stream) {
-    launch_q5_a16_mma<Schedule>(
-        q5_linear_operands(x, w),
+    launch_rowsplit_a16_mma<Schedule>(
+        rowsplit_linear_operands<Q5RowSplit>(x, w),
         LinearBf16StridedOutput{static_cast<__nv_bfloat16*>(residual_out.data),
                                 std::int64_t(residual_out.nb[1] / sizeof(__nv_bfloat16)), 0},
         Q5LinearAddTileEpilogue{}, stream);
@@ -97,8 +97,9 @@ template <class Schedule>
 void launch_pointwise(const Tensor& x, const Weight& w, Tensor& residual, cudaStream_t stream) {
     auto* data        = static_cast<__nv_bfloat16*>(residual.data);
     const auto stride = std::int64_t(residual.nb[1] / sizeof(__nv_bfloat16));
-    launch_q5_a16_mma<Schedule>(q5_linear_operands(x, w), LinearBf16StridedOutput{data, stride, 0},
-                                LinearResidualAddEpilogue{{data, stride, 0}}, stream);
+    launch_rowsplit_a16_mma<Schedule>(rowsplit_linear_operands<Q5RowSplit>(x, w),
+                                      LinearBf16StridedOutput{data, stride, 0},
+                                      LinearResidualAddEpilogue{{data, stride, 0}}, stream);
 }
 } // namespace
 

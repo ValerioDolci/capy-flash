@@ -23,7 +23,9 @@ namespace ninfer::ops {
  * - Text MRoPE: positions I32 [T,3], head_dim=256, rotary_dim=64; pair i uses axis i%3 with
  *   the same frequency as Text 1-D.
  * - Vision 2-D: positions I32 [T,2], head_dim=rotary_dim=72; pairs 0..17 use axis 0 and pairs
- *   18..35 use axis 1, each with local frequency theta^(-2*(i%18)/36).
+ *   18..35 use axis 1, each with local frequency theta^(-2*(i%18)/36). Also head_dim=rotary_dim=96
+ *   (Q/K pair form, 16 heads each, theta=1e4, 4-byte-aligned rows only): pairs 0..23 use axis 0
+ *   and pairs 24..47 use axis 1, each with local frequency theta^(-2*(i%24)/48).
  *
  * With a YaRN table installed on the device (rope_install_text_yarn below) for this rotary_dim and
  * theta, both Text modes take phi(i,t) = positions[axis(i),t] * inv_freq[i] (the FP32 product)

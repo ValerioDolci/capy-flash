@@ -68,12 +68,28 @@ void mark_prefix(std::vector<std::uint8_t>& out, std::size_t offset, std::size_t
 
 ElasticArena::ElasticArena(int device, std::size_t bytes, std::span<const ElasticRangeSpec> ranges,
                            ElasticMemory memory)
-    : device_(device), memory_(memory), bytes_(bytes), ranges_(ranges.begin(), ranges.end()) {
+    : ElasticArena(std::span<const int>(&device, 1), bytes, ranges, memory) {}
+
+ElasticArena::ElasticArena(std::span<const int> devices, std::size_t bytes,
+                           std::span<const ElasticRangeSpec> ranges, ElasticMemory memory)
+    : devices_(devices.begin(), devices.end()), memory_(memory), bytes_(bytes),
+      ranges_(ranges.begin(), ranges.end()) {
     if (bytes == 0) { throw std::invalid_argument("ElasticArena: empty arena"); }
-    ScopedCurrentDevice scope(device_);
-    CUDA_CHECK(cudaFree(nullptr)); // the primary context is current for the driver calls below
-    if (memory_ == ElasticMemory::Host) { host_node_ = host_numa_node(device_); }
-    const CUmemAllocationProp prop = allocation_prop(device_, memory_, host_node_);
+    if (devices_.empty() || devices_.size() > (memory_ == ElasticMemory::Host ? 2 : 1) ||
+        (devices_.size() == 2 && devices_[0] == devices_[1])) {
+        throw std::invalid_argument(
+            "ElasticArena: one device, or two distinct ones that share Host memory");
+    }
+    for (const int device : devices_) {
+        const ScopedCurrentDevice scope(device);
+        CUDA_CHECK(cudaFree(nullptr)); // the primary context is current for the driver calls below
+        if (memory_ == ElasticMemory::Host) {
+            const int node = host_numa_node(device);
+            if (device == devices_.front()) { host_node_ = node; }
+        }
+    }
+    ScopedCurrentDevice scope(devices_.front());
+    const CUmemAllocationProp prop = allocation_prop(devices_.front(), memory_, host_node_);
     std::size_t g                  = 0;
     cu_check(cuMemGetAllocationGranularity(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
              "cuMemGetAllocationGranularity");
@@ -143,10 +159,20 @@ ElasticArena::ElasticArena(int device, std::size_t bytes, std::span<const Elasti
 
 ElasticArena::~ElasticArena() {
     if (base_ == nullptr) { return; }
-    if (cudaSetDevice(device_) != cudaSuccess) { return; }
-    (void)cudaDeviceSynchronize();
+    for (const int device : devices_) {
+        if (cudaSetDevice(device) != cudaSuccess) { return; }
+        (void)cudaDeviceSynchronize();
+    }
+    (void)cudaSetDevice(devices_.front());
     for (std::size_t k = 0; k < handle_.size(); ++k) { release(k); }
     (void)cuMemAddressFree(ptr_of(base_), reserved_);
+}
+
+void ElasticArena::synchronize_devices() const {
+    for (const int device : devices_) {
+        const ScopedCurrentDevice scope(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
 }
 
 void ElasticArena::needed(std::span<const std::size_t> mapped,
@@ -184,7 +210,7 @@ void ElasticArena::zero(std::size_t first, std::size_t granules, cudaStream_t st
 
 void ElasticArena::back(std::size_t k) {
     if (handle_[k] != 0) { return; }
-    const CUmemAllocationProp prop = allocation_prop(device_, memory_, host_node_);
+    const CUmemAllocationProp prop = allocation_prop(devices_.front(), memory_, host_node_);
     CUmemGenericAllocationHandle h = 0;
     cu_check(cuMemCreate(&h, granule_, &prop, 0), "cuMemCreate");
     const CUdeviceptr p = ptr_of(base_ + k * granule_);
@@ -192,15 +218,20 @@ void ElasticArena::back(std::size_t k) {
         (void)cuMemRelease(h);
         cu_check(r, "cuMemMap");
     }
-    // The device reads and writes the granule; Host granules are also mapped for the CPU.
-    CUmemAccessDesc access[2]{};
-    access[0].location.type     = CU_MEM_LOCATION_TYPE_DEVICE;
-    access[0].location.id       = device_;
-    access[0].flags             = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    access[1].location.type     = CU_MEM_LOCATION_TYPE_HOST_NUMA;
-    access[1].location.id       = host_node_;
-    access[1].flags             = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    const std::size_t accessors = memory_ == ElasticMemory::Host ? 2 : 1;
+    // Every device of the arena reads and writes the granule; Host granules are also mapped for
+    // the CPU.
+    CUmemAccessDesc access[3]{};
+    std::size_t accessors   = 0;
+    const auto grant_access = [&](CUmemLocationType type, int id) {
+        access[accessors].location.type = type;
+        access[accessors].location.id   = id;
+        access[accessors].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        ++accessors;
+    };
+    for (const int device : devices_) { grant_access(CU_MEM_LOCATION_TYPE_DEVICE, device); }
+    if (memory_ == ElasticMemory::Host) {
+        grant_access(CU_MEM_LOCATION_TYPE_HOST_NUMA, host_node_);
+    }
     if (const CUresult r = cuMemSetAccess(p, granule_, access, accessors); r != CUDA_SUCCESS) {
         (void)cuMemUnmap(p, granule_);
         (void)cuMemRelease(h);
@@ -220,14 +251,15 @@ void ElasticArena::release(std::size_t k) noexcept {
 
 void ElasticArena::set_mapped(std::span<const std::size_t> mapped, cudaStream_t stream) {
     needed(mapped, scratch_);
-    ScopedCurrentDevice scope(device_);
     bool releasing = false;
     for (std::size_t k = 0; k < scratch_.size() && !releasing; ++k) {
         releasing = scratch_[k] == 0 && handle_[k] != 0;
     }
-    // cuMemUnmap requires that no device work still touches the range: every stream of the
-    // device is drained first (the caller resizes between windows, so this costs no overlap).
-    if (releasing) { CUDA_CHECK(cudaDeviceSynchronize()); }
+    // cuMemUnmap requires that no device work still touches the range: every stream of every
+    // device of the arena is drained first (the caller resizes between windows, so this costs no
+    // overlap).
+    if (releasing) { synchronize_devices(); }
+    ScopedCurrentDevice scope(devices_.front());
     for (std::size_t k = 0; k < scratch_.size(); ++k) {
         if (scratch_[k] == 0 && handle_[k] != 0) { release(k); }
     }
@@ -244,7 +276,7 @@ void ElasticArena::set_mapped(std::span<const std::size_t> mapped, cudaStream_t 
         }
     } catch (...) {
         // A shared granule can lose its old owner without being in the initial release set.
-        if (!releasing) { CUDA_CHECK(cudaDeviceSynchronize()); }
+        if (!releasing) { synchronize_devices(); }
         // Roll back to the old backing, not half of the new one.
         std::copy(fixed_.begin(), fixed_.end(), scratch_.begin());
         for (const auto& r : ranges_) { mark_prefix(scratch_, r.offset, r.mapped, granule_); }

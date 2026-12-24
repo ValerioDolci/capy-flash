@@ -233,20 +233,20 @@ private:
     // The width of the first half of a T-column call, or 0 to run it in one piece.
     [[nodiscard]] std::int32_t overlap_split(std::int32_t T) const;
     [[nodiscard]] std::array<Half, 2> halves(std::int32_t split);
-    // Visit `index` with its attention inputs, output projections and FFN by halves around the
-    // attention of the whole call; `captured` (or null) receives the visit input's columns once
-    // they are complete.
+    // Visit `index` with its attention and its FFN by halves; `captured` (or null) receives the
+    // visit input's columns once they are complete.
     void visit_halves(std::uint32_t index, Block& b, const RankTensors& x, RankTensors& out,
                       RankTensors* captured, std::array<Half, 2>& halves);
-    void half_inputs(std::uint32_t index, Block& b, const RankTensors& x, RankTensors* captured,
-                     std::array<RankTensors, 3>& xin, Half& half);
+    void half_attention(std::uint32_t index, Block& b, const RankTensors& x, RankTensors* captured,
+                        Half& half);
     void half_ffn(std::uint32_t index, Block& b, const RankTensors& x, RankTensors& out,
                   Half& half);
     // Finishes the half's open exchange: the attention output's, or the MoE partials' with the
     // close of their visit (sum, post-FFN convolution, BF16 output). Called on the half's columns.
     void close_half(Half& half);
     void abandon_halves(std::array<Half, 2>& halves) noexcept;
-    // Runs body() with the call narrowed to the half's columns (T_ and the taps' first position).
+    // Runs body() with the call narrowed to the half's columns (T_, the positions and the taps'
+    // first position).
     template <class Body>
     void on_half(Half& half, Body&& body);
     [[nodiscard]] RankTensors window(const RankTensors& t, const Half& half) const;

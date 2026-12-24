@@ -2,6 +2,7 @@
 #include "ninfer/ops/tp2/concat_rows.h"
 
 #include "core/device.h"
+#include "ninfer/ops/peer_mailbox.h"
 #include "ops/common/validate.h"
 #include "ops/launcher/concat_rows.h"
 
@@ -22,6 +23,18 @@ void require(bool condition, const std::string& message) {
 bool is_bf16_matrix(const Tensor& t, std::int32_t columns) {
     return t.dtype == DType::BF16 && t.data != nullptr && t.is_contiguous() && t.ne[0] >= 1 &&
            t.ne[1] == columns && t.ne[2] == 1 && t.ne[3] == 1;
+}
+
+// The mailbox whose reserved lanes take this captured gather, else null: whole 16-byte vectors per
+// column of either rank, within the reservation.
+PeerMailbox* gather_mailbox(const std::array<Tensor, 2>& part, const Tensor& out,
+                            const ExecutionContext& ec, const PeerEvents& events) {
+    const auto whole = [](const Tensor& t) {
+        return t.ne[0] % 8 == 0 && reinterpret_cast<std::uintptr_t>(t.data) % 16 == 0;
+    };
+    if (!whole(part[0]) || !whole(part[1]) || !whole(out)) { return nullptr; }
+    PeerMailbox* mailbox = detail::capturing_mailbox(ec, events);
+    return mailbox != nullptr && part[1].bytes() <= mailbox->gather_bytes() ? mailbox : nullptr;
 }
 
 } // namespace
@@ -48,6 +61,20 @@ void concat_rows_rank0(const std::array<Tensor, 2>& part, const Tensor& staging,
     const DeviceContext& rank1 = *ec.dev[1];
     int previous               = 0;
     CUDA_CHECK(cudaGetDevice(&previous));
+    if (PeerMailbox* mailbox = gather_mailbox(part, out, ec, events)) {
+        const auto width = static_cast<std::size_t>(columns);
+        CUDA_CHECK(cudaSetDevice(rank1.device));
+        mailbox->enqueue_gather_publish(part[1].data, bytes, rank1.stream);
+        CUDA_CHECK(cudaSetDevice(rank0.device));
+        mailbox->enqueue_gather_rows(part[0].data, part[0].bytes() / width, bytes / width, width,
+                                     out.data, rank0.stream);
+        CUDA_CHECK(cudaEventRecord(events.pull_done(0), rank0.stream));
+        // Rank 1's next gather publishes into the same lanes.
+        CUDA_CHECK(cudaSetDevice(rank1.device));
+        CUDA_CHECK(cudaStreamWaitEvent(rank1.stream, events.pull_done(0), 0));
+        CUDA_CHECK(cudaSetDevice(previous));
+        return;
+    }
     CUDA_CHECK(cudaSetDevice(rank1.device));
     CUDA_CHECK(cudaEventRecord(events.inputs_ready(1), rank1.stream));
     CUDA_CHECK(cudaSetDevice(rank0.device));

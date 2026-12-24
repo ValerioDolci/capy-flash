@@ -51,6 +51,7 @@ set(ninfer_op_tests
   glimmer_draft
   glimmer_norm
   glimmer_argmax
+  top_candidates
   depth_attention
   message_gate
   message_gate_batch
@@ -172,6 +173,10 @@ ninfer_add_op_test(ninfer_flash_next_tp2_mixers_test
 
 ninfer_add_op_test(ninfer_flash_next_tp2_moe_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_flash_next_tp2_moe.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_copy_rows_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_copy_rows.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_flash_next_gdn_test

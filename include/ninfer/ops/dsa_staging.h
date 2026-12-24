@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/kv_staging.h"
 #include "core/tensor.h"
 #include "ninfer/ops/dsa.h"
 
@@ -40,44 +41,19 @@ enum DsaStagingStat : std::int32_t {
     kDsaStagingStatCount
 };
 
-/** Words of DsaStagingRegion::counters per layer. */
-inline constexpr std::int32_t kDsaStagingCounterWords = 8;
-
 /**
- * Persistent staging state of one device for `layers` DSA layers of one profile and the
- * `table_rows` KV table rows a call may name (one per concurrent request). Layer l's cache slots
- * are [l * cache_blocks, (l + 1) * cache_blocks), shared by every table row; the overflow slots
- * follow all layers. The caller owns the memory and initializes it: tags -1, claims 0, counters 0
- * except word 0 (epoch) = 1, row_starts 0, stats 0, pages.block_tables[i] = i, table_row = 0.
+ * Persistent staging state of one device (core/kv_staging.h) and its K/V pages. The caller owns the
+ * memory and initializes it (initialize_kv_staging).
  */
-struct DsaStagingRegion {
+struct DsaStagingRegion : KvStagingState {
     // K/V planes [X, 64, 1, total_pages] of the profile (index planes empty) and the identity
     // block table I32 [total_pages, 1].
     DsaKvLayerView pages;
-    Tensor table_row; // I32 [table_rows] = 0: the identity row, one entry per lane of a call
-    // I64 [layers * cache_blocks]: (generation << 32 | key) of the block a slot holds, key =
-    // table row << 20 | block index (table rows below 4096, blocks below 2^20); -1 = empty.
-    Tensor tags;
-    Tensor claims;   // I64 [layers * cache_blocks]: (epoch << 32 | key) of a call's claimant
-    Tensor counters; // I32 [layers * kDsaStagingCounterWords]: epoch, finished CTAs, overflow
-                     // cursor, spare, generation, 3 spare words
-    // I32 [layers * table_rows]: 1 + the first position of each table row's last decode/verify
-    // call of the layer (0: none yet).
-    Tensor row_starts;
-    Tensor stats; // I64 [layers * kDsaStagingStatCount]
-    std::int32_t layers          = 0;
-    std::int32_t table_rows      = 1;
-    std::int32_t cache_blocks    = 0; // per layer, a multiple of 16
-    std::int32_t overflow_blocks = 0; // a multiple of 16
-
-    [[nodiscard]] std::int32_t total_pages() const noexcept {
-        return (layers * cache_blocks + overflow_blocks) / 16;
-    }
 };
 
 /** 4-token blocks a staging region holds (every layer's cache slots and the overflow). */
 [[nodiscard]] inline std::int64_t dsa_staging_region_blocks(const DsaStagingRegion& region) {
-    return static_cast<std::int64_t>(region.layers) * region.cache_blocks + region.overflow_blocks;
+    return region.total_blocks();
 }
 
 /**

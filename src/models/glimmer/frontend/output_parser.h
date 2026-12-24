@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/frontend/turn_output.h"
+
 #include <ninfer/types.h>
 
 #include <cstddef>
@@ -40,16 +42,7 @@ struct SegmentedMessage {
     bool closed = false;
 };
 
-struct OutputStep {
-    // At most one reasoning delta, then at most one content delta.
-    std::vector<OutputDelta> deltas;
-};
-
-struct OutputTerminal {
-    std::vector<OutputDelta> deltas;
-    std::vector<GeneratedToolCall> tool_calls;
-    ToolCallParseDiagnostics diagnostics;
-};
+using models::OutputTerminal;
 
 // The channels of one generated Muse Glimmer turn, with the semantics of vLLM's
 // MuseGlimmerToolParser on the text of the turn (special tokens spelled out). The text segments
@@ -83,7 +76,7 @@ public:
     void push(std::string_view text);
     // What vLLM's streaming parser publishes for the text pushed since the last emit (one
     // engine step): the calls completed in it, and the reasoning and content that became visible.
-    [[nodiscard]] OutputStep emit();
+    [[nodiscard]] std::vector<OutputDelta> emit();
     // Publishes the held text; the turn ends.
     [[nodiscard]] OutputTerminal finish();
 

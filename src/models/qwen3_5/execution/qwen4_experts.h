@@ -136,6 +136,10 @@ public:
     // enqueued, while it waits for the host's experts. Timings only; the default ignores them.
     virtual void set_wait_prefetch(std::span<const ops::PeerL2Range> ranges) { (void)ranges; }
 
+    // Whether run() waits for experts computed on the host (it then issues set_wait_prefetch()'s
+    // ranges); otherwise this rank's prefetch travels with its exchange.
+    [[nodiscard]] virtual bool waits_for_host() const noexcept { return false; }
+
     // True when routed()/run() only enqueue device work (no host synchronization), so a decode
     // round that calls them can be captured in a CUDA Graph.
     [[nodiscard]] virtual bool graph_capturable() const noexcept = 0;
@@ -548,6 +552,8 @@ public:
     void set_wait_prefetch(std::span<const ops::PeerL2Range> ranges) override {
         wait_prefetch_.assign(ranges.begin(), ranges.end());
     }
+
+    [[nodiscard]] bool waits_for_host() const noexcept override { return true; }
 
     // Rank 1's mixer_exchanged() and exchanged() (Qwen4OffloadPeerExperts): rank 1's streamer.
     void mixer_exchanged_peer(std::int32_t layer, cudaStream_t stream);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/frontend/chat_context.h"
 #include "text/byte_span.h"
 #include "text/jinja.h"
 
@@ -13,12 +14,7 @@
 
 namespace ninfer::models::glimmer::frontend {
 
-struct RenderedChat {
-    std::string text;
-    // Client-supplied text (message content, reasoning, tool names and arguments, template
-    // parameters): encoded as ordinary text even where it spells an added token.
-    std::vector<text::ByteSpan> literal_spans;
-};
+using models::RenderedChat;
 
 // The template's name of an effort: low, medium, high and xhigh as they are; none and minimal fold
 // to low (Muse Glimmer has no thinking switch), max to xhigh.
@@ -30,7 +26,8 @@ struct RenderedChat {
 //
 // Input mapping: system, developer, user, assistant and tool messages keep their roles (a leading
 // system or developer message becomes the instructions of the system block); one text part
-// renders as a string content, several as a list of text parts; media are refused (text only).
+// renders as a string content, several as a list of text and image parts, an image as the
+// placeholder <|patch|> (client text never encodes to it).
 // A tool message names its tool through tool_call_id, matched against the calls in the history.
 // The reasoning effort is PromptOptions::reasoning_effort (template_effort_name) or a
 // "reasoning_effort" string in chat_template_kwargs_json, which the template checks itself;

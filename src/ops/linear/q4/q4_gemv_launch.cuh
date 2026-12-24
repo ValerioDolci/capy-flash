@@ -2,14 +2,14 @@
 #include "core/device.h"
 #include "ops/common/math.h"
 #include "ops/linear/q4/q4_a16_gemv.cuh"
-#include "ops/linear/q4/q4_operands.h"
+#include "ops/linear/rowsplit/rowsplit_operands.cuh"
 
 namespace ninfer::ops::detail {
 template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool Dependent = false,
           class Output, class Epilogue>
-void launch_q4_a16_gemv(const Q4LinearOperands& operands, Output output, Epilogue epilogue,
-                        cudaStream_t stream) {
-    validate_q4_operands(operands);
+void launch_q4_a16_gemv(const RowSplitLinearOperands<Q4RowSplit>& operands, Output output,
+                        Epilogue epilogue, cudaStream_t stream) {
+    validate_rowsplit_operands(operands);
     if (operands.tokens != 1) throw std::invalid_argument("Q4 GEMV requires T=1");
     if constexpr (Schedule::kStaticGroupsPerRow > 0) {
         if (operands.k != Schedule::kStaticGroupsPerRow * 64)

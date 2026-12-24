@@ -170,6 +170,102 @@ TextConfig parse_text_config(const Json& value) {
     return out;
 }
 
+VisionConfig parse_vision_config(const Json& value) {
+    artifact::require_members(value,
+                              {"model_type",
+                               "hidden_size",
+                               "num_hidden_layers",
+                               "num_attention_heads",
+                               "intermediate_size",
+                               "patch_size",
+                               "patch_temporal",
+                               "merge_size",
+                               "pos_emb_height",
+                               "pos_emb_width",
+                               "use_ij_pos_encoding",
+                               "layer_types",
+                               "layer_norm_eps",
+                               "hidden_act",
+                               "rope_parameters",
+                               "out_hidden_size",
+                               "projector_hidden_size",
+                               "projector_hidden_act",
+                               "image_token_id",
+                               "text_hidden_size"},
+                              {"max_position_embeddings", "video_compression_ratio",
+                               "initializer_range", "dtype", "torch_dtype", "attention_dropout"},
+                              "Glimmer vision config");
+    VisionConfig out;
+    fixed(value, "model_type", "muse_glimmer_vision");
+    fixed(value, "hidden_size", out.hidden_size);
+    fixed(value, "num_hidden_layers", out.num_layers);
+    fixed(value, "num_attention_heads", out.num_heads);
+    fixed(value, "intermediate_size", out.intermediate_size);
+    fixed(value, "patch_size", out.patch_size);
+    fixed(value, "patch_temporal", out.patch_temporal);
+    fixed(value, "merge_size", out.merge_size);
+    fixed(value, "pos_emb_height", out.position_grid);
+    fixed(value, "pos_emb_width", out.position_grid);
+    fixed(value, "max_position_embeddings", out.position_grid * out.position_grid);
+    // The position table is read by (row, column); the other order belongs to another release.
+    fixed(value, "use_ij_pos_encoding", true);
+    fixed(value, "hidden_act", "gelu");
+    fixed(value, "attention_dropout", 0.0);
+    fixed(value, "out_hidden_size", out.merged_features());
+    fixed(value, "projector_hidden_size", out.projector_hidden_size);
+    fixed(value, "projector_hidden_act", "gelu");
+    fixed(value, "image_token_id", out.image_token_id);
+    if (positive_float(value, "layer_norm_eps") != out.norm_eps) {
+        throw ArtifactError("layer_norm_eps: supported value is 1e-05");
+    }
+    const auto& rope = value.at("rope_parameters");
+    artifact::require_members(rope, {"rope_theta"}, {"rope_type"}, "Glimmer vision rope");
+    fixed(rope, "rope_type", "default");
+    if (positive_float(rope, "rope_theta") != out.rope_theta) {
+        throw ArtifactError("rope_theta: supported value is 10000");
+    }
+    const auto& types = value.at("layer_types");
+    if (!types.is_array() || types.size() != out.num_layers) {
+        throw ArtifactError("vision layer_types must name every layer");
+    }
+    for (std::uint32_t layer = 0; layer < out.num_layers; ++layer) {
+        if (types[layer] != (out.global(layer) ? "full_attention" : "window_attention")) {
+            throw ArtifactError("vision layer_types[" + std::to_string(layer) +
+                                "]: unsupported attention schedule");
+        }
+    }
+    out.text_hidden_size = dimension(value, "text_hidden_size");
+    return out;
+}
+
+void check_processor_config(std::string_view json, const VisionConfig& vision) {
+    try {
+        const auto value = artifact::parse_json(json, "processor_config.json");
+        artifact::require_members(value, {"image_processor"},
+                                  {"processor_class", "video_processor"}, "processor_config.json");
+        const auto& image = value.at("image_processor");
+        artifact::require_members(image, {"image_processor_type", "max_image_tokens", "resample"},
+                                  {"do_convert_rgb", "do_resize", "do_rescale", "do_normalize",
+                                   "rescale_factor", "image_mean", "image_std", "patch_size",
+                                   "merge_size", "temporal_patch_size"},
+                                  "image_processor");
+        fixed(image, "image_processor_type", "MuseGlimmerImageProcessor");
+        for (const char* flag : {"do_convert_rgb", "do_resize", "do_rescale", "do_normalize"}) {
+            fixed(image, flag, true);
+        }
+        fixed(image, "resample", 1); // Lanczos
+        fixed(image, "rescale_factor", 1.0 / 255.0);
+        fixed(image, "image_mean", Json::array({0.5, 0.5, 0.5}));
+        fixed(image, "image_std", Json::array({0.5, 0.5, 0.5}));
+        fixed(image, "patch_size", vision.patch_size);
+        fixed(image, "merge_size", vision.merge_size);
+        fixed(image, "temporal_patch_size", vision.patch_temporal);
+        fixed(image, "max_image_tokens", kDefaultMaxVisionTokens);
+    } catch (const std::exception& error) {
+        throw ArtifactError(std::string("Glimmer processor_config.json: ") + error.what());
+    }
+}
+
 bool is_glimmer(const artifact::Directory& directory) {
     const auto found = directory.components.find("text");
     if (found == directory.components.end()) { return false; }
@@ -187,7 +283,25 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             options.purpose != EnginePurpose::CausalScoring) {
             throw ArtifactError("unknown loading purpose");
         }
-        return Config{parse_text_config(directory.component("text").config)};
+        Config out{parse_text_config(directory.component("text").config), std::nullopt};
+        if (options.vision) {
+            if (!directory.components.contains("vision")) {
+                throw ArtifactError("--vision needs an artifact with the vision component "
+                                    "(tools/capy_flash/add_vision.py)");
+            }
+            const auto& vision = directory.component("vision");
+            if (vision.target != "text") {
+                throw ArtifactError("the vision component must target the text component");
+            }
+            out.vision = parse_vision_config(vision.config);
+            if (out.vision->text_hidden_size != out.text.hidden_size) {
+                throw ArtifactError("vision text_hidden_size differs from the text hidden size");
+            }
+            if (std::uint32_t(out.vision->image_token_id) >= out.text.vocab_size) {
+                throw ArtifactError("vision image_token_id is outside the vocabulary");
+            }
+        }
+        return out;
     } catch (const std::exception& error) {
         throw ArtifactError(std::string("Glimmer config: ") + error.what());
     }

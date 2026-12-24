@@ -1,6 +1,6 @@
 #include "ops/linear_add/q5/q5_linear_add_kernels.h"
 #include "ops/linear/q5/q5_instances.cuh"
-#include "ops/linear/q5/q5_sliced_k_launch.cuh"
+#include "ops/linear/rowsplit/rowsplit_sliced_k_launch.cuh"
 
 namespace ninfer::ops::detail {
 namespace {
@@ -8,9 +8,9 @@ template <class Schedule>
 void launch_sliced(const Tensor& x, const Weight& w, Tensor& residual, cudaStream_t stream) {
     auto* data        = static_cast<__nv_bfloat16*>(residual.data);
     const auto stride = std::int64_t(residual.nb[1] / sizeof(__nv_bfloat16));
-    launch_q5_a16_sliced_k_mma<Schedule>(q5_linear_operands(x, w),
-                                         LinearBf16StridedOutput{data, stride, 0},
-                                         LinearResidualAddEpilogue{{data, stride, 0}}, stream);
+    launch_rowsplit_a16_sliced_k_mma<Schedule>(
+        rowsplit_linear_operands<Q5RowSplit>(x, w), LinearBf16StridedOutput{data, stride, 0},
+        LinearResidualAddEpilogue{{data, stride, 0}}, stream);
 }
 } // namespace
 

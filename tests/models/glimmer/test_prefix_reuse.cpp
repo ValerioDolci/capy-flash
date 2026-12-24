@@ -22,6 +22,9 @@
 //         the leading block, the others start from its end, each goes on from its own endpoint,
 //         and requests with a new block that arrive together read it once. Every prefill stops at
 //         the block's end, so these runs have the cold run's blocks at any chunk: always required
+//   (xi)  the same prompt again, greedy and sampled, right after the first time, after another
+//         conversation and after an answer of one token: it starts at the prompt's end and
+//         generates the tokens of the same request from the root, also with chunks of 1024
 //
 // With --lanes N above 1 the same on an Engine of N lanes, and while the other lanes write:
 //
@@ -151,18 +154,35 @@ void resumes(const Turn& turn, PrefixReusePath path, std::size_t reused, const s
           what + " (" + std::to_string(reused) + " tokens)");
 }
 
-// On an Engine of its own: the state images hold every checkpoint.
-void alternating(Engine& engine) {
+// Each on an Engine of its own, where the state images hold every checkpoint: A' has never been
+// asked before, so it starts at A's endpoint and not at its own end.
+std::vector<TokenId> alternating_tail(const Engine& engine) {
+    return engine.tokenize_text("\nThe next entries are:\n");
+}
+
+struct Undisturbed {
+    Turn a, next;
+};
+
+// A' right after A: the endpoint is still in the lane, nothing is copied.
+Undisturbed right_after(Engine& engine) {
+    Undisturbed out;
+    const std::vector<TokenId> a1 = long_text(engine, 1, 700);
+    out.a                         = run(engine, a1, true, "a");
+    out.next =
+        run(engine, join(join(a1, out.a.generated), alternating_tail(engine)), true, "a' after a");
+    resumes(out.next, PrefixReusePath::PrivateEndpoint, a1.size() + out.a.generated.size() - 1,
+            "(iv) A' resumes in the lane");
+    return out;
+}
+
+// A, B, A', B'.
+void alternating(Engine& engine, const Turn& alone, const Turn& undisturbed) {
     const std::vector<TokenId> a1 = long_text(engine, 1, 700), b1 = long_text(engine, 2, 640);
-    const std::vector<TokenId> tail = engine.tokenize_text("\nThe next entries are:\n");
-    // A' right after A: the endpoint is still in the lane, nothing is copied.
-    const Turn alone              = run(engine, a1, true, "a");
-    const std::vector<TokenId> a2 = join(join(a1, alone.generated), tail);
-    const std::size_t a_end       = a1.size() + alone.generated.size() - 1;
-    const Turn undisturbed        = run(engine, a2, true, "a' after a");
-    resumes(undisturbed, PrefixReusePath::PrivateEndpoint, a_end, "(iv) A' resumes in the lane");
-    // A, B, A', B'.
-    const Turn a = run(engine, a1, true, "a again");
+    const std::vector<TokenId> tail = alternating_tail(engine);
+    const std::vector<TokenId> a2   = join(join(a1, alone.generated), tail);
+    const std::size_t a_end         = a1.size() + alone.generated.size() - 1;
+    const Turn a                    = run(engine, a1, true, "a again");
     same_tokens(a.generated, alone.generated, "(iv) A is reproducible");
     const Turn b                  = run(engine, b1, true, "b");
     const std::vector<TokenId> b2 = join(join(b1, b.generated), tail);
@@ -227,6 +247,49 @@ void lease(Engine& engine) {
                 "(vi) the answer that grew generates the cold tokens");
     const Turn again = run(engine, join(idle, engine.tokenize_text(" more")), true, "idle'");
     resumes(again, PrefixReusePath::Root, 0, "(vi) the idle conversation was evicted");
+}
+
+// On an Engine of its own with wide chunks: what the prompt left has the bits of the first time, so
+// the tokens are the cold run's whatever the chunks.
+void asked_again(Engine& engine) {
+    // A listing, then a story: the sampled answers depend on the seed.
+    const std::vector<TokenId> prompt =
+        join(long_text(engine, 80, 1500),
+             engine.tokenize_text("\nThe end of the listing. Now a short story.\n\nOne evening"));
+    const std::vector<TokenId> other = long_text(engine, 81, 700),
+                               third = long_text(engine, 82, 900);
+    const auto sampled               = [&](bool allow_reuse, std::uint64_t seed) {
+        RequestOptions options;
+        options.execution.sampling.temperature    = 1.0F;
+        options.execution.sampling.seed           = seed;
+        options.execution.requested_output_tokens = 64;
+        options.stop.include_model_defaults       = false;
+        options.execution.allow_prefix_reuse      = allow_reuse;
+        return finish(engine.submit(engine.prepare_tokens(prompt), std::move(options)), "sampled");
+    };
+    const auto at_end = [&](const Turn& turn, PrefixReusePath path, const Turn& cold,
+                            const std::string& what) {
+        resumes(turn, path, prompt.size() - 1U, "(xi) " + what + " starts at the prompt's end");
+        check(turn.generated == cold.generated, "(xi) " + what + " generates the cold tokens");
+    };
+    const Turn cold = run(engine, prompt, false, "cold"), dice = sampled(false, 7),
+               dice_two = sampled(false, 8);
+    check(dice.generated != dice_two.generated, "(xi) the seeds draw other tokens");
+    (void)run(engine, prompt, true, "first");
+    at_end(run(engine, prompt, true, "again"), PrefixReusePath::PrivateLongAnchor, cold, "again");
+    (void)run(engine, other, true, "other");
+    at_end(run(engine, prompt, true, "again"), PrefixReusePath::PrivateLongAnchor, cold,
+           "again after another conversation");
+    at_end(sampled(true, 7), PrefixReusePath::PrivateLongAnchor, dice, "sampled after greedy");
+    at_end(sampled(true, 8), PrefixReusePath::PrivateLongAnchor, dice_two, "another seed");
+    at_end(run(engine, prompt, true, "again"), PrefixReusePath::PrivateLongAnchor, cold,
+           "greedy after sampled");
+    const Turn third_cold = run(engine, third, false, "third cold");
+    (void)run(engine, third, true, "one token", 1);
+    const Turn after = run(engine, third, true, "after one");
+    resumes(after, PrefixReusePath::PrivateEndpoint, third.size() - 1U,
+            "(xi) after an answer of one token");
+    check(after.generated == third_cold.generated, "(xi) and generates the cold tokens");
 }
 
 // Returns once `count` requests are writing.
@@ -502,7 +565,22 @@ int main(int argc, char** argv) {
         shared_block(engine, lanes);
     }
     if (only_shared) { return done(); }
-    for (const auto part : {alternating, eviction, lease}) {
+    {
+        EngineOptions wide = options;
+        wide.prefill_chunk = 1024;
+        Engine engine(wide);
+        asked_again(engine);
+    }
+    Undisturbed undisturbed;
+    {
+        Engine engine(options);
+        undisturbed = right_after(engine);
+    }
+    {
+        Engine engine(options);
+        alternating(engine, undisturbed.a, undisturbed.next);
+    }
+    for (const auto part : {eviction, lease}) {
         Engine engine(options);
         part(engine);
     }

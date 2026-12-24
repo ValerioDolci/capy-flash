@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/qwen3_5/chat_format.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "text/jinja.h"
 

@@ -19,6 +19,8 @@
 
 #include "ninfer/ops/peer_mailbox.h"
 
+#include "ops/common/math.h"
+#include "ops/common/pdl_launch.cuh"
 #include "ops/kernel/peer_exchange.cuh" // detail::peer_exchange_pipelined_kernel
 
 #include "core/device.h" // CUDA_CHECK
@@ -27,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -38,6 +41,10 @@ constexpr std::size_t kSlotAlignment = 256;
 
 std::size_t aligned(std::size_t bytes) {
     return (bytes + kSlotAlignment - 1) & ~(kSlotAlignment - 1);
+}
+
+std::size_t aligned_vecs(std::size_t bytes) {
+    return (bytes + sizeof(detail::PeerVec) - 1) / sizeof(detail::PeerVec);
 }
 
 // Current-device save/restore for the phases that need a rank's device current.
@@ -73,6 +80,26 @@ void throw_on_error(cudaError_t status, const char* what) {
 // The largest slab left on the driver's 4 KiB pages (PAGES in the header).
 constexpr std::size_t kSmallSlabBytes = std::size_t{384} << 10;
 
+// A zeroed mapped slab.
+void allocate_slab(std::optional<PinnedHostBuffer>& slab, std::size_t bytes) {
+    slab.emplace(bytes, HostMapping::Yes,
+                 bytes <= kSmallSlabBytes ? PinnedHostPages::Default
+                                          : PinnedHostPages::HugeConfirmed);
+    std::memset(slab->data(), 0, bytes);
+}
+
+// `count` zeroed words on the current device.
+std::uint32_t* allocate_words(std::size_t count) {
+    void* words             = nullptr;
+    const std::size_t bytes = count * sizeof(std::uint32_t);
+    throw_on_error(cudaMalloc(&words, bytes), "cudaMalloc");
+    // The legacy default stream does not order the Program's non-blocking streams, so the zeroing
+    // is retired here rather than left for the first captured exchange to race.
+    throw_on_error(cudaMemsetAsync(words, 0, bytes, nullptr), "cudaMemsetAsync");
+    throw_on_error(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize");
+    return static_cast<std::uint32_t*>(words);
+}
+
 } // namespace
 
 PeerMailbox::PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int slots,
@@ -107,13 +134,7 @@ PeerMailbox::PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int
             const std::size_t words_bytes =
                 (2 * flag_words + (index == 0 ? detail::kPeerFlagStride : 0)) *
                 sizeof(std::uint32_t);
-            const std::size_t device_words_bytes =
-                static_cast<std::size_t>(slots_) * set.lanes * sizeof(std::uint32_t);
-            const std::size_t slab_bytes = payload_bytes + words_bytes;
-            set.slab.emplace(slab_bytes, HostMapping::Yes,
-                             slab_bytes <= kSmallSlabBytes ? PinnedHostPages::Default
-                                                           : PinnedHostPages::HugeConfirmed);
-            std::memset(set.slab->data(), 0, slab_bytes);
+            allocate_slab(set.slab, payload_bytes + words_bytes);
             auto* base     = static_cast<std::uint8_t*>(set.slab->data());
             set.payload[0] = base;
             set.payload[1] = base + static_cast<std::size_t>(slots_) * set.slot_bytes;
@@ -123,15 +144,8 @@ PeerMailbox::PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int
             if (index == 0) { hang_ = flags + 2 * flag_words; }
             for (int rank = 0; rank < 2; ++rank) {
                 ScopedDevice::set(pair[rank]);
-                void* words = nullptr;
-                throw_on_error(cudaMalloc(&words, device_words_bytes), "cudaMalloc");
-                set.device_words[rank] = static_cast<std::uint32_t*>(words);
-                // The legacy default stream does not order the Program's non-blocking streams, so
-                // the zeroing is retired here rather than left for the first captured exchange to
-                // race.
-                throw_on_error(cudaMemsetAsync(words, 0, device_words_bytes, nullptr),
-                               "cudaMemsetAsync");
-                throw_on_error(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize");
+                set.device_words[rank] = allocate_words(static_cast<std::size_t>(slots_) *
+                                                        static_cast<std::size_t>(set.lanes));
             }
         }
         for (int rank = 0; rank < 2; ++rank) {
@@ -158,6 +172,12 @@ PeerMailbox::PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int
                 cudaFuncGetAttributes(
                     &attributes, detail::peer_exchange_pipelined_f32_kernel<kVecsPerLane, kWide>),
                 "cudaFuncGetAttributes");
+            throw_on_error(cudaFuncGetAttributes(&attributes, detail::peer_message_kernel),
+                           "cudaFuncGetAttributes");
+            throw_on_error(cudaFuncGetAttributes(&attributes, detail::peer_gather_publish_kernel),
+                           "cudaFuncGetAttributes");
+            throw_on_error(cudaFuncGetAttributes(&attributes, detail::peer_gather_rows_kernel),
+                           "cudaFuncGetAttributes");
         }
     } catch (...) {
         release();
@@ -175,6 +195,13 @@ void PeerMailbox::release() noexcept {
         }
         set.slab.reset();
     }
+    for (int rank = 0; rank < 2; ++rank) {
+        if (gather_.device_words[rank] == nullptr) { continue; }
+        (void)cudaSetDevice(devices_[rank]);
+        (void)cudaFree(gather_.device_words[rank]);
+        gather_.device_words[rank] = nullptr;
+    }
+    gather_.slab.reset();
 }
 
 PeerMailbox::~PeerMailbox() {
@@ -281,12 +308,13 @@ void PeerMailbox::enqueue_exchange_sum(int rank, int slot, void* data, std::size
     const auto launch          = [&](auto tuning) {
         constexpr int kRanges     = decltype(tuning.prefetch)::kRanges;
         const int prefetch_blocks = take_l2_hint(l2_hint_[rank], blocks, kThreads, tuning);
-        detail::peer_exchange_pipelined_kernel<kVecsPerLane, detail::kPeerPollAcquire, false,
-                                                        kRanges>
-            <<<blocks + prefetch_blocks, kThreads, 0, stream>>>(
-                partial, mine_payload, set.flags[rank] + flag_slot, peer_payload,
-                set.flags[1 - rank] + flag_slot, words + lane_base, hang_, static_cast<int>(vecs),
-                tuning);
+        detail::launch_maybe_dependent(
+            release_dependents_, dim3(blocks + prefetch_blocks), dim3(kThreads), 0, stream,
+            detail::peer_exchange_pipelined_kernel<kVecsPerLane, detail::kPeerPollAcquire, false,
+                                                            kRanges>,
+            partial, mine_payload, set.flags[rank] + flag_slot, peer_payload,
+            set.flags[1 - rank] + flag_slot, words + lane_base, hang_, static_cast<int>(vecs),
+            tuning);
     };
     if (l2_hint_[rank].count > detail::kPeerPrefetchRangesNarrow) {
         ++wide_prefetch_launches_;
@@ -320,14 +348,15 @@ void PeerMailbox::enqueue_exchange_sum_f32(int rank, int slot, void* data, std::
     const auto launch           = [&](auto tuning) {
         constexpr int kRanges     = decltype(tuning.prefetch)::kRanges;
         const int prefetch_blocks = take_l2_hint(l2_hint_[rank], blocks, kThreads, tuning);
-        detail::peer_exchange_pipelined_f32_kernel<kVecsPerLane, kRanges>
-            <<<blocks + prefetch_blocks, kThreads, 0, stream>>>(
-                static_cast<detail::PeerVec*>(data),
-                reinterpret_cast<detail::PeerVec*>(set.payload[rank] + offset),
-                set.flags[rank] + flag_slot,
-                reinterpret_cast<const detail::PeerVec*>(set.payload[1 - rank] + offset),
-                set.flags[1 - rank] + flag_slot, set.device_words[rank] + lane_base, hang_,
-                static_cast<int>(vecs), static_cast<__nv_bfloat16*>(bf16_out), tuning);
+        detail::launch_maybe_dependent(
+            release_dependents_, dim3(blocks + prefetch_blocks), dim3(kThreads), 0, stream,
+            detail::peer_exchange_pipelined_f32_kernel<kVecsPerLane, kRanges>,
+            static_cast<detail::PeerVec*>(data),
+            reinterpret_cast<detail::PeerVec*>(set.payload[rank] + offset),
+            set.flags[rank] + flag_slot,
+            reinterpret_cast<const detail::PeerVec*>(set.payload[1 - rank] + offset),
+            set.flags[1 - rank] + flag_slot, set.device_words[rank] + lane_base, hang_,
+            static_cast<int>(vecs), static_cast<__nv_bfloat16*>(bf16_out), tuning);
     };
     if (l2_hint_[rank].count > detail::kPeerPrefetchRangesNarrow) {
         ++wide_prefetch_launches_;
@@ -336,6 +365,115 @@ void PeerMailbox::enqueue_exchange_sum_f32(int rank, int slot, void* data, std::
         launch(pipelined_tuning<detail::kPeerPrefetchRangesNarrow>(release_dependents_));
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void PeerMailbox::enqueue_message(int rank, int slot, bool sends,
+                                  std::span<const PeerMessageRange> ranges,
+                                  cudaStream_t stream) const {
+    static_assert(kMessageRanges == detail::kPeerMessageRanges);
+    static_assert(kMessageBytes == detail::kPeerMessageBytes);
+    if (rank < 0 || rank > 1 || slot < 0 || slot >= slots_ || ranges.size() > kMessageRanges) {
+        throw std::invalid_argument("PeerMailbox: rank, slot or message range count out of range");
+    }
+    detail::PeerMessage message{};
+    message.sends              = sends;
+    message.release_dependents = release_dependents_;
+    std::size_t total          = 0;
+    for (const PeerMessageRange& range : ranges) {
+        if (range.data == nullptr || range.bytes % sizeof(std::uint32_t) != 0 ||
+            reinterpret_cast<std::uintptr_t>(range.data) % sizeof(std::uint32_t) != 0) {
+            throw std::invalid_argument("PeerMailbox: a message carries whole, aligned words");
+        }
+        message.data[message.ranges] = static_cast<std::uint32_t*>(range.data);
+        message.words[message.ranges] =
+            static_cast<std::int32_t>(range.bytes / sizeof(std::uint32_t));
+        ++message.ranges;
+        total += range.bytes;
+    }
+    const SlotSet& set = sets_[0];
+    if (total == 0 || total > kMessageBytes || total > set.slot_bytes) {
+        throw std::invalid_argument("PeerMailbox: a message is empty or exceeds one warp lane");
+    }
+    const std::size_t offset = static_cast<std::size_t>(slot) * set.slot_bytes;
+    const std::size_t lane_base =
+        static_cast<std::size_t>(slot) * static_cast<std::size_t>(set.lanes);
+    const std::size_t flag_slot = lane_base * detail::kPeerFlagStride;
+    const auto vecs             = static_cast<int>(aligned_vecs(total));
+    detail::launch_maybe_dependent(
+        release_dependents_, dim3(1), dim3(32), 0, stream, detail::peer_message_kernel, message,
+        reinterpret_cast<detail::PeerVec*>(set.payload[rank] + offset), set.flags[rank] + flag_slot,
+        reinterpret_cast<const detail::PeerVec*>(set.payload[1 - rank] + offset),
+        set.flags[1 - rank] + flag_slot, set.device_words[rank] + lane_base, hang_, vecs);
+}
+
+void PeerMailbox::reserve_gather(std::size_t bytes) {
+    if (gather_.bytes != 0) { throw std::logic_error("PeerMailbox: gather already reserved"); }
+    if (bytes == 0) { return; }
+    const std::size_t payload = aligned(bytes);
+    const auto lanes = div_up(aligned_vecs(payload), std::size_t{detail::kPeerGatherLaneVecs});
+    if (aligned_vecs(payload) > static_cast<std::size_t>(std::numeric_limits<int>::max() / 2)) {
+        throw std::invalid_argument("PeerMailbox: gather too large");
+    }
+    const ScopedDevice scope;
+    allocate_slab(gather_.slab, payload + lanes * detail::kPeerFlagStride * sizeof(std::uint32_t));
+    gather_.payload = static_cast<std::uint8_t*>(gather_.slab->data());
+    gather_.flags   = reinterpret_cast<std::uint32_t*>(gather_.payload + payload);
+    for (int rank = 0; rank < 2; ++rank) {
+        ScopedDevice::set(devices_[rank]);
+        gather_.device_words[rank] = allocate_words(lanes);
+    }
+    gather_.bytes = payload;
+}
+
+namespace {
+bool whole_vecs(const void* data, std::size_t bytes) {
+    return bytes != 0 && bytes % sizeof(detail::PeerVec) == 0 &&
+           reinterpret_cast<std::uintptr_t>(data) % sizeof(detail::PeerVec) == 0;
+}
+} // namespace
+
+void PeerMailbox::enqueue_gather_publish(const void* block, std::size_t bytes,
+                                         cudaStream_t stream) const {
+    if (!whole_vecs(block, bytes) || bytes > gather_.bytes) {
+        throw std::invalid_argument(
+            "PeerMailbox: a gather carries whole, aligned 16-byte vectors within its reservation");
+    }
+    const auto vecs = static_cast<std::int32_t>(aligned_vecs(bytes));
+    detail::launch_maybe_dependent(
+        release_dependents_, dim3(div_up(vecs, detail::kPeerGatherLaneVecs)),
+        dim3(detail::kPeerGatherThreads), 0, stream, detail::peer_gather_publish_kernel,
+        static_cast<const detail::PeerVec*>(block),
+        reinterpret_cast<detail::PeerVec*>(gather_.payload), gather_.flags, gather_.device_words[1],
+        vecs);
+}
+
+void PeerMailbox::enqueue_gather_rows(const void* own, std::size_t own_bytes,
+                                      std::size_t peer_bytes, std::size_t columns, void* out,
+                                      cudaStream_t stream) const {
+    if (!whole_vecs(own, own_bytes) || !whole_vecs(out, peer_bytes) || columns == 0 ||
+        columns * peer_bytes > gather_.bytes ||
+        columns * (own_bytes + peer_bytes) / sizeof(detail::PeerVec) >
+            static_cast<std::size_t>(std::numeric_limits<int>::max() / 2)) {
+        throw std::invalid_argument(
+            "PeerMailbox: a gather carries whole, aligned 16-byte vectors within its reservation");
+    }
+    detail::PeerGatherRows gather{
+        .own       = static_cast<const detail::PeerVec*>(own),
+        .payload   = reinterpret_cast<const detail::PeerVec*>(gather_.payload),
+        .out       = static_cast<detail::PeerVec*>(out),
+        .flags     = gather_.flags,
+        .epochs    = gather_.device_words[0],
+        .hang      = hang_,
+        .own_rows  = static_cast<std::int32_t>(aligned_vecs(own_bytes)),
+        .peer_rows = static_cast<std::int32_t>(aligned_vecs(peer_bytes)),
+        .columns   = static_cast<std::int32_t>(columns),
+        .lanes     = 0,
+    };
+    gather.lanes         = div_up(gather.peer_rows * gather.columns, detail::kPeerGatherLaneVecs);
+    const int own_blocks = div_up(gather.own_rows * gather.columns, detail::kPeerGatherLaneVecs);
+    detail::launch_maybe_dependent(release_dependents_, dim3(gather.lanes + own_blocks),
+                                   dim3(detail::kPeerGatherThreads), 0, stream,
+                                   detail::peer_gather_rows_kernel, gather);
 }
 
 bool PeerMailbox::hang_reported() const noexcept {

@@ -3,7 +3,7 @@
 
 #include "core/device.h"
 #include "ops/common/score_id_order.cuh"
-#include "ops/linear/q4/q4_sliced_k_launch.cuh"
+#include "ops/linear/rowsplit/rowsplit_sliced_k_launch.cuh"
 
 #include <cstdint>
 #include <array>
@@ -29,13 +29,13 @@ struct Q4TopKOutput {
 template <int Capacity>
 void launch_sliced(const Tensor& hidden, const Weight& head, const Tensor& row_to_global_ids,
                    const LinearTopKWorkspace& workspace, cudaStream_t stream) {
-    using Schedule = Q4A16SlicedKMmaSchedule<16, (Capacity + 7) / 8 * 8, 8, 1, Cache::cg, Cache::ca,
-                                             6, kLinearTopKHidden, Capacity>;
+    using Schedule = RowSplitA16SlicedKMmaSchedule<Q4RowSplit, 16, (Capacity + 7) / 8 * 8, 8, 1, 6,
+                                                   kLinearTopKHidden, Capacity>;
     const Q4TopKOutput output{static_cast<std::uint64_t*>(workspace.partial_keys.data),
                               static_cast<const std::int32_t*>(row_to_global_ids.data),
                               workspace.producer_groups};
-    launch_q4_a16_sliced_k_mma<Schedule>(q4_linear_operands(hidden, head), output,
-                                         LinearIdentityEpilogue{}, stream);
+    launch_rowsplit_a16_sliced_k_mma<Schedule>(rowsplit_linear_operands<Q4RowSplit>(hidden, head),
+                                               output, LinearIdentityEpilogue{}, stream);
 }
 
 using Launch = void (*)(const Tensor&, const Weight&, const Tensor&, const LinearTopKWorkspace&,

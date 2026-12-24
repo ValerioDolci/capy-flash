@@ -1,6 +1,8 @@
 #pragma once
 
+#include "models/frontend/turn_output.h"
 #include "models/mistral5/frontend/tokenizer.h"
+#include "text/utf8_stream.h"
 
 #include <ninfer/types.h>
 
@@ -10,26 +12,9 @@
 
 namespace ninfer::models::mistral5::frontend {
 
-// How the generated text ended. A tool call still open at ModelStop (the model's </s> ends its
-// arguments) is completed when they parse; one open at Cut (token budget, context limit, stop
-// string, cancellation) stays ordinary content.
-enum class ToolCallRegionEnd : std::uint8_t {
-    ModelStop,
-    Cut,
-};
-
-struct OutputStep {
-    std::vector<OutputDelta> deltas;
-    // The token ends the turn: </s>, or a control token that opens a turn the model does not
-    // write (<s>, [INST], [TOOL_RESULTS], [SYSTEM_PROMPT], [AVAILABLE_TOOLS], [MODEL_SETTINGS]).
-    bool stop = false;
-};
-
-struct OutputTerminal {
-    std::vector<OutputDelta> deltas;
-    std::vector<GeneratedToolCall> tool_calls;
-    ToolCallParseDiagnostics diagnostics;
-};
+using models::OutputStep;
+using models::OutputTerminal;
+using models::ToolCallRegionEnd;
 
 // Channels of one generated Mistral 5 turn, token by token, as the official parser reads them
 // (vLLM's MistralParser over mistral_common's v15 format):
@@ -51,6 +36,8 @@ public:
     explicit OutputParser(const Tokenizer& tokenizer,
                           std::vector<std::string> filtered_out_tool_names = {});
 
+    // OutputStep::stop: </s>, or a control token that opens a turn the model does not write (<s>,
+    // [INST], [TOOL_RESULTS], [SYSTEM_PROMPT], [AVAILABLE_TOOLS], [MODEL_SETTINGS]).
     [[nodiscard]] OutputStep push(int token);
     [[nodiscard]] OutputTerminal finish(ToolCallRegionEnd end);
 
@@ -96,13 +83,12 @@ private:
     void reasoning_text(std::vector<OutputDelta>& deltas, std::string text);
     void open_call(std::vector<OutputDelta>& deltas);
     void close_call(std::vector<OutputDelta>& deltas, ToolCallRegionEnd end);
-    static void append(std::vector<OutputDelta>& deltas, OutputChannel channel, std::string text);
 
     const Tokenizer* tokenizer_;
     Ids ids_;
     std::vector<std::string> filtered_out_tool_names_;
     State state_ = State::Content;
-    TokenStreamDecoder text_;
+    text::Utf8Stream text_;
     // Content made only of whitespace so far: dropped if the turn calls a tool.
     std::string held_space_;
     bool content_seen_ = false;

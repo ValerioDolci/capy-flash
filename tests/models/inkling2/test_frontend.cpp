@@ -9,6 +9,7 @@
 #include "models/inkling2/frontend/chat_template.h"
 #include "models/inkling2/frontend/output_parser.h"
 #include "models/inkling2/frontend/tokenizer.h"
+#include "text/utf8_stream.h"
 
 #include <nlohmann/json.hpp>
 
@@ -74,9 +75,9 @@ void texts(const ink::Tokenizer& tokenizer, const Json& fixture) {
         check(tokenizer.decode(got) == text, "text " + name + ": decode(encode(x)) != x");
 
         // Streaming: one token at a time, every piece complete UTF-8, the concatenation exact.
-        ink::TokenStreamDecoder stream(tokenizer);
+        ninfer::text::Utf8Stream stream;
         std::string streamed;
-        for (const int id : got) { streamed += stream.push(id); }
+        for (const int id : got) { streamed += stream.push(tokenizer.decode_token_bytes(id)); }
         streamed += stream.finish();
         check(streamed == text, "text " + name + ": streaming decode differs");
         if (got == want) { ++passed; }
@@ -246,8 +247,8 @@ Collected run(const ink::Tokenizer& tokenizer, const std::vector<int>& ids,
     const auto take = [&](const std::vector<ninfer::OutputDelta>& deltas) {
         for (const auto& delta : deltas) {
             // Every published piece is complete UTF-8 on its own.
-            ink::TokenStreamDecoder check_utf8(tokenizer);
-            if (check_utf8.push_bytes(delta.text) != delta.text || check_utf8.pending()) {
+            ninfer::text::Utf8Stream check_utf8;
+            if (check_utf8.push(delta.text) != delta.text || check_utf8.pending()) {
                 out.split_utf8_ok = false;
             }
             (delta.channel == ninfer::OutputChannel::Reasoning ? out.reasoning : out.content) +=
@@ -392,13 +393,13 @@ void special_tokens(const ink::Tokenizer& tokenizer) {
 void streaming_split_utf8(const ink::Tokenizer& tokenizer) {
     // A 4-byte emoji fed one byte at a time: nothing until the last byte, then the character.
     const std::string emoji = "\xf0\x9f\x91\x8d";
-    ink::TokenStreamDecoder stream(tokenizer);
+    ninfer::text::Utf8Stream stream;
     for (std::size_t i = 0; i + 1 < emoji.size(); ++i) {
-        check(stream.push_bytes(emoji.substr(i, 1)).empty(), "partial UTF-8 published");
+        check(stream.push(emoji.substr(i, 1)).empty(), "partial UTF-8 published");
     }
-    check(stream.push_bytes(emoji.substr(3)) == emoji, "completed UTF-8 not published");
+    check(stream.push(emoji.substr(3)) == emoji, "completed UTF-8 not published");
     // A cut sequence at the end becomes one replacement character.
-    check(stream.push_bytes("x\xe2\x82").empty() == false, "ASCII before a cut not published");
+    check(stream.push("x\xe2\x82").empty() == false, "ASCII before a cut not published");
     check(stream.finish() == "\xef\xbf\xbd", "incomplete tail is not U+FFFD");
     // Single-byte tokens that split one character, decoded through token ids.
     std::vector<int> bytes;
@@ -411,10 +412,10 @@ void streaming_split_utf8(const ink::Tokenizer& tokenizer) {
         }
     }
     check(bytes.size() == 3, "single-byte tokens of the euro sign");
-    ink::TokenStreamDecoder split(tokenizer);
+    ninfer::text::Utf8Stream split;
     std::string out;
     for (std::size_t i = 0; i < bytes.size(); ++i) {
-        const std::string piece = split.push(bytes[i]);
+        const std::string piece = split.push(tokenizer.decode_token_bytes(bytes[i]));
         check(i + 1 == bytes.size() || piece.empty(), "partial euro published");
         out += piece;
     }
@@ -437,9 +438,10 @@ int main() {
         const auto chat =
             ink::CompiledChatTemplate::resolve(read_file(dir + "/chat_template.jinja"));
         const ink::Tokenizer tokenizer(
-            ink::TokenizerResources{.tokenizer_json         = tokenizer_json,
-                                    .tokenizer_config_json  = tokenizer_config_json,
-                                    .generation_config_json = generation_config_json});
+            ink::kTokenizerRules,
+            ninfer::text::TokenizerResources{.tokenizer_json         = tokenizer_json,
+                                             .tokenizer_config_json  = tokenizer_config_json,
+                                             .generation_config_json = generation_config_json});
         const Json fixture = Json::parse(read_file(
             std::string(NINFER_SOURCE_DIR) + "/tests/models/inkling2/tokenizer_fixture.json"));
         special_tokens(tokenizer);

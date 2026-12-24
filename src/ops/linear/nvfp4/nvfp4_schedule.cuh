@@ -216,8 +216,9 @@ struct Nvfp4A16MmaSchedule {
 enum class Nvfp4ActivationStage : std::uint8_t { ActiveOnly, PaddedZero };
 
 // RowTiles stacks independent 16-row MMA tiles in one CTA, so each staged activation slice feeds
-// all of them. StageTokens bounds the activation rows held in shared memory: the MMA's remaining
-// token rows read a copy of a staged row, and their columns are never stored. Neither changes the
+// all of them. StageTokens bounds the activation rows held in shared memory, and with them the
+// columns of a CTA: the MMA's remaining token rows read a copy of a staged row, and their columns
+// are never stored. Neither changes the
 // arithmetic of an output element (nvfp4_a16_sliced_k_mma.cuh); both only trade shared memory,
 // registers and resident CTAs.
 template <int KWarps, int TileTokens, int MinBlocksPerSm, Cache ActivationCache = Cache::ca,
@@ -232,7 +233,7 @@ struct Nvfp4A16SlicedKMmaSchedule {
     static_assert(StageTokens > 0 && StageTokens <= TileTokens);
     static_assert(MinBlocksPerSm > 0);
     static constexpr int kStaticK           = 0;
-    static constexpr int kTokenCapacity     = TileTokens;
+    static constexpr int kTokenCapacity     = StageTokens;
     static constexpr bool kExactTokens      = false;
     static constexpr int kKWarps            = KWarps;
     static constexpr int kBlockTokens       = TileTokens;

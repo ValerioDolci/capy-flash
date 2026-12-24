@@ -32,6 +32,8 @@ constexpr std::int32_t kCodebookRows = 248320;
 constexpr std::int32_t kTokenDomain  = 248077;
 constexpr std::int32_t kMaxBatch     = 8;
 
+// FP32 scores of up to 2000.
+constexpr PointwiseCriterion kLeadCriterion{/*absolute=*/2.0e-3, /*relative=*/2.0e-6};
 constexpr PointwiseCriterion kProbabilityCriterion{/*absolute=*/2.0e-6,
                                                    /*relative=*/2.0e-5};
 
@@ -213,6 +215,7 @@ double oracle_gumbel(std::uint64_t seed, std::int32_t position, std::int32_t tok
 struct WalkResult {
     std::vector<std::int32_t> drafts;
     std::vector<double> probabilities;
+    std::vector<double> leads; // the drawn score less the next best (0: not of this draw)
     std::array<double, kMaxBatch> minimum_decision_margin;
 };
 
@@ -223,6 +226,7 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
     WalkResult result;
     result.drafts.resize(static_cast<std::size_t>(kMaxBatch) * kSteps);
     result.probabilities.resize(static_cast<std::size_t>(kMaxBatch) * kSteps * kCandidates);
+    result.leads.resize(static_cast<std::size_t>(kMaxBatch) * kSteps);
     result.minimum_decision_margin.fill(std::numeric_limits<double>::infinity());
     for (std::int32_t batch = 0; batch < kMaxBatch; ++batch) {
         std::int32_t predecessor_rank = 0;
@@ -263,6 +267,7 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
                     }
                     result.minimum_decision_margin[batch] =
                         std::min(result.minimum_decision_margin[batch], best - second);
+                    result.leads[static_cast<std::size_t>(batch) * kSteps + step] = best - second;
                     result.drafts[static_cast<std::size_t>(batch) * kSteps + step] =
                         candidate_ids[candidate_offset(batch, step, selected)];
                     predecessor_rank = selected;
@@ -299,6 +304,7 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
                 }
                 result.minimum_decision_margin[batch] =
                     std::min(result.minimum_decision_margin[batch], best - second);
+                result.leads[static_cast<std::size_t>(batch) * kSteps + step] = best - second;
                 for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
                     result.probabilities[candidate_offset(batch, step, candidate)] =
                         candidate == selected ? 1.0 : 0.0;
@@ -499,8 +505,12 @@ int run(bool ties = false, bool dependent = false) {
         const std::size_t q_count     = draft_count * kCandidates;
         GuardedDeviceBuffer draft_device(draft_count * sizeof(std::int32_t));
         GuardedDeviceBuffer q_device(q_count * sizeof(float));
+        GuardedDeviceBuffer lead_device(draft_count * sizeof(float));
+        const bool shared = draw_mode == ops::CandidateDraw::SharedGumbel;
         draft_device.fill(0xff);
         q_device.fill(0xff);
+        lead_device.fill(0xff);
+        Tensor leads(lead_device.data(), DType::FP32, {kSteps, batch_size});
         Tensor ids(candidate_device.p, DType::I32, {kCandidates, kSteps, batch_size});
         Tensor unary(unary_device.p, DType::FP32, {kCandidates, kSteps, batch_size});
         Tensor hidden(hidden_device.p, DType::BF16, {kRank, kSteps, batch_size});
@@ -513,17 +523,16 @@ int run(bool ties = false, bool dependent = false) {
         GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
         WorkspaceArena workspace(DeviceSpan{scratch.data(), scratch.bytes()});
         const auto launch = [&](cudaStream_t stream) {
-            ops::candidate_selector_path(ids, unary, hidden, anchor, predecessor, successor,
-                                         positions,
-                                         static_cast<const ops::SamplingConfig*>(config_device.p),
-                                         drafts, q, workspace, stream, draw_mode);
+            ops::candidate_selector_path(
+                ids, unary, hidden, anchor, predecessor, successor, positions,
+                static_cast<const ops::SamplingConfig*>(config_device.p), drafts, q, workspace,
+                stream, draw_mode, shared ? &leads : nullptr);
         };
         launch(nullptr);
         cuda_synchronize();
 
         const std::string label = std::string("candidate_selector_path ") +
-                                  (draw_mode == ops::CandidateDraw::SharedGumbel ? "shared " : "") +
-                                  "K=" + std::to_string(kSteps) +
+                                  (shared ? "shared " : "") + "K=" + std::to_string(kSteps) +
                                   " B=" + std::to_string(batch_size);
         failures += verify_exact((label + " drafts").c_str(),
                                  from_device<std::int32_t>(draft_device.data(), draft_count),
@@ -536,6 +545,13 @@ int run(bool ties = false, bool dependent = false) {
             std::span<const double>(expected.probabilities.data(), q_count), kProbabilityCriterion);
         failures += verify_draws(label, batch_size, candidate_ids, configs, base_positions,
                                  from_device<int>(draft_device.data(), draft_count), actual_q);
+        if (shared) {
+            const std::vector<float> actual = from_device<float>(lead_device.data(), draft_count);
+            failures += verify_pointwise(
+                label + " leads", std::vector<double>(actual.begin(), actual.end()),
+                std::span<const double>(expected.leads.data(), draft_count), kLeadCriterion);
+        }
+        failures += lead_device.verify_guards(label + " leads");
         failures += draft_device.verify_guards(label + " drafts");
         failures += q_device.verify_guards(label + " proposal_q");
         failures += scratch.verify_guards(label + " workspace");

@@ -128,10 +128,17 @@ void ProgramImpl::construct_tensor_parallel(
                     std::max(round, causal_scoring ? kCausalScoreTile : 1U);
                 const TextConfig& text   = parameters.model.config().text;
                 const std::int32_t rows1 = peer_parameters->text.output_head.weight.n;
+                // Prefill streaming uploads each layer's experts beside the exchanges.
+                const RoutedExpertOptions& experts = plan.inputs.experts;
+                const bool streaming = experts.backend == RoutedExpertBackend::Offload &&
+                                       experts.stream_min_tokens != 0;
+                const std::uint32_t pass_chunks =
+                    plan.base_chunk > 0 ? experts.prompt_pass_chunks : 1U;
                 try {
-                    host_exchange.emplace(
-                        *execution_context,
-                        execution::host_exchange_capacity(text, prompt, round, logits, rows1));
+                    host_exchange.emplace(*execution_context,
+                                          execution::host_exchange_capacity(
+                                              text, prompt, round, logits, rows1, pass_chunks),
+                                          ops::HostExchange::kChunkBytes, streaming);
                 } catch (const std::runtime_error& error) {
                     // Name what sizes the buffers most, and a flag only where one lowers it.
                     std::string cause;
@@ -239,7 +246,6 @@ void ProgramImpl::attach_tensor_parallel_mirrors() {
     {
         const ScopedCurrentDevice scope(rank1.device);
         peer_transfer_order_.emplace(rank1);
-        peer_context_completion_.emplace(rank1);
     }
     // The KV is replicated (both ranks write the same bytes): a parked Host page
     // keeps one copy, which both ranks restore.
@@ -261,30 +267,6 @@ void ProgramImpl::attach_tensor_parallel_mirrors() {
     }
     state_images->attach_mirror(*peer->state_images, rank1.device, rank1.stream,
                                 rank1.transfer_stream, &*peer_transfer_order_);
-}
-
-void ProgramImpl::record_context_completion() {
-    context_completion_.record(device.transfer_stream);
-    if (peer_context_completion_) {
-        peer_context_completion_->record(peer->device.transfer_stream);
-    }
-}
-
-bool ProgramImpl::context_completion_ready() const {
-    return context_completion_.ready() &&
-           (!peer_context_completion_ || peer_context_completion_->ready());
-}
-
-void ProgramImpl::synchronize_context_completion() const {
-    context_completion_.synchronize();
-    if (peer_context_completion_) { peer_context_completion_->synchronize(); }
-}
-
-void ProgramImpl::synchronize_context_transfer_streams() const {
-    if (device.transfer_stream != nullptr) { (void)cudaStreamSynchronize(device.transfer_stream); }
-    if (peer && peer->device.transfer_stream != nullptr) {
-        (void)cudaStreamSynchronize(peer->device.transfer_stream);
-    }
 }
 
 std::optional<execution::TpExecution>

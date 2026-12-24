@@ -65,6 +65,13 @@ struct PeerL2Range {
     std::size_t bytes = 0;
 };
 
+// One range of a message (PeerMailbox::enqueue_message) in one rank's device memory: whole 4-byte
+// words at a 4-byte aligned address.
+struct PeerMessageRange {
+    void* data        = nullptr;
+    std::size_t bytes = 0;
+};
+
 class PeerMailbox {
 public:
     // Allocates the pinned host slab (`slots` payload slots of `slot_bytes`, rounded up to 256
@@ -125,12 +132,37 @@ public:
     void enqueue_exchange_sum_f32(int rank, int slot, void* data, std::size_t bytes, void* bf16_out,
                                   cudaStream_t stream) const;
 
+    // Rank `rank`'s half of a message: the sender (`sends`) reads its `ranges` (at most
+    // kMessageRanges, kMessageBytes together), the receiver writes its own, of the same sizes in
+    // the same order. Both halves are issued for one slot taken by take_capture_slot(), under the
+    // conditions of enqueue_exchange_sum(). The sender's ranges are free again once its half ran.
+    static constexpr std::size_t kMessageRanges = 4;
+    static constexpr std::size_t kMessageBytes  = 1024;
+    void enqueue_message(int rank, int slot, bool sends, std::span<const PeerMessageRange> ranges,
+                         cudaStream_t stream) const;
+
+    // GATHER (peer_exchange.cuh). Reserves a pinned slab for the captured gathers of rank 1's rows
+    // on rank 0 (ops::concat_rows_rank0) of up to `bytes`; without it they stay driver copies.
+    // Once, before any capture.
+    void reserve_gather(std::size_t bytes);
+
+    [[nodiscard]] std::size_t gather_bytes() const noexcept { return gather_.bytes; }
+
+    // Rank 1's half: publishes the `bytes` of `block` (whole aligned 16-byte vectors, at most
+    // gather_bytes()). The caller issues both halves in one capture and orders rank 1's stream
+    // behind rank 0's half before the next gather.
+    void enqueue_gather_publish(const void* block, std::size_t bytes, cudaStream_t stream) const;
+    // Rank 0's half: `columns` columns of its own `own_bytes` followed by rank 1's `peer_bytes`
+    // into `out`; both are whole 16-byte vectors, `own` and `out` 16-byte aligned.
+    void enqueue_gather_rows(const void* own, std::size_t own_bytes, std::size_t peer_bytes,
+                             std::size_t columns, void* out, cudaStream_t stream) const;
+
     // True once an exchange's poller gave up waiting for its peer. Sticky: the two ranks' results
     // diverged, so the owner must not trust any later round.
     [[nodiscard]] bool hang_reported() const noexcept;
 
     // When true, the pipelined exchange kernels (BF16 and FP32) release the next kernel of their
-    // stream at entry (griddepcontrol.launch_dependents): a programmatic dependent may then start
+    // stream once their own dependency wait is over: a programmatic dependent may then start
     // while the exchange waits on the peer, so it must not read the exchanged data before its
     // dependency wait. Off by default (kernels such as the Q4/Q5 GEMVs launched as dependents read
     // their input before waiting); Qwen4Exp turns it on (its dependents are the hyper-connection
@@ -184,9 +216,19 @@ private:
         return bytes <= sets_[0].slot_bytes || sets_[1].slot_bytes == 0 ? 0 : 1;
     }
 
+    // The gather's slab (rank 1's payload, then its flag lines) and each device's lane epochs.
+    struct GatherLanes {
+        std::optional<PinnedHostBuffer> slab; // mapped
+        std::uint8_t* payload          = nullptr;
+        std::uint32_t* flags           = nullptr;
+        std::uint32_t* device_words[2] = {nullptr, nullptr};
+        std::size_t bytes              = 0;
+    };
+
     void release() noexcept;
 
     SlotSet sets_[2]; // ordinary, wide (slot_bytes 0: absent)
+    GatherLanes gather_;
     std::uint32_t* hang_            = nullptr;
     int slots_                      = 0;
     int devices_[2]                 = {0, 0};

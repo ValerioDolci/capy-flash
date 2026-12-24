@@ -3,7 +3,6 @@
 // generation_config.json) in NINFER_TEST_TOKENIZER_DIR; skips (77) without them. CPU only.
 
 #include "models/qwen3_5/frontend/frontend.h"
-#include "models/qwen3_5/frontend/output_constraint.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "runtime/contract/request.h"
@@ -433,7 +432,7 @@ void thinking_frame(Harness& harness) {
 void qwen4_frame(const std::string& directory) {
     Harness harness =
         make_harness(directory, NINFER_SOURCE_DIR "/tools/chat_templates/qwen4.jinja");
-    check(harness.frontend.chat_format() == ninfer::ChatFormat::Qwen4,
+    check(harness.frontend.chat_format() == ninfer::models::qwen3_5::ChatFormat::Qwen4,
           "qwen4.jinja is not recognized as the Qwen4 chat format");
     const auto p = harness.frontend.prepare(prompt(true));
     const char* invoice =

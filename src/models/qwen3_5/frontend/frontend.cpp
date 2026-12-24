@@ -3,8 +3,9 @@
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 
+#include "models/frontend/prompt_checks.h"
 #include "models/qwen3_5/frontend/chat_template.h"
-#include "models/qwen3_5/frontend/output_constraint.h"
+#include "models/output_constraint.h"
 #include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/frontend/test_access.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
@@ -12,7 +13,6 @@
 #include "models/vision/media_cache.h"
 #include "models/vision/media_preparation.h"
 #include "models/vision/prefill_plan.h"
-#include "text/grammar.h"
 #include "text/script_mask.h"
 #include "text/unicode.h"
 
@@ -253,12 +253,6 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
     return fi::CompiledChatTemplate::resolve(source, std::move(name), std::move(tokens));
 }
 
-[[noreturn]] void throw_context_length_exceeded(std::size_t prompt_tokens,
-                                                std::uint32_t max_context, bool at_least = false) {
-    throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                       context_length_message(prompt_tokens, max_context, at_least));
-}
-
 std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages) {
     std::vector<fi::ChatMessage> result;
     result.reserve(messages.size());
@@ -381,38 +375,6 @@ void append_text_positions(PreparedPromptData& prompt, std::span<const TokenId> 
     prompt.positions = std::move(positions);
     prompt.token_ids.insert(prompt.token_ids.end(), appended.begin(), appended.end());
     prompt.token_types.resize(count, 0);
-}
-
-StopPolicy merge_stop_policy(const fi::Tokenizer& tokenizer, const StopPolicy& caller) {
-    StopPolicy result;
-    result.publish_stop_token = caller.publish_stop_token;
-    const auto append_token   = [&](TokenId token) {
-        if (!tokenizer.is_valid_token(token)) {
-            throw std::invalid_argument("stop token id is outside the checkpoint vocabulary: " +
-                                          std::to_string(token));
-        }
-        if (std::find(result.token_ids.begin(), result.token_ids.end(), token) ==
-            result.token_ids.end()) {
-            result.token_ids.push_back(token);
-        }
-    };
-    if (caller.include_model_defaults) {
-        for (const int token : tokenizer.default_stop_token_ids()) { append_token(token); }
-    }
-    for (const TokenId token : caller.token_ids) { append_token(token); }
-
-    result.strings.reserve(caller.strings.size());
-    for (const StopString& stop : caller.strings) {
-        if (stop.text.empty()) { throw std::invalid_argument("stop string must not be empty"); }
-        (void)ninfer::text::unicode_internal::utf8_codepoints(stop.text, "stop string");
-        const auto duplicate = std::find_if(
-            result.strings.begin(), result.strings.end(), [&](const StopString& existing) {
-                return existing.text == stop.text && existing.channel == stop.channel &&
-                       existing.include_in_output == stop.include_in_output;
-            });
-        if (duplicate == result.strings.end()) { result.strings.push_back(stop); }
-    }
-    return result;
 }
 
 std::optional<std::uint32_t> leading_instruction_boundary(std::span<const ChatRole> roles) {
@@ -757,9 +719,14 @@ public:
             }
         }
         thinking_control_tokens = std::make_shared<const std::vector<TokenId>>(std::move(encoded));
-        constraints             = std::make_shared<fi::ConstraintCompiler>(
-            tokenizer, defaults.token_ids, format_specials, options.grammar_cache_bytes,
-            options.constraint_limits);
+        // The tags <think>, </think>, <tool_call>... are ordinary tokens in every Qwen3.8 artifact
+        // (special=false) and format specials in Qwen4's, so the grammar can generate them as
+        // single tokens or split into byte-level pieces alike.
+        constraints = std::make_shared<const ConstraintCompiler>(
+            [tokenizer = tokenizer, specials = format_specials] {
+                return constraint_vocabulary(*tokenizer, specials);
+            },
+            defaults.token_ids, options.constraint_limits);
     }
 
     fi::CompiledChatTemplate chat_template;
@@ -771,64 +738,12 @@ public:
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
     std::vector<TokenId> format_specials;
-    // Structured output: built lazily on the first constrained request (output_constraint.h).
-    std::shared_ptr<fi::ConstraintCompiler> constraints;
+    // Structured output: built lazily on the first constrained request.
+    std::shared_ptr<const ConstraintCompiler> constraints;
     bool vision_enabled                      = true;
     std::uint32_t max_context                = 0;
     bool prefill_splits_at_rewrite_frontiers = true;
 };
-
-std::span<const std::int32_t> PreparedPromptData::position_axis(int axis) const {
-    if (axis < 0 || axis >= 3 || positions.size() != token_ids.size() * 3) {
-        throw std::out_of_range("invalid prepared-prompt position axis");
-    }
-    return std::span<const std::int32_t>(positions).subspan(
-        static_cast<std::size_t>(axis) * token_ids.size(), token_ids.size());
-}
-
-PreparedPrompt::PreparedPrompt() noexcept = default;
-
-PreparedPrompt::PreparedPrompt(std::unique_ptr<PreparedPromptData> data) noexcept
-    : data_(std::move(data)) {}
-
-PreparedPrompt::~PreparedPrompt()                                    = default;
-PreparedPrompt::PreparedPrompt(PreparedPrompt&&) noexcept            = default;
-PreparedPrompt& PreparedPrompt::operator=(PreparedPrompt&&) noexcept = default;
-
-PromptSummary PreparedPrompt::summary() const {
-    if (data_ == nullptr) { throw std::logic_error("prepared prompt is empty"); }
-    return PromptSummary{.starts_in_reasoning = data_->starts_in_reasoning,
-                         .prompt_tokens       = checked_token_count(data_->token_ids.size()),
-                         .has_media           = data_->has_media()};
-}
-
-PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
-    if (data_ == nullptr) { return {}; }
-    const PrepareStats& stats = data_->prepare;
-    return PromptPreparationStats{
-        .seconds                       = stats.seconds,
-        .media_preprocess_seconds      = stats.media_preprocess_seconds,
-        .media_preprocess_work_seconds = stats.media_preprocess_work_seconds,
-        .tokenize_seconds              = stats.tokenize_seconds,
-        .media_items                   = stats.media_items,
-        .media_bytes                   = stats.media_bytes,
-        .raw_patches                   = stats.raw_patches,
-        .vision_tokens                 = stats.vision_tokens,
-        .patch_bytes                   = stats.patch_bytes,
-        .media_cache_hits              = stats.media_cache_hits,
-        .media_cache_misses            = stats.media_cache_misses,
-        .media_singleflight_waits      = stats.media_singleflight_waits,
-        .built_patch_bytes             = stats.built_patch_bytes,
-        .reused_patch_bytes            = stats.reused_patch_bytes,
-    };
-}
-
-std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
-    return data_ != nullptr ? std::span<const TokenId>(data_->token_ids)
-                            : std::span<const TokenId>{};
-}
-
-PreparedPrompt::operator bool() const noexcept { return data_ != nullptr; }
 
 Frontend::Frontend(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
 
@@ -844,21 +759,6 @@ const ModelSamplingDefaults& Frontend::sampling_defaults() const noexcept {
 
 Frontend make_frontend(const FrontendResources& resources, FrontendOptions options) {
     return Frontend(std::make_shared<const Frontend::Impl>(resources, options));
-}
-
-const PreparedPromptData& PreparedPromptAccess::view(const PreparedPrompt& prompt) {
-    if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
-    return *prompt.data_;
-}
-
-PreparedPromptData PreparedPromptAccess::take(PreparedPrompt&& prompt) {
-    if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
-    auto data = std::move(prompt.data_);
-    return std::move(*data);
-}
-
-PreparedPrompt PreparedPromptAccess::wrap(PreparedPromptData&& data) {
-    return PreparedPrompt(std::make_unique<PreparedPromptData>(std::move(data)));
 }
 
 const PreparedPromptData& FrontendTestAccess::inspect(const PreparedPrompt& prompt) {
@@ -966,7 +866,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
-    result.tool_call_output    = tool_call_output;
+    result.geometry            = context::PromptGeometry::MRoPE;
+    result.frontend_state      = tool_call_output;
     result.has_active_tools    = !options.tool_jsons.empty();
     result.continuation = options.continuation == PromptContinuationMode::ContinueFinalAssistant;
     std::vector<std::optional<std::uint32_t>> message_boundaries;
@@ -1104,6 +1005,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
     }
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
+    result.geometry            = context::PromptGeometry::MRoPE;
     result.token_ids           = std::move(token_ids);
     assign_text_positions(result);
     result.identity.reusable                  = allow_prefix_identity;
@@ -1116,7 +1018,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
 PreparedPrompt Frontend::prepare_continuation(PromptInput input, std::span<const TokenId> appended,
                                               const PreparationControl& control) const {
     PreparedPrompt prompt    = prepare(std::move(input), control);
-    PreparedPromptData& data = *prompt.data_;
+    PreparedPromptData& data = PreparedPromptAccess::edit(prompt);
     if (!data.starts_in_reasoning) {
         throw std::invalid_argument(
             "reasoning continuation requires a prompt that starts in thinking");
@@ -1193,19 +1095,28 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const ThinkingControlOptions& thinking,
                                             const std::optional<OutputConstraint>& constraint,
                                             const ToolChoice& tool_choice) const {
-    if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
-    fi::validate_tool_choice(tool_choice);
-    std::unique_ptr<text::GrammarSession> grammar;
+    const PreparedPromptData& data = PreparedPromptAccess::view(prompt);
+    validate_tool_choice(tool_choice);
+    OutputMatcher matcher;
     if (constraint) {
-        grammar = fi::make_constraint_session(*impl_->constraints, *prompt.data_, *constraint,
-                                              caller_stop, output, impl_->reasoning.close);
+        require_constrainable(data.has_active_tools, data.continuation, caller_stop, output);
+        // A prompt that starts in thinking leaves the thinking channel free up to the chat format's
+        // canonical close; only the content is constrained.
+        text::TurnFrame frame;
+        if (data.starts_in_reasoning) {
+            frame.in_reasoning    = true;
+            frame.reasoning_close = impl_->reasoning.close;
+        }
+        matcher = OutputMatcher(impl_->constraints->compile(*constraint, frame));
     }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     if (output.raw) { policy.publish_stop_token = true; }
     return OutputSession(
-        impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning,
+        impl_->tokenizer, std::move(policy), output, data.starts_in_reasoning,
         impl_->reasoning.close, impl_->reasoning.tool_call, impl_->format_specials, thinking,
-        impl_->thinking_control_tokens, prompt.data_->tool_call_output, std::move(grammar));
+        impl_->thinking_control_tokens,
+        std::static_pointer_cast<const fi::ToolCallOutputContract>(data.frontend_state),
+        std::move(matcher));
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

@@ -1,9 +1,7 @@
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/qwen3_5/frontend/chat_template.h"
-#include "models/qwen3_5/frontend/output_constraint.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
-#include "text/grammar.h"
 #include "text/unicode.h"
 #include "text/utf8_stream.h"
 #include <algorithm>
@@ -331,7 +329,7 @@ public:
          std::vector<TokenId> format_specials_, ThinkingControlOptions thinking,
          std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens_,
          std::shared_ptr<const fi::ToolCallOutputContract> tool_call_output_,
-         std::unique_ptr<text::GrammarSession> grammar_)
+         OutputMatcher matcher_)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
           canonical_close(canonical_close_),
           thinking_control_tokens(std::move(thinking_control_tokens_)),
@@ -340,7 +338,7 @@ public:
           split_reasoning(starts_in_reasoning && !output.raw),
           tool_call_output(output.raw ? nullptr : std::move(tool_call_output_),
                            output.tool_name_max_length),
-          grammar(std::move(grammar_)) {
+          matcher(std::move(matcher_)) {
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
         }
@@ -353,9 +351,9 @@ public:
         // on the presentation decoder, which raw output disables. A budget additionally caps it.
         // Its per-token work is one bounded scan for the close marker.
         semantic.in_reasoning         = starts_in_reasoning;
-        state.exact_reasoning_framing = grammar != nullptr;
-        state.reasoning_close         = grammar != nullptr ? canonical_close : kThinkClose;
-        state.tool_call               = grammar != nullptr ? std::string_view{} : tool_call;
+        state.exact_reasoning_framing = bool(matcher);
+        state.reasoning_close         = matcher ? canonical_close : kThinkClose;
+        state.tool_call               = matcher ? std::string_view{} : tool_call;
         semantic.reasoning_close      = state.reasoning_close;
         semantic.tool_call            = state.tool_call;
     }
@@ -363,7 +361,7 @@ public:
     // Constrained output only: the tokens that complete a canonical close the model left pending
     // at the thinking budget, when the control suffix's first bytes would complete it instead.
     [[nodiscard]] std::vector<TokenId> close_completion(std::string_view pending) const {
-        if (!grammar || !thinking_control_tokens) { return {}; }
+        if (!matcher || !thinking_control_tokens) { return {}; }
         std::string control;
         for (const TokenId token : *thinking_control_tokens) {
             control.append(tokenizer->decoded_token(token).bytes);
@@ -390,19 +388,6 @@ public:
         return {};
     }
 
-    // Tentative matcher advance of a previewed span; a refused token leaves the committed state
-    // unchanged and is reported as runtime::ConstraintViolation (the Engine fails only this
-    // request).
-    void accept_grammar(std::span<const TokenId> tokens) {
-        if (!grammar || tokens.empty()) { return; }
-        try {
-            grammar->accept(tokens);
-        } catch (const std::exception& error) {
-            grammar->discard();
-            throw runtime::ConstraintViolation(error.what());
-        }
-    }
-
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     StopPolicy policy;
     std::string_view canonical_close;
@@ -425,7 +410,7 @@ public:
     std::vector<GeneratedToolCall> tool_calls;
     ToolCallParseDiagnostics tool_call_parse;
     bool preview_ready = false;
-    std::unique_ptr<text::GrammarSession> grammar;
+    OutputMatcher matcher;
 };
 
 PublishedOutput::PublishedOutput(PublishedOutput&& other) noexcept
@@ -461,36 +446,28 @@ OutputSession::OutputSession(
     bool starts_in_reasoning, std::string_view reasoning_close, std::string_view tool_call,
     std::vector<TokenId> format_specials, ThinkingControlOptions thinking,
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
-    std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
-    std::unique_ptr<text::GrammarSession> grammar)
+    std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output, OutputMatcher matcher)
     : impl_(std::make_unique<Impl>(
           std::move(tokenizer), std::move(policy), output, starts_in_reasoning, reasoning_close,
           tool_call, std::move(format_specials), thinking, std::move(thinking_control_tokens),
-          std::move(tool_call_output), std::move(grammar))) {}
+          std::move(tool_call_output), std::move(matcher))) {}
 
-bool OutputSession::constrained() const noexcept { return impl_ && impl_->grammar != nullptr; }
+bool OutputSession::constrained() const noexcept { return impl_ && impl_->matcher; }
 
 std::uint32_t OutputSession::grammar_masks(std::span<const TokenId> drafts,
                                            std::span<std::uint32_t> words) {
     if (!constrained()) { throw std::logic_error("mask requested for unconstrained output"); }
-    return impl_->grammar->masks(drafts, words);
+    return impl_->matcher.masks(drafts, words);
 }
 
 RequestError OutputSession::constraint_error(std::string dead_end) const {
-    if (constrained()) {
-        if (const std::string* failure = impl_->grammar->budget_failure())
-            return RequestError(RequestErrorKind::ConstraintBudgetExceeded, *failure);
-    }
+    if (impl_ != nullptr) { return impl_->matcher.error(std::move(dead_end)); }
     return RequestError(RequestErrorKind::ConstraintDeadEnd, std::move(dead_end));
 }
 
 void OutputSession::discard_preview() noexcept {
     if (impl_ == nullptr) { return; }
-    if (impl_->grammar) {
-        try {
-            impl_->grammar->discard();
-        } catch (...) {}
-    }
+    impl_->matcher.discard();
     impl_->preview_ready = false;
     impl_->preview_output.clear();
 }
@@ -530,7 +507,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         if (impl_->preview_execution_split_after && *impl_->preview_execution_split_after > count) {
             throw std::logic_error("prefix execution split exceeds the accepted token prefix");
         }
-        impl_->accept_grammar(tokens.first(count));
+        impl_->matcher.accept(tokens.first(count));
         impl_->preview_ready = true;
         return runtime::OutputDecision{
             .accepted_tokens              = count,
@@ -687,7 +664,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
     impl_->preview_semantic.applied         = true;
     impl_->preview_semantic.injected_tokens = static_cast<std::uint32_t>(tokens.size());
     impl_->preview_finish_reason            = FinishReason::None;
-    impl_->accept_grammar(tokens);
+    impl_->matcher.accept(tokens);
     impl_->preview_ready = true;
     return runtime::OutputDecision{
         .accepted_tokens              = static_cast<std::uint32_t>(tokens.size()),
@@ -741,10 +718,10 @@ PublishedOutput OutputSession::commit_preview() {
     PublishedOutput output = std::move(impl_->preview_output);
     impl_->preview_output.clear();
     impl_->preview_ready = false;
-    if (impl_->grammar) {
+    if (impl_->matcher) {
         // Constrained content is the language itself: no tool-call decoding (a JSON string may
         // legitimately contain "<tool_call>").
-        impl_->grammar->confirm();
+        impl_->matcher.confirm();
         return output;
     }
 

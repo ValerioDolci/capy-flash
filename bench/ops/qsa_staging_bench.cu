@@ -124,7 +124,7 @@ struct Fixture {
         tags                      = DeviceBuffer(static_cast<std::size_t>(region.cache_blocks) * 8);
         tags.fill(0xFF);
         claims = make_zeros(static_cast<std::size_t>(region.cache_blocks) * 8);
-        std::vector<int> words(ops::kQsaStagingCounterWords, 0);
+        std::vector<int> words(kKvStagingCounterWords, 0);
         words[0] = 1;
         counters = DeviceBuffer(words.size() * 4);
         counters.copy_from_host(words.data(), words.size() * 4);
@@ -133,7 +133,7 @@ struct Fixture {
         region.row_starts = Tensor(row_starts.p, DType::I32, {1});
         region.tags       = Tensor(tags.p, DType::I64, {region.cache_blocks});
         region.claims     = Tensor(claims.p, DType::I64, {region.cache_blocks});
-        region.counters   = Tensor(counters.p, DType::I32, {ops::kQsaStagingCounterWords});
+        region.counters   = Tensor(counters.p, DType::I32, {kKvStagingCounterWords});
         region.stats      = Tensor(stats.p, DType::I64, {ops::kQsaStagingStatCount});
     }
 };

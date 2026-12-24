@@ -1,5 +1,5 @@
 #include "ninfer/ops/speculative_round.h"
-#include "models/qwen3_5/program/graph_execution.h"
+#include "models/context/graph_execution.h"
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/program/tp2/mtp_bridge_tp2.h"
@@ -333,25 +333,15 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
         {
             nvtx::ScopedRange draft_range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Mtp,
                                           static_cast<std::uint64_t>(k) * batch_size);
-            // From here on the round interleaves cross-device copies (acceptance to rank 1,
+            // From here on the round interleaves cross-device copies (draft ids to rank 1,
             // proposal logits to rank 0) with the MTP head's all-reduces.
             std::optional<ops::PeerEvents::StagedScope> staged_draft;
             if (peer && tp->staged_draft_collectives) { staged_draft.emplace(*tp->events); }
             prepare_next_round(round, max_context, drafts, stream);
             if (peer) {
-                // Rank 0's acceptance updated anchors, frontiers and licensed counts in place;
-                // rank 1 pulls them and prepares its copy of the next round from the same inputs.
-                const ops::PeerEvents& events = *tp->events;
-                CUDA_CHECK(cudaEventRecord(events.inputs_ready(0), stream));
+                // Rank 1 holds rank 0's anchors, frontiers and counts (target_verify_accept) and
+                // prepares its copy of the next round from the same inputs.
                 const ScopedCurrentDevice scope(rank1->device);
-                CUDA_CHECK(cudaStreamWaitEvent(rank1->stream, events.inputs_ready(0), 0));
-                for (const auto& [destination, source] :
-                     {std::pair{peer->anchors, round.anchors},
-                      std::pair{peer->frontiers, round.frontiers},
-                      std::pair{peer->licensed_counts, round.licensed_counts}}) {
-                    CUDA_CHECK(::ninfer::memcpy_device_async(destination.data, source.data,
-                                                             source.bytes(), rank1->stream));
-                }
                 prepare_next_round(*peer, max_context, drafts, rank1->stream);
             }
 
@@ -379,9 +369,9 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                 const TextContext::RankTensors mtp_rows{round.mtp_rows, peer->mtp_rows};
                 const TextContext::RankTensors alignment_hidden{round.alignment_hidden,
                                                                 peer->alignment_hidden};
-                card.mtp_forward_decode_batch(round.alignment_ids, target_hidden, target_positions,
-                                              target_rope, licensed_counts, mtp_rows,
-                                              envelopes.batch, alignment_hidden);
+                card.mtp_forward_decode_batch(
+                    {round.alignment_ids, peer->alignment_ids}, target_hidden, target_positions,
+                    target_rope, licensed_counts, mtp_rows, envelopes.batch, alignment_hidden);
             } else {
                 Tensor alignment_hidden = round.alignment_hidden;
                 card.mtp_forward_decode_batch(round.alignment_ids, round.target_hidden,
@@ -430,8 +420,9 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                     const TextContext::RankTensors mtp_rows{round.mtp_rows, peer->mtp_rows};
                     const TextContext::RankTensors next_hidden{
                         next_hidden_batch, peer->next_hidden.view({hidden_size, 1, batch_size})};
-                    card.mtp_forward_decode_batch(previous, hidden, positions, ropes, valids,
-                                                  mtp_rows, envelopes.ar[step], next_hidden);
+                    card.mtp_forward_decode_batch({previous, Tensor{}}, hidden, positions, ropes,
+                                                  valids, mtp_rows, envelopes.ar[step],
+                                                  next_hidden);
                     const TextContext::RankTensors proposal_hidden{round.next_hidden,
                                                                    peer->next_hidden};
                     Tensor proposal_logits = round.proposal_logits;

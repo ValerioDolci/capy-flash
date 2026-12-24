@@ -734,8 +734,10 @@ struct SelectRun {
     std::vector<int> selected, counts;
 };
 
+// `parts` > 1 selects with one call per equal range of the columns instead of a single call.
 SelectRun run_select(const SelectCase& sc, const IndexLayer& layer, const std::vector<float>& query,
-                     const std::vector<float>& weights, cudaStream_t stream, bool capture) {
+                     const std::vector<float>& weights, cudaStream_t stream, bool capture,
+                     int parts = 1) {
     const int W = sc.width, B = layer.lanes;
     std::vector<int> cache(static_cast<std::size_t>(W) * B);
     for (int b = 0; b < B; ++b) {
@@ -757,11 +759,17 @@ SelectRun run_select(const SelectCase& sc, const IndexLayer& layer, const std::v
     dcount.fill(0xFF);
     WorkspaceArena arena(ops::dsa_select_workspace_bytes(sc.envelope, W, B, sc.top_k));
     Tensor selected(dsel.p, DType::I32, {sc.top_k, W, B}), counts(dcount.p, DType::I32, {W, B});
+    const Tensor q(dq.p, DType::BF16, {kIndex, 4, W, B}), w(dw.p, DType::BF16, {4, W, B}),
+        positions(dc.p, DType::I32, {W, B});
     const auto call = [&] {
-        ops::dsa_select(Tensor(dq.p, DType::BF16, {kIndex, 4, W, B}),
-                        Tensor(dw.p, DType::BF16, {4, W, B}), Tensor(dc.p, DType::I32, {W, B}),
-                        valid, layer.rows(), layer.view, sc.top_k, sc.envelope, arena, selected,
-                        counts, stream);
+        for (int part = 0; part < parts; ++part) {
+            const int n = W / parts, first = part * n;
+            Tensor part_selected = selected.slice(1, first, n),
+                   part_counts   = counts.slice(0, first, n);
+            ops::dsa_select(q.slice(2, first, n), w.slice(1, first, n),
+                            positions.slice(0, first, n), valid, layer.rows(), layer.view, sc.top_k,
+                            sc.envelope, arena, part_selected, part_counts, stream);
+        }
     };
     if (capture) {
         cudaGraph_t graph;
@@ -912,6 +920,14 @@ int test_select(const SelectCase& sc, cudaStream_t stream, bool graph_too) {
                 ++failures;
                 break;
             }
+        }
+    }
+    // A column's selection does not depend on the other columns of its call.
+    if (B == 1 && sc.valid.empty() && W % 2 == 0) {
+        const SelectRun halves = run_select(sc, layer, query, weights, stream, false, 2);
+        if (halves.selected != run.selected || halves.counts != run.counts) {
+            std::cerr << sc.label << ": two calls of half the columns differ from the whole one\n";
+            ++failures;
         }
     }
     std::cout << (failures == 0 ? "OK " : "FAIL ") << "dsa_select " << sc.label << ": columns "

@@ -3,10 +3,12 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "core/weight_view.h"
+#include "models/glimmer/execution/vision.h"
 #include "models/glimmer/model.h"
 #include "ninfer/ops/weight_input.h"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace ninfer::models::glimmer::execution {
@@ -66,6 +68,8 @@ public:
     const Model& model;
     const int device; // the tensor-parallel rank
     TextParameters text;
+    // The image tower's words in host memory, the same on every rank; with options.vision.
+    std::optional<VisionHostWeights> vision;
 
 private:
     DeviceBuffer inv_freq_;
