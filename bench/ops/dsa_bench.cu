@@ -402,6 +402,7 @@ int run(const Options& o, const std::string& only) {
     }
     if (want("prefill")) {
         bench_select(65536, 2048, flush, stream, o);
+        bench_select(524288, 2048, flush, stream, o);
         bench_qsa_select(65536, 2048, flush, stream, o);
         bench_attention(65536, 2048, true, flush, stream, o);
     }

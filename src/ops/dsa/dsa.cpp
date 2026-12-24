@@ -139,11 +139,18 @@ std::size_t dsa_select_workspace_bytes(std::uint32_t max_visible_keys, std::int3
     constexpr const char* op = "dsa_select_workspace_bytes";
     require(max_visible_keys > 0 && width > 0 && lanes > 0, op, "empty call envelope");
     require(top_k >= 1 && top_k <= kDsaMaxTopK, op, "top_k must be in [1, 2048]");
-    // Narrower calls tile differently: size for every width up to `width`.
+    // Narrower calls tile differently: size for every width up to `width`. So do shorter ones: the
+    // tiles of a pass are what fits its score budget, so a pass of more, shorter rows may need more
+    // than one at the whole envelope. Within one tile count the longest rows need the most. From 16
+    // columns on the tiles have the same size, and the widest call needs the most.
     std::size_t bytes = 0;
-    for (std::int32_t w = 1; w <= width; ++w) {
-        bytes = std::max(bytes, detail::dsa_select_scratch_bytes(
-                                    detail::dsa_select_plan(max_visible_keys, w, lanes, top_k)));
+    for (std::int32_t w = 1; w <= width; w = w == 15 ? std::max(width, 16) : w + 1) {
+        std::uint32_t keys = max_visible_keys;
+        while (keys > 0) {
+            const detail::DsaSelectPlan plan = detail::dsa_select_plan(keys, w, lanes, top_k);
+            bytes = std::max(bytes, detail::dsa_select_scratch_bytes(plan));
+            keys  = detail::dsa_select_longer_pass_keys(plan);
+        }
     }
     return bytes + 256;
 }
