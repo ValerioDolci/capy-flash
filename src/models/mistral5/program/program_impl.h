@@ -9,6 +9,7 @@
 #include "models/mistral5/program/internal.h"
 
 #include "core/arena.h"
+#include "core/elastic_arena.h"
 #include "models/context/context_store.h"
 #include "models/context/decode_graphs.h"
 #include "models/mistral5/program/tp2/program_tp2.h"
@@ -46,6 +47,11 @@ namespace ninfer::models::mistral5::detail {
 
 using execution::dimension;
 
+// One device's arena of the elastic indexer keys of `layout` (storage/elastic_index.h); null
+// without them.
+[[nodiscard]] std::unique_ptr<ElasticArena> make_index_arena(const PersistentLayout& layout,
+                                                             int device);
+
 // The family's Program over the common context store: rank storage, decode graphs, execution, and
 // the hooks through which the store runs them (models/context/context_store.h).
 class ProgramImpl final : public ContextStore {
@@ -77,6 +83,9 @@ public:
     void validate_prompt(const PreparedPromptData& prompt) const override;
     void start_media_prefill(RequestControl::Prefill& prefill) override;
     void trim_host_kv() override;
+    // Active KV in RAM: the indexer keys' backing (storage/elastic_index.h).
+    void size_elastic_kv(std::uint32_t text_tokens, std::uint32_t backend_tokens,
+                         std::uint32_t output_tokens) override;
 
     // The Program calls the family answers.
     [[nodiscard]] std::vector<float> causal_score(PreparedPromptData&& prompt,
@@ -142,6 +151,7 @@ public:
         [[nodiscard]] static const PersistentLayout& layout(const SequencePlanImpl& plan);
 
         DeviceContext& device;
+        std::unique_ptr<ElasticArena> index_arena; // as ProgramImpl::index_arena
         DeviceArena persistent;
         DeviceArena workspace_storage;
         WorkspaceArena work;
@@ -221,6 +231,9 @@ public:
     // MemorySummary::cuda_graph_observed_bytes, measured once by prepare_graphs().
     std::array<std::size_t, 2> graph_observed_bytes{};
 
+    // Elastic indexer keys (storage/elastic_index.h): the indexer and staging planes, apart from
+    // the persistent storage; null when they are part of it.
+    std::unique_ptr<ElasticArena> index_arena;
     DeviceArena persistent;
     DeviceArena workspace_storage;
     WorkspaceArena work;
