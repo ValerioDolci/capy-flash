@@ -666,7 +666,10 @@ struct IndexLayer {
     DeviceBuffer d_codes, d_scales, d_tables, d_rows;
     ops::DsaKvLayerView view;
 
-    IndexLayer(int lanes_, int capacity_, std::uint32_t seed, const std::vector<bool>& identical)
+    // The keys of an `identical` lane are all equal. Those of the others repeat after `period`, or
+    // with a negative one all but every -period-th are equal (0: every key differs).
+    IndexLayer(int lanes_, int capacity_, std::uint32_t seed, const std::vector<bool>& identical,
+               int period = 0)
         : lanes(lanes_), capacity(capacity_), pages_per_lane((capacity_ + kPage - 1) / kPage),
           pages(lanes_ * pages_per_lane + 2), table_stride(pages_per_lane + 1) {
         std::vector<int> physical(static_cast<std::size_t>(pages));
@@ -685,7 +688,10 @@ struct IndexLayer {
         std::vector<float> x(kIndex);
         for (int b = 0; b < lanes; ++b) {
             for (int s = 0; s < capacity; ++s) {
-                const int key = identical[static_cast<std::size_t>(b)] ? 0 : s;
+                const int key = identical[static_cast<std::size_t>(b)] ? 0
+                                : period > 0                           ? s % period
+                                : period < 0 && s % -period != 0       ? 1
+                                                                       : s;
                 // A LayerNorm-like key: unit-variance features, a few keys much larger.
                 const double gain = (splitmix(mix(seed, b, key, 1)) % 61) == 0 ? 6.0 : 1.0;
                 for (int d = 0; d < kIndex; ++d) {
@@ -728,6 +734,7 @@ struct SelectCase {
     int top_k;
     std::uint32_t envelope;
     std::vector<bool> identical; // lanes whose keys are all equal (exact ties)
+    int period = 0;              // the equal keys of the other lanes, see IndexLayer
 };
 
 struct SelectRun {
@@ -883,7 +890,7 @@ int test_select(const SelectCase& sc, cudaStream_t stream, bool graph_too) {
     for (const int f : sc.first) { capacity = std::max(capacity, f + W); }
     std::vector<bool> identical = sc.identical;
     identical.resize(static_cast<std::size_t>(B), false);
-    const IndexLayer layer(B, capacity, 41, identical);
+    const IndexLayer layer(B, capacity, 41, identical, sc.period);
     std::vector<float> query(static_cast<std::size_t>(W) * B * 4 * kIndex),
         weights(static_cast<std::size_t>(W) * B * 4);
     for (std::size_t i = 0; i < query.size(); ++i) {
@@ -947,11 +954,22 @@ int test_selects() {
         {"prefill unstaged", 70, {24000}, {}, 2048, 24070, {}},
         {"top_k 7", 5, {3000}, {}, 7, 4096, {}},
         {"exact ties", 2, {5000, 30000}, {}, 2048, 30002, {true, true}},
+        {"prefill filtered", 40, {100000}, {}, 2048, 100040, {}},
+        {"prefill filtered, short and long lanes", 24, {20470, 60000}, {24, 19}, 2048, 60024, {}},
+        {"prefill filtered, 600k keys", 17, {600000}, {}, 2048, 600017, {}},
+        {"prefill filtered, small top_k", 20, {40000}, {}, 7, 50000, {}},
+        // Two calls of half the columns take the split radix selection: the same bytes, ties at the
+        // cut included. With six of seven keys equal, their score is the cut of some columns, just
+        // below it or far from it in others.
+        {"prefill filtered, most keys equal", 30, {40000}, {}, 2048, 40030, {}, -7},
+        {"prefill filtered, most keys equal, 100k", 30, {100000}, {}, 2048, 100030, {}, -17},
+        {"prefill filtered, repeated keys", 20, {40000}, {}, 2048, 40020, {}, 5000},
+        {"prefill filtered, exact ties", 20, {30000, 25000}, {}, 2048, 30020, {true, false}},
         {"envelope within top_k", 3, {100, 1000}, {}, 2048, 2048, {}},
     };
     int failures = 0;
     for (std::size_t i = 0; i < cases.size(); ++i) {
-        failures += test_select(cases[i], stream, i == 0 || i == 3);
+        failures += test_select(cases[i], stream, i == 0 || i == 3 || i == 8);
     }
     cuda_check(cudaStreamDestroy(stream), "stream destroy");
     return failures;
