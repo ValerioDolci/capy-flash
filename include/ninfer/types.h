@@ -402,7 +402,8 @@ struct RoutedExpertOptions {
     // Mistral 5: at most this many consecutive prompt chunks on the lent workspace run as one pass,
     // layer by layer, so a layer's experts are copied once for all of them; at most two at tp 2 and
     // 32768 columns together, fewer when the expert slots cannot lend their residual streams. The
-    // chunks and their results do not change. 1: every chunk alone.
+    // chunks do not change, except that the last full one hands columns to a rest too narrow to
+    // join the pass. 1: every chunk alone.
     std::uint32_t prompt_pass_chunks = 4;
     // Elastic expert columns per GPU (see ElasticKvOptions): resolved by the Engine when
     // ElasticKvOptions::enabled and slots_per_layer is 0; set by hand only with both explicit.
