@@ -1,6 +1,7 @@
 #include "ops/host_relu2/host_relu2_executor.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -41,6 +42,13 @@ const HostRelu2Executor::Kernels& kernels_of(HostRelu2Isa isa) {
                                            : host_relu2_avx2_kernels();
 }
 
+float widen_bf16(std::uint16_t v) {
+    const std::uint32_t u = std::uint32_t{v} << 16;
+    float f               = 0.0F;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
 } // namespace
 
 bool host_relu2_isa_supported(HostRelu2Isa isa) noexcept {
@@ -78,6 +86,11 @@ HostRelu2Executor::HostRelu2Executor(HostCpuPool& pool, std::int32_t max_tokens,
     pair_token_.resize(pairs);
     pair_weight_.resize(pairs);
     hidden_.resize(pairs * kIntermediate);
+    if (kernels_.row_dots != nullptr) {
+        const auto columns = static_cast<std::size_t>(std::min(max_tokens, kFloatTokens));
+        x_f32_.resize(columns * kHidden);
+        hidden_f32_.resize(columns * static_cast<std::size_t>(max_top_k) * kIntermediate);
+    }
     member_row_.resize(static_cast<std::size_t>(pool.size()));
     member_acc_.resize(static_cast<std::size_t>(pool.size()));
     for (auto& row : member_row_) { row.resize(kIntermediate); }
@@ -121,6 +134,16 @@ HostMoeCallStats HostRelu2Executor::run(const HostRelu2Layer& layer, const HostM
         pair_weight_[p] = job.alpha[pairs[p].index];
     }
     pair_begin_.push_back(static_cast<std::int32_t>(pairs.size()));
+    floats_ = kernels_.row_dots != nullptr && job.tokens <= kFloatTokens;
+    // A column routes to an expert once; ids that repeat one keep the general path.
+    for (std::size_t u = 0; u < unique_.size(); ++u) {
+        floats_ = floats_ && pair_begin_[u + 1] - pair_begin_[u] <= kFloatTokens;
+    }
+    if (floats_) {
+        for (std::size_t i = 0; i < static_cast<std::size_t>(job.tokens) * kHidden; ++i) {
+            x_f32_[i] = widen_bf16(job.x[i]);
+        }
+    }
     layer_ = &layer;
     job_   = &job;
     next_up_.store(0, std::memory_order_relaxed);
@@ -165,6 +188,26 @@ void HostRelu2Executor::up_item(std::int32_t item, std::uint16_t* row) {
     const std::uint8_t* scales = layer_->up_scales + e * layer_->up_scales_stride;
     const std::int32_t p0      = pair_begin_[static_cast<std::size_t>(u)];
     const std::int32_t p1      = pair_begin_[static_cast<std::size_t>(u) + 1];
+    if (floats_) {
+        std::array<const float*, kFloatTokens> in{};
+        std::array<float, kFloatTokens> dots{};
+        for (std::int32_t p = p0; p < p1; ++p) {
+            in[static_cast<std::size_t>(p - p0)] =
+                x_f32_.data() +
+                static_cast<std::size_t>(pair_token_[static_cast<std::size_t>(p)]) * kHidden;
+        }
+        for (std::int32_t r = r0; r < r0 + kUpRows; ++r) {
+            kernels_.row_dots(codes + static_cast<std::int64_t>(r) * (kHidden / 2),
+                              scales + static_cast<std::int64_t>(r) * (kHidden / 32), kHidden,
+                              in.data(), p1 - p0, dots.data());
+            for (std::int32_t p = p0; p < p1; ++p) {
+                hidden_f32_[static_cast<std::size_t>(p) * kIntermediate +
+                            static_cast<std::size_t>(r)] =
+                    widen_bf16(relu2_bf16(dots[static_cast<std::size_t>(p - p0)]));
+            }
+        }
+        return;
+    }
     for (std::int32_t r = r0; r < r0 + kUpRows; ++r) {
         kernels_.decode_row(codes + static_cast<std::int64_t>(r) * (kHidden / 2),
                             scales + static_cast<std::int64_t>(r) * (kHidden / 32), kHidden, row);
@@ -186,7 +229,30 @@ void HostRelu2Executor::down_item(std::int32_t item, std::uint16_t* row, float* 
         const std::uint8_t* codes  = layer_->down_codes + e * layer_->down_codes_stride;
         const std::uint8_t* scales = layer_->down_scales + e * layer_->down_scales_stride;
         const std::int32_t p0 = pair_begin_[u], p1 = pair_begin_[u + 1];
+        std::array<const float*, kFloatTokens> in{};
+        std::array<float, kFloatTokens> dots{};
+        if (floats_) {
+            for (std::int32_t p = p0; p < p1; ++p) {
+                in[static_cast<std::size_t>(p - p0)] =
+                    hidden_f32_.data() + static_cast<std::size_t>(p) * kIntermediate;
+            }
+        }
         for (std::int32_t r = 0; r < kDownRows; ++r) {
+            if (floats_) {
+                kernels_.row_dots(codes + static_cast<std::int64_t>(r0 + r) * (kIntermediate / 2),
+                                  scales + static_cast<std::int64_t>(r0 + r) * (kIntermediate / 32),
+                                  kIntermediate, in.data(), p1 - p0, dots.data());
+                for (std::int32_t p = p0; p < p1; ++p) {
+                    const float product = pair_weight_[static_cast<std::size_t>(p)] *
+                                          dots[static_cast<std::size_t>(p - p0)];
+                    float& slot =
+                        acc[static_cast<std::size_t>(pair_token_[static_cast<std::size_t>(p)]) *
+                                kDownRows +
+                            static_cast<std::size_t>(r)];
+                    slot = slot + product;
+                }
+                continue;
+            }
             kernels_.decode_row(codes + static_cast<std::int64_t>(r0 + r) * (kIntermediate / 2),
                                 scales + static_cast<std::int64_t>(r0 + r) * (kIntermediate / 32),
                                 kIntermediate, row);

@@ -84,6 +84,10 @@ public:
                            std::uint16_t* out);
         // FP32 dot of two BF16 vectors of length k (a multiple of 32), in one fixed order.
         float (*dot)(const std::uint16_t* a, const std::uint16_t* b, std::int32_t k);
+        // Optional: decode_row and dot of one stored row against `n` FP32 inputs in one pass over
+        // the codes (the same bits as decode_row then dot on the BF16 operands), out[n].
+        void (*row_dots)(const std::uint8_t* codes, const std::uint8_t* scales, std::int32_t k,
+                         const float* const* inputs, std::int32_t n, float* out) = nullptr;
     };
 
 private:
@@ -100,11 +104,15 @@ private:
     // Current call: pairs grouped by expert, experts ascending, positions ascending within one.
     const HostRelu2Layer* layer_ = nullptr;
     const HostMoeJob* job_       = nullptr;
-    std::vector<std::int32_t> unique_;                   // [U] expert id
-    std::vector<std::int32_t> pair_begin_;               // [U + 1]
-    std::vector<std::int32_t> pair_token_;               // [P]
-    std::vector<float> pair_weight_;                     // [P]
-    std::vector<std::uint16_t> hidden_;                  // [P][I] h of each pair
+    std::vector<std::int32_t> unique_;     // [U] expert id
+    std::vector<std::int32_t> pair_begin_; // [U + 1]
+    std::vector<std::int32_t> pair_token_; // [P]
+    std::vector<float> pair_weight_;       // [P]
+    std::vector<std::uint16_t> hidden_;    // [P][I] h of each pair
+    // Calls of at most kFloatTokens columns with Kernels::row_dots: x and h widened to FP32.
+    static constexpr std::int32_t kFloatTokens = 8;
+    bool floats_                               = false;
+    std::vector<float> x_f32_, hidden_f32_;
     std::vector<std::vector<std::uint16_t>> member_row_; // per member: one decoded row [I]
     std::vector<std::vector<float>> member_acc_;         // per member: [max_tokens][16]
 
