@@ -179,6 +179,23 @@ union PeerVecBf16 {
     __nv_bfloat162 pair[4];
 };
 
+// Eight BF16 elements summed: fl32(a + b), rounded once to BF16 (RNE).
+__device__ __forceinline__ PeerVec peer_sum_bf16(const PeerVec& a, const PeerVec& b) {
+    PeerVecBf16 sum;
+    PeerVecBf16 other;
+    sum.raw   = a;
+    other.raw = b;
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        const float a0 = __low2float(sum.pair[pair]);
+        const float b0 = __high2float(sum.pair[pair]);
+        const float a1 = __low2float(other.pair[pair]);
+        const float b1 = __high2float(other.pair[pair]);
+        sum.pair[pair] = __floats2bfloat162_rn(a0 + a1, b0 + b1);
+    }
+    return sum.raw;
+}
+
 // The production geometry: 16-byte vectors per lane (kPeerPipelinedVecsPerLane) and threads per
 // block. Two warps per block
 // spread the 40 KiB MTP-3 verify payload over 20 SMs, which keeps more PCIe reads in flight than
@@ -389,19 +406,7 @@ __global__ __launch_bounds__(256) void peer_exchange_pipelined_kernel(
     for (int j = 0; j < G; ++j) {
         const int v = base + j * 32;
         if (v >= vecs) { continue; }
-        PeerVecBf16 sum;
-        PeerVecBf16 other;
-        sum.raw   = mine[j];
-        other.raw = peer[j];
-#pragma unroll
-        for (int pair = 0; pair < 4; ++pair) {
-            const float a0 = __low2float(sum.pair[pair]);
-            const float b0 = __high2float(sum.pair[pair]);
-            const float a1 = __low2float(other.pair[pair]);
-            const float b1 = __high2float(other.pair[pair]);
-            sum.pair[pair] = __floats2bfloat162_rn(a0 + a1, b0 + b1);
-        }
-        partial[v].raw = sum.raw;
+        partial[v].raw = peer_sum_bf16(mine[j], peer[j]);
     }
     if (timed) {
         const unsigned long long end = clock64();
@@ -468,6 +473,66 @@ __global__ __launch_bounds__(256) void peer_exchange_pipelined_f32_kernel(
         if (bf16_out != nullptr) {
             reinterpret_cast<uint2*>(bf16_out)[v] = peer_pack_bf16x4(sum.value);
         }
+    }
+}
+
+// Two all-reduces in one exchange (ops::allreduce_sum_pair): `bf16_vecs` vectors of BF16 partials
+// and `f32_vecs` of FP32 ones, each replaced in place by the sum its own kernel above computes. The
+// slot carries the BF16 operand in the first warp lanes and the FP32 one from the next whole lane
+// on, so a warp serves one operand and the protocol, its lanes and epochs are those of one exchange
+// of peer_pair_vecs() vectors (a lane's vectors past its operand travel as zeros).
+struct PeerPair {
+    PeerVec* bf16;
+    PeerVec* f32;
+    int bf16_vecs;
+    int f32_vecs;
+};
+
+// The FP32 operand's first vector in the slot.
+__host__ __device__ __forceinline__ int peer_pair_f32_begin(int bf16_vecs, int vecs_per_lane) {
+    const int per_warp = 32 * vecs_per_lane;
+    return (bf16_vecs + per_warp - 1) / per_warp * per_warp;
+}
+
+template <int G, int R = kPeerPrefetchRangesNarrow>
+__global__ __launch_bounds__(256) void peer_exchange_pipelined_pair_kernel(
+    PeerPair pair, PeerVec* mine_payload, std::uint32_t* mine_flags, const PeerVec* peer_payload,
+    std::uint32_t* peer_flags, std::uint32_t* epochs, std::uint32_t* hang,
+    PeerPipelinedTuningT<R> tuning) {
+    if (tuning.prefetch.ranges > 0 && static_cast<int>(blockIdx.x) >= tuning.prefetch.first_block) {
+        peer_prefetch_l2(tuning.prefetch);
+        return;
+    }
+    pdl::wait_for_dependencies();
+    if (tuning.release_dependents && threadIdx.x == 0) { pdl::trigger_dependents(); } // as above
+    const int lane  = static_cast<int>(threadIdx.x & 31u);
+    const int warp  = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int first = peer_pair_f32_begin(pair.bf16_vecs, G);
+    const int vecs  = first + pair.f32_vecs;
+    if (warp * (32 * G) >= vecs) { return; } // warp-uniform: the grid's last warps may be idle
+
+    // Warp-uniform: the operand this warp's lane carries, and its vectors there.
+    const bool bf16  = warp * (32 * G) < first;
+    PeerVec* operand = bf16 ? pair.bf16 : pair.f32;
+    const int count  = bf16 ? pair.bf16_vecs : pair.f32_vecs;
+    const int base   = warp * (32 * G) + lane - (bf16 ? 0 : first);
+    PeerVec mine[G]  = {};
+#pragma unroll
+    for (int j = 0; j < G; ++j) {
+        const int v = base + j * 32;
+        if (v < count) { mine[j] = operand[v]; }
+    }
+    PeerVec peer[G] = {};
+    if (!peer_exchange_lane<G>(warp, lane, mine, peer, mine_payload, mine_flags, peer_payload,
+                               peer_flags, epochs, hang, vecs, tuning.spin_limit,
+                               tuning.sleep_ns)) {
+        return;
+    }
+#pragma unroll
+    for (int j = 0; j < G; ++j) {
+        const int v = base + j * 32;
+        if (v >= count) { continue; }
+        operand[v] = bf16 ? peer_sum_bf16(mine[j], peer[j]) : peer_sum_f32(mine[j], peer[j]).raw;
     }
 }
 

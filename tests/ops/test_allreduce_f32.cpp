@@ -376,6 +376,119 @@ int run_interleaved_case(const ExecutionContext& ec, const ops::PeerEvents& stag
     return failures;
 }
 
+// allreduce_sum_pair(): a BF16 [rows,T] and an FP32 [latent,T] all-reduce, several sites in one
+// graph with a BF16 exchange between them so that a slot carries both kinds, replayed with fresh
+// inputs; every buffer of both ranks against the two calls on the staged path. A captured memset
+// skews the ranks. `shared`: whether the pair fits the mailbox's slot and takes one exchange.
+// `hint_ranges` > 0: every pair also prefetches that many ranges (PeerMailbox::set_l2_prefetch).
+int run_pair_case(const char* label, std::int32_t rows, std::int32_t latent, std::int32_t tokens,
+                  bool shared, int hint_ranges, const ExecutionContext& ec,
+                  const ops::PeerEvents& staged, const ops::PeerEvents& mailbox_events,
+                  ops::PeerMailbox& mailbox) {
+    constexpr int kSites             = 3;
+    constexpr int kReplays           = 4;
+    constexpr std::size_t kHintBytes = 1u << 20;
+    constexpr std::size_t kSkewBytes = 64u << 20;
+    const std::size_t wide   = static_cast<std::size_t>(rows) * static_cast<std::size_t>(tokens);
+    const std::size_t narrow = static_cast<std::size_t>(latent) * static_cast<std::size_t>(tokens);
+    int failures             = 0;
+    std::uint64_t taken      = 0;
+    const auto run           = [&](const ops::PeerEvents& events, bool pair) {
+        std::array<std::unique_ptr<GuardedDeviceBuffer>, 2> x, x_staging, partial, partial_staging;
+        std::array<Tensor, 2> x_t, x_staging_t, partial_t, partial_staging_t;
+        for (int rank = 0; rank < 2; ++rank) {
+            set_device(ec, rank);
+            x[rank]               = std::make_unique<GuardedDeviceBuffer>(wide * 2);
+            x_staging[rank]       = std::make_unique<GuardedDeviceBuffer>(wide * 2);
+            partial[rank]         = std::make_unique<GuardedDeviceBuffer>(narrow * 4);
+            partial_staging[rank] = std::make_unique<GuardedDeviceBuffer>(narrow * 4);
+            x_t[rank]             = Tensor(x[rank]->data(), DType::BF16, {rows, tokens});
+            x_staging_t[rank]     = Tensor(x_staging[rank]->data(), DType::BF16, {rows, tokens});
+            partial_t[rank]       = Tensor(partial[rank]->data(), DType::FP32, {latent, tokens});
+            partial_staging_t[rank] =
+                Tensor(partial_staging[rank]->data(), DType::FP32, {latent, tokens});
+        }
+        std::array<std::unique_ptr<DeviceBuffer>, 2> weights;
+        for (int rank = 0; rank < 2; ++rank) {
+            set_device(ec, rank);
+            weights[rank] = std::make_unique<DeviceBuffer>(kHintBytes);
+        }
+        set_device(ec, 1);
+        DeviceBuffer skew(kSkewBytes);
+        const DecodeGraphPeerBridge bridge(ec.dev[0]->device, ec.dev[1]->device);
+        DecodeGraphDefinition definition;
+        const std::uint64_t before = mailbox.captured_exchanges();
+        capture_two_devices(ec, bridge, definition, [&] {
+            set_device(ec, 1);
+            cuda_check(cudaMemsetAsync(skew.p, 0, skew.bytes, ec.dev[1]->stream), "skew memset");
+            for (int site = 0; site < kSites; ++site) {
+                if (pair) {
+                    for (int rank = 0; hint_ranges > 0 && rank < 2; ++rank) {
+                        const std::vector<ops::PeerL2Range> ranges(
+                            static_cast<std::size_t>(hint_ranges), {weights[rank]->p, kHintBytes});
+                        mailbox.set_l2_prefetch(rank, ranges);
+                    }
+                    ops::allreduce_sum_pair(x_t, x_staging_t, partial_t, partial_staging_t, ec,
+                                                      events);
+                } else {
+                    ops::allreduce_sum(x_t, x_staging_t, ec, events);
+                    ops::allreduce_sum_f32(partial_t, partial_staging_t, nullptr, ec, events);
+                }
+                if (site == 0) { ops::allreduce_sum(x_t, x_staging_t, ec, events); }
+            }
+        });
+        taken = mailbox.captured_exchanges() - before;
+        DecodeGraphExecutable executable;
+        executable.instantiate(definition);
+        std::vector<std::vector<std::uint32_t>> out;
+        for (int replay = 0; replay < kReplays; ++replay) {
+            const auto seed = 911u + 4u * static_cast<std::uint32_t>(replay);
+            for (int rank = 0; rank < 2; ++rank) {
+                set_device(ec, rank);
+                const auto r = static_cast<std::uint32_t>(rank);
+                std::vector<float> values(wide);
+                fill_uniform(values, seed + 2u + r, -4.0F, 4.0F);
+                std::vector<std::uint16_t> bits(wide);
+                for (std::size_t i = 0; i < wide; ++i) { bits[i] = f32_to_bf16(values[i]); }
+                x[rank]->copy_from_host(bits.data(), wide * 2);
+                const auto part = make_partial(narrow, seed + r);
+                partial[rank]->copy_from_host(part.data(), narrow * 4);
+            }
+            retire_staging(ec);
+            launch_two_devices(ec, executable);
+            for (int rank = 0; rank < 2; ++rank) {
+                set_device(ec, rank);
+                const auto sum = from_device<std::uint16_t>(x[rank]->data(), wide);
+                out.emplace_back(sum.begin(), sum.end());
+                out.push_back(from_device<std::uint32_t>(partial[rank]->data(), narrow));
+                failures += x[rank]->verify_guards(std::string(label) + " bf16");
+                failures += partial[rank]->verify_guards(std::string(label) + " fp32");
+            }
+        }
+        return out;
+    };
+    const auto expected = run(staged, false);
+    const auto actual   = run(mailbox_events, true);
+    // One exchange per pair and the interleaved one; a pair past the slot may still find each of
+    // its operands within it.
+    const bool one_exchange = taken == kSites + 1;
+    if (one_exchange != shared) {
+        std::cerr << label << ": " << taken << " exchanges for " << kSites << " pairs\n";
+        ++failures;
+    }
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        const std::string part = std::string(label) + " replay " + std::to_string(i / 4) +
+                                 " rank " + std::to_string(i / 2 % 2) +
+                                 (i % 2 == 0 ? " bf16" : " fp32");
+        failures += verify_exact(part.c_str(), actual[i], expected[i]);
+    }
+    if (mailbox.hang_reported()) {
+        std::cerr << label << ": a mailbox exchange reported a hang\n";
+        ++failures;
+    }
+    return failures;
+}
+
 int run_rejections(const ExecutionContext& ec, const ops::PeerEvents& events) {
     int failures = 0;
     RankBuffers buffers(ec, 16, 1);
@@ -1207,6 +1320,24 @@ int main(int argc, char** argv) {
     failures += run_captured_case("captured [5,1] unaligned stays staged", 5, 1, 3, false, ec,
                                   mailbox_events, &mailbox);
     failures += run_interleaved_case(ec, events, mailbox_events, mailbox);
+    // The slot holds 40 KiB: the pair of 4 columns (24 + 12 KiB), one column whose BF16 operand
+    // does not fill its last lane, and 6 columns that stay two exchanges past it.
+    failures += run_pair_case("pair [3072,4] + [768,4]", 3072, 768, 4, true, 0, ec, events,
+                              mailbox_events, mailbox);
+    failures += run_pair_case("pair [3080,1] + [772,1]", 3080, 772, 1, true, 0, ec, events,
+                              mailbox_events, mailbox);
+    failures += run_pair_case("pair [3072,6] + [768,6] past the slot", 3072, 768, 6, false, 0, ec,
+                              events, mailbox_events, mailbox);
+    // With an L2 hint of up to four ranges, and of more (the eight-range launch).
+    failures += run_pair_case("pair [3072,2] + [768,2], 3 ranges", 3072, 768, 2, true, 3, ec,
+                              events, mailbox_events, mailbox);
+    const std::int64_t wide_before = mailbox.wide_prefetch_launches();
+    failures += run_pair_case("pair [3072,2] + [768,2], 6 ranges", 3072, 768, 2, true, 6, ec,
+                              events, mailbox_events, mailbox);
+    if (mailbox.wide_prefetch_launches() == wide_before) {
+        std::cerr << "the pair with six ranges did not take the eight-range launch\n";
+        ++failures;
+    }
 
     // The receive legs as copies, then read by kernel (pairs without peer access; the same copies
     // with it).

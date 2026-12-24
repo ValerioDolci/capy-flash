@@ -23,7 +23,8 @@
 // Tensor parallelism (load/sharding.h): each rank holds the whole residual and computes the
 // replicated work (connections, router, latent projections, K/V and indexer) on its own copy; the
 // exchanges are X0 (mixer output, BF16 all-reduce), X1 (routed partial, FP32 all-reduce) and X2
-// (shared expert or dense FFN output, BF16 all-reduce). The routed experts run through the expert
+// (shared expert or dense FFN output, BF16 all-reduce); in captured decode the X1 and X2 of a MoE
+// block share one exchange (pairs_exchange). The routed experts run through the expert
 // backend of execution/m5_experts.h; a state without one (the driver's tests) has rank r compute
 // the expert ids [r E/2, (r+1) E/2) of the whole layer banks (ops::moe_bank_relu2,
 // RoutedBankParameters).
@@ -395,17 +396,22 @@ private:
     [[nodiscard]] bool splits_selection() const;
     // R1-R2 on R: router and latent down projection of the shortcut, the routed partial.
     void moe_routed(std::size_t b, Buffers& buffers);
+    // Whether X2 of a MoE block waits for the routed partial and shares X1's exchange
+    // (ops::allreduce_sum_pair): captured tp 2 decode with the mailbox.
+    [[nodiscard]] bool pairs_exchange() const;
     // The join on M: the wait for R and X1 at tp 2 (begun on the chunk's lane in a pass with
-    // overlapped exchanges); then the latent norm and the up projection into buffers.routed.
+    // overlapped exchanges; with pairs_exchange() X2 too); then the latent norm and the up
+    // projection into buffers.routed.
     void moe_exchange(std::size_t b, Buffers& buffers);
     void moe_join(std::size_t b, Buffers& buffers);
     // tp 2: tells each rank's expert backend that MoE block b's routed all-reduce (X1) is
     // enqueued on M (M5RoutedExperts::exchanged).
     void experts_exchanged(std::size_t b);
-    // relu² FFN on M (the shared expert or the dense FFN): up with relu², down, X2 at tp 2.
+    // relu² FFN on M (the shared expert or the dense FFN): up with relu², down, X2 at tp 2 (with
+    // `pair` left to moe_exchange()).
     void relu2_ffn(std::size_t b, const RankTensors& x, std::array<const LinearParameters*, 2> up,
                    std::array<const LinearParameters*, 2> down, std::int32_t intermediate,
-                   RankTensors& out, const RankTensors& staging);
+                   RankTensors& out, const RankTensors& staging, bool pair);
 
     const TextConfig& config_;
     std::array<Rank, 2> r_;
