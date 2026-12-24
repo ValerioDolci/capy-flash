@@ -132,6 +132,14 @@ public:
     void enqueue_exchange_sum_f32(int rank, int slot, void* data, std::size_t bytes, void* bf16_out,
                                   cudaStream_t stream) const;
 
+    // enqueue_exchange_sum() of `bf16_bytes` at `bf16` and enqueue_exchange_sum_f32() (without a
+    // BF16 output) of `f32_bytes` at `f32` in one exchange, with the bits of the two calls. The
+    // slot is taken for pair_bytes(bf16_bytes, f32_bytes), what the payload occupies in it.
+    [[nodiscard]] static std::size_t pair_bytes(std::size_t bf16_bytes,
+                                                std::size_t f32_bytes) noexcept;
+    void enqueue_exchange_sum_pair(int rank, int slot, void* bf16, std::size_t bf16_bytes,
+                                   void* f32, std::size_t f32_bytes, cudaStream_t stream) const;
+
     // Rank `rank`'s half of a message: the sender (`sends`) reads its `ranges` (at most
     // kMessageRanges, kMessageBytes together), the receiver writes its own, of the same sizes in
     // the same order. Both halves are issued for one slot taken by take_capture_slot(), under the
@@ -161,8 +169,8 @@ public:
     // diverged, so the owner must not trust any later round.
     [[nodiscard]] bool hang_reported() const noexcept;
 
-    // When true, the pipelined exchange kernels (BF16 and FP32) release the next kernel of their
-    // stream once their own dependency wait is over: a programmatic dependent may then start
+    // When true, the pipelined exchange kernels (BF16, FP32 and pair) release the next kernel of
+    // their stream once their own dependency wait is over: a programmatic dependent may then start
     // while the exchange waits on the peer, so it must not read the exchanged data before its
     // dependency wait. Off by default (kernels such as the Q4/Q5 GEMVs launched as dependents read
     // their input before waiting); Qwen4Exp turns it on (its dependents are the hyper-connection
@@ -172,11 +180,11 @@ public:
     [[nodiscard]] bool release_dependents() const noexcept { return release_dependents_; }
 
     // L2 PREFETCH (peer_exchange.cuh). The next pipelined exchange enqueued for `rank`
-    // (BF16 or FP32) also prefetches `ranges` -- rank `rank`'s device memory, at most
-    // kL2PrefetchRanges of them, e.g. the leading rows of the weight the kernel after the exchange
-    // streams -- into that device's L2 from blocks of its own, while the exchange waits on PCIe.
-    // The ranges are consumed by that one launch (a later exchange prefetches nothing unless set
-    // again); each is shrunk to whole 16-byte units, empty ones dropped. A hint never changes a
+    // (BF16, FP32 or a pair of them) also prefetches `ranges` -- rank `rank`'s device memory, at
+    // most kL2PrefetchRanges of them, e.g. the leading rows of the weight the kernel after the
+    // exchange streams -- into that device's L2 from blocks of its own, while the exchange waits on
+    // PCIe. The ranges are consumed by that one launch (a later exchange prefetches nothing unless
+    // set again); each is shrunk to whole 16-byte units, empty ones dropped. A hint never changes a
     // result bit.
     static constexpr int kL2PrefetchRanges = 8; // a Q8 weight takes two (codes, scales)
     void set_l2_prefetch(int rank, std::span<const PeerL2Range> ranges);

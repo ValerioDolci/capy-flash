@@ -289,6 +289,9 @@ times:
 3. **X2**, the shared expert or dense FFN output (down projection, row-parallel): BF16 partials,
    one BF16 all-reduce.
 
+In captured decode the X1 and X2 of a Text MoE block travel in one mailbox exchange
+(`ops::allreduce_sum_pair`, the bits of the two calls): two round trips a block instead of three.
+
 The head computes each rank's vocabulary half in FP32 and gathers it on rank 0, which samples.
 K, V and indexer keys come from replicated Linears and deterministic Ops, so both ranks write
 identical KV bytes. Routed experts are partitioned by ID parity (rank r computes `e % 2 == r`,
@@ -360,7 +363,7 @@ Each rank runs a block on two streams ([`forward/blocks.h`](../../src/models/mis
 | M1 | M | pending write, mixer read and shortcut read; records `shortcut_ready` |
 | R1-R2 | R | waits `shortcut_ready`; router, `moe/down`, routed experts into P; records `routed_ready` |
 | M2-M3 | M | mixer (X0), its write, the FFN read |
-| M4 | M | shared expert (X2); waits `routed_ready`; X1, latent norm, `moe/up` |
+| M4 | M | shared expert (X2); waits `routed_ready`; X1 (captured decode: with X2), latent norm, `moe/up` |
 
 The collectives run on the ExecutionContext's streams, so X1 sits on M after the join; each
 stream has its own arena. The serial order on M (`ForwardRank::routed` empty) issues the same Ops

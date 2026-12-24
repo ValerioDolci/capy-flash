@@ -118,8 +118,8 @@ void Forward<Arena>::ffn_part(std::size_t b, Residual& residual, Buffers& buffer
     const std::uint32_t intermediate = moe ? rc().shared_intermediate : rc().dense_intermediate;
     const std::size_t prefetch       = exchange_prefetch();
     if (prefetch != 0) { stage_prefetch(ffn_hint(b, prefetch)); }
-    relu2_ffn(b, buffers.x_ffn, up, down, dimension(intermediate), buffers.ffn_out,
-              buffers.staging);
+    relu2_ffn(b, buffers.x_ffn, up, down, dimension(intermediate), buffers.ffn_out, buffers.staging,
+              moe && pairs_exchange());
     if (moe) {
         moe_exchange(b, buffers);
     } else {
@@ -464,6 +464,19 @@ void Forward<Arena>::moe_routed(std::size_t b, Buffers& buffers) {
 }
 
 template <class Arena>
+bool Forward<Arena>::pairs_exchange() const {
+    if constexpr (kExecute) {
+        return width_ == 2 && !c(0).prefill && lane_ < 0 &&
+               ops::allreduce_sum_pair_fits(exchange_bytes(),
+                                            static_cast<std::size_t>(config_.expert_latent) *
+                                                static_cast<std::size_t>(columns()) * sizeof(float),
+                                            *tp_.execution, *tp_.events);
+    } else {
+        return false;
+    }
+}
+
+template <class Arena>
 void Forward<Arena>::moe_exchange(std::size_t b, Buffers& buffers) {
     if constexpr (kExecute) {
         each([&](int r) {
@@ -471,7 +484,11 @@ void Forward<Arena>::moe_exchange(std::size_t b, Buffers& buffers) {
                 CUDA_CHECK(cudaStreamWaitEvent(s(r), routed->routed_ready, 0));
             }
         });
-        if (width_ == 2 && lane_ >= 0) {
+        if (pairs_exchange()) {
+            ops::allreduce_sum_pair(buffers.ffn_out, buffers.staging, buffers.partial,
+                                    buffers.partial_staging, *tp_.execution, *tp_.events);
+            tap(b, "ffn_out", 0, buffers.ffn_out[0]);
+        } else if (width_ == 2 && lane_ >= 0) {
             ops::allreduce_sum_f32_begin(buffers.partial, buffers.partial_staging, *tp_.execution,
                                          *tp_.events, partial_lane(lane_));
             partial_open_[at(lane_)] = true;
@@ -530,7 +547,7 @@ void Forward<Arena>::relu2_ffn(std::size_t b, const RankTensors& x,
                                std::array<const LinearParameters*, 2> up,
                                std::array<const LinearParameters*, 2> down,
                                std::int32_t intermediate, RankTensors& out,
-                               const RankTensors& staging) {
+                               const RankTensors& staging, bool pair) {
     const std::int32_t T = columns();
     std::array<std::optional<typename Arena::Scope>, 2> scopes;
     for (int r = 0; r < width_; ++r) { scopes[at(r)].emplace(work(r).scope()); }
@@ -548,6 +565,7 @@ void Forward<Arena>::relu2_ffn(std::size_t b, const RankTensors& x,
         linear(r, h[at(r)], *down[at(r)], out[at(r)]);
         tap(b, "ffn.out_part", r, out[at(r)]);
     });
+    if (pair) { return; }
     exchange(out, staging);
     tap(b, "ffn_out", 0, out[0]);
 }

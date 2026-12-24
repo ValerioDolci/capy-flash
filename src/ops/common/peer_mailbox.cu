@@ -172,6 +172,14 @@ PeerMailbox::PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int
                 cudaFuncGetAttributes(
                     &attributes, detail::peer_exchange_pipelined_f32_kernel<kVecsPerLane, kWide>),
                 "cudaFuncGetAttributes");
+            throw_on_error(
+                cudaFuncGetAttributes(&attributes,
+                                      detail::peer_exchange_pipelined_pair_kernel<kVecsPerLane>),
+                "cudaFuncGetAttributes");
+            throw_on_error(
+                cudaFuncGetAttributes(
+                    &attributes, detail::peer_exchange_pipelined_pair_kernel<kVecsPerLane, kWide>),
+                "cudaFuncGetAttributes");
             throw_on_error(cudaFuncGetAttributes(&attributes, detail::peer_message_kernel),
                            "cudaFuncGetAttributes");
             throw_on_error(cudaFuncGetAttributes(&attributes, detail::peer_gather_publish_kernel),
@@ -357,6 +365,57 @@ void PeerMailbox::enqueue_exchange_sum_f32(int rank, int slot, void* data, std::
             reinterpret_cast<const detail::PeerVec*>(set.payload[1 - rank] + offset),
             set.flags[1 - rank] + flag_slot, set.device_words[rank] + lane_base, hang_,
             static_cast<int>(vecs), static_cast<__nv_bfloat16*>(bf16_out), tuning);
+    };
+    if (l2_hint_[rank].count > detail::kPeerPrefetchRangesNarrow) {
+        ++wide_prefetch_launches_;
+        launch(pipelined_tuning<detail::kPeerPrefetchRanges>(release_dependents_));
+    } else {
+        launch(pipelined_tuning<detail::kPeerPrefetchRangesNarrow>(release_dependents_));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+std::size_t PeerMailbox::pair_bytes(std::size_t bf16_bytes, std::size_t f32_bytes) noexcept {
+    constexpr std::size_t kLaneBytes =
+        32 * detail::kPeerPipelinedVecsPerLane * sizeof(detail::PeerVec);
+    return div_up(bf16_bytes, kLaneBytes) * kLaneBytes + f32_bytes;
+}
+
+void PeerMailbox::enqueue_exchange_sum_pair(int rank, int slot, void* bf16, std::size_t bf16_bytes,
+                                            void* f32, std::size_t f32_bytes,
+                                            cudaStream_t stream) const {
+    if (rank < 0 || rank > 1 || slot < 0 || slot >= slots_) {
+        throw std::invalid_argument("PeerMailbox: rank or slot out of range");
+    }
+    constexpr std::size_t kVec = sizeof(detail::PeerVec);
+    const std::size_t bytes    = pair_bytes(bf16_bytes, f32_bytes);
+    const SlotSet& set         = sets_[set_for(bytes)];
+    if (bf16_bytes == 0 || f32_bytes == 0 || bytes > set.slot_bytes || bf16_bytes % kVec != 0 ||
+        f32_bytes % kVec != 0 || reinterpret_cast<std::uintptr_t>(bf16) % kVec != 0 ||
+        reinterpret_cast<std::uintptr_t>(f32) % kVec != 0) {
+        throw std::invalid_argument(
+            "PeerMailbox: an exchange carries whole, aligned 16-byte vectors within one slot");
+    }
+    const std::size_t offset = static_cast<std::size_t>(slot) * set.slot_bytes;
+    const std::size_t lane_base =
+        static_cast<std::size_t>(slot) * static_cast<std::size_t>(set.lanes);
+    const std::size_t flag_slot = lane_base * detail::kPeerFlagStride;
+    constexpr int kVecsPerLane  = detail::kPeerPipelinedVecsPerLane;
+    constexpr int kThreads      = detail::kPeerPipelinedThreads;
+    const int blocks = detail::peer_pipelined_blocks(bytes / kVec, kVecsPerLane, kThreads);
+    const detail::PeerPair pair{
+        static_cast<detail::PeerVec*>(bf16), static_cast<detail::PeerVec*>(f32),
+        static_cast<int>(bf16_bytes / kVec), static_cast<int>(f32_bytes / kVec)};
+    const auto launch = [&](auto tuning) {
+        constexpr int kRanges     = decltype(tuning.prefetch)::kRanges;
+        const int prefetch_blocks = take_l2_hint(l2_hint_[rank], blocks, kThreads, tuning);
+        detail::launch_maybe_dependent(
+            release_dependents_, dim3(blocks + prefetch_blocks), dim3(kThreads), 0, stream,
+            detail::peer_exchange_pipelined_pair_kernel<kVecsPerLane, kRanges>, pair,
+            reinterpret_cast<detail::PeerVec*>(set.payload[rank] + offset),
+            set.flags[rank] + flag_slot,
+            reinterpret_cast<const detail::PeerVec*>(set.payload[1 - rank] + offset),
+            set.flags[1 - rank] + flag_slot, set.device_words[rank] + lane_base, hang_, tuning);
     };
     if (l2_hint_[rank].count > detail::kPeerPrefetchRangesNarrow) {
         ++wide_prefetch_launches_;

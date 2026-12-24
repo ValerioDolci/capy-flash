@@ -23,11 +23,12 @@ namespace {
 
 // The mailbox slots. Every captured exchange of a round is an activation of at most (K+1) columns
 // per request: the mixer and FFN outputs (BF16 [hidden, columns]) and the routed partial (FP32
-// [latent, columns]) of the verification forward. The ordinary slot carries one request's
-// exchange, hidden x (K+1); with `batch` the wide slots (PeerMailbox, WIDE SLOTS) carry a full
-// batch of `max_concurrency` requests, so the batched rounds stay on the mailbox instead of the
-// staged copies inside the same graph: without P2P the mailbox beats the staged copies at these
-// widths (tools/tp2/mailbox_probe.cu). Returns the wide slot's bytes, 0 for none.
+// [latent, columns]) of the verification forward, the last two in one exchange
+// (allreduce_sum_pair). The ordinary slot carries that pair of one request; with `batch` the wide
+// slots (PeerMailbox, WIDE SLOTS) carry a full batch of `max_concurrency` requests, so the batched
+// rounds stay on the mailbox instead of the staged copies inside the same graph: without P2P the
+// mailbox beats the staged copies at these widths (tools/tp2/mailbox_probe.cu). Returns the wide
+// slot's bytes, 0 for none.
 std::size_t tp2_mailbox_wide_slot_bytes(std::size_t request_bytes, std::uint32_t max_concurrency) {
     return max_concurrency > 1 ? request_bytes * max_concurrency : 0;
 }
@@ -178,14 +179,13 @@ void ProgramImpl::construct_tensor_parallel(
                                      execution_context->dev[1]->device);
                 if (plan.inputs.tp_mailbox) {
                     // One slot carries one request's widest exchange over the K+1 verification
-                    // columns: the BF16 [hidden] mixer and FFN outputs or the FP32 [latent] routed
-                    // partial (allreduce_sum_f32); the wide slots a full batch's.
-                    const TextConfig& text = parameters.model.config().text;
-                    const std::size_t column =
-                        std::max(static_cast<std::size_t>(text.hidden_size) * sizeof(std::uint16_t),
-                                 static_cast<std::size_t>(text.expert_latent) * sizeof(float));
-                    const std::size_t slot_bytes =
-                        column * (static_cast<std::size_t>(draft_window) + 1U);
+                    // columns: the BF16 [hidden] FFN output with the FP32 [latent] routed partial
+                    // (allreduce_sum_pair); the wide slots a full batch's.
+                    const TextConfig& text       = parameters.model.config().text;
+                    const std::size_t columns    = static_cast<std::size_t>(draft_window) + 1U;
+                    const std::size_t slot_bytes = ops::PeerMailbox::pair_bytes(
+                        columns * text.hidden_size * sizeof(std::uint16_t),
+                        columns * text.expert_latent * sizeof(float));
                     const std::size_t wide_slot_bytes =
                         tp2_mailbox_wide_slot_bytes(slot_bytes, max_concurrency);
                     peer_mailbox.emplace(*execution_context, slot_bytes, 2, wide_slot_bytes);
