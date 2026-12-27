@@ -301,11 +301,6 @@ private:
     void linear(int r, const Tensor& x, const LinearParameters& p, Tensor& out,
                 bool routed = false);
 
-    // Rows [row0, row0 + rows) of a contiguous [R,T] matrix as a contiguous [rows,T] tensor: a
-    // view for one column, else a copy into `destination`.
-    Tensor split_rows(int r, const Tensor& source, std::int32_t row0, std::int32_t rows,
-                      const Tensor& destination);
-
     // At tp 2 one BF16 all-reduce of `x` (the ranks' row-parallel partials) on M; nothing at one
     // device. In a pass with overlapped exchanges it begins on the chunk's lane, and settle()
     // completes it before the chunk's next part.

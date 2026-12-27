@@ -73,7 +73,7 @@ struct RecurrentArgs {
 void recurrent_launch(const RecurrentArgs& args, cudaStream_t stream);
 
 // gdp_decode_layer: conv + recurrence + gate norm of one layer (decode: commit; verification:
-// records), W columns of B rows.
+// records), W columns of B rows. x, a, b and z advance by their own pitch per column.
 struct DecodeLayerArgs {
     const __nv_bfloat16* x           = nullptr; // [704H,W,B]
     const __nv_bfloat16* conv_weight = nullptr; // [704H,4]
@@ -93,6 +93,10 @@ struct DecodeLayerArgs {
     __nv_bfloat16* value_record      = nullptr;
     float* gate_record               = nullptr;
     __nv_bfloat16* y                 = nullptr; // [64H,W,B]
+    std::int64_t x_pitch             = 0;       // elements between columns
+    std::int64_t a_pitch             = 0;
+    std::int64_t b_pitch             = 0;
+    std::int64_t z_pitch             = 0;
     float eps                        = 0.0F;
     std::int32_t heads               = 0;
     std::int32_t columns             = 0;

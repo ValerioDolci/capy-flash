@@ -244,6 +244,9 @@ struct GdpLayerRecords {
  *
  * Supported domain, Numeric, Effects:
  *   Those of the composed Ops; destination_slots is read only when records == null.
+ *   x, a, b and z may be row blocks of one wider matrix: each column is contiguous, and column
+ *   (w, r) starts w + W r strides after the first (the stride is that operand's own). The other
+ *   operands are contiguous.
  *
  * Workspace:
  *   None.

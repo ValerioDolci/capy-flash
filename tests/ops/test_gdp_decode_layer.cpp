@@ -35,6 +35,23 @@ std::vector<float> floats(std::size_t n, std::uint32_t seed, float lo, float hi)
     return v;
 }
 
+// The columns of several [rows,columns] matrices stacked into one matrix.
+DeviceBuffer interleave(const std::vector<const DeviceBuffer*>& parts,
+                        const std::vector<std::int32_t>& rows, std::size_t columns) {
+    std::vector<std::vector<std::uint16_t>> host;
+    for (const DeviceBuffer* part : parts) {
+        host.push_back(from_device<std::uint16_t>(*part, part->bytes / 2));
+    }
+    std::vector<std::uint16_t> out;
+    for (std::size_t column = 0; column < columns; ++column) {
+        for (std::size_t p = 0; p < host.size(); ++p) {
+            const auto first = host[p].begin() + static_cast<std::ptrdiff_t>(column * rows[p]);
+            out.insert(out.end(), first, first + rows[p]);
+        }
+    }
+    return to_device(out);
+}
+
 struct Case {
     std::int32_t heads;
     std::int32_t width; // 1: decode
@@ -42,6 +59,7 @@ struct Case {
     bool in_place;
     bool partial;
     std::uint32_t seed;
+    bool wide = false; // the fused Op reads x, z, a and b inside one projection's columns
 };
 
 int run_case(const Case& c, cudaStream_t stream) {
@@ -138,16 +156,28 @@ int run_case(const Case& c, cudaStream_t stream) {
         Tensor gate(fused.rec_gate.p, DType::FP32, {2, 3 * H, W, B});
         const ops::GdpLayerRecords records{rec_conv, key, value, gate};
         Tensor ty(fused.y.p, DType::BF16, {64 * H, W, B});
-        ops::gdp_decode_layer(tx, tw, conv, Tensor(a.p, DType::BF16, {H, W, B}),
-                              Tensor(b.p, DType::BF16, {3, H, W, B}),
-                              Tensor(z.p, DType::BF16, {64 * H, W, B}), tal, tdt, tnorm, kEps,
-                              states, t_src, t_dst, t_valid, decode ? nullptr : &records, ty,
-                              stream);
+        Tensor fx = tx, fa(a.p, DType::BF16, {H, W, B}), fb(b.p, DType::BF16, {3, H, W, B}),
+               fz(z.p, DType::BF16, {64 * H, W, B});
+        DeviceBuffer projection;
+        if (c.wide) {
+            projection       = interleave({&x, &z, &a, &b}, {C, 64 * H, H, 3 * H}, cols);
+            const auto place = [&](Tensor& t, std::int32_t row0, int column) {
+                t.data           = static_cast<std::uint16_t*>(projection.p) + row0;
+                t.nb[column]     = std::int64_t(C + 68 * H) * 2;
+                t.nb[column + 1] = t.nb[column] * W;
+            };
+            place(fx, 0, 1);
+            place(fz, C, 1);
+            place(fa, C + 64 * H, 1);
+            place(fb, C + 65 * H, 2);
+        }
+        ops::gdp_decode_layer(fx, tw, conv, fa, fb, fz, tal, tdt, tnorm, kEps, states, t_src, t_dst,
+                              t_valid, decode ? nullptr : &records, ty, stream);
         cuda_check(cudaStreamSynchronize(stream), "sync");
     }
     const std::string id = "gdp_decode_layer H=" + std::to_string(H) + " W=" + std::to_string(W) +
                            " B=" + std::to_string(B) + (c.in_place ? " in-place" : "") +
-                           (c.partial ? " partial" : "");
+                           (c.partial ? " partial" : "") + (c.wide ? " wide" : "");
     int failures    = 0;
     const auto same = [&](const char* what, const DeviceBuffer& lhs, const DeviceBuffer& rhs) {
         failures +=
@@ -184,6 +214,11 @@ int main() {
         failures += run_case({12, 4, 3, false, true, 6}, stream);
         failures += run_case({24, 2, 8, false, false, 7}, stream);
         failures += run_case({12, 8, 2, false, true, 8}, stream);
+        failures += run_case({24, 1, 1, true, false, 9, true}, stream);
+        failures += run_case({12, 1, 8, false, false, 10, true}, stream);
+        failures += run_case({12, 2, 1, false, false, 11, true}, stream);
+        failures += run_case({24, 4, 3, false, true, 12, true}, stream);
+        failures += run_case({12, 8, 2, false, true, 13, true}, stream);
         cuda_check(cudaStreamDestroy(stream), "stream destroy");
     } catch (const std::exception& error) {
         std::cerr << "gdp_decode_layer: " << error.what() << '\n';

@@ -4,7 +4,6 @@
 // Member definitions of Forward (execution/forward.h), included only by forward.cpp.
 
 #include "models/mistral5/execution/forward.h"
-#include "ninfer/ops/copy_rows.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/linear.h"
 
@@ -96,32 +95,6 @@ void Forward<Arena>::linear(int r, const Tensor& x, const LinearParameters& p, T
                 ops::linear_optional_workspace_bytes(p.weight.qtype, p.weight.n, p.weight.k, last_),
             r, routed);
     }
-}
-
-template <class Arena>
-Tensor Forward<Arena>::split_rows(int r, const Tensor& source, std::int32_t row0, std::int32_t rows,
-                                  const Tensor& destination) {
-    if constexpr (kExecute) {
-        const std::int64_t columns = source.numel() / source.ne[0];
-        const std::size_t element  = dtype_size(source.dtype);
-        if (columns == 1) {
-            Tensor view = destination;
-            view.data =
-                static_cast<std::byte*>(source.data) + static_cast<std::size_t>(row0) * element;
-            return view;
-        }
-        ops::copy_rows(
-            destination.data,
-            static_cast<const std::byte*>(source.data) + static_cast<std::size_t>(row0) * element,
-            static_cast<std::size_t>(source.ne[0]) * element,
-            static_cast<std::size_t>(rows) * element, static_cast<std::size_t>(columns), s(r));
-    } else {
-        (void)r;
-        (void)source;
-        (void)row0;
-        (void)rows;
-    }
-    return destination;
 }
 
 template <class Arena>

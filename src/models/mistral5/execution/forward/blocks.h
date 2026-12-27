@@ -4,6 +4,7 @@
 // Forward (execution/forward.h), included only by forward.cpp.
 
 #include "models/mistral5/execution/forward.h"
+#include "models/mistral5/execution/row_blocks.h"
 #include "ninfer/ops/dsa.h"
 #include "ninfer/ops/gated_delta_product.h"
 #include "ninfer/ops/layer_norm.h"
@@ -169,17 +170,11 @@ void Forward<Arena>::gdp_mixer(std::size_t b, const RankTensors& x, RankTensors&
                 state(r).linear == nullptr) {
                 throw std::invalid_argument("Mistral 5 GDP needs its state pool and selectors");
             }
-            Tensor x_qkv = split_rows(r, proj[at(r)], 0, C, qkv[at(r)]).view({C, W, B});
-            Tensor z     = split_rows(r, proj[at(r)], C, g.gate_rows, gate[at(r)]);
-            Tensor a     = split_rows(r, proj[at(r)], C + g.gate_rows, heads, decay[at(r)]);
-            Tensor bb =
-                split_rows(r, proj[at(r)], C + g.gate_rows + heads, g.beta_rows, beta[at(r)]);
             auto layer_view                 = state(r).linear->layer_view(layer);
             const GdnReplayRecords* records = col.replay_records;
-            Tensor a3                       = a.view({heads, T});
-            Tensor b3                       = bb.view({ops::kGdpHouseholder, heads, T});
             if (!col.prefill) {
-                // Decode and verification: conv, GDP step and gate-norm in one launch.
+                // Decode and verification: conv, GDP step and gate-norm in one launch, over the row
+                // blocks of the projection where they are.
                 std::optional<GdnReplayRecordLayer> record;
                 std::optional<ops::GdpLayerRecords> planes;
                 if (records != nullptr) {
@@ -188,19 +183,28 @@ void Forward<Arena>::gdp_mixer(std::size_t b, const RankTensors& x, RankTensors&
                                                         record->gate});
                 }
                 Tensor y_out = y[at(r)].view({g.gate_rows, W, B});
-                ops::gdp_decode_layer(x_qkv, g.conv, layer_view.conv, a.view({heads, W, B}),
-                                      bb.view({ops::kGdpHouseholder, heads, W, B}),
-                                      z.view({g.gate_rows, W, B}), g.a_log, g.dt_bias,
-                                      g.output_norm, eps, layer_view.recurrent, *col.source_slots,
-                                      *col.destination_slots,
+                ops::gdp_decode_layer(row_block_view(proj[at(r)], 0, {C, W, B}), g.conv,
+                                      layer_view.conv,
+                                      row_block_view(proj[at(r)], C + g.gate_rows, {heads, W, B}),
+                                      row_block_view(proj[at(r)], C + g.gate_rows + heads,
+                                                     {ops::kGdpHouseholder, heads, W, B}),
+                                      row_block_view(proj[at(r)], C, {g.gate_rows, W, B}), g.a_log,
+                                      g.dt_bias, g.output_norm, eps, layer_view.recurrent,
+                                      *col.source_slots, *col.destination_slots,
                                       col.valid_columns != nullptr ? *col.valid_columns : Tensor{},
                                       planes ? &*planes : nullptr, y_out, s(r));
                 return;
             }
             // Prefill: the chunked recurrence from the source slot into the destination slot.
-            Tensor q_out = q[at(r)].view({g.query_rows, W, B});
-            Tensor k_out = k[at(r)].view({g.key_rows, W, B});
-            Tensor v_out = v[at(r)].view({g.value_rows, W, B});
+            std::array<Tensor, 4> parts{qkv[at(r)], gate[at(r)], decay[at(r)], beta[at(r)]};
+            split_row_blocks(proj[at(r)], parts, s(r));
+            const Tensor x_qkv = parts[0].view({C, W, B});
+            const Tensor& z    = parts[1];
+            const Tensor a3    = parts[2].view({heads, T});
+            const Tensor b3    = parts[3].view({ops::kGdpHouseholder, heads, T});
+            Tensor q_out       = q[at(r)].view({g.query_rows, W, B});
+            Tensor k_out       = k[at(r)].view({g.key_rows, W, B});
+            Tensor v_out       = v[at(r)].view({g.value_rows, W, B});
             ops::gdp_conv_silu(x_qkv, g.conv, layer_view.conv, *col.source_slots,
                                *col.destination_slots, true, nullptr, q_out, k_out, v_out, s(r));
             tap(b, "gdp.q", r, q[at(r)]);
@@ -311,10 +315,12 @@ void Forward<Arena>::dsa_mixer(std::size_t b, const RankTensors& x, RankTensors&
             const Tensor valid = col.valid_columns != nullptr ? *col.valid_columns : Tensor{};
             // I32 [W,B]: an ordinary decode batch passes its positions as [B].
             const Tensor positions = col.cache_positions->view({W, B});
-            Tensor tk              = split_rows(r, kv_proj[at(r)], 0, p.kv_rows, k[at(r)]);
-            Tensor tv              = split_rows(r, kv_proj[at(r)], p.kv_rows, p.kv_rows, v[at(r)]);
-            Tensor key             = split_rows(r, kw[at(r)], 0, index_dim, ikey[at(r)]);
-            Tensor head_weights    = split_rows(r, kw[at(r)], index_dim, index_heads, hw[at(r)]);
+            std::array<Tensor, 2> kv_parts{k[at(r)], v[at(r)]};
+            std::array<Tensor, 2> kw_parts{ikey[at(r)], hw[at(r)]};
+            split_row_blocks(kv_proj[at(r)], kv_parts, s(r));
+            split_row_blocks(kw[at(r)], kw_parts, s(r));
+            const auto& [tk, tv]            = kv_parts;
+            const auto& [key, head_weights] = kw_parts;
             ops::dsa_append(tk.view({D, W, B}), tv.view({D, W, B}), key.view({index_dim, W, B}),
                             p.indexer.key_norm_weight, p.indexer.key_norm_bias, positions, valid,
                             *col.table_rows, kv, s(r));

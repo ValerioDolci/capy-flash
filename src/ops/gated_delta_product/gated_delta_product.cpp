@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -45,6 +46,34 @@ void require_disjoint(const std::vector<const Tensor*>& outputs,
             require(!detail::overlaps(*outputs[i], *outputs[j]), op, "outputs overlap");
         }
     }
+}
+
+// A BF16 operand [inner..., W, B] whose columns are contiguous and advance by one constant stride.
+struct Columns {
+    std::int64_t pitch = 0; // elements between consecutive columns, w first
+    Tensor extent;          // the bytes from the first column to the last, for overlap checks
+};
+
+Columns require_columns(const Tensor& t, std::initializer_list<std::int32_t> inner,
+                        std::int32_t width, std::int32_t rows, const char* op, const char* name) {
+    bool ok = t.dtype == DType::BF16 && t.data != nullptr && detail::aligned_to(t.data, 2);
+    std::int64_t height = 1;
+    int d               = 0;
+    for (const std::int32_t extent : inner) {
+        ok = ok && t.ne[d] == extent && t.nb[d] == height * 2;
+        height *= extent;
+        ++d;
+    }
+    ok = ok && t.ne[d] == width && t.ne[d + 1] == rows;
+    for (int rest = d + 2; rest < 4; ++rest) { ok = ok && t.ne[rest] == 1; }
+    const std::int64_t stride = width > 1 ? t.nb[d] : (rows > 1 ? t.nb[d + 1] : height * 2);
+    ok                        = ok && stride % 2 == 0 && stride >= height * 2 &&
+         (width == 1 || rows == 1 || t.nb[d + 1] == width * stride);
+    require(ok, op, std::string(name) + " has an invalid dtype, shape, layout or alignment");
+    const std::int64_t span = (static_cast<std::int64_t>(width) * rows - 1) * (stride / 2) + height;
+    require(span <= std::numeric_limits<std::int32_t>::max(), op,
+            std::string(name) + " spans too many elements");
+    return {stride / 2, Tensor(t.data, DType::BF16, {static_cast<std::int32_t>(span)})};
 }
 
 // q, k, v, a, b, A_log, dt_bias of `columns` public columns (k and v as [128,3,H,..] and
@@ -255,22 +284,23 @@ void gdp_decode_layer(const Tensor& x, const Tensor& conv_weight, Tensor& conv_s
         require(width >= 2 && width <= 8, kOp, "verification takes W in [2, 8]");
     }
     require(std::isfinite(eps) && eps > 0.0F, kOp, "eps must be finite and positive");
-    require_tensor(x, DType::BF16, {channels, width, rows}, 2, kOp, "x");
+    const Columns x_columns = require_columns(x, {channels}, width, rows, kOp, "x");
     require_tensor(conv_weight, DType::BF16, {channels, 4}, 2, kOp, "conv_weight");
     const std::int32_t slots = states.ne[3];
     require(slots >= 1 && conv_states.ne[2] == slots, kOp, "states and conv_states share Slots");
     require_tensor(conv_states, DType::BF16, {channels, 3, slots}, 2, kOp, "conv_states");
-    require_tensor(a, DType::BF16, {heads, width, rows}, 2, kOp, "a");
-    require_tensor(b, DType::BF16, {3, heads, width, rows}, 2, kOp, "b");
-    require_tensor(z, DType::BF16, {64 * heads, width, rows}, 2, kOp, "z");
+    const Columns a_columns = require_columns(a, {heads}, width, rows, kOp, "a");
+    const Columns b_columns = require_columns(b, {3, heads}, width, rows, kOp, "b");
+    const Columns z_columns = require_columns(z, {64 * heads}, width, rows, kOp, "z");
     require_tensor(A_log, DType::FP32, {heads}, 4, kOp, "A_log");
     require_tensor(dt_bias, DType::FP32, {heads}, 4, kOp, "dt_bias");
     require_tensor(norm_weight, DType::BF16, {64 * heads}, 2, kOp, "norm_weight");
     require_tensor(states, DType::FP32, {128, 64, heads, slots}, 16, kOp, "states");
     require_tensor(source_slots, DType::I32, {rows}, 4, kOp, "source_slots");
     require_tensor(y, DType::BF16, {64 * heads, width, rows}, 2, kOp, "y");
-    std::vector<const Tensor*> inputs{&x,     &conv_weight, &a,           &b,           &z,
-                                      &A_log, &dt_bias,     &norm_weight, &source_slots};
+    std::vector<const Tensor*> inputs{&x_columns.extent, &conv_weight,      &a_columns.extent,
+                                      &b_columns.extent, &z_columns.extent, &A_log,
+                                      &dt_bias,          &norm_weight,      &source_slots};
     std::vector<const Tensor*> outputs{&y, &states, &conv_states};
     if (records == nullptr) {
         require_tensor(destination_slots, DType::I32, {rows}, 4, kOp, "destination_slots");
@@ -315,6 +345,10 @@ void gdp_decode_layer(const Tensor& x, const Tensor& conv_weight, Tensor& conv_s
         args.value_record = static_cast<__nv_bfloat16*>(records->value.data);
         args.gate_record  = static_cast<float*>(records->gate.data);
     }
+    args.x_pitch = x_columns.pitch;
+    args.a_pitch = a_columns.pitch;
+    args.b_pitch = b_columns.pitch;
+    args.z_pitch = z_columns.pitch;
     args.y       = static_cast<__nv_bfloat16*>(y.data);
     args.eps     = eps;
     args.heads   = heads;

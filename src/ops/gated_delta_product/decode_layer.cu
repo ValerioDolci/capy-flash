@@ -112,16 +112,16 @@ __global__ void __cluster_dims__(kTiles, 1, 1) __launch_bounds__(kThreads)
 #pragma unroll
         for (int j = 0; j < kConvHistory; ++j) { window[j] = __bfloat162float(history[c][j]); }
         for (int w = 0; w < columns; ++w) {
-            const std::int64_t at =
-                (static_cast<std::int64_t>(row) * columns + w) * channels + channel[c];
-            const __nv_bfloat16 raw = a.x[at];
-            const float x           = __bfloat162float(raw);
-            float acc               = taps[c][0] * window[0];
-            acc                     = fmaf(taps[c][1], window[1], acc);
-            acc                     = fmaf(taps[c][2], window[2], acc);
-            acc                     = fmaf(taps[c][3], x, acc);
-            const __nv_bfloat16 out = __float2bfloat16_rn(silu(acc));
-            const float value       = __bfloat162float(out);
+            const std::int64_t column = static_cast<std::int64_t>(row) * columns + w;
+            const std::int64_t at     = column * channels + channel[c];
+            const __nv_bfloat16 raw   = a.x[column * a.x_pitch + channel[c]];
+            const float x             = __bfloat162float(raw);
+            float acc                 = taps[c][0] * window[0];
+            acc                       = fmaf(taps[c][1], window[1], acc);
+            acc                       = fmaf(taps[c][2], window[2], acc);
+            acc                       = fmaf(taps[c][3], x, acc);
+            const __nv_bfloat16 out   = __float2bfloat16_rn(silu(acc));
+            const float value         = __bfloat162float(out);
             const std::int64_t token =
                 (static_cast<std::int64_t>(row) * columns + w) * heads + head;
             if (idx < kKeyDim) {
@@ -151,12 +151,13 @@ __global__ void __cluster_dims__(kTiles, 1, 1) __launch_bounds__(kThreads)
 
     // Gates and normalized q/k, one warp per column.
     for (int w = warp; w < columns; w += kWarps) {
-        const std::int64_t token = (static_cast<std::int64_t>(row) * columns + w) * heads + head;
-        const float g            = log_decay(__bfloat162float(a.a[token]), a_log, dt_bias);
+        const std::int64_t column = static_cast<std::int64_t>(row) * columns + w;
+        const std::int64_t token  = column * heads + head;
+        const float g = log_decay(__bfloat162float(a.a[column * a.a_pitch + head]), a_log, dt_bias);
         float beta[kHouseholder];
 #pragma unroll
         for (int j = 0; j < kHouseholder; ++j) {
-            beta[j]                = sigmoid(__bfloat162float(a.b[token * kHouseholder + j]));
+            beta[j] = sigmoid(__bfloat162float(a.b[column * a.b_pitch + head * kHouseholder + j]));
             float4* k4             = reinterpret_cast<float4*>(&s_k[w][j][lane * kKeyPerLane]);
             float key[kKeyPerLane] = {k4->x, k4->y, k4->z, k4->w};
             normalize_lane(key, 1.0F);
@@ -181,8 +182,8 @@ __global__ void __cluster_dims__(kTiles, 1, 1) __launch_bounds__(kThreads)
 
     // Recurrence; o rounded to BF16 as the composed Op stores it, then the gate.
     for (int w = 0; w < columns; ++w) {
-        const std::int64_t token = (static_cast<std::int64_t>(row) * columns + w) * heads + head;
-        float mine               = 0.0F;
+        const std::int64_t column = static_cast<std::int64_t>(row) * columns + w;
+        float mine                = 0.0F;
         if (w < valid) {
             decay(state, s_gate[w][0]);
 #pragma unroll
@@ -205,7 +206,8 @@ __global__ void __cluster_dims__(kTiles, 1, 1) __launch_bounds__(kThreads)
         }
         if (lane < kRowsPerWarp) {
             const float o_value = __bfloat162float(__float2bfloat16(mine));
-            const float z       = __bfloat162float(a.z[token * kValueDim + value_row + lane]);
+            const float z =
+                __bfloat162float(a.z[column * a.z_pitch + head * kValueDim + value_row + lane]);
             s_m[w][warp * kRowsPerWarp + lane] = o_value * silu(z);
         }
     }
