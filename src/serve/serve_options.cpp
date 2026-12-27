@@ -215,7 +215,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--reasoning-close-retry|--no-reasoning-close-retry] "
            "[--reasoning-eos-guard|--no-reasoning-eos-guard] "
            "[--chat-template FILE] [--lm-head-draft] [--prompt-lookup] [--adaptive-draft N] "
-           "[--round-columns N] "
+           "[--round-columns N] [--head-screen] "
            "[--no-thinking] "
            "[--preserve-thinking] "
            "[--cors] "
@@ -506,6 +506,10 @@ std::string serve_usage_text(const char* argv0) {
            "    (1..64) when --draft-tokens + 1 each would be more, each request's window\n"
            "    the widest that fits and never below one draft; changes rounding, not the\n"
            "    method. default: 0 (off)\n"
+           "  --head-screen\n"
+           "    NemoChonk Nano with --spec mtp: a verification finds the leading tokens in\n"
+           "    a 2-bit copy of the output head and computes only their logits, which keep\n"
+           "    their values; faster rounds for about 230 MB of device memory in all.\n"
            "\n"
            "Loop contrast (Inkling 2):\n"
            "  --loopcd <off|hidden|logits|adaptive>\n"
@@ -1312,6 +1316,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--round-columns") {
             options.speculative.round_columns = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--round-columns"), "round-columns"));
+        } else if (arg == "--head-screen") {
+            options.speculative.head_screen = true;
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--chat-template") {

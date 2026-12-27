@@ -142,6 +142,10 @@ public:
             (void)artifact::Reader(options.artifact_path);
             throw std::invalid_argument("--lora: this model takes no LoRA adapter");
         }
+        if (options.speculative.head_screen && !model_family.head_screen) {
+            (void)artifact::Reader(options.artifact_path);
+            throw std::invalid_argument("--head-screen is for NemoChonk Nano (Mistral 5) only");
+        }
         family              = model_family.start(options, execution);
         load                = family->load_summary();
         load.cuda_sync_mode = execution.primary().sync_mode();

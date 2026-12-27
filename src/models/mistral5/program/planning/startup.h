@@ -97,8 +97,10 @@ struct SequencePlanningInputs {
     // MTP: --round-columns (0 = off), the narrower windows of rounds of several rows.
     std::uint32_t round_columns = 0;
     // MTP: prompt lookup windows, and the adaptive window from the drafts' stated probabilities.
-    bool prompt_lookup                     = false;
-    bool adaptive_window                   = false;
+    bool prompt_lookup   = false;
+    bool adaptive_window = false;
+    // MTP: --head-screen, the 2-bit screen of the output head for the verifications.
+    bool head_screen                       = false;
     SpeculativeBackend speculative_backend = SpeculativeBackend::None;
     KvCacheStorage kv_storage              = KvCacheStorage::BFloat16;
     models::LoadOptions features;

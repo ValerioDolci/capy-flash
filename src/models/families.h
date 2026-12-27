@@ -27,6 +27,8 @@ struct ModelFamily {
                                                     ExecutionContext& execution);
     // Whether it serves EngineOptions::lora; the Engine refuses an adapter for the others.
     bool lora = false;
+    // Whether it serves SpeculativeOptions::head_screen; the Engine refuses it for the others.
+    bool head_screen = false;
 };
 
 // The family that serves the artifact at `path`. An artifact that does not open, or that no family

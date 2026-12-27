@@ -129,7 +129,12 @@ struct SpeculativeOptions {
     // windows (draft_tokens + 1 each) would verify more columns verifies the widest window that
     // fits, never below one draft per row, and drafts only what that window verifies.
     std::uint32_t round_columns = 0;
-    ProposalHead proposal_head  = ProposalHead::Full;
+    // Mistral 5 MTP only: verifications read a 2-bit screen of the output head and compute the
+    // logits only of the rows that can be among a column's first 20, at 14 % more head memory.
+    // Those logits are unchanged; which rows are kept is a statistical margin
+    // (ninfer/ops/m5_head_screen.h).
+    bool head_screen           = false;
+    ProposalHead proposal_head = ProposalHead::Full;
     // Qwen4Exp MTP only: a draft token shortlist file (whitespace-separated token IDs in
     // priority order, '#' comment lines). The proposal heads score only these rows of the Text
     // output head; the verification head stays the full vocabulary, so greedy output does not

@@ -75,7 +75,8 @@ set(ninfer_op_tests
   m5_linear_shapes
   m5_route_wide
   gdp_decode_layer
-  l2_preload)
+  l2_preload
+  m5_head_screen)
 foreach(op IN LISTS ninfer_op_tests)
   ninfer_add_op_test(ninfer_${op}_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"

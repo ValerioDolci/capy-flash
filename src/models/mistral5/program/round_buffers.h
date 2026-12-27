@@ -13,6 +13,7 @@
 
 namespace ninfer::models::mistral5::execution {
 struct DraftShortlistHead;
+struct HeadScreenView;
 } // namespace ninfer::models::mistral5::execution
 
 namespace ninfer::models::mistral5 {
@@ -214,6 +215,8 @@ struct RoundState {
     // MTP: the draft shortlist head the proposals score (null: the full output head), borrowed
     // from the Program.
     const execution::DraftShortlistHead* draft_shortlist = nullptr;
+    // MTP: the output head's screen for the verifications (null: none), borrowed from the Program.
+    const execution::HeadScreenView* head_screen = nullptr;
 
     RoundState() = default;
     RoundState(DeviceSpan backing, const RoundStateLayout& layout);

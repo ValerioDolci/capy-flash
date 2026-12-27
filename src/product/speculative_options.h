@@ -41,6 +41,9 @@ inline void set_speculative_backend(SpeculativeOptions& options, std::string_vie
 }
 
 inline void validate_speculative_cli_options(const SpeculativeOptions& options) {
+    if (options.head_screen && options.backend != SpeculativeBackend::Mtp) {
+        throw std::invalid_argument("--head-screen requires --spec mtp");
+    }
     switch (options.backend) {
     case SpeculativeBackend::None:
         if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Full) {

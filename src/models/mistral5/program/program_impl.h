@@ -1,5 +1,6 @@
 #pragma once
 #include "models/mistral5/execution/draft_shortlist.h"
+#include "models/mistral5/execution/head_screen.h"
 #include "models/mistral5/execution/vision.h"
 #include "models/vision/prefill_plan.h"
 #include "models/vision/prefill_session.h"
@@ -325,6 +326,8 @@ public:
     std::unique_ptr<ValidationHooks> validation;
     // MTP: the draft shortlist head (RoundState::draft_shortlist), when planned.
     std::unique_ptr<execution::DraftShortlist> draft_shortlist;
+    // MTP: the output head's screen (RoundState::head_screen), with --head-screen.
+    std::unique_ptr<execution::HeadScreen> head_screen;
     // The routed experts of every rank (execution/m5_experts.h).
     M5RoutedExpertRuntime routed_experts;
 

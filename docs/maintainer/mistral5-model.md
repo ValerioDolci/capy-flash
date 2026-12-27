@@ -26,7 +26,7 @@ The upstream authority is Mistral's vLLM implementation of the checkpoint
 | Text generation and CausalScoring through the public Engine (`ninfer-serve`, `ninfer-perplexity`); images in user messages with the `vision` component and `--vision` ([Vision](#vision)) | Video; images outside user messages; CausalScoring of prompts with images |
 | `--tp 1` and `--tp 2` on compute capability 12.0; the released model's routed-expert banks take about 50 GB of host memory | `--kv-dtype` other than `bf16` (the KV formats are the config's), `--elastic`, lossy prefill modes, `--rope-yarn-factor` |
 | `--max-concurrency 1` to `8` with prefix reuse at any width ([Several requests](#several-requests)) | More than 8 requests at a time |
-| Speculative decoding with the checkpoint's MTP layer (artifact component `mtp`): `--spec mtp --draft-tokens K`, with `--prompt-lookup`, `--adaptive-draft N` and `--round-columns N` | `--spec dflash2`, `--spec auto`, `--lm-head-draft` |
+| Speculative decoding with the checkpoint's MTP layer (artifact component `mtp`): `--spec mtp --draft-tokens K`, with `--prompt-lookup`, `--adaptive-draft N`, `--round-columns N` and `--head-screen` | `--spec dflash2`, `--spec auto`, `--lm-head-draft` |
 | Prefix reuse: private continuations, shared prefixes, Host tier, disk tier ([Prefix reuse](#prefix-reuse)) | `--mask-scripts`, loop contrast |
 | Greedy decoding and device sampling (temperature, top-k, top-p, min-p, presence and frequency penalties) | |
 | Tool calls, reasoning effort, thinking budget, stop tokens and strings, structured output ([frontend](#frontend)) | `tool_choice` other than automatic (`required`, allowed names, `parallel=false`, strict constraints); the reasoning EOS guard |
@@ -515,6 +515,13 @@ which proposes the first round's drafts. Acceptance per draft position is report
   frequent) and the other IDs' rows copied, to rank 1 at tp 2
   ([`execution/draft_shortlist.h`](../../src/models/mistral5/execution/draft_shortlist.h)).
   Verification keeps the full head. A shortlist without MTP is refused.
+- **`--head-screen`**: a verification of up to 8 columns estimates every logit from a 2-bit copy of
+  the output head and computes only the rows that can be among a column's first 20
+  (`head_f32_screened`), the others reading -inf; rank 1 hands its rows over as a list in pinned
+  memory. The computed logits are `head_f32`'s bits; the choice of rows is a statistical margin
+  ([`m5_head_screen.h`](../../include/ninfer/ops/m5_head_screen.h)). Rounds with penalties, token
+  masks or validation score every row
+  ([`execution/head_screen.h`](../../src/models/mistral5/execution/head_screen.h)).
 - **`--prompt-lookup`**: a one-row round may verify a suffix-drafter window from the request's
   own tokens, up to 7 drafts.
 - **`--adaptive-draft N`**: the MTP drafts N tokens and a one-row round verifies the window their
@@ -706,14 +713,14 @@ of those copies decides which experts the CPU still computes.
 | `load/sharding.{h,cpp}`, `execution/tp.{h,cpp}` | tp 2 placement rules; `shard_text_config` |
 | `execution/parameters.{h,cpp}`, `execution/program_parameters.h` | native operands per rank, stacked parents |
 | `execution/forward.{h,cpp}`, `execution/forward/*.h`, `execution/m5_tfdump.{h,cpp}` | the Text forward, two streams, the MTP layer, workspace planning; teacher-forcing dumps |
-| `execution/text_context.{h,cpp}`, `execution/draft_shortlist.{h,cpp}` | head, sampling, MTP calls; the draft shortlist head |
+| `execution/text_context.{h,cpp}`, `execution/draft_shortlist.{h,cpp}`, `execution/head_screen.{h,cpp}` | head, sampling, MTP calls; the draft shortlist head; the output head's screen |
 | `execution/m5_experts.{h,cpp}`, `execution/m5_expert_stream.{h,cpp}`, `m5_layer_profile.h`, `m5_slot_curves.h` | routed-expert backends, prefill streaming, slot profiles |
 | `execution/kv_staging.{h,cpp}`, `state/` | KV in RAM staging; decoder state, StateImage, shared host arena |
 | `program/` | the Program over the common context store (`planning/`, `speculative/`, `tp2/`, validation hooks, expert runtime) |
 | `instance.{h,cpp}`, `chat_format.h` | model instance, startup checks, KV capacity, Engine start; the chat format and reasoning efforts serving reads |
 | `frontend/` | tokenizer, chat format, output parser and session, prepared prompt, image processor (`processor.{h,cpp}`) |
 | `vision_config.h`, `execution/vision.{h,cpp}` | the vision component's geometry; the streaming Pixtral encoder |
-| `include/ninfer/ops/{wide_residual,gated_delta_product,dsa,dsa_staging,linear_relu2,moe_relu2,moe_relu2_stream,m5_head}.h`, `rope_pixtral_2d` in `include/ninfer/ops/rope.h` | the Op contracts this family added; implementations in `src/ops/<family>/`, the CPU executor in `src/ops/host_relu2/` |
+| `include/ninfer/ops/{wide_residual,gated_delta_product,dsa,dsa_staging,linear_relu2,moe_relu2,moe_relu2_stream,m5_head,m5_head_screen}.h`, `rope_pixtral_2d` in `include/ninfer/ops/rope.h` | the Op contracts this family added; implementations in `src/ops/<family>/`, the CPU executor in `src/ops/host_relu2/` |
 | `src/ops/linear/bf16/shapes/mistral5.cu`, `src/ops/linear/mxfp8/mxfp8_dispatch.cpp` | the family's BF16 shapes and MXFP8 problems |
 | `tools/convert/mistral5.py`, `mistral5_recipes.py`, `mistral5_vision.py`; `tools/capy_flash/mistral5_vision.py`; `tools/ref_m5/`; `tools/m5_draft_shortlist.py`, `tools/m5_slot_curves.py` | checkpoint adapter and recipe, the vision component; `add_vision.py`'s Mistral 5 path; conversion check, tokenizer fixtures, the Pixtral reference; draft shortlist; per-layer slot curves |
 | `tests/models/mistral5/` | config, shard map, decoder state, loading, frontend, experts, forward and Engine drivers, MTP and prefix-reuse tests |

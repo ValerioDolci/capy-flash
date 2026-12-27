@@ -381,6 +381,23 @@ int main() {
         failures += check(rejected, "--prompt-lookup without --spec mtp was accepted");
     }
 
+    // --head-screen: off unless given, MTP only.
+    failures += check(!lookup_off.speculative.head_screen &&
+                          parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens",
+                                 "3", "--head-screen"})
+                              .speculative.head_screen,
+                      "--head-screen was not parsed");
+    for (const std::vector<std::string>& args :
+         {std::vector<std::string>{"ninfer-serve", "model.ninfer", "--head-screen"},
+          std::vector<std::string>{"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                   "--draft-tokens", "4", "--lm-head-draft", "--head-screen"}}) {
+        bool rejected = false;
+        try {
+            (void)parse(args);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--head-screen without --spec mtp was accepted");
+    }
+
     // --adaptive-draft: MTP 1..7, DFlash2 and auto 1..15, never below --draft-tokens, no other
     // backend.
     const ServeOptions adaptive_dflash =

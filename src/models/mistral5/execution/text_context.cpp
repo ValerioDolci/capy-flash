@@ -5,6 +5,7 @@
 #include "core/nvtx.h"
 #include "models/mistral5/execution/draft_shortlist.h"
 #include "models/mistral5/execution/forward/mtp.h"
+#include "models/mistral5/execution/head_screen.h"
 #include "models/mistral5/execution/tp.h"
 #include "models/mistral5/program/round_buffers.h"
 #include "models/mistral5/program/speculative/mtp_alignment.h"
@@ -503,6 +504,57 @@ Tensor TextContext::block_logits(const RankTensors& x, Tensor& logits, const Wei
     ScopedCurrentDevice::select(rank_device(1));
     CUDA_CHECK(cudaStreamWaitEvent(rank_stream(1), events.pull_done(0), 0));
     return f32;
+}
+
+void TextContext::verify_logits(const RankTensors& x, Tensor& logits, Tensor& tokens) {
+    const auto vocabulary        = dimension(config_.vocab_size);
+    const std::int32_t columns   = x[0].ne[1];
+    const HeadScreenView* screen = io_.head_screen;
+    if (screen == nullptr || columns > ops::kHeadScreenColumns) {
+        const Tensor f32 = head_logits(x, logits);
+        ops::greedy_argmax_f32(f32, nullptr, vocabulary, tokens, ctx_.stream);
+        return;
+    }
+    Tensor f32      = work_.alloc(DType::FP32, {vocabulary, columns});
+    auto* const out = static_cast<float*>(f32.data);
+    const RankScopes scopes({&work_, tp2() ? tp_->work : nullptr});
+    const auto workspace = [&](int rank) {
+        const ops::HeadScreen& head = screen->rank[static_cast<std::size_t>(rank)];
+        return rank_work(rank)
+            .alloc_bytes(ops::head_screen_workspace_bytes(head.rows, head.k, columns))
+            .data;
+    };
+    const std::int32_t rows0 = screen->rank[0].rows;
+    if (!tp2()) {
+        ops::head_f32_screened(screen->rank[0], x[0], out, vocabulary, workspace(0), screen->every,
+                               ctx_.stream);
+    } else {
+        const ops::PeerEvents& events = *tp_->events;
+        const std::int32_t rows1      = screen->rank[1].rows;
+        const ScopedCurrentDevice restore;
+        ScopedCurrentDevice::select(rank_device(0));
+        ops::head_f32_screened(screen->rank[0], x[0], out, vocabulary, workspace(0), screen->every,
+                               ctx_.stream);
+        ops::head_screen_clear(out + rows0, vocabulary, rows1, columns, ctx_.stream);
+        ScopedCurrentDevice::select(rank_device(1));
+        const Tensor partial = tp_->work->alloc(DType::FP32, {rows1, columns});
+        void* const scan     = workspace(1);
+        ops::head_f32_screened(screen->rank[1], x[1], static_cast<float*>(partial.data), rows1,
+                               scan, screen->every, rank_stream(1));
+        ops::head_screen_publish(partial, scan, screen->rank[1].k, screen->exchange,
+                                 rank_stream(1));
+        CUDA_CHECK(cudaEventRecord(events.inputs_ready(1), rank_stream(1)));
+        ScopedCurrentDevice::select(rank_device(0));
+        CUDA_CHECK(cudaStreamWaitEvent(ctx_.stream, events.inputs_ready(1), 0));
+        ops::head_screen_merge(screen->exchange, out + rows0, vocabulary, rows1, columns,
+                               ctx_.stream);
+        CUDA_CHECK(cudaEventRecord(events.pull_done(0), ctx_.stream));
+        // Rank 1 reuses the exchange only after rank 0 has read it.
+        ScopedCurrentDevice::select(rank_device(1));
+        CUDA_CHECK(cudaStreamWaitEvent(rank_stream(1), events.pull_done(0), 0));
+    }
+    ops::convert_f32_to_bf16(f32, logits, ctx_.stream);
+    ops::greedy_argmax_f32(f32, nullptr, vocabulary, tokens, ctx_.stream);
 }
 
 void TextContext::sample_logits(const Tensor& logits, const Tensor& logits_f32,
@@ -1069,10 +1121,8 @@ void TextContext::target_verify_batch(const RankTensors& ids, const RankTensors&
         Forward<WorkspaceArena> forward(config_, rank_ops, ranks, collectives(), T, T);
         forward.run(flat_ids, x);
         Tensor flat_logits = logits.view({dimension(config_.vocab_size), T});
-        const Tensor f32   = head_logits(x, flat_logits);
         Tensor flat_tokens = target_tokens.view({T});
-        ops::greedy_argmax_f32(f32, nullptr, dimension(config_.vocab_size), flat_tokens,
-                               ctx_.stream);
+        verify_logits(x, flat_logits, flat_tokens);
     }
     reset_arenas();
 }

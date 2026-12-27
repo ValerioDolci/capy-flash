@@ -557,6 +557,15 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                 std::span<const TokenId>(&mtp_host_ingress->current_drafts[row * drafts_in_window],
                                          extent));
         }
+        if (head_screen) {
+            // Penalties and masks can move the choice past the unadjusted first 20.
+            bool every = validation != nullptr;
+            for (std::size_t row = 0; row < lanes.size(); ++row) {
+                const ops::SamplingConfig& config = mtp_host_ingress->sampling[row];
+                every |= config.token_counts != nullptr || config.mask.words != nullptr;
+            }
+            head_screen->set_every(every);
+        }
 
         // The records at the round's width, on both ranks (rank 1's through a copy of the binding).
         std::optional<execution::TpExecution> tp_round;

@@ -385,6 +385,10 @@ private:
     // = first's then second's; `logits` (contiguous, rows * C) receives the BF16 copy.
     [[nodiscard]] Tensor block_logits(const RankTensors& x, Tensor& logits, const Weight& first,
                                       const Weight* second);
+    // A verification's logits and their argmax `tokens` I32 [C]: head_logits, or with
+    // RoundState::head_screen the rows that can lead a column only, -inf elsewhere
+    // (execution/head_screen.h).
+    void verify_logits(const RankTensors& x, Tensor& logits, Tensor& tokens);
     void sample_logits(const Tensor& logits, const Tensor& logits_f32, const SampleRequest& sample);
     // logits -> argmax drafts (and their log-probabilities); with RoundState::draft_shortlist the
     // shortlist rows only (execution/draft_shortlist.h).

@@ -242,6 +242,14 @@ ProgramImpl::ProgramImpl(const execution::ProgramParameters& parameters_in,
             peer ? &peer->device : nullptr);
         io.draft_shortlist = &draft_shortlist->head();
     }
+    if (plan.inputs.head_screen) {
+        // Before the routed experts take the free device memory too.
+        head_screen = std::make_unique<execution::HeadScreen>(
+            parameters.text.output_head.weight, device,
+            peer ? &peer_parameters->text.output_head.weight : nullptr,
+            peer ? &peer->device : nullptr);
+        io.head_screen = &head_screen->view();
+    }
     if (peer) { bind_tensor_parallel_execution(); }
     {
         // The routed experts, in the device memory the Program leaves on every rank, less the

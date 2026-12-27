@@ -60,6 +60,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--prompt-lookup` | with `--spec mtp`: prompt lookup ([below](#prompt-lookup)). A one-request round may verify up to 8 tokens copied from an earlier repeat of the request's own text instead of the MTP's drafts | off |
 | `--adaptive-draft N` | with `--spec mtp` or `--spec dflash2`, or `auto` on Muse Glimmer: adaptive draft window ([below](#adaptive-draft-window)). MTP: the MTP drafts up to N (1..7) tokens and a one-request round verifies the window its drafts' probabilities and the measured round costs favour. DFlash2: a one-request round drafts and verifies up to N (1..15) tokens, as many as the row's recent acceptance (on Muse Glimmer also the drafts' scores) and the measured round costs favour. `--draft-tokens` stays the window of the other rounds | off |
 | `--round-columns N` | with `--spec mtp`: column budget of a round of several requests (1..64). When `--draft-tokens` + 1 columns each would pass N, every request in the round verifies the widest window that fits (N / requests columns, never below one draft) and the MTP drafts only what that window verifies; one-request rounds are unchanged. Each narrower width has CUDA Graphs of its own for the batch sizes that use it (more startup time and graph memory). A narrower window is a different verifier batch, so greedy text can differ from a run without it. `--profile 35b-a3b` sets 8 | `0` (off) |
+| `--head-screen` | NemoChonk Nano with `--spec mtp` only: a verification reads a 2-bit copy of the output head to find the rows that can be among a column's first 20 logits, and the BF16 weights of those rows only ([below](#head-screen)). The logits it computes are bit-identical; which rows it computes is a statistical margin. Costs 114 MB of device memory per GPU at `--tp 2`, 228 MB at `--tp 1` | off |
 | `--loopcd off\|hidden\|logits\|adaptive` | Inkling 2 only ([LoopCD](capy-flash.md#on-inkling-2-mini)): contrastive decoding against the state after an earlier pass of the looped core. `adaptive` (the recommended mode): a second coda (its own K/V) and head read the state after pass B, and the soft-capped logits become c + W (1 - (p1 - p2)) (c - c_B), with p1, p2 each step's two largest probabilities, for greedy, sampling and the drafter's verification; it costs 6 visits of 48, a second output head and the K/V of one more global layer. For experiments only, not validated: `logits` (the same with a fixed W) and `hidden` (before the coda, the last pass's output and core block states s become s + W (s - s_B)) | off |
 | `--loopcd-omega W` | strength W of `--loopcd` (`0..4`; the largest with `adaptive`); 0 is off. `hidden` and `logits` need it | `0.5` with `adaptive` |
 | `--loopcd-pass B` | reference pass of `--loopcd`, before the last | `1` |
@@ -522,3 +523,17 @@ most ~1 ms of a 13.6 ms round. Measured there (RTX 5080 + RTX 5070 Ti, greedy, d
 against `--draft-tokens 7 --adaptive-draft 15`: JSON 727 -> 876, code edit 704 -> 862, prose
 180 -> 206, Czech essay 94 -> 102, six conversation prompts 217 -> 228; the graphs take about
 150 MiB more per device.
+
+## Head screen
+
+`--head-screen` (NemoChonk Nano, with `--spec mtp`): a verification computes 262,144 logits per column from the whole
+output head (1.6 GB) while the sampler reads the first 20 of a column. With this option every weight of the head also exists
+in 2 bits. A round multiplies that copy, an eighth of the bytes, to estimate every logit, and computes from the BF16 weights
+only the rows whose estimate, within 4 standard deviations of its own error, reaches the value of the leading ones. Those
+logits have the bits they have without the option; the other rows count as excluded.
+
+The margin is statistical, not a bound: a token that belongs to the first 20 can be left out. Of the 636,800 such tokens at
+31,840 positions of the repository's perplexity corpus (code, manual pages, English and Chinese articles) one was, a 16th;
+the first never was. Rounds with presence or frequency penalties or structured output, rounds of more than 8 columns (all
+requests together), the prompt's first token and the MTP's own proposals use the whole head as before. The copy takes its
+memory from the routed experts' VRAM cache.

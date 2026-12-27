@@ -1,6 +1,7 @@
 #include "models/mistral5/execution/vision.h"
 #include "models/mistral5/execution/forward.h"
 #include "models/mistral5/execution/forward/mtp.h"
+#include "ninfer/ops/m5_head_screen.h"
 #include "models/mistral5/execution/tp.h"
 #include "models/mistral5/program/planning/graph_profiles.h"
 #include "models/mistral5/program/internal.h"
@@ -348,10 +349,21 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     // The output head over `columns` x_final columns (TextContext::head_logits): the complete FP32
     // logits [V, columns] on rank 0, kept for the sampling that follows; at tp 2 each rank's
     // vocabulary rows into its FP32 half [n_r, columns], rank 0 also a staging of rank 1's half for
-    // the gather. The BF16 Linear's scratch covers the causal-score tiles' BF16 head.
+    // the gather. With the head's screen (TextContext::verify_logits), its workspace beside them.
+    // The BF16 Linear's scratch covers the causal-score tiles' BF16 head.
     const auto logits = [&](Layouts& layout, std::int32_t first, std::int32_t last) {
+        const auto screen = [&](WorkspaceLayoutBuilder& own, const Weight& weight) {
+            if (!plan.inputs.head_screen) { return; }
+            (void)own.alloc_bytes(ops::head_screen_workspace_bytes(
+                dimension(weight.n), dimension(weight.k),
+                std::min<std::int32_t>(last, ops::kHeadScreenColumns)));
+        };
         (void)layout.main[0].alloc(DType::FP32, {vocab, last});
         if (!tp2) {
+            {
+                auto call = layout.main[0].scope();
+                screen(layout.main[0], parameters.text.output_head.weight);
+            }
             linear_scratch(layout.main[0], parameters.text.output_head, first, last);
             return;
         }
@@ -362,6 +374,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             auto call                               = own.scope();
             (void)own.alloc(DType::FP32, {dimension(head.weight.n), last});
             if (r == 0) { (void)own.alloc(DType::FP32, {dimension(peer.weight.n), last}); }
+            {
+                auto scan = own.scope();
+                screen(own, head.weight);
+            }
             linear_scratch(own, head, first, last);
         }
     };
@@ -815,6 +831,7 @@ make_sequence_planner_impl(const execution::ProgramParameters& parameters,
         .round_columns          = mtp_rounds ? options.speculative.round_columns : 0U,
         .prompt_lookup          = options.speculative.prompt_lookup && mtp_rounds,
         .adaptive_window        = adaptive_mtp_window(options),
+        .head_screen            = options.speculative.head_screen && mtp_rounds,
         .speculative_backend    = options.speculative.backend,
         .kv_storage             = options.kv_cache,
         .features               = models::load_options(options),
