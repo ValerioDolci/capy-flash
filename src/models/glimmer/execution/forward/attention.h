@@ -6,8 +6,8 @@
 //   q', k'   = glimmer_qk_prep(P.q, P.k): unweighted norm per head, q scaled by qk_scale, BF16,
 //              NEOX rotation at the position on the rotated (local) layers
 //   o        = glimmer_local_attention (the layer's ring, window) or glimmer_global_attention
-//              (the layer's pages, causal), gated by sigmoid(P.gate); v and the gate are read in
-//              place from P
+//              (the layer's pages, causal; glimmer_global_attention_k8v4 on K8V4 pages), gated by
+//              sigmoid(P.gate); v and the gate are read in place from P
 //   y        = Wo o: one Linear, or at tp 2 row-parallel with one BF16 all-reduce
 //
 // Member definitions of Forward (forward.h), included only by forward.cpp.
@@ -15,6 +15,7 @@
 #include "models/glimmer/execution/forward.h"
 
 #include "ninfer/ops/glimmer_attention.h"
+#include "ninfer/ops/glimmer_attention_k8v4.h"
 
 #include <algorithm>
 #include <cmath>
@@ -46,7 +47,7 @@ void Forward<Arena>::attention(std::uint32_t l, const RankTensors& h, RankTensor
     each([&](int r) { attention_rank(l, r, h[at(r)], o[at(r)]); });
     row_parallel(
         o, {&layer(0, l).attention_output, width_ == 2 ? &layer(1, l).attention_output : nullptr},
-        layer(0, l).attention_output.policy, y);
+        layer(0, l).attention_output.policy, lora(l, &LayerLora::attention_output), y);
 }
 
 template <class Arena>
@@ -66,6 +67,7 @@ void Forward<Arena>::attention_rank(std::uint32_t l, int r, const Tensor& h, Ten
     Tensor q             = work(r).alloc(DType::BF16, {D, Hq, C});
     Tensor k             = work(r).alloc(DType::BF16, {D, Hkv, C});
     linear(r, h, p.attention_input, p.attention_input.policy, P);
+    lora_add(r, h, p.lora.attention_input, P);
 
     const ops::AttentionHeadGeometry geometry{D, Hq, Hkv};
     const float scale = 1.0F / std::sqrt(static_cast<float>(D));
@@ -82,9 +84,13 @@ void Forward<Arena>::attention_rank(std::uint32_t l, int r, const Tensor& h, Ten
         Tensor o4          = o.view({D, Hq, T, B});
         const KvState& st  = state(r);
         const Tensor lanes = B == 1 ? st.row() : st.rows(B);
-        if (global) {
+        if (global && st.layout().storage == kKvStateK8v4) {
+            ops::glimmer_global_attention_k8v4(
+                q4, k4, v4, &g4, pos, lanes, geometry, scale, st.k8v4_pages(l),
+                {min_keys_, max_keys_, route_tokens_}, work(r), o4, s(r));
+        } else if (global) {
             ops::glimmer_global_attention(q4, k4, v4, &g4, pos, lanes, geometry, scale, st.pages(l),
-                                          {min_keys_, max_keys_}, work(r), o4, s(r));
+                                          {min_keys_, max_keys_, route_tokens_}, work(r), o4, s(r));
         } else {
             ops::glimmer_local_attention(q4, k4, v4, &g4, pos, lanes, geometry, scale,
                                          static_cast<std::int32_t>(c.sliding_window), st.ring(l),
@@ -100,11 +106,12 @@ void Forward<Arena>::attention_rank(std::uint32_t l, int r, const Tensor& h, Ten
         std::size_t bytes = 0;
         if (global) {
             const ops::GlimmerAttentionEnvelope envelope{1, bounds_.max_context};
-            bytes = ops::glimmer_global_attention_workspace_bytes(geometry, envelope, 1, 1,
-                                                                  bounds_.max_tokens);
+            const auto need = bounds_.kv_storage == kKvStateK8v4
+                                  ? ops::glimmer_global_attention_k8v4_workspace_bytes
+                                  : ops::glimmer_global_attention_workspace_bytes;
+            bytes           = need(geometry, envelope, 1, 1, bounds_.max_tokens);
             for (std::int32_t b = 2; b <= rows_max; ++b) {
-                bytes = std::max(bytes, ops::glimmer_global_attention_workspace_bytes(
-                                            geometry, envelope, b, 1, row_columns(b)));
+                bytes = std::max(bytes, need(geometry, envelope, b, 1, row_columns(b)));
             }
         } else {
             bytes =

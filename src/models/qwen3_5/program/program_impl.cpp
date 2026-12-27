@@ -361,6 +361,8 @@ void ProgramImpl::construct_qwen4(const SequencePlanImpl& plan, DeviceSpan backi
     }
     execution::ForwardRuntime runtime;
     execution::ForwardRuntime peer_runtime;
+    runtime.index_rings = state_images->index_rings();
+    if (peer) { peer_runtime.index_rings = peer->state_images->index_rings(); }
     // Routed experts (MoE); a dense FFN binds no expert backend (runtime.experts stays null).
     if (config.qwen4_routed_experts()) {
         qwen4_routed.construct(*this, plan, backing, runtime, peer_runtime);

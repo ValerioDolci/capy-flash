@@ -3,19 +3,24 @@
 // NINFER_TEST_M5_ARTIFACT or --artifact (with the mtp component); skips (77) without it or with
 // fewer CUDA devices than --tp.
 //
-// Each scenario runs on two Engines that differ in the pass alone and must generate the same
-// tokens, with the same reuse of cached prefixes:
+// Each scenario runs on two Engines that differ in the pass alone (and with it in the cut before a
+// narrow rest) and must generate the same tokens, with the same reuse of cached prefixes:
 //   root      a prompt of four wide chunks and a rest.
 //   endpoint  the next turn of that conversation, one more wide chunk and a half long.
 //   shared    two chats with one long system message: the first one's prefill is split at its end,
 //             the second resumes there, and a fresh Engine generates the second one's tokens.
 //   cancel    a prompt cancelled after its first prefill step; the same prompt again from the root.
 //   lanes     two long prompts submitted together.
+//   rest      a chunk as wide as the slots lend and a rest too narrow to join its pass: one prefill
+//             call, because the wide chunk hands the rest the columns it lacks. Then the next
+//             turn of that conversation, whose new tokens leave the same rest.
 //
 // A pass needs the slots of several expert layers beside the streaming ring: the released artifact
 // has them, the synthetic one's two routed Text layers hold the ring alone and the test skips (77)
-// after its first prompt. --wide is the chunk the slots lend (on 16 GB: 8192 at tp 1, 16384 at
-// tp 2), --capacity the KV pool in wide chunks.
+// after its first prompt. --wide is the chunk of the prompts' lengths and of the prefill step (4 at
+// tp 1, 2 at tp 2), --capacity the KV pool in wide chunks. `rest` needs slots that lend at least
+// 8192 columns and a step of two such chunks: without them the test skips (77) after its other
+// scenarios.
 //
 // Usage: ninfer_mistral5_prompt_pass_engine_test [--artifact ART] [--tp 1|2] [--spec K]
 //        [--chat 0|1] [--wide N] [--capacity N]
@@ -127,18 +132,24 @@ Turn run(Engine& engine, const std::vector<TokenId>& ids, const char* label, int
     return wait(submit(engine, engine.prepare_tokens(ids)), label, cancel);
 }
 
-// Whether a prompt of four wide chunks and a rest runs in fewer prefill calls (one expert window
-// each) than chunks.
-bool runs_passes(const EngineOptions& options) {
-    Engine engine(options);
+// The prefill calls (one expert window each) of a prompt.
+std::uint64_t prefill_calls(Engine& engine, const std::vector<TokenId>& ids) {
     const std::uint64_t before            = engine.runtime_stats().expert_cache.windows;
     RequestOptions one                    = greedy();
     one.execution.requested_output_tokens = 1;
-    (void)engine.submit(engine.prepare_tokens(prompt(4 * wide + 700, 0)), one).wait();
-    const std::uint64_t calls = engine.runtime_stats().expert_cache.windows - before;
-    std::printf("five prompt chunks in %llu prefill calls\n",
-                static_cast<unsigned long long>(calls));
-    return calls < 5;
+    (void)engine.submit(engine.prepare_tokens(ids), one).wait();
+    return engine.runtime_stats().expert_cache.windows - before;
+}
+
+// The columns of the chunks the slots lend when a prompt of four wide chunks and a rest runs in
+// fewer prefill calls than chunks, 0 otherwise.
+std::uint32_t lent_by_passes(const EngineOptions& options) {
+    Engine engine(options);
+    const std::uint64_t calls = prefill_calls(engine, prompt(4 * wide + 700, 0));
+    const std::uint32_t lent  = engine.memory_summary().prefill_chunk;
+    std::printf("five prompt chunks in %llu prefill calls, the slots lend %u columns\n",
+                static_cast<unsigned long long>(calls), lent);
+    return calls < 5 ? lent : 0;
 }
 
 // A long system message, marked as a shared stable prefix, and one question.
@@ -172,10 +183,11 @@ PromptInput chat_prompt(const std::string& question) {
 
 // Every turn of the scenarios on one Engine.
 struct Scenario {
-    Turn root, endpoint, shared_a, shared_b, cancelled, again, lane_a, lane_b;
+    Turn root, endpoint, shared_a, shared_b, cancelled, again, lane_a, lane_b, rest, rest_turn;
+    std::uint64_t rest_calls = 0;
 };
 
-Scenario run_scenario(const EngineOptions& options, bool chat) {
+Scenario run_scenario(const EngineOptions& options, std::uint32_t lent, bool chat) {
     std::printf("pass chunks %u, tp %d:\n", options.routed_experts.prompt_pass_chunks, options.tp);
     Scenario out;
     Engine engine(options);
@@ -199,6 +211,14 @@ Scenario run_scenario(const EngineOptions& options, bool chat) {
     GenerationHandle b = submit(engine, engine.prepare_tokens(prompt(2 * wide + 900, 4)));
     out.lane_a         = wait(std::move(a), "lane a");
     out.lane_b         = wait(std::move(b), "lane b");
+
+    std::vector<TokenId> narrow = prompt(lent + 700, 5);
+    out.rest                    = run(engine, narrow, "rest");
+    narrow.insert(narrow.end(), out.rest.generated.begin(), out.rest.generated.end());
+    const std::vector<TokenId> turn = prompt(lent + 700, 6);
+    narrow.insert(narrow.end(), turn.begin() + 1, turn.end());
+    out.rest_turn  = run(engine, narrow, "rest, next turn");
+    out.rest_calls = prefill_calls(engine, prompt(lent + 700, 7));
     return out;
 }
 
@@ -253,6 +273,9 @@ int main(int argc, char** argv) {
     // The prefill step: the columns of a whole pass.
     options.routed_experts.prompt_chunk = (tp == 2 ? 2 : kPass) * wide;
     options.context_cache.enabled       = true;
+    // The memory of serve-nemochonk-nano.sh.
+    options.embedding_host                       = true;
+    options.context_cache.host_kv_capacity_bytes = std::size_t{1} << 30;
     if (tp == 2) { // as ninfer-serve at tp 2: no Host tier on rank 1
         options.context_cache.host_state_slots       = 0;
         options.context_cache.host_kv_capacity_bytes = 0;
@@ -265,17 +288,19 @@ int main(int argc, char** argv) {
         options.speculative.backend      = SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = draft_tokens;
     }
+    bool rest_checked = false;
     try {
         EngineOptions single                      = options;
         EngineOptions several                     = options;
         single.routed_experts.prompt_pass_chunks  = 1;
         several.routed_experts.prompt_pass_chunks = kPass;
-        if (!runs_passes(several)) {
+        const std::uint32_t lent                  = lent_by_passes(several);
+        if (lent == 0) {
             std::printf("skip: the artifact's expert layers cannot lend a pass its workspace\n");
             return 77;
         }
-        const Scenario one  = run_scenario(single, chat);
-        const Scenario pass = run_scenario(several, chat);
+        const Scenario one  = run_scenario(single, lent, chat);
+        const Scenario pass = run_scenario(several, lent, chat);
         same(pass.root, one.root, "root");
         same(pass.endpoint, one.endpoint, "endpoint");
         check(one.endpoint.path == PrefixReusePath::PrivateEndpoint, "endpoint: resumed");
@@ -299,10 +324,23 @@ int main(int argc, char** argv) {
               "cancel: the prompt again generates the same tokens");
         same(pass.lane_a, one.lane_a, "lane a");
         same(pass.lane_b, one.lane_b, "lane b");
+        same(pass.rest, one.rest, "rest");
+        same(pass.rest_turn, one.rest_turn, "rest, next turn");
+        check(one.rest_turn.path == PrefixReusePath::PrivateEndpoint, "rest, next turn: resumed");
+        // The shortened chunk keeps the 4096 columns of a pass, and a step holds two whole ones.
+        rest_checked =
+            lent >= 8192 && 2 * lent <= options.routed_experts.prompt_chunk && one.rest_calls == 2;
+        if (rest_checked) {
+            check(pass.rest_calls == 1, "rest: one prefill call");
+        } else {
+            std::printf("skip: rest not checked, %llu prefill calls chunk by chunk\n",
+                        static_cast<unsigned long long>(one.rest_calls));
+        }
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());
         return 1;
     }
     std::printf("%s: %d failure(s)\n", failures == 0 ? "PASS" : "FAIL", failures);
-    return failures == 0 ? 0 : 1;
+    if (failures != 0) { return 1; }
+    return rest_checked ? 0 : 77;
 }

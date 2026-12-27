@@ -23,17 +23,22 @@ struct DsaSelectPlan {
     std::int32_t tiles_per_lane; // ceil(W / tile_columns)
     std::int32_t total_tiles;
     std::int32_t pass_tiles;
+    std::int32_t chunk_keys;  // keys per score CTA
     std::int32_t chunks;      // score CTAs per tile
     std::int32_t splits;      // split top-k CTAs per slot
     std::int32_t split_chunk; // keys per split CTA
     std::int64_t row_stride;  // floats per score row
     bool score;               // the envelope exceeds top_k
     bool split;               // long rows use the split top-k
+    bool filter;              // long rows use the filtered top-k
 };
 
 [[nodiscard]] DsaSelectPlan dsa_select_plan(std::uint32_t max_visible_keys, std::int32_t width,
                                             std::int32_t lanes, std::int32_t top_k);
 [[nodiscard]] std::size_t dsa_select_scratch_bytes(const DsaSelectPlan& plan);
+
+// The longest envelope, below the plan's own, whose passes hold more tiles; 0 without one.
+[[nodiscard]] std::uint32_t dsa_select_longer_pass_keys(const DsaSelectPlan& plan);
 
 void dsa_select_launch(const Tensor& index_query, const Tensor& head_weights,
                        const Tensor& cache_positions, const Tensor& valid_columns,

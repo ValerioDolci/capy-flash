@@ -1,5 +1,6 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "core/device.h"
+#include "core/device_scope.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -64,6 +65,18 @@ qwen3_5::PagedKVCacheView ProgramImpl::mtp_kv_view(const SequenceState& sequence
     }
     return decoder->mtp_cache()->execution_view(
         backend_kv_addresses->execution_row(*sequence.kv->backend));
+}
+
+StateImageSelectors ProgramImpl::execution_state_slots(SequenceState& sequence) {
+    if (carry_index_rings(sequence) && peer) { join_peer_stream(); }
+    return state_selectors(sequence);
+}
+
+void ProgramImpl::join_peer_stream() {
+    const ScopedCurrentDevice rank1(peer->device.device);
+    if (!peer_stream_event) { peer_stream_event.emplace(peer->device); }
+    peer_stream_event->record(peer->device.stream);
+    peer_stream_event->wait(device.stream);
 }
 
 Tensor ProgramImpl::peer_tail_hidden(const SequenceState& sequence) const {

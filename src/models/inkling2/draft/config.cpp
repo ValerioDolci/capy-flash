@@ -1,43 +1,15 @@
 #include "models/inkling2/draft/config.h"
 
+#include "models/config_members.h"
 #include "models/inkling2/config.h"
 
 #include <algorithm>
-#include <cmath>
-#include <limits>
 #include <string>
 
 namespace ninfer::models::inkling2::draft {
-namespace {
 
 using artifact::ArtifactError;
 using artifact::Json;
-
-std::uint32_t dimension(const Json& config, const char* name) {
-    const auto n = artifact::require_u64(config.at(name), name, true);
-    if (n > std::numeric_limits<std::int32_t>::max()) {
-        throw ArtifactError(std::string(name) + ": config dimension exceeds i32");
-    }
-    return static_cast<std::uint32_t>(n);
-}
-
-float positive_float(const Json& config, const char* name) {
-    const auto& value = config.at(name);
-    if (!value.is_number()) { throw ArtifactError(std::string(name) + " must be a real value"); }
-    const float result = value.get<float>();
-    if (!std::isfinite(result) || result <= 0) {
-        throw ArtifactError(std::string(name) + " must be positive finite FP32");
-    }
-    return result;
-}
-
-void fixed(const Json& config, const char* name, const Json& expected) {
-    if (config.contains(name) && config.at(name) != expected) {
-        throw ArtifactError(std::string(name) + ": supported value is " + expected.dump());
-    }
-}
-
-} // namespace
 
 DraftConfig parse_draft_config(const Json& value, const TextConfig& text) {
     try {
@@ -126,55 +98,23 @@ DFlash2Config parse_dflash2_config(const Json& value, const TextConfig& text) {
              "num_attention_heads", "num_key_value_heads", "head_dim", "num_hidden_layers",
              "sliding_window", "rms_norm_eps", "vocab_size", "rope_theta", "dflash_config"},
             {}, "Inkling 2 dflash2 config");
-        const auto& names = value.at("architectures");
-        if (!names.is_array() || names.size() != 1 ||
-            names[0] != std::string(kDFlash2Architecture) ||
-            value.at("model_type") != std::string(kDFlash2ModelType)) {
-            throw ArtifactError("dflash2 component is not " + std::string(kDFlash2Architecture) +
-                                "/" + std::string(kDFlash2ModelType));
-        }
         const auto& extra = value.at("dflash_config");
         artifact::require_members(extra,
                                   {"block_size", "conv_group_size", "conv_kernel_size",
                                    "final_logit_softcapping", "mask_token_id", "selector_rank",
                                    "selector_softcap_mode", "selector_top_k", "target_layer_ids"},
                                   {}, "Inkling 2 dflash2 dflash_config");
-        DFlash2Config out;
-        out.hidden_size         = dimension(value, "hidden_size");
-        out.num_layers          = dimension(value, "num_hidden_layers");
-        out.num_attention_heads = dimension(value, "num_attention_heads");
-        out.num_key_value_heads = dimension(value, "num_key_value_heads");
-        out.head_dim            = dimension(value, "head_dim");
-        out.intermediate_size   = dimension(value, "intermediate_size");
-        out.sliding_window      = dimension(value, "sliding_window");
-        out.rms_norm_eps        = positive_float(value, "rms_norm_eps");
-        out.rope_theta          = positive_float(value, "rope_theta");
-        out.block_size          = dimension(extra, "block_size");
-        out.conv_group_size     = dimension(extra, "conv_group_size");
-        out.conv_taps           = dimension(extra, "conv_kernel_size");
-        out.selector_rank       = dimension(extra, "selector_rank");
-        out.selector_top_k      = dimension(extra, "selector_top_k");
-        out.selector_softcap    = positive_float(extra, "final_logit_softcapping");
-        out.mask_token_id       = static_cast<std::uint32_t>(
-            artifact::require_u64(extra.at("mask_token_id"), "mask_token_id", false));
+        DFlash2Config out{
+            drafters::parse_dflash2_geometry(value, value,
+                                             {.model_type  = kDFlash2ModelType,
+                                              .block_size  = 8,
+                                              .hidden_size = text.hidden_size,
+                                              .vocab_size  = text.vocab_size,
+                                              .token_rows  = text.unpadded_vocab_size})};
+        out.selector_softcap = positive_float(extra, "final_logit_softcapping");
         fixed(extra, "selector_softcap_mode", "after_correction");
-        if (out.hidden_size != text.hidden_size ||
-            dimension(value, "vocab_size") != text.vocab_size) {
-            throw ArtifactError("hidden_size and vocab_size must be the Text component's");
-        }
-        if (out.num_attention_heads % out.num_key_value_heads || out.head_dim != 128 ||
-            out.block_size != 8 || out.conv_taps != 2 || out.conv_group_size != 16 ||
-            out.hidden_size % out.conv_group_size || out.selector_rank != 256 ||
-            out.selector_top_k != 16 || out.sliding_window < 2) {
-            throw ArtifactError("attention, block, convolution or selector geometry is not the "
-                                "supported one (D 128, block 8, 2 taps in groups of 16, rank 256, "
-                                "16 candidates)");
-        }
         if (out.selector_softcap != text.final_logit_softcap) {
             throw ArtifactError("final_logit_softcapping must be the Text component's soft cap");
-        }
-        if (out.mask_token_id >= text.unpadded_vocab_size) {
-            throw ArtifactError("mask_token_id is outside the output head's vocabulary");
         }
         const auto& targets = extra.at("target_layer_ids");
         if (!targets.is_array() || targets.size() != kFeatures) {

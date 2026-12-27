@@ -18,12 +18,17 @@
 //   3. continuation through the MTP prefix-reuse bridge: a raw-token turn, then a second turn
 //      extending it (answer and new tokens) and one repeating the turn's ledger resume the private
 //      endpoint; each equals its no-draft control.
+//   4. a chat template file is refused before the artifact loads.
+//   5. at tp 2 a prompt makes no direct copy between the GPUs with the K/V in RAM, whose elastic
+//      expert slots a peer cannot address, nor on a pair without peer access.
 //
 // Usage: ninfer_mistral5_mtp_engine_test [--artifact ART] [--tp 1|2] [--kv-ram 0|1]
 // (--kv-ram 1: the K/V in RAM, EngineOptions::kv_ram_active).
 #include "ninfer/engine.h"
 
 #include <cuda_runtime.h>
+
+#include <dlfcn.h>
 
 #include <atomic>
 #include <cstdio>
@@ -32,6 +37,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -57,6 +63,7 @@ constexpr std::uint32_t kOutput = 42;
 int g_tp      = 1;
 bool g_kv_ram = false;
 int failures  = 0;
+std::atomic<int> g_direct_copies{0};
 
 void check(bool ok, const std::string& what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
@@ -264,7 +271,50 @@ void continuation(const char* artifact) {
           "continuation: resumed MTP tokens equal the resumed no-draft tokens");
 }
 
+// The chat format is the family's code: a template file would have no effect, so it stops the
+// start.
+void chat_template_refused(const char* artifact) {
+    ninfer::EngineOptions o = options(artifact, 1, false);
+    o.chat_template_path    = "template.jinja";
+    std::string message;
+    try {
+        ninfer::Engine engine(o);
+    } catch (const std::invalid_argument& error) { message = error.what(); }
+    check(message.find("--chat-template") != std::string::npos,
+          "a chat template file is refused at startup");
+}
+
+void prompt_copies(const char* artifact) {
+    if (g_tp != 2) { return; }
+    int forward = 0, reverse = 0;
+    if (cudaDeviceCanAccessPeer(&forward, 0, 1) != cudaSuccess ||
+        cudaDeviceCanAccessPeer(&reverse, 1, 0) != cudaSuccess) {
+        throw std::runtime_error("cudaDeviceCanAccessPeer failed");
+    }
+    if (!g_kv_ram && forward != 0 && reverse != 0) { return; } // the direct copies are the point
+    check(::dlsym(RTLD_DEFAULT, "cudaMemcpyPeerAsync") ==
+              reinterpret_cast<void*>(&cudaMemcpyPeerAsync),
+          "prompt copies: the engine calls this file's cudaMemcpyPeerAsync");
+    ninfer::Engine engine(options(artifact, 1, false));
+    g_direct_copies   = 0;
+    const auto result = generate(engine, prompt(0, 33), 1);
+    const int copies  = g_direct_copies;
+    check(result.generated_token_ids.size() == 1 && copies == 0,
+          "prompt copies: none goes from GPU to GPU directly (" + std::to_string(copies) + ")");
+}
+
 } // namespace
+
+// The engine's eager copies from one GPU to the other all end in this entry point of the CUDA
+// runtime (ninfer::memcpy_device_async). The executable's definition comes first: it counts them.
+extern "C" cudaError_t cudaMemcpyPeerAsync(void* destination, int destination_device,
+                                           const void* source, int source_device, std::size_t count,
+                                           cudaStream_t stream) {
+    using Copy = cudaError_t (*)(void*, int, const void*, int, std::size_t, cudaStream_t);
+    static const auto copy = reinterpret_cast<Copy>(::dlsym(RTLD_NEXT, "cudaMemcpyPeerAsync"));
+    ++g_direct_copies;
+    return copy(destination, destination_device, source, source_device, count, stream);
+}
 
 int main(int argc, char** argv) {
     const char* artifact = std::getenv("NINFER_TEST_M5_ARTIFACT");
@@ -288,6 +338,8 @@ int main(int argc, char** argv) {
         return 77;
     }
     try {
+        chat_template_refused(artifact);
+        prompt_copies(artifact);
         exactness(artifact);
         cancelled_row(artifact);
         continuation(artifact);

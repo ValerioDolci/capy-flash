@@ -179,6 +179,23 @@ union PeerVecBf16 {
     __nv_bfloat162 pair[4];
 };
 
+// Eight BF16 elements summed: fl32(a + b), rounded once to BF16 (RNE).
+__device__ __forceinline__ PeerVec peer_sum_bf16(const PeerVec& a, const PeerVec& b) {
+    PeerVecBf16 sum;
+    PeerVecBf16 other;
+    sum.raw   = a;
+    other.raw = b;
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        const float a0 = __low2float(sum.pair[pair]);
+        const float b0 = __high2float(sum.pair[pair]);
+        const float a1 = __low2float(other.pair[pair]);
+        const float b1 = __high2float(other.pair[pair]);
+        sum.pair[pair] = __floats2bfloat162_rn(a0 + a1, b0 + b1);
+    }
+    return sum.raw;
+}
+
 // The production geometry: 16-byte vectors per lane (kPeerPipelinedVecsPerLane) and threads per
 // block. Two warps per block
 // spread the 40 KiB MTP-3 verify payload over 20 SMs, which keeps more PCIe reads in flight than
@@ -389,19 +406,7 @@ __global__ __launch_bounds__(256) void peer_exchange_pipelined_kernel(
     for (int j = 0; j < G; ++j) {
         const int v = base + j * 32;
         if (v >= vecs) { continue; }
-        PeerVecBf16 sum;
-        PeerVecBf16 other;
-        sum.raw   = mine[j];
-        other.raw = peer[j];
-#pragma unroll
-        for (int pair = 0; pair < 4; ++pair) {
-            const float a0 = __low2float(sum.pair[pair]);
-            const float b0 = __high2float(sum.pair[pair]);
-            const float a1 = __low2float(other.pair[pair]);
-            const float b1 = __high2float(other.pair[pair]);
-            sum.pair[pair] = __floats2bfloat162_rn(a0 + a1, b0 + b1);
-        }
-        partial[v].raw = sum.raw;
+        partial[v].raw = peer_sum_bf16(mine[j], peer[j]);
     }
     if (timed) {
         const unsigned long long end = clock64();
@@ -471,11 +476,77 @@ __global__ __launch_bounds__(256) void peer_exchange_pipelined_f32_kernel(
     }
 }
 
+// Two all-reduces in one exchange (ops::allreduce_sum_pair): `bf16_vecs` vectors of BF16 partials
+// and `f32_vecs` of FP32 ones, each replaced in place by the sum its own kernel above computes. The
+// slot carries the BF16 operand in the first warp lanes and the FP32 one from the next whole lane
+// on, so a warp serves one operand and the protocol, its lanes and epochs are those of one exchange
+// of peer_pair_vecs() vectors (a lane's vectors past its operand travel as zeros).
+struct PeerPair {
+    PeerVec* bf16;
+    PeerVec* f32;
+    int bf16_vecs;
+    int f32_vecs;
+};
+
+// The FP32 operand's first vector in the slot.
+__host__ __device__ __forceinline__ int peer_pair_f32_begin(int bf16_vecs, int vecs_per_lane) {
+    const int per_warp = 32 * vecs_per_lane;
+    return (bf16_vecs + per_warp - 1) / per_warp * per_warp;
+}
+
+template <int G, int R = kPeerPrefetchRangesNarrow>
+__global__ __launch_bounds__(256) void peer_exchange_pipelined_pair_kernel(
+    PeerPair pair, PeerVec* mine_payload, std::uint32_t* mine_flags, const PeerVec* peer_payload,
+    std::uint32_t* peer_flags, std::uint32_t* epochs, std::uint32_t* hang,
+    PeerPipelinedTuningT<R> tuning) {
+    if (tuning.prefetch.ranges > 0 && static_cast<int>(blockIdx.x) >= tuning.prefetch.first_block) {
+        peer_prefetch_l2(tuning.prefetch);
+        return;
+    }
+    pdl::wait_for_dependencies();
+    if (tuning.release_dependents && threadIdx.x == 0) { pdl::trigger_dependents(); } // as above
+    const int lane  = static_cast<int>(threadIdx.x & 31u);
+    const int warp  = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int first = peer_pair_f32_begin(pair.bf16_vecs, G);
+    const int vecs  = first + pair.f32_vecs;
+    if (warp * (32 * G) >= vecs) { return; } // warp-uniform: the grid's last warps may be idle
+
+    // Warp-uniform: the operand this warp's lane carries, and its vectors there.
+    const bool bf16  = warp * (32 * G) < first;
+    PeerVec* operand = bf16 ? pair.bf16 : pair.f32;
+    const int count  = bf16 ? pair.bf16_vecs : pair.f32_vecs;
+    const int base   = warp * (32 * G) + lane - (bf16 ? 0 : first);
+    PeerVec mine[G]  = {};
+#pragma unroll
+    for (int j = 0; j < G; ++j) {
+        const int v = base + j * 32;
+        if (v < count) { mine[j] = operand[v]; }
+    }
+    PeerVec peer[G] = {};
+    if (!peer_exchange_lane<G>(warp, lane, mine, peer, mine_payload, mine_flags, peer_payload,
+                               peer_flags, epochs, hang, vecs, tuning.spin_limit,
+                               tuning.sleep_ns)) {
+        return;
+    }
+#pragma unroll
+    for (int j = 0; j < G; ++j) {
+        const int v = base + j * 32;
+        if (v >= count) { continue; }
+        operand[v] = bf16 ? peer_sum_bf16(mine[j], peer[j]) : peer_sum_f32(mine[j], peer[j]).raw;
+    }
+}
+
 // One rank's half of a message: a few short ranges of 32-bit words carried from one rank to the
 // other in one warp lane of a slot (ops::peer_send). The exchange stays two-way -- the receiver
 // publishes zeros -- so each rank observes the peer's flag of this slot and the SLOT REUSE argument
 // above holds for a message as for a sum. One block of one warp: the sender gathers its ranges back
 // to back into the lane's vectors, the receiver scatters them into its own.
+//
+// The words are indices (token ids, accepted counts, positions) and the kernels behind the message
+// address memory with them, while a hang is only noticed at the end of the round: the receiver must
+// never hand on words it did not receive. It writes zeros when it gives up, and also when the hang
+// word is set once it has read the slot: a rank that gave up runs on without waiting and writes the
+// next payloads over a slot its late peer has yet to read, and it sets the word before it does.
 inline constexpr int kPeerMessageRanges        = 4;
 inline constexpr std::size_t kPeerMessageBytes = 32 * kPeerPipelinedVecsPerLane * sizeof(PeerVec);
 
@@ -523,14 +594,19 @@ __global__ __launch_bounds__(32) void peer_message_kernel(
             mine[j] = out.vec;
         }
     }
-    if (!peer_exchange_lane<G>(0, lane, mine, peer, mine_payload, mine_flags, peer_payload,
-                               peer_flags, epochs, hang, vecs, kPeerSpinLimit, kPeerPollSleepNs) ||
-        message.sends) {
-        return;
+    bool received =
+        peer_exchange_lane<G>(0, lane, mine, peer, mine_payload, mine_flags, peer_payload,
+                              peer_flags, epochs, hang, vecs, kPeerSpinLimit, kPeerPollSleepNs);
+    if (message.sends) { return; }
+    if (received) {
+        // Behind this lane's reads of the slot.
+        cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+        const cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system> fault(*hang);
+        received = __all_sync(0xffffffffu, fault.load(cuda::memory_order_relaxed) == 0u) != 0;
     }
     for (int j = 0; j < G; ++j) {
-        Words in;
-        in.vec = peer[j];
+        Words in{};
+        if (received) { in.vec = peer[j]; }
         for (int w = 0; w < kVec; ++w) {
             std::uint32_t* to = peer_message_word(message, (j * 32 + lane) * kVec + w);
             if (to != nullptr) { *to = in.word[w]; }
@@ -576,7 +652,7 @@ __global__ __launch_bounds__(kPeerGatherThreads) void peer_gather_publish_kernel
 }
 
 // Rank 0's half: out = [own; peer] per column, sizes in vectors. The first `lanes` blocks await and
-// place the peer's rows, the others copy this rank's own.
+// place the peer's rows (zeros for a lane that never arrived), the others copy this rank's own.
 struct PeerGatherRows {
     const PeerVec* own;
     const PeerVec* payload;
@@ -596,26 +672,28 @@ __launch_bounds__(kPeerGatherThreads) void peer_gather_rows_kernel(PeerGatherRow
     const auto block  = static_cast<int>(blockIdx.x);
     const bool remote = block < gather.lanes;
     const int lane    = remote ? block : block - gather.lanes;
+    int arrived       = 1;
     if (remote) {
-        int arrived = 1;
         if (threadIdx.x == 0) {
             const std::uint32_t target = gather.epochs[lane] + 1u;
             arrived = peer_poll(&gather.flags[lane * kPeerFlagStride], target, gather.hang,
                                 kPeerSpinLimit, kPeerPollSleepNs);
             gather.epochs[lane] = target;
         }
-        if (__syncthreads_and(arrived) == 0) { return; }
+        arrived = __syncthreads_and(arrived);
     }
-    const int rows     = remote ? gather.peer_rows : gather.own_rows;
-    const int first    = remote ? gather.own_rows : 0;
-    const int vecs     = rows * gather.columns;
-    const int out_rows = gather.own_rows + gather.peer_rows;
-    const int base     = lane * kPeerGatherLaneVecs + static_cast<int>(threadIdx.x);
-    PeerVec held[kPeerGatherVecs];
+    const int rows                = remote ? gather.peer_rows : gather.own_rows;
+    const int first               = remote ? gather.own_rows : 0;
+    const int vecs                = rows * gather.columns;
+    const int out_rows            = gather.own_rows + gather.peer_rows;
+    const int base                = lane * kPeerGatherLaneVecs + static_cast<int>(threadIdx.x);
+    PeerVec held[kPeerGatherVecs] = {};
 #pragma unroll
     for (int j = 0; j < kPeerGatherVecs; ++j) {
         const int v = base + j * kPeerGatherThreads;
-        if (v < vecs) { held[j] = remote ? __ldcv(&gather.payload[v]) : gather.own[v]; }
+        if (v < vecs && arrived != 0) {
+            held[j] = remote ? __ldcv(&gather.payload[v]) : gather.own[v];
+        }
     }
 #pragma unroll
     for (int j = 0; j < kPeerGatherVecs; ++j) {

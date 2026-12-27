@@ -2,6 +2,7 @@
 
 #include "core/device.h"       // CUDA_CHECK
 #include "core/device_scope.h" // ScopedCurrentDevice
+#include "core/settled_copy.h"
 
 #include <algorithm>
 #include <chrono>
@@ -344,8 +345,7 @@ void ExpertCache::initialize(std::span<const std::vector<std::int32_t>> profile)
                     table[c] = slot;
                 }
                 ScopedCurrentDevice scope(g.binding.device);
-                CUDA_CHECK(cudaMemcpy(g.binding.table, table.data(),
-                                      table.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice));
+                copy_to_device(g.binding.table, table.data(), table.size() * sizeof(std::int32_t));
             }
             // The residency mirrors hold every partition's slot.
             std::vector<std::int32_t> mirror(target_.begin(), target_.end());
@@ -353,9 +353,8 @@ void ExpertCache::initialize(std::span<const std::vector<std::int32_t>> profile)
                 Gpu& g = gpu_[static_cast<std::size_t>(p)];
                 if (g.binding.mirror == nullptr) { continue; }
                 ScopedCurrentDevice scope(g.binding.device);
-                CUDA_CHECK(cudaMemcpy(g.binding.mirror, mirror.data(),
-                                      mirror.size() * sizeof(std::int32_t),
-                                      cudaMemcpyHostToDevice));
+                copy_to_device(g.binding.mirror, mirror.data(),
+                               mirror.size() * sizeof(std::int32_t));
             }
             for (std::size_t c = 0; c < target_.size(); ++c) {
                 const std::int32_t slot = target_[c];

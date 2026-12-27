@@ -559,7 +559,6 @@ bool ProgramImpl::degrade_peer_mailbox(std::string_view when) {
     const std::size_t wide_slot_bytes = peer_mailbox->wide_slot_bytes();
     const bool release_dependents     = peer_mailbox->release_dependents();
     const std::size_t prefetch_budget = peer_mailbox->l2_prefetch_budget();
-    const std::size_t gather_bytes    = peer_mailbox->gather_bytes();
     peer_events->attach_mailbox(nullptr);
     peer_mailbox.reset();
     const std::string previous = tp_transport_status.transport;
@@ -573,7 +572,9 @@ bool ProgramImpl::degrade_peer_mailbox(std::string_view when) {
         peer_mailbox.emplace(*execution_context, slot_bytes, 2, wide_slot_bytes);
         peer_mailbox->set_release_dependents(release_dependents);
         peer_mailbox->set_l2_prefetch_budget(prefetch_budget);
-        peer_mailbox->reserve_gather(gather_bytes);
+        // No gather lanes: from the verification's logits on, the round is all copies. Under WSL2
+        // whatever rank 1 waits for from rank 0 can stall while rank 0 already spins in a later
+        // exchange (issues #1 and #178), so no exchange may follow the first such wait.
         peer_events->attach_mailbox(&*peer_mailbox);
         tp_transport_status.transport = speculative_backend == SpeculativeBackend::Mtp
                                             ? "mailbox, MTP draft on copies"

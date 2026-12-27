@@ -17,6 +17,25 @@ struct Int8KvGroupedMmaSchedule {
     static constexpr int kArenaBytes    = 4 * KeyTile * 256;
 };
 
+// The wide kernel (wide_mma.cuh): one CTA per SM for up to TokenTile columns, two warps per tile of
+// 16 query rows.
+template <int TokenTile, int GroupSize>
+struct Int8KvWideMmaSchedule {
+    static constexpr int kTokenTile  = TokenTile;
+    static constexpr int kKeyRows    = 32;
+    static constexpr int kRowTiles   = (TokenTile * GroupSize + 15) / 16;
+    static constexpr int kWarps      = 2 * kRowTiles;
+    static constexpr int kThreads    = kWarps * 32;
+    static constexpr int kKeyTiles   = 3; // INT8 K tiles in shared memory
+    static constexpr int kValueTiles = 2; // FP16 V tiles in shared memory
+    static constexpr int kKeyBytes   = kKeyTiles * kKeyRows * 256;
+    static constexpr int kValueBytes = kValueTiles * kKeyRows * 256 * 2;
+    // The FP32 half scores and FP16 probabilities of two key tiles.
+    static constexpr int kArenaBytes =
+        kKeyBytes + kValueBytes + 2 * kRowTiles * 16 * kKeyRows * (4 + 2);
+    static_assert(kArenaBytes <= 96 * 1024);
+};
+
 // One QK warp per row tile; four PV warps split the output D axis.
 template <int QueryTile = 64, int KeyTile = 64, int MaxRegisters = 120>
 struct Int8KvTiledMmaSchedule {

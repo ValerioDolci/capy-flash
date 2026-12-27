@@ -13,6 +13,7 @@ target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/attention_envelopes.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/forced_tokens.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/kv_binding.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/storage/elastic_index.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/round_buffers.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/validation_hooks.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/graphs.cpp"

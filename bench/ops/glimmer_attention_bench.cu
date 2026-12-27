@@ -1,11 +1,12 @@
-// Public-Op benchmark for include/ninfer/ops/glimmer_attention.h. A measured graph holds a chain of
-// --chain calls of one public Op (programmatic dependent launches back to back, as in a decode
-// step); every call reads its own copy of the inputs and of the K/V store, cycling over enough
-// copies that each call finds its K/V outside L2, and L2 is evicted before each graph launch.
-// Prefill points also run relative_sink_attention_windowed / _paged (D128 12/4) in the same binary
-// for the FLOP/s comparison.
+// Public-Op benchmark for include/ninfer/ops/glimmer_attention.h and glimmer_attention_k8v4.h. A
+// measured graph holds a chain of --chain calls of one public Op (programmatic dependent launches
+// back to back, as in a decode step); every call reads its own copy of the inputs and of the K/V
+// store, cycling over enough copies that each call finds its K/V outside L2, and L2 is evicted
+// before each graph launch. Prefill points also run relative_sink_attention_windowed / _paged (D128
+// 12/4) in the same binary for the FLOP/s comparison.
 
 #include "ninfer/ops/glimmer_attention.h"
+#include "ninfer/ops/glimmer_attention_k8v4.h"
 #include "ninfer/ops/relative_sink_attention.h"
 
 #include "core/cyclic_kv_cache.h"
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,7 +47,7 @@ constexpr double kBudgetLaunchUs  = 0.40;
 // One arrival word per (column, KV head) of the widest decode-route call.
 constexpr std::int32_t kArrivalWords = 8 * 16 * 2;
 
-enum class Op { QkPrep, Local, Global, RsaWindowed, RsaPaged };
+enum class Op { QkPrep, Local, Global, GlobalK8v4, RsaWindowed, RsaPaged };
 
 template <class T>
 DeviceBuffer to_device(const std::vector<T>& host) {
@@ -63,6 +65,7 @@ struct Options {
     bool shared_inputs        = false; // every call reads the same q/k/v/gate and writes one out
     int chain                 = 64;
     std::int32_t envelope_max = 0; // global envelope [1, N]; 0: exactly the call's keys
+    std::int32_t route_tokens = 0; // the global envelope's
     std::vector<std::int32_t> tokens{1};
     std::vector<std::int32_t> contexts{4096};
     int warmup = 5;
@@ -73,9 +76,10 @@ struct Options {
     std::fprintf(
         stderr,
         "error: %s\n"
-        "usage: ninfer_glimmer_attention_bench --op qk_prep|local|global|rsa_windowed|"
-        "rsa_paged [--heads 16/1|32/2] [--batch B] [--no-gate] [--shared-inputs] [--chain N] "
-        "[--tokens T,...] [--context L,...] [--envelope-max N] [--warmup N] [--repeat N]\n",
+        "usage: ninfer_glimmer_attention_bench --op qk_prep|local|global|global_k8v4|"
+        "rsa_windowed|rsa_paged [--heads 16/1|32/2] [--batch B] [--no-gate] [--shared-inputs] "
+        "[--chain N] [--tokens T,...] [--context L,...] [--envelope-max N] [--route-tokens N] "
+        "[--warmup N] [--repeat N]\n",
         message);
     std::exit(2);
 }
@@ -115,12 +119,14 @@ Options parse_options(int argc, char** argv) {
                 options.op = Op::Local;
             else if (value == "global")
                 options.op = Op::Global;
+            else if (value == "global_k8v4")
+                options.op = Op::GlobalK8v4;
             else if (value == "rsa_windowed")
                 options.op = Op::RsaWindowed;
             else if (value == "rsa_paged")
                 options.op = Op::RsaPaged;
             else
-                usage("--op qk_prep|local|global|rsa_windowed|rsa_paged");
+                usage("--op qk_prep|local|global|global_k8v4|rsa_windowed|rsa_paged");
         } else if (argument == "--heads") {
             const std::string_view value(next("--heads requires a value"));
             if (value == "16/1") {
@@ -147,6 +153,9 @@ Options parse_options(int argc, char** argv) {
         } else if (argument == "--envelope-max") {
             options.envelope_max =
                 parse_list(next("--envelope-max requires a value"), "--envelope-max").front();
+        } else if (argument == "--route-tokens") {
+            options.route_tokens =
+                parse_list(next("--route-tokens requires a value"), "--route-tokens").front();
         } else if (argument == "--warmup") {
             options.warmup = parse_list(next("--warmup requires a value"), "--warmup").front();
         } else if (argument == "--repeat") {
@@ -196,7 +205,7 @@ public:
             rsa_slots_ = 1024 + 7;
         }
         pages_per_row_ = (L_ + T_ + kPage - 1) / kPage;
-        if (o_.op == Op::Global || o_.op == Op::RsaPaged) {
+        if (o_.op == Op::Global || o_.op == Op::GlobalK8v4 || o_.op == Op::RsaPaged) {
             std::vector<std::int32_t> table(static_cast<std::size_t>(pages_per_row_) * B_);
             std::iota(table.begin(), table.end(), 0);
             table_ = to_device(table);
@@ -212,7 +221,10 @@ public:
             c.parent =
                 bench::make_bf16(static_cast<std::size_t>(C) * columns_, 103U + i, -2.0F, 2.0F);
             c.out = bench::make_zeros(static_cast<std::size_t>(C) * Hq_ * D * 2);
-            if (store != 0) {
+            if (o_.op == Op::GlobalK8v4) {
+                c.k_store = k8v4_side(true, store / key_bytes(), 105U + i);
+                c.v_store = k8v4_side(false, store / key_bytes(), 107U + i);
+            } else if (store != 0) {
                 c.k_store = bench::make_bf16(store / 4, 105U + i, -0.1F, 0.1F);
                 c.v_store = bench::make_bf16(store / 4, 107U + i, -0.1F, 0.1F);
             }
@@ -224,6 +236,9 @@ public:
                     ? ops::glimmer_local_attention_workspace_bytes(geometry, B_, T_, T_)
                     : ops::glimmer_global_attention_workspace_bytes(geometry, envelope(), B_, T_,
                                                                     T_);
+        } else if (o_.op == Op::GlobalK8v4) {
+            workspace_bytes_ = ops::glimmer_global_attention_k8v4_workspace_bytes(
+                {D, Hq_, Hkv_}, envelope(), B_, T_, T_);
         } else if (rsa()) {
             workspace_bytes_ = ops::relative_sink_attention_workspace_capacity_bytes({D, Hq_, Hkv_},
                                                                                      16, 1, T_, T_);
@@ -298,6 +313,24 @@ public:
                                           stream);
             break;
         }
+        case Op::GlobalK8v4: {
+            ops::GlimmerK8v4PagedView pages;
+            const std::int32_t frames = pages_per_row_ * B_;
+            const auto plane          = [&](const DeviceBuffer& side, std::size_t at, DType dtype,
+                                   std::int32_t row) {
+                return Tensor(static_cast<std::uint8_t*>(side.p) + at, dtype,
+                                       {row, kPage, Hkv_, frames});
+            };
+            pages.k_codes      = plane(c.k_store, 0, DType::U8, D);
+            pages.k_scales     = plane(c.k_store, pages.k_codes.bytes(), DType::FP16, D / 64);
+            pages.v_codes      = plane(c.v_store, 0, DType::U8, D / 2);
+            pages.v_scales     = plane(c.v_store, pages.v_codes.bytes(), DType::U8, D / 16);
+            pages.block_tables = Tensor(table_.p, DType::I32, {pages_per_row_, B_});
+            ops::glimmer_global_attention_k8v4(q, k, v, o_.gate ? &g : nullptr, positions, rows,
+                                               geometry, scale, pages, envelope(), *workspace_, out,
+                                               stream);
+            break;
+        }
         case Op::RsaWindowed:
         case Op::RsaPaged: {
             ops::RelativeSinkAttentionParams params;
@@ -352,7 +385,7 @@ public:
         const double C = static_cast<double>(T_) * B_;
         if (o_.op == Op::QkPrep) return C * (Hq_ + Hkv_) * D * 2.0 * 2.0;
         const double io = C * (2.0 * Hq_ + 2.0 * Hkv_ + (o_.gate ? Hq_ : 0)) * D * 2.0;
-        return io + static_cast<double>(unique_keys()) * B_ * Hkv_ * D * 4.0;
+        return io + static_cast<double>(unique_keys()) * B_ * Hkv_ * key_bytes();
     }
 
     // q.k and p.v multiply-adds of every query over its visible keys, two FLOP each.
@@ -372,10 +405,32 @@ public:
 private:
     bool rsa() const { return o_.op == Op::RsaWindowed || o_.op == Op::RsaPaged; }
 
+    // K and V of one position and KV head.
+    std::int32_t key_bytes() const {
+        return o_.op == Op::GlobalK8v4 ? D + 2 * (D / 64) + D / 2 + D / 16 : 4 * D;
+    }
+
+    // [codes | scales] of the rows of K, with FP16 scales from 2^-8 to 2^-5, or of V, with E4M3
+    // ones from 2^-3 to 2^2; any code.
+    static DeviceBuffer k8v4_side(bool key, std::size_t rows, std::uint32_t seed) {
+        std::mt19937 generator(seed);
+        const std::size_t codes = rows * (key ? D : D / 2);
+        std::vector<std::uint8_t> host(codes + rows * (key ? 2 * (D / 64) : D / 16));
+        for (std::size_t i = 0; i < host.size(); ++i) {
+            const unsigned any = generator();
+            if (i < codes || (key && i % 2 == 0))
+                host[i] = static_cast<std::uint8_t>(any);
+            else
+                host[i] = static_cast<std::uint8_t>(key ? 0x1c + any % 12 : 0x20 + any % 0x28);
+        }
+        return to_device(host);
+    }
+
     ops::GlimmerAttentionEnvelope envelope() const {
-        const auto top = static_cast<std::uint32_t>(L_ + T_);
-        if (o_.envelope_max == 0) return {top, top};
-        return {1, static_cast<std::uint32_t>(o_.envelope_max)};
+        const auto top   = static_cast<std::uint32_t>(L_ + T_);
+        const auto route = static_cast<std::uint32_t>(o_.route_tokens);
+        if (o_.envelope_max == 0) return {top, top, route};
+        return {1, static_cast<std::uint32_t>(o_.envelope_max), route};
     }
 
     std::int64_t unique_keys() const {
@@ -396,7 +451,7 @@ private:
         case Op::RsaWindowed:
             return static_cast<std::size_t>(D) * rsa_slots_ * Hkv_ * 4;
         default:
-            return static_cast<std::size_t>(D) * kPage * pages_per_row_ * Hkv_ * B_ * 4;
+            return static_cast<std::size_t>(key_bytes()) * kPage * pages_per_row_ * Hkv_ * B_;
         }
     }
 
@@ -420,6 +475,8 @@ const char* op_name(Op op) {
         return "local";
     case Op::Global:
         return "global";
+    case Op::GlobalK8v4:
+        return "global_k8v4";
     case Op::RsaWindowed:
         return "rsa_windowed";
     case Op::RsaPaged:
@@ -460,14 +517,15 @@ int main(int argc, char** argv) {
                 const double bytes    = data.budget_bytes();
                 const double budget   = bytes / kBudgetBandwidth * 1e6 + kBudgetLaunchUs;
                 std::printf(
-                    "op=%s heads=%d/%d B=%d T=%d L=%d envelope_max=%d gate=%d shared=%d chain=%d "
+                    "op=%s heads=%d/%d B=%d T=%d L=%d envelope_max=%d route=%d gate=%d shared=%d "
+                    "chain=%d "
                     "copies=%d "
                     "workspace=%zu per_call=%.3f us (min %.3f p95 %.3f) single=%.3f us "
                     "bytes=%.0f GB/s=%.1f budget=%.3f us TFLOP/s=%.2f\n",
                     op_name(options.op), options.query_heads, options.kv_heads, options.batch,
-                    tokens, context, options.envelope_max, options.gate ? 1 : 0,
-                    options.shared_inputs ? 1 : 0, options.chain, data.copies(),
-                    data.workspace_bytes(), per_call, all.min_us / options.chain,
+                    tokens, context, options.envelope_max, options.route_tokens,
+                    options.gate ? 1 : 0, options.shared_inputs ? 1 : 0, options.chain,
+                    data.copies(), data.workspace_bytes(), per_call, all.min_us / options.chain,
                     all.p95_us / options.chain, one.median_us, bytes,
                     bytes / (per_call * 1e-6) / 1e9, budget,
                     data.flops() / (per_call * 1e-6) / 1e12);

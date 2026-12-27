@@ -1,9 +1,12 @@
 // HostRelu2Executor (src/ops/host_relu2/host_relu2_executor.h) against the FP64 oracle of the
 // relu² suite (relu2_fixture.h; criterion in test_moe_relu2.cu: the same rigorous per-element
 // bound, the CPU and the GPU differ only in the order of their FP32 sums), on every ISA the CPU
-// runs. Exact properties: pools of 1, 6 and 12 members give the same bits; two runs give the same
-// bits; tokens without a host pair get +0. CPU only.
+// runs. Exact properties: the row decode of every code under every admitted scale; pools of 1, 6
+// and 12 members give the same bits; two runs give the same bits; tokens without a host pair get
+// +0; a decode call gives the bits its tokens get in a prompt call, which stores its decoded rows.
+// CPU only.
 #include "ops/host_relu2/host_relu2_executor.h"
+#include "ops/moe_relu2/mxfp4.h"
 #include "relu2_fixture.h"
 
 #include <cstring>
@@ -21,6 +24,12 @@ using ninfer::ops::host::HostMoeJob;
 using ninfer::ops::host::HostRelu2Executor;
 using ninfer::ops::host::HostRelu2Isa;
 using ninfer::ops::host::HostRelu2Layer;
+
+namespace ninfer::ops::host {
+// host_relu2_avx512.cpp, host_relu2_avx2.cpp.
+const HostRelu2Executor::Kernels& host_relu2_avx512_kernels();
+const HostRelu2Executor::Kernels& host_relu2_avx2_kernels();
+} // namespace ninfer::ops::host
 
 namespace {
 
@@ -97,6 +106,63 @@ int check(const std::string& label, const HostBank& bank, const Routing& r,
     return failures;
 }
 
+// decode_row of one row holding a block per admitted scale, the sixteen codes twice in each and
+// starting at another code from block to block, against the exact BF16 words.
+int check_decode() {
+    using ops::mxfp4::kScaleMax;
+    using ops::mxfp4::kScaleMin;
+    constexpr std::size_t kBlocks = kScaleMax - kScaleMin + 1;
+    std::vector<std::uint8_t> codes(kBlocks * 16), scales(kBlocks);
+    std::vector<std::uint16_t> expected(kBlocks * 32);
+    for (std::size_t c = 0; c < expected.size(); ++c) {
+        const auto block = static_cast<unsigned>(c / 32);
+        const auto code  = static_cast<unsigned>(c + block) & 15U;
+        const auto scale = kScaleMin + block;
+        scales[c / 32]   = static_cast<std::uint8_t>(scale);
+        codes[c / 2]     = static_cast<std::uint8_t>(codes[c / 2] | (code << (4 * (c & 1))));
+        expected[c]      = ops::mxfp4::bf16_bits(code, scale);
+    }
+    int failures = 0;
+    for (const HostRelu2Isa isa : {HostRelu2Isa::Avx512Bf16, HostRelu2Isa::Avx2}) {
+        if (!ops::host::host_relu2_isa_supported(isa)) { continue; }
+        const auto& kernels = isa == HostRelu2Isa::Avx512Bf16
+                                  ? ops::host::host_relu2_avx512_kernels()
+                                  : ops::host::host_relu2_avx2_kernels();
+        std::vector<std::uint16_t> words(expected.size());
+        kernels.decode_row(codes.data(), scales.data(), static_cast<std::int32_t>(words.size()),
+                           words.data());
+        const bool same = words == expected;
+        std::cout << "CASE decode " << ops::host::host_relu2_isa_name(isa) << " scales=" << kBlocks
+                  << " exact=" << same << (same ? " ok" : " FAIL") << '\n';
+        failures += !same;
+    }
+    return failures;
+}
+
+// The tokens of a call of `tokens` columns, alone and as the first columns of a call of 64 whose
+// other columns have no host expert.
+int check_same_as_wide(const std::string& label, const HostBank& bank, const Routing& r,
+                       const std::vector<std::int32_t>& host_ids, int tokens) {
+    constexpr int kWide = 64;
+    Routing wide        = r;
+    wide.x.resize(static_cast<std::size_t>(kWide) * H, 1.0F);
+    wide.weights.resize(static_cast<std::size_t>(kWide) * K, 1.0F);
+    std::vector<std::int32_t> ids = host_ids;
+    ids.resize(static_cast<std::size_t>(kWide) * K, -1);
+    int failures = 0;
+    for (const HostRelu2Isa isa : {HostRelu2Isa::Avx512Bf16, HostRelu2Isa::Avx2}) {
+        if (!ops::host::host_relu2_isa_supported(isa)) { continue; }
+        const auto alone = run(isa, 6, bank, r, host_ids, tokens);
+        const auto among = run(isa, 6, bank, wide, ids, kWide);
+        const bool same  = std::memcmp(alone.data(), among.data(), alone.size() * 4) == 0;
+        std::cout << "CASE " << label << " " << ops::host::host_relu2_isa_name(isa)
+                  << " T=" << tokens << " same_bits_as_T64=" << same << (same ? " ok" : " FAIL")
+                  << '\n';
+        failures += !same;
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -104,7 +170,7 @@ int main() {
         std::cout << "SKIP: the CPU runs no relu2 host ISA\n";
         return 77;
     }
-    int failures = 0;
+    int failures = check_decode();
     try {
         const auto bank = make_bank();
         std::vector<int> host_experts;
@@ -125,6 +191,10 @@ int main() {
             for (int j = 5; j < K; ++j) { five[static_cast<std::size_t>(j)] = -1; }
             failures += check("host 5 experts", *bank, r, five, on_host, 1);
             failures += check("host 10 experts", *bank, r, host_ids(r), on_host, 1);
+        }
+        for (const int tokens : {1, 2, 3, 4, 8}) {
+            const Routing r = make_routing(host_experts, kExperts, tokens, 40U + tokens);
+            failures += check_same_as_wide("host decode", *bank, r, host_ids(r), tokens);
         }
         for (const int tokens : {4, 64}) {
             const Routing r = make_routing(host_experts, kExperts, tokens, 20U + tokens);

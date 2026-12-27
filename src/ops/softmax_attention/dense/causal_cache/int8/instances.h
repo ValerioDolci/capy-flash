@@ -12,6 +12,12 @@ struct Int8KvGroupedInstance {
     using Merge    = Int8KvMergeSchedule<G::QHeads == 24 ? 256 : 64>;
 };
 
+template <class G>
+struct Int8KvWideInstance {
+    using Schedule = Int8KvWideMmaSchedule<16, G::GroupSize>;
+    using Merge    = typename Int8KvGroupedInstance<G, 8>::Merge;
+};
+
 using Int8KvTiledInstance = Int8KvTiledMmaSchedule<64, 64, 128>;
 
 } // namespace ninfer::ops::detail

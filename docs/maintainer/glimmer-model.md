@@ -3,9 +3,9 @@
 This reference defines the mathematics of `MuseGlimmerForCausalLM` (`glimmer`), the text model of Meta's Muse Glimmer
 1.5 (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`), and of its image tower, and how the family `src/models/glimmer/`
 implements them. The family reuses the Engine cores, the Ops and the artifact layer; its own Ops are declared in
-`include/ninfer/ops/glimmer_attention.h`, `glimmer_head.h` and `glimmer_draft.h`. Its DFlash2 drafter follows Inkling
-2's ([Inkling 2 model](inkling2-model.md)) with a 16-column block and five target states, and its frontend renders the
-checkpoint's own Jinja template.
+`include/ninfer/ops/glimmer_attention.h`, `glimmer_attention_k8v4.h`, `glimmer_head.h` and `glimmer_draft.h`. Its
+DFlash2 drafter follows Inkling 2's ([Inkling 2 model](inkling2-model.md)) with a 16-column block and five target
+states, and its frontend renders the checkpoint's own Jinja template.
 
 [Engine architecture](engine-architecture.md) defines ownership and execution;
 [artifact container](artifact-container.md) the stored objects and bindings;
@@ -25,7 +25,7 @@ Transformers' `muse_glimmer` (the tower, the image processor and the processor),
 
 | Supported | Not supported |
 |---|---|
-| Text generation and CausalScoring through the public Engine (`ninfer-serve`, `ninfer`, `ninfer-perplexity`) | `--kv-dtype` other than `bf16` |
+| Text generation and CausalScoring through the public Engine (`ninfer-serve`, `ninfer`, `ninfer-perplexity`) | `--kv-dtype` other than `bf16` and `k8v4` |
 | Images in chat prompts with `--vision` and an artifact with the [vision component](#the-vision-component) ([Images](#images)), encoded on the GPU of `--vision-device` | Video |
 | `--tp 2` on compute capability 12.0 for the released model; `--tp 1` for artifacts that fit one board (the synthetic test artifact) | |
 | `--max-concurrency 1` to `16`, with the context cache or without (`--no-prefix-reuse`) ([Several requests](#several-requests)) | More than 16 requests at a time; a Host or disk tier of the context cache |
@@ -33,6 +33,7 @@ Transformers' `muse_glimmer` (the tower, the image processor and the processor),
 | Greedy decoding and host sampling from the FP32 logits (temperature, top-k up to 64, top-p, min-p, presence and frequency penalties) | `--mask-scripts`, loop contrast |
 | Tool calls, reasoning effort, thinking budget, stop tokens and strings, [structured output](#structured-output) | `tool_choice` other than automatic (`required`, allowed names, `parallel=false`, strict constraints); the reasoning EOS guard |
 | Decode from CUDA Graphs (`--no-cuda-graph`: eager); `--embedding-host` | |
+| One LoRA adapter on the text layers for the life of the process, `--lora` ([Glimmer LoRA adapters](glimmer-lora.md)) | An adapter per request; adapters of the image tower, the embedding, the output head or the drafter |
 
 The refusals live in `parse_config` ([`config.cpp`](../../src/models/glimmer/config.cpp)), `Startup::validate` and
 `validate_artifact` ([`instance.cpp`](../../src/models/glimmer/instance.cpp)), the checks every lane family shares
@@ -184,16 +185,22 @@ Each rank owns a `KvState` ([`state/kv_state.h`](../../src/models/glimmer/state/
 | State | Layout |
 |---|---|
 | Rings of the 39 sliding layers | per layer K and V BF16 [128, padded capacity, KV heads of the rank, lanes]; capacity 2,063 = window + 15 positions, position x in slot x mod 2,063 |
-| Pages of the 13 global layers | per layer K and V BF16 page-major [128, 64, KV heads of the rank, pages]; a block table of pages per lane |
+| Pages of the 13 global layers | per layer K and V BF16 page-major [128, 64, KV heads of the rank, pages], or with `--kv-dtype k8v4` K as codes U8 [128, 64, KV heads, pages] and scales FP16 [2, 64, KV heads, pages], V as codes U8 [64, 64, KV heads, pages] and scales U8 [8, 64, KV heads, pages]; a block table of pages per lane |
 | Batch row | the lane of each row of a call |
 
-- V is BF16 in both, as the checkpoint's KV (the core's BFloat16 KV profile keeps V in FP16); the family plans its
+- V is BF16 in both (the core's BFloat16 KV profile keeps V in FP16); the family plans its
   own planes ([`state/ring_kv.h`](../../src/models/glimmer/state/ring_kv.h)).
+- With `--kv-dtype k8v4` the keys are INT8 codes with one FP16 scale per 64 consecutive values of a head, the values
+  E2M1 codes with one E4M3 scale per 16, without the rotation the engine's other caches of these formats apply. For the
+  values that is the K/V recipe of the release (its model card: global layers NVFP4 in 1x16 blocks without a global
+  scale, local layers BF16). The rings stay BF16 in every case. The codes of a row are stored in the order in which the
+  kernels feed them to the tensor cores ([`attention_k8v4/launch.h`](../../src/ops/glimmer/attention_k8v4/launch.h));
+  everything else moves whole pages.
 - A verification from frontier L writes up to L + 15 and may commit only L + 1. With rings of window + 15 positions
   every slot a rejected position overwrites held a position no later query sees, so the rings need no rollback; the
   global pages are rewritten from the frontier.
-- The global K/V costs 13 layers × 2 × 128 × 2 bytes = 6,656 bytes per token on each rank at `--tp 2`; the rings
-  do not grow with the context.
+- The global K/V costs 13 layers × 2 × 128 × 2 bytes = 6,656 bytes per token on each rank at `--tp 2`, or
+  13 × (132 + 72) = 2,652 in K8V4; the rings do not grow with the context.
 - The pool holds `--max-context` positions, or with several lanes the pages of `--kv-capacity` tokens; there
   `--kv-capacity auto` sizes it from the free memory after the weights. With the context cache the running requests
   share it with the kept conversations ([Context cache](#context-cache)); without it several lanes give a request all
@@ -202,6 +209,15 @@ Each rank owns a `KvState` ([`state/kv_state.h`](../../src/models/glimmer/state/
   startup line reports, with one state image of the context cache, 5.48 GiB of runtime and 1.89 GiB free per rank at
   the profile's 786,432 tokens; at the checkpoint's 1,048,576, 7.11 GiB of runtime and about 0.25 GiB free (the
   difference is the global pages, 262,144 × 6,656 bytes). The further images come out of the free memory.
+- `--kv-dtype k8v4` against BF16 K/V on the same engine, teacher-forced: at 128k tokens of context NLL +0.10 % (95 %
+  interval +0.03 to +0.17) over 30,410 positions of books, encyclopedia, code and the assistant's turns of agent
+  sessions, and on 13,174 of them mean KL 0.0020 and the same top token at 98.5 %; the retrieval of look-alike details
+  is in the [guide](../serving/capy-flash.md#on-muse-glimmer-15). The release's model card gives NVFP4 for the keys as
+  well: over nine such prompts that costs 2.0 points of the probability of the right answer (95 % interval 0.4 to 3.6),
+  and in the four whose answers were examined every lost code had become that of the other gate or of another city, so
+  the keys keep 8 bits. In the tool results of agent sessions, tokens the model never writes, BF16 K/V rounded to INT8
+  already gives KL 0.16: divergences there say nothing about a K/V format. The rings stay BF16 because the sliding
+  layers do not bear 4 bits: NVFP4 there as well takes the KL on short texts from 0.0044 to 0.046.
 
 ## Execution
 
@@ -214,7 +230,7 @@ Each rank owns a `KvState` ([`state/kv_state.h`](../../src/models/glimmer/state/
 | 1 | `rmsnorm(x, input_norm, 1e-5, unit_offset)` | h |
 | 2 | `linear(h, attention input parent, A16Only)` | rows q, k, v, gate |
 | 3 | `glimmer_qk_prep(q, k, positions, inv_freq or none, 3.87, 1e-5)` | q, k BF16 |
-| 4 | `glimmer_local_attention` (the layer's ring) or `glimmer_global_attention` (its pages), with the gate | a BF16 [2,048, C] |
+| 4 | `glimmer_local_attention` (the layer's ring) or `glimmer_global_attention` (its pages; `glimmer_global_attention_k8v4` on K8V4 pages), with the gate | a BF16 [2,048, C] |
 | 5 | `linear_row_parallel(a, attention/output)` and the exchange | y |
 | 6 | `rmsnorm(y, post_attention_norm, 1e-8, unit_offset)`, `residual_add` | x |
 | 7-8 | `rmsnorm(x, pre_ffn_norm, 1e-5, unit_offset)`, `linear(h, ffn input parent, decode_policy(AllowA4))` | gate, up |
@@ -226,6 +242,11 @@ Each rank owns a `KvState` ([`state/kv_state.h`](../../src/models/glimmer/state/
 - Prompt chunks (`--prefill-chunk`) run eagerly on one lane. A single-token decode replays one captured graph, and a
   decode step of B lanes runs as one forward of B rows with one captured graph per B, as does a round of drafts of B
   lanes ([Several rows](#several-rows)).
+- `glimmer_global_attention` runs a prompt call of up to 320 tokens with at least 32,768 visible keys
+  (`glimmer_query_bits_tokens`) as consecutive launches of 16 columns, which get the bits it gives a decode step. In
+  its kernel for wider calls a block takes 64 columns of two query heads and walks every key: with few columns most of
+  the GPU is idle, and up to about 500 of them take the time of 64. Where the chunks of a prompt end (after a resume,
+  with another `--prefill-chunk`) thus decides which of the two sets of bits, equal in precision, its last tokens take.
 - Steps 6 and 11 are one `glimmer_norm_residual_norm` each (the post norm, the add and the next norm).
 - At `--tp 2` a prompt chunk of at least 768 tokens runs in slices of about 1,024 columns (`prefill_slices`), issued
   block by block (the attention of every slice, the FFN of every slice, the next layer's attention, ...;
@@ -235,9 +256,10 @@ Each rank owns a `KvState` ([`state/kv_state.h`](../../src/models/glimmer/state/
   overlaps the other slices' compute with the bits of the chunk as one call. The exchange of 1,024 columns through the
   host takes longer than their FFN: with two slices the GPUs wait for it twice per layer, with the four of a chunk of
   4,096 never.
-- A chunk above 2,048 tokens runs whole only while no other lane is running and past the prompt's last image;
-  otherwise 2,048 at a time, so that the other lanes' steps come as often. The bits do not depend on it
-  (`prompt_call`).
+- A chunk above 2,048 tokens runs whole only while no other lane is running and in a prompt without images to read;
+  otherwise 2,048 at a time, so that the other lanes' steps come as often. The bits do not depend on the other lanes:
+  each call also carries the tokens of the chunk it is a piece of (`prompt_call`, `ForwardColumns::route_tokens`), by
+  which an Op with routes of different bits chooses one.
 - Rows past the vocabulary come out of the head as −inf. A greedy row takes the argmax of the FP32 logits on the GPU;
   a row with sampling or penalties is chosen by the host sampler
   ([`core/host_sampler.h`](../../src/core/host_sampler.h)), which draws at a temperature by adding to each kept token's
@@ -391,7 +413,8 @@ The leading block of a chat prompt is its system block: identity, tools, effort 
 ### Speculative decoding
 
 [`program/speculative/round.cpp`](../../src/models/glimmer/program/speculative/round.cpp) and
-[`draft/dflash2.cpp`](../../src/models/glimmer/draft/dflash2.cpp):
+[`draft/dflash2.cpp`](../../src/models/glimmer/draft/dflash2.cpp), over the
+[DFlash2 core](block-specs.md#5-the-block-drafters) shared with Inkling 2:
 
 - The forward writes the five target states of every committed column into the lane's pending features (of a prompt's
   only the 2,048 before the leading block's end and before the prompt's, all that a round or an image there reads); the drafter
@@ -417,7 +440,9 @@ The leading block of a chat prompt is its system block: identity, tools, effort 
   the drafter and however the tokens are divided into rounds.
 - On the global layers `glimmer_global_attention` reads each tile of 64 keys once for four adjacent columns of a row
   (`shared_split_kernel`), with the chunks, the order of sums and so the bits of the one-column kernel; one column
-  keeps that kernel.
+  keeps that kernel. On K8V4 pages up to eight columns share every batch of 128 decoded keys
+  ([`attention_k8v4/attention.cu`](../../src/ops/glimmer/attention_k8v4/attention.cu)); a query's bits do not depend on
+  the columns beside it there either.
 - [`program/drafter_context.h`](../../src/models/glimmer/program/drafter_context.h) knows which positions of its
   sequence every lane's drafter context and every state image hold: a row is drafted only when they end at its frontier
   and cover the drafter's window of 2,048 positions or start at the root. A conversation resumed without its context
@@ -641,7 +666,8 @@ is [`models/output_constraint.h`](../../src/models/output_constraint.h). What is
 - Embedding: the NVFP4 row decoded in FP32 with its global scale, normalized, one rounding to BF16.
 - qk-norm: in FP32, one rounding to BF16 after the 3.87; RoPE in FP32 from an `inv_freq` table computed on the host
   (`fl32(1 / fl32(θ^(2i/128)))`), one rounding.
-- Attention: FP32 logits and softmax, BF16 output; the gate with `sigmoid_mul`'s arithmetic.
+- Attention: FP32 logits and softmax, BF16 output; the gate with `sigmoid_mul`'s arithmetic. On K8V4 pages the scores
+  and the sums within 128 consecutive keys are FP16, FP32 beyond.
 - Image tower: every projection's bias in its FP32 accumulator, one rounding; the attention as the text's, FP32 inside.
 - Output head: FP32 accumulation, the multiplier and the softcap in FP32 in the epilogue (never folded into the
   divisor), FP32 logits.
@@ -695,20 +721,22 @@ First token: through the server with the profile and `--vision --vision-device 1
 
 - CPU tests: `ninfer_glimmer_config_test`, `ninfer_glimmer_shard_map_test`, `ninfer_glimmer_kv_state_test`,
   `ninfer_glimmer_rotary_test`, `ninfer_glimmer_dflash2_config_test`, `ninfer_glimmer_dflash2_shard_test`,
-  `ninfer_glimmer_effort_test`; with `NINFER_TEST_GLIMMER_TOKENIZER_DIR` (a checkpoint directory with its tokenizer,
+  `ninfer_glimmer_effort_test`, `ninfer_glimmer_lora_test`; with `NINFER_TEST_GLIMMER_TOKENIZER_DIR` (a checkpoint directory with its tokenizer,
   generation config and template) `ninfer_glimmer_frontend_test` and `ninfer_glimmer_frontend_contract_test`, against
   `tests/models/glimmer/frontend_fixture.json` (Hugging Face tokenizer and template, vLLM's parser; written by
   `tools/ref_gl/frontend_fixtures.py`). For images: `ninfer_glimmer_vision_processor_test` (grids of 20,000 sizes and
   the patch rows bit for bit) and the prompt ids in `ninfer_glimmer_frontend_contract_test`, against
   `vision_fixture.json` (`tools/ref_gl/vision_fixture.py`), and `ninfer_glimmer_vision_layout_test`, the tower's order
   and tables against `vision_layout_fixture.json` (`tools/ref_gl/vision_layout_fixture.py`).
-- Op tests: `ninfer_glimmer_attention_test`, `ninfer_glimmer_head_test` and the NVFP4 linear shapes, against FP64
-  oracles (`tests/ops/`).
+- Op tests: `ninfer_glimmer_attention_test`, `ninfer_glimmer_attention_k8v4_test`, `ninfer_glimmer_head_test` and the
+  NVFP4 linear shapes, against FP64 oracles (`tests/ops/`). The `..._k8v4_...` model tests run the decode graph and
+  prefix reuse on K8V4 pages.
 - GPU tests on artifacts (CMake cache paths; without them they skip): `NINFER_TEST_GLIMMER_SYNTH_ARTIFACT`, a synthetic
   8-layer checkpoint with the real widths and vocabulary converted with the same recipe, with
   `NINFER_TEST_GLIMMER_SYNTH_IDS` for the forward tests (tp 2 against tp 1, prefill blocks of 1, 7 and 16 and four
-  lanes against single-lane decode bit for bit, the decode graph against eager); `NINFER_TEST_GLIMMER_ARTIFACT`, the
-  released model, for loading, the decode graph, prefix reuse and the speculative rounds
+  lanes against single-lane decode bit for bit, the calls of a prompt beside other lanes against those of the lone
+  prompt bit for bit, the decode graph against eager); `NINFER_TEST_GLIMMER_ARTIFACT`, the released model, for loading,
+  the decode graph, prefix reuse and the speculative rounds
   (`ninfer_glimmer_spec_round_tp2_test`: the same tokens with and without the drafter at K = 1, 3, 7 and 15; with
   `--rows 2,3,4` those of rounds of several rows against each prompt alone without drafts). With
   `--spec auto`: `ninfer_glimmer_drafter_choice_test` (CPU: the costs and the choice on constructed sequences; with
@@ -725,6 +753,12 @@ First token: through the server with the profile and `--vision --vision-device 1
 - A change of the forward is checked against a CPU reference written from vLLM's modeling (teacher-forced logits on
   short and 8k-token prompts, compared with `ninfer_glimmer_tf_driver --mode score` and `tools/ref_q4/tf_compare.py`),
   and a change of the frontend through the server on the OpenAI and Anthropic endpoints, streaming and not.
+- A change of the LoRA path: `ninfer_linear_bf16_a16_test` holds the factors' shapes against FP64; with the synthetic
+  adapter (`tools/ref_gl/synthetic.py --kind gls-8l-lora`, `NINFER_TEST_GLIMMER_SYNTH_LORA`) the
+  `ninfer_glimmer_forward_lora_*` tests repeat the forward's checks (tp 2 against tp 1, then bit for bit across widths,
+  slices and graphs) and check that each operand's adapter reaches the logits on every route, and
+  `ref_dump.py --lora PEFT_DIR` against `ninfer_glimmer_tf_driver --mode score --lora FILE` compares every layer and
+  the logits with a reference that reads the PEFT files itself (`tools/ref_gl/gate_a.py`).
 - No change of this family may change the kernels or files of another family.
 
 ## Where things are
@@ -733,10 +767,11 @@ First token: through the server with the profile and `--vision --vision-device 1
 |---|---|
 | Config and component recognition | `src/models/glimmer/config.{h,cpp}`, `draft/config.{h,cpp}` |
 | Logical names, bindings, sharding, loading | `src/models/glimmer/weights.h`, `load/` |
+| LoRA adapter: file checks, scaling, sharding | `src/models/glimmer/load/lora.{h,cpp}`; converter `tools/convert/glimmer_lora.py` |
 | Per-rank state | `src/models/glimmer/state/` |
 | Forward | `src/models/glimmer/execution/` |
 | Program, lanes, rounds | `src/models/glimmer/program/` |
-| Drafter | `src/models/glimmer/draft/` |
+| Drafter | `src/models/glimmer/draft/`; common: `src/models/drafters/` |
 | Frontend (tokenizer, template, parser, image processor) | `src/models/glimmer/frontend/` |
 | Image tower | `src/models/glimmer/vision_config.h`, `vision_layout.{h,cpp}`, `load/vision.cpp`, `execution/vision.{h,cpp}`; common: `src/models/vision/` |
 | Instance and Engine start; chat format and efforts | `src/models/glimmer/instance.{h,cpp}`, `chat_format.h` |

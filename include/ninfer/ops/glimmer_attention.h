@@ -75,7 +75,7 @@ void glimmer_qk_prep(const Tensor& q_in, const Tensor& k_in, const Tensor& posit
 
 /**
  * Cyclic BF16 K/V of one layer: absolute position x lives at slot x mod capacity. `arrivals` is
- * the caller's I32 coordination state of calls with T <= 16 (see the Ops): zero before a call,
+ * the caller's I32 coordination state of calls with per-query bits (see the Ops): zero before one,
  * zero again after it; calls sharing it run in stream order.
  */
 struct GlimmerRingView {
@@ -169,11 +169,24 @@ struct GlimmerPagedView {
     Tensor arrivals;     // I32 [n], contiguous
 };
 
-/** Host promise on the batch maximum of p + 1, as CausalAttentionExecutionEnvelope. */
+/**
+ * Host promise on the batch maximum of p + 1, as CausalAttentionExecutionEnvelope. `route_tokens`:
+ * when a call with T > 16 is a piece of a longer one whose bits it must give, the T of that one (0:
+ * the call's own). An Op whose calls take routes with bits of their own by T chooses by it.
+ */
 struct GlimmerAttentionEnvelope {
     std::uint32_t min_visible_keys = 0;
     std::uint32_t max_visible_keys = 0;
+    std::uint32_t route_tokens     = 0;
 };
+
+/**
+ * The most tokens per row of a glimmer_global_attention call with per-query bits (the bits of
+ * one-token calls), by the envelope's max_visible_keys; longer calls have bits of their own.
+ */
+[[nodiscard]] constexpr std::int32_t glimmer_query_bits_tokens(std::uint32_t max_visible_keys) {
+    return max_visible_keys >= 32768 ? 320 : 16;
+}
 
 /**
  * Op: causal grouped-query softmax attention over page-major BF16 paged K/V, optional
@@ -188,7 +201,8 @@ struct GlimmerAttentionEnvelope {
  *   q, out, k, v, gate and positions as glimmer_local_attention; kv_table_rows device I32 [B],
  *   contiguous. cache.k_pages and cache.v_pages BF16 [D, 64, Hkv, pages] with contiguous head
  *   vectors and 16-byte aligned rows; cache.block_tables I32 [logical pages, rows]. With
- *   T <= 16, cache.arrivals as ring.arrivals of glimmer_local_attention.
+ *   per-query bits (Numeric), cache.arrivals I32 with at least min(T, 16) * B * Hkv elements,
+ *   contiguous, all zero.
  *
  * Supported domain:
  *   D = 128; (Hq, Hkv) in {(16, 1), (32, 2)}; 1 <= envelope.min_visible_keys <=
@@ -196,14 +210,17 @@ struct GlimmerAttentionEnvelope {
  *   scale finite and > 0. Base addresses and strides of k, v and gate are 16-byte aligned.
  *
  * Numeric:
- *   As glimmer_local_attention, bits by call extent included.
+ *   As glimmer_local_attention, but the calls that give each query the same bits whatever the
+ *   call's T, B or block boundaries are those of up to n tokens per row, n =
+ *   glimmer_query_bits_tokens(envelope.max_visible_keys), except the pieces with T > 16 of a call
+ *   of more (envelope.route_tokens > n), which have its bits.
  *
  * Effects:
  *   out is completely overwritten. Every position L_b .. L_b + T - 1 is written through table row
  *   kv_table_rows[b]; the attention observes the written rows. No other page byte is written and
- *   no page byte beyond the visible rows is read. With T <= 16, cache.arrivals is all zero again
- *   when the call completes. Inputs are unchanged. Inputs, out, page planes, tables, arrivals and
- *   workspace are pairwise non-overlapping. The caller guarantees that rows
+ *   no page byte beyond the visible rows is read. cache.arrivals is all zero again when a call
+ *   with per-query bits completes. Inputs are unchanged. Inputs, out, page planes, tables,
+ *   arrivals and workspace are pairwise non-overlapping. The caller guarantees that rows
  *   0 .. L_b - 1 are populated, that the pages of the written positions are mapped, that batch
  *   rows use distinct table rows, and that max_b(p + 1) over the call lies within the envelope.
  *

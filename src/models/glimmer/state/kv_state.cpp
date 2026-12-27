@@ -21,13 +21,47 @@ std::int32_t extent(std::uint64_t value, const char* what) {
     return static_cast<std::int32_t>(value);
 }
 
+// The elements of a position and KV head in the planes of a K8V4 page: U8, FP16, U8, U8.
+struct K8v4Row {
+    std::int32_t k_codes = 0, k_scales = 0, v_codes = 0, v_scales = 0;
+
+    [[nodiscard]] std::size_t bytes() const {
+        return std::size_t(k_codes) + 2U * std::size_t(k_scales) + std::size_t(v_codes) +
+               std::size_t(v_scales);
+    }
+};
+
+K8v4Row k8v4_row(std::int32_t head_dim) {
+    static_assert(ops::kGlimmerK8v4KeyGroup % ops::kGlimmerK8v4ValueGroup == 0);
+    if (head_dim % ops::kGlimmerK8v4KeyGroup != 0) {
+        throw std::invalid_argument("Glimmer KV state: K8V4 needs whole groups of a head");
+    }
+    return {.k_codes  = head_dim,
+            .k_scales = head_dim / ops::kGlimmerK8v4KeyGroup,
+            .v_codes  = head_dim / 2,
+            .v_scales = head_dim / ops::kGlimmerK8v4ValueGroup};
+}
+
 } // namespace
+
+std::size_t global_page_bytes(const TextConfig& config, KvCacheStorage storage) {
+    if (!kv_state_stores(storage)) {
+        throw std::invalid_argument("Glimmer KV state: unsupported storage of the global layers");
+    }
+    const std::int32_t D  = extent(config.head_dim, "head dimension");
+    const std::size_t row = storage == kKvStateK8v4 ? k8v4_row(D).bytes() : std::size_t(D) * 4;
+    return row * std::size_t(kKvStatePageTokens) * config.num_key_value_heads *
+           config.layers_of(LayerKind::Global);
+}
 
 KvStateLayout plan_kv_state(LayoutBuilder& builder, const TextConfig& config,
                             std::uint32_t max_context, std::uint32_t lanes,
-                            std::uint32_t pool_pages) {
+                            std::uint32_t pool_pages, KvCacheStorage storage) {
     if (max_context == 0 || config.layer_types.empty() || lanes == 0) {
         throw std::invalid_argument("Glimmer KV state needs layers, a context and a lane");
+    }
+    if (!kv_state_stores(storage)) {
+        throw std::invalid_argument("Glimmer KV state: unsupported storage of the global layers");
     }
     const std::size_t layers = config.layer_types.size();
     KvStateLayout out;
@@ -35,6 +69,7 @@ KvStateLayout plan_kv_state(LayoutBuilder& builder, const TextConfig& config,
     out.lanes       = lanes;
     out.pages       = (max_context + kKvStatePageTokens - 1) / kKvStatePageTokens;
     out.pool_pages  = pool_pages;
+    out.storage     = storage;
     out.kinds       = config.layer_types;
     out.index.assign(layers, 0);
     std::uint32_t locals = 0, globals = 0;
@@ -53,10 +88,20 @@ KvStateLayout plan_kv_state(LayoutBuilder& builder, const TextConfig& config,
     }
     for (std::uint32_t g = 0; g < globals; ++g) {
         const std::string label = "Glimmer global layer " + std::to_string(g);
-        out.global_k.push_back(builder.add_tensor(DType::BF16, {D, kKvStatePageTokens, Hkv, PL},
-                                                  kAlign, label + " K pages"));
-        out.global_v.push_back(builder.add_tensor(DType::BF16, {D, kKvStatePageTokens, Hkv, PL},
-                                                  kAlign, label + " V pages"));
+        const auto plane        = [&](DType dtype, std::int32_t row, const char* what) {
+            return builder.add_tensor(dtype, {row, kKvStatePageTokens, Hkv, PL}, kAlign,
+                                             label + what);
+        };
+        if (storage == kKvStateK8v4) {
+            const K8v4Row row = k8v4_row(D);
+            out.global_k.push_back(plane(DType::U8, row.k_codes, " K codes"));
+            out.global_k_scales.push_back(plane(DType::FP16, row.k_scales, " K scales"));
+            out.global_v.push_back(plane(DType::U8, row.v_codes, " V codes"));
+            out.global_v_scales.push_back(plane(DType::U8, row.v_scales, " V scales"));
+        } else {
+            out.global_k.push_back(plane(DType::BF16, D, " K pages"));
+            out.global_v.push_back(plane(DType::BF16, D, " V pages"));
+        }
     }
     out.table = builder.add_tensor(DType::I32, {P, L}, kAlign, "Glimmer block table");
     out.row   = builder.add_tensor(DType::I32, {L}, kAlign, "Glimmer batch rows");
@@ -88,8 +133,9 @@ std::vector<ByteRange> lane_rings(const KvStateLayout& layout, std::uint32_t lan
 }
 
 std::vector<ByteRange> page_ranges(const KvStateLayout& layout, std::uint32_t page) {
+    const bool scaled = !layout.global_k_scales.empty();
     std::vector<ByteRange> out;
-    out.reserve(2U * layout.global_k.size());
+    out.reserve((scaled ? 4U : 2U) * layout.global_k.size());
     const auto add = [&](const TensorRegion& plane) {
         const auto pages = std::uint32_t(plane.shape[3]);
         if (page >= pages) { throw std::logic_error("Glimmer KV state has no such page"); }
@@ -98,7 +144,9 @@ std::vector<ByteRange> page_ranges(const KvStateLayout& layout, std::uint32_t pa
     };
     for (std::size_t layer = 0; layer < layout.global_k.size(); ++layer) {
         add(layout.global_k[layer]);
+        if (scaled) { add(layout.global_k_scales[layer]); }
         add(layout.global_v[layer]);
+        if (scaled) { add(layout.global_v_scales[layer]); }
     }
     return out;
 }
@@ -165,12 +213,26 @@ ops::GlimmerRingView KvState::ring(std::uint32_t layer) const {
 }
 
 ops::GlimmerPagedView KvState::pages(std::uint32_t layer) const {
-    if (!global(layer)) { throw std::logic_error("Glimmer KV state: a local layer has no pages"); }
+    if (!global(layer) || layout_.storage != KvCacheStorage::BFloat16) {
+        throw std::logic_error("Glimmer KV state: the layer has no BF16 pages");
+    }
     const std::uint32_t g = layout_.index[layer];
     return {.k_pages      = layout_.global_k.at(g).bind(backing_),
             .v_pages      = layout_.global_v.at(g).bind(backing_),
             .block_tables = table_,
             .arrivals     = arrivals_};
+}
+
+ops::GlimmerK8v4PagedView KvState::k8v4_pages(std::uint32_t layer) const {
+    if (!global(layer) || layout_.storage != kKvStateK8v4) {
+        throw std::logic_error("Glimmer KV state: the layer has no K8V4 pages");
+    }
+    const std::uint32_t g = layout_.index[layer];
+    return {.k_codes      = layout_.global_k.at(g).bind(backing_),
+            .k_scales     = layout_.global_k_scales.at(g).bind(backing_),
+            .v_codes      = layout_.global_v.at(g).bind(backing_),
+            .v_scales     = layout_.global_v_scales.at(g).bind(backing_),
+            .block_tables = table_};
 }
 
 } // namespace ninfer::models::glimmer

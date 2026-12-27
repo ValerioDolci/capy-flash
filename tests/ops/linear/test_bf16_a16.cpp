@@ -317,6 +317,32 @@ int run_qwen4_linear() {
     return failures;
 }
 
+// The factors A [R, K] and B [N, R] of LoRA adapters on Muse Glimmer 1.5 (docs/maintainer/
+// glimmer-lora.md): the narrowest stack (R 8) and the widest of each operand at rank 64, for one
+// device and for the halves of two. No registered shape: the generic route, on both sides of its
+// cut at 16 columns.
+int run_lora_linear() {
+    struct Shape {
+        std::int32_t n, k;
+        std::uint32_t seed;
+    };
+
+    constexpr Shape kShapes[]{{8, 6656, 461U},    {256, 6656, 463U}, {4352, 8, 465U},
+                              {4352, 256, 467U},  {8, 2048, 469U},   {64, 2048, 471U},
+                              {6656, 8, 473U},    {6656, 64, 475U},  {128, 6656, 477U},
+                              {19968, 128, 479U}, {64, 9984, 481U},  {8704, 256, 483U},
+                              {64, 4096, 485U},   {64, 19968, 487U}, {39936, 128, 489U}};
+    int failures = 0;
+    for (const Shape& shape : kShapes) {
+        DeviceWeight weight(make_patterned(shape.n, shape.k, shape.seed));
+        for (int tokens : {1, 2, 7, 8, 9, 15, 16, 17, 33, 512, 1024, 4096}) {
+            failures += run_bf16_linear_case(weight, tokens);
+        }
+        for (int tokens : {1, 4, 16}) { failures += run_bf16_linear_case(weight, tokens, true); }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -326,7 +352,7 @@ int main() {
     }
 
     try {
-        const int failures = run_bf16_linear() + run_qwen4_linear();
+        const int failures = run_bf16_linear() + run_qwen4_linear() + run_lora_linear();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " BF16_A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

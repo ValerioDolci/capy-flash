@@ -299,6 +299,8 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                          &state.text_cache, &state.mtp_cache, tp);
         card.set_forward_runtime(state.execution.qwen4);
         const MtpRoundView round = slice_mtp_frame(frame, batch_size, width, drafts);
+        card.set_index_ring_slots(round.state_destinations,
+                                  peer ? peer->state_destinations : Tensor{});
         {
             Tensor verify_ids       = round.verify_ids;
             Tensor target_positions = round.target_positions;

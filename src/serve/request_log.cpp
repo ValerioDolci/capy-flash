@@ -589,6 +589,11 @@ std::string format_server_start_json(
                    {"max_shared_prefixes", cache.max_shared_prefixes.value()},
                    {"max_long_anchors_per_continuation",
                     cache.max_long_anchors_per_continuation.value()}}}};
+    if (load.lora) {
+        record["engine"]["lora"] = Json{{"name", load.lora->name},
+                                        {"path", load.lora->path.string()},
+                                        {"scale", load.lora->scale}};
+    }
     record["sampling_defaults"] =
         Json{{"thinking", preset_json(sampling_defaults.thinking)},
              {"non_thinking", preset_json(sampling_defaults.non_thinking)},

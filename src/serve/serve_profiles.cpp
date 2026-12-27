@@ -187,7 +187,7 @@ const std::vector<ServeProfile>& serve_profiles() {
           "--prefill-chunk",
           "auto"}},
         // Muse Glimmer 1.5 on two 16 GB GPUs (the family's only placement for the released
-        // model): BF16 KV, the one format it keeps; one request at a time, so the device context
+        // model): BF16 KV; one request at a time, so the device context
         // cache stays on; the token embedding and the drafter's codebooks in pinned host memory,
         // which leaves their VRAM to the KV. With the artifact's DFlash2 drafter, a round or an
         // ordinary step, chosen for every step (the rounds stop paying at long contexts), and in a

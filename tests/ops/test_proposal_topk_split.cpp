@@ -10,7 +10,9 @@
 //      the decode column counts of K=7 at C=1..4 and at the other routes' boundaries, eagerly
 //      (staged copies) and replayed from one two-device graph through the mailbox;
 //   2. the merge on planted keys: equal scores across and inside the ranks (the lower global id
-//      wins), -0 against +0, the maximum in either rank, and the INT_MAX sentinel.
+//      wins), -0 against +0, the maximum in either rank, and the INT_MAX sentinel;
+//   3. the merge of anything but digits, as an exchange that timed out may leave: ids inside the
+//      vocabulary.
 //
 // The patterned Q4 fixture repeats row classes, so equal scores across the blocks occur and case 1
 // exercises the id tie-break through the exchange. Every case needs two CUDA devices; the suite
@@ -138,7 +140,8 @@ void issue_exchange(const ExecutionContext& ec, const ops::PeerEvents& events, S
     }
     ops::allreduce_sum(b.candidates_t, b.staging_t, ec, events);
     set_device(ec, 0);
-    ops::topk_split_merge(b.candidates_t[0], b.merged_ids_t, b.merged_scores_t, ec.dev[0]->stream);
+    ops::topk_split_merge(b.candidates_t[0], kValidRows, b.merged_ids_t, b.merged_scores_t,
+                          ec.dev[0]->stream);
 }
 
 int verify_result(const std::string& label, const SplitBuffers::Result& got,
@@ -365,6 +368,31 @@ int run_planted(const ExecutionContext& ec, ops::PeerMailbox& mailbox) {
         });
 }
 
+// Every BF16 bit pattern in place of the digits: the ids stay inside the vocabulary.
+int run_no_digits(const ExecutionContext& ec) {
+    constexpr std::int32_t kColumns = 256;
+    std::vector<std::uint16_t> words(std::size_t{ops::kTopKSplitCandidateRows} * kColumns);
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        words[i] = static_cast<std::uint16_t>((i * 2654435761U) >> 16);
+    }
+    SplitBuffers b(ec, kColumns);
+    set_device(ec, 0);
+    cuda_check(
+        cudaMemcpy(b.candidates_t[0].data, words.data(), words.size() * 2, cudaMemcpyHostToDevice),
+        "no digits upload");
+    retire_staging(ec);
+    set_device(ec, 0);
+    ops::topk_split_merge(b.candidates_t[0], kValidRows, b.merged_ids_t, b.merged_scores_t,
+                          ec.dev[0]->stream);
+    synchronize_both(ec);
+    const auto got    = b.merged(ec, kColumns).ids;
+    const auto beyond = std::count_if(got.begin(), got.end(),
+                                      [](std::int32_t id) { return id < 0 || id >= kValidRows; });
+    if (beyond != 0) { std::cerr << "no digits: " << beyond << " ids outside the vocabulary\n"; }
+    std::cout << (beyond != 0 ? "FAIL" : "OK") << " no digits\n";
+    return (beyond != 0 ? 1 : 0) + b.verify_guards(ec, "no digits");
+}
+
 int verify_registry() {
     try {
         if (ops::linear_topk_split_workspace_capacity_bytes(kQType, kHalf, kHidden, 1, 128) == 0) {
@@ -408,6 +436,7 @@ int main() {
                   << '\n';
         ops::PeerMailbox mailbox(ec, 48 * ops::kTopKSplitCandidateRows * 2);
         failures += run_planted(ec, mailbox);
+        failures += run_no_digits(ec);
         failures += run_head(ec, mailbox);
     } catch (const std::exception& error) {
         std::cerr << "proposal top-k split: " << error.what() << '\n';

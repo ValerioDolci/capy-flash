@@ -82,6 +82,7 @@ dflash_peer_prefill_sink(DFlashPeerDrafter& peer, qwen3_5::DFlashPrefillIngress*
 // lists, and rank 0 writes the complete top sixteen, in linear_topk's order and encoding, to `ids`
 // I32 [16,M] and `scores` FP32 [16,M]. Each block row equals the whole head's row bit for bit and
 // the keys carry global token ids, so the result equals ops::linear_topk over the whole head.
+// `public_token_count` bounds those ids (ops::topk_split_merge).
 //
 // With `broadcast` only rank 0 holds the hidden (the drafter runs on rank 0 alone): rank 1's
 // `hidden[1]` is overwritten with rank 0's through one more allreduce_sum against zeros, whose
@@ -93,7 +94,7 @@ dflash_peer_prefill_sink(DFlashPeerDrafter& peer, qwen3_5::DFlashPrefillIngress*
 // selector on rank 1.
 void dflash2_candidates_split(const std::array<Tensor, 2>& hidden,
                               const std::array<const ProposalParameters*, 2>& head, bool broadcast,
-                              Tensor& ids, Tensor& scores,
+                              std::int32_t public_token_count, Tensor& ids, Tensor& scores,
                               const std::array<WorkspaceArena*, 2>& workspace,
                               const ExecutionContext& execution, const ops::PeerEvents& events,
                               Tensor* peer_ids = nullptr, Tensor* peer_scores = nullptr);

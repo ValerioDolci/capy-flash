@@ -196,7 +196,7 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 |---|---|---:|
 | `--max-context N` | per-sequence logical context ceiling | `2048` |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory; omitted means `--max-context` | `2048` |
-| `--vram-headroom-mib N` | VRAM in MiB that `--kv-capacity auto` leaves free after sizing the KV pool, at least the startup margin (24 MiB on the Qwen models); requires `auto` | `1024` |
+| `--vram-headroom-mib N` | VRAM in MiB that `--kv-capacity auto` leaves free after sizing the KV pool, at least the startup margin (24 MiB on the Qwen models, and on Muse Glimmer 1.5 and Inkling 2 Mini without a drafter); requires `auto` | `1024` |
 | `--prefill-chunk N` | positive text-prefill chunk, in multiples of 128 | `1024` |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | CUDA device index | `0` |
@@ -329,7 +329,7 @@ with the recurrent state mirrored on both); its candidate selector sits on rank 
 rank 0 with `NINFER_TP_SELECTOR=primary` or when Vision is on rank 1. It requires `--lm-head-draft`,
 since the full output head is split by vocabulary across the ranks; a drafter with full-attention
 layers is not supported.
-The `fp8` and `k8v4` KV types are rejected at startup. `ninfer-perplexity` takes the same `--tp 2 --devices A,B` ([Perplexity](perplexity.md#two-gpus)).
+The `fp8` and `k8v4` KV types are rejected at startup on the Qwen models. `ninfer-perplexity` takes the same `--tp 2 --devices A,B` ([Perplexity](perplexity.md#two-gpus)).
 The split attention and Gated DeltaNet projections take FP8 or NVFP4 weights and the split MLP
 FP8 or NVFP4, so both the official mixed artifact (FP8 attention and GDN, NVFP4 MLP) and an
 all-NVFP4 recipe run at `--tp 2`; the MTP head splits only in Q8, as the official recipes store it.

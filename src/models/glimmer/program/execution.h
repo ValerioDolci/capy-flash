@@ -132,12 +132,13 @@ public:
     // tokens' Vision chunk (PrefillSession::prepare_chunk), the rows of its image among the tokens
     // take the image's merged embeddings. `drafted_at` is the next frontier, at or after these
     // tokens' end, where the lane may be drafted or an image of it taken: the drafter is fed only
-    // the window of positions it reads there (0: every token).
+    // the window of positions it reads there (0: every token). `route_tokens` as
+    // exec::ForwardColumns.
     [[nodiscard]] virtual std::optional<TokenId>
     prefill(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
             const ResolvedSamplingParameters* select, const vision::Chunk* vision = nullptr,
             runtime::RowConstraint* constraint = nullptr, PromptEnd* end = nullptr,
-            std::uint32_t drafted_at = 0) = 0;
+            std::uint32_t drafted_at = 0, std::uint32_t route_tokens = 0) = 0;
     // The token prefill() returns, with `select` and `constraint`, after the prompt that left
     // `end`. No lane changes.
     [[nodiscard]] virtual TokenId choose(const PromptEnd& end,

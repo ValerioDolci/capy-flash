@@ -1,5 +1,6 @@
 #include "ninfer/engine.h"
 
+#include "artifact/reader.h"
 #include "core/device.h"
 #include "core/device_scope.h"
 #include "core/nvtx.h"
@@ -135,7 +136,13 @@ public:
         : options(runtime::normalize_engine_options(std::move(engine_options))),
           execution(initialize_execution(options, peer_access)) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
-        family              = models::family_of(options.artifact_path).start(options, execution);
+        const models::ModelFamily& model_family = models::family_of(options.artifact_path);
+        if (!options.lora.path.empty() && !model_family.lora) {
+            // An artifact that does not open is reported as that, not as a model without LoRA.
+            (void)artifact::Reader(options.artifact_path);
+            throw std::invalid_argument("--lora: this model takes no LoRA adapter");
+        }
+        family              = model_family.start(options, execution);
         load                = family->load_summary();
         load.cuda_sync_mode = execution.primary().sync_mode();
         load.peer_access    = peer_access;

@@ -100,11 +100,14 @@ struct ForwardColumns {
     std::int32_t destination_slot   = 0;
     const Tensor* source_slots      = nullptr; // I32 [B]
     const Tensor* destination_slots = nullptr; // I32 [B]
-    std::int32_t first_position     = 0;       // absolute position of column 0 (taps)
+    // QSA, decode: I32 [B], each lane's state destination, whose index record rings the call
+    // appends to (a prefill call: destination_slot).
+    const Tensor* ring_slots    = nullptr;
+    std::int32_t first_position = 0; // absolute position of column 0 (taps)
     // Speculative verification (W = K+1 columns per lane): GDN writes ReplaySSM records instead
     // of advancing its state and PLE copies its convolution inputs to ForwardRuntime::ple_record;
-    // the commit folds the accepted prefix. QSA K/V and index planes are appended in place and
-    // rejected columns are overwritten by the next round (position-ordered re-append).
+    // the commit folds the accepted prefix. QSA K/V, block keys and record rings are appended in
+    // place and rejected columns are overwritten by the next round (position-ordered re-append).
     const GdnReplayRecords* replay_records = nullptr;
     // Dense full attention (a model without QSA): the causal envelope of the call's keys (required
     // when executing). Planning sizes its scratch with {1, max_visible} and the KV storage.
@@ -116,7 +119,9 @@ struct ForwardColumns {
 };
 
 struct ForwardState {
-    const PagedKVCache* kv           = nullptr;
+    const PagedKVCache* kv = nullptr;
+    // QSA: the index record rings of kv's layers, BF16 [words, positions, layers, slots].
+    Tensor index_rings;
     LinearAttentionStatePool* linear = nullptr;
     const ForwardRuntime* runtime    = nullptr;
 };
@@ -233,7 +238,8 @@ public:
     void head(const HyperConnectionParameters& hc, const Tensor& wide, Tensor& x);
 
     // MTP layer (docs/maintainer/qwen4-exp-model.md#mtp) over T columns, with this forward's
-    // state bound to the MTP KV cache (layer 0, QSA index planes) and the MTP expert backend:
+    // state bound to the MTP KV cache (layer 0, its QSA block keys and record rings) and the MTP
+    // expert backend:
     //   e   = embedding_projection . offset_rmsnorm(embed(ids), embedding_norm)
     //   h   = offset_rmsnorm(hidden, hidden_norm)                 (one RMS over S*H)
     //   R'  = [hidden_projection . h_s + e for each stream s]
@@ -409,6 +415,9 @@ private:
     // while the branch runs).
     [[nodiscard]] bool can_branch(std::initializer_list<const LinearParameters*> linears) const;
 
+    // Rank r's side stream, ordered after the work issued so far on its main stream.
+    [[nodiscard]] cudaStream_t follow_main(int r);
+
     // Forks rank r's side stream after the work issued so far on its main stream, and returns it.
     [[nodiscard]] cudaStream_t fork_branch(int r);
 
@@ -424,8 +433,13 @@ private:
     // join_preloads().
     void preload(int r, const LinearParameters& p);
 
-    // The main streams wait for preloads no branch was issued after: a captured forward leaves no
-    // side work unjoined.
+    // Rank r's side stream prefetches the next layer's hint, if hc_block() left one here instead of
+    // staging it for the MoE exchange (ops::l2_prefetch): behind the routed experts, so while the
+    // main stream still adds the shared expert and before the exchange starts. Joined as preload().
+    void prefetch_next_layer(int r);
+
+    // The main streams wait for preloads and prefetches no branch was issued after: a captured
+    // forward leaves no side work unjoined.
     void join_preloads();
 
     // ---- Closing projections and the tp 2 exchanges (text_forward/projection.h) ----------------
@@ -495,7 +509,8 @@ private:
 
     // The hyper-connection block's decode L2 prefetch (graph decode at tp 2; residual.h):
     // the mixer exchange prefetches the layer's router (and shared gate|up on its owner rank), the
-    // MoE exchange the next layer's HC mixer and mixer input, and rank 0, while it waits for the
+    // MoE exchange the next layer's HC mixer and mixer input (from the side stream just before it
+    // where the forward can branch: prefetch_next_layer()), and rank 0, while it waits for the
     // host's experts, the same for itself.
     [[nodiscard]] std::size_t hc_exchange_bytes() const;
     [[nodiscard]] std::size_t hc_exchange_prefetch() const;
@@ -580,8 +595,8 @@ private:
 
     // ---- QSA (text_forward/qsa.h) --------------------------------------------------------------
     // Gated attention over the indexer's selection. Each rank: its query/KV heads, the replicated
-    // indexer (identical selection on both ranks). `y` null: append K/V and the index records only
-    // (MTP prompt columns).
+    // indexer (identical selection on both ranks). `y` null: append K/V and the index only (MTP
+    // prompt columns).
     void qsa(std::size_t layer, const RankTensors& x, RankTensors* y, std::uint32_t kv_layer,
              const RankTensors& staging);
 
@@ -601,6 +616,8 @@ private:
 
     // Rank r's column operands (positions, valid counts) shaped for the QSA Ops.
     [[nodiscard]] QsaColumns qsa_columns(int r) const;
+    // The index record rings of the call's lanes at attention layer `kv_layer`.
+    [[nodiscard]] ops::QsaRecordRings qsa_rings(int r, std::uint32_t kv_layer) const;
 
     // Allocates one call's operands on every rank (`attend` false: append only).
     QsaBuffers qsa_buffers(std::size_t layer, bool attend);
@@ -769,8 +786,10 @@ private:
     std::array<const Qwen4MtpParameters*, 2> mtp_{};
     // Ranks whose side stream holds a branch the main stream has not joined yet.
     std::array<bool, 2> branched_{};
-    // Ranks whose side stream ends in a preload.
+    // Ranks whose side stream ends in a preload or a prefetch.
     std::array<bool, 2> preloading_{};
+    // Per rank, what prefetch_next_layer() has to issue.
+    std::array<ExchangePrefetch, 2> next_layer_{};
     int width_ = 1;
     ForwardCollectives tp_;
     std::int32_t first_ = 1;

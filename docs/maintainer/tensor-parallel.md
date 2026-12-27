@@ -245,13 +245,19 @@ Two more transfers use the mailbox in a captured round, both one-sided for the d
 - **Messages** (`ops::peer_send`): up to four ranges of together 1 KiB, such as accepted counts,
   anchors or token ids, go from one rank to the other in a kernel of a few microseconds per device
   where a copy takes ~15 µs whatever its size. The receiver publishes zeros, so a message is an
-  exchange like the others: it takes the next ordinary slot and keeps the slot-reuse argument. Outside
-  a capture, or on the copies, each range is one pull behind `inputs_ready(source)`.
+  exchange like the others: it takes the next ordinary slot and keeps the slot-reuse argument. Its
+  words are indices that later kernels address memory with, so a receiver that gave up writes zeros;
+  so does one that finds the hang word set after reading its slot, because a rank that gave up runs
+  on and writes over slots its late peer has yet to read. Outside a capture, or on the copies, each
+  range is one pull behind `inputs_ready(source)`.
 - **Gather lanes** (`ops::concat_rows_rank0`): rank 1's half of the logits. Every block of rank 1
   publishes 16 KiB and their epoch; a block of rank 0 polls that epoch, reads the 16 KiB and writes
-  them at their place in the logits, while later blocks of rank 1 still publish. Rank 0 publishes nothing, so rank 1's stream waits
-  on `pull_done(0)` before the lanes are written again. The lanes are a pinned slab of their own, `V/2 × (K+1) × C`
-  BF16, that the Program reserves before the first capture (`PeerMailbox::reserve_gather`).
+  them at their place in the logits, while later blocks of rank 1 still publish. Rows that never
+  arrive are zeros. Rank 0 publishes nothing back, so something else must order its read before the
+  lanes are written again. Any later exchange does: rank 1 leaves it on a flag that rank 0 released
+  after the read. Only a gather with no exchange since the last one makes rank 1's stream wait on
+  `pull_done(0)`. The lanes are a pinned slab of their own, `V/2 × (K+1) × C` BF16, that the Program
+  reserves before the first capture (`PeerMailbox::reserve_gather`).
 
 An exchange goes through address translations that the hardware keeps for about a hundred pages, so
 the size of a slab decides the pages it needs. Median round times on two RTX 5070 Ti, by server start:
@@ -355,7 +361,9 @@ mailbox's addresses, and then takes one step down. The loop then captures everyt
 
 Step 2 creates a **new** mailbox and sets `TpExecution::staged_draft_collectives`. The MTP or DFlash2
 round then opens a `PeerEvents::StagedScope` around its draft phase, so the verification's all-reduces
-keep the mailbox while the draft phase's are captured on the copies. `NINFER_TP_MAILBOX_FAULT=draft` sets the
+keep the mailbox while the draft phase's are captured on the copies. The logits and the acceptance
+between the two are copies as well (the new mailbox reserves no gather lanes): no exchange follows
+the first transfer one rank has to wait for (§5, the WSL2 case). `NINFER_TP_MAILBOX_FAULT=draft` sets the
 hang word at `prepare_graphs`' synchronizations while the MTP draft phase is on the mailbox, and
 `=any` whenever a mailbox is attached. Both are test aids for hardware where no exchange hangs.
 
@@ -413,6 +421,7 @@ Only figures already recorded, with their scope:
 | mailbox ~41 µs vs staged ~277 µs per 10 KiB reduction, graph replay | 2× RTX 5060 Ti, Windows 11 WDDM, no P2P, original kernel | development measurements |
 | copies cost ~220 µs per hop instead of ~17; decode without `--spec` 60 tok/s on the mailbox vs 22.5 on copies; MTP3 49 tok/s on copies everywhere | WSL2, 2× RTX 5070 Ti, reported in issue #1 | [README](../../README.md) |
 | MTP3 decode 102.3 tok/s at step 1, 101.1 at step 2, 97.1 with `--no-tp-mailbox`; plain decode 69.1 vs 59.8 on copies; identical output text on every transport | 2× RTX 5070 Ti, native Linux, QUASAR-QAT artifact, 400-token greedy generation, 3 runs, 2026-09-26 | development measurements, not otherwise published |
+| the steps since v0.21.0: Qwen4-35B-A3B (`--draft-tokens 2`) 567 tok/s at step 1, 546 at step 2 (557 in v0.20.0, whose logits and acceptance stayed on the mailbox there); 27B (`--draft-tokens 3`) 257 at step 1; step 1 unchanged from v0.20.0 on both; identical output text throughout | 2× RTX 5070 Ti, native Linux, full clocks, INT8 K/V (35B), greedy answers of 448 and 227 tokens, old/new/new/old, 2026-12-27 | development measurements |
 
 ## 5. CUDA Graphs across two devices
 
@@ -480,19 +489,26 @@ together, by 16 MiB at the tightest point. The per-rank observation
 (`MemorySummary::cuda_graph_observed_bytes`) is logged against the allowance, and an overrun is
 warned about, not enforced.
 
-**The WSL2 case (issue #1).** Under WSL2 on two RTX 5070 Ti the startup probe passes and plain
+**The WSL2 case (issues #1 and #178).** Under WSL2 on two RTX 5070 Ti the startup probe passes and plain
 captured decode runs on the mailbox, but a full `--spec mtp` round hangs in its first launch during
 `prepare_graphs` (reported even with K=1). The code responds with the step-down of §4.5, putting the
 MTP draft phase on the copies first. The reason for that order is a **hypothesis**, not reproducible
 on native Linux, although the comments on `PeerEvents::StagedScope` and in `graphs.cpp` state it as
-fact: under WSL2 a host-staged cross-device copy stalls while an exchange kernel spins on its source
-device, and the two ranks then wait on each other until the spin limit. The round's structure fits
-it: a round whose logits, accepted counts and draft tokens travel as copies has all of
-verification's exchanges before its first copy, while its draft phase interleaves copies with the MTP
-head's all-reduces. With messages and gather lanes (§4.2) an MTP round on the mailbox holds no
-cross-device copy at all; whether that round still hangs under WSL2 has not been tried. The draft
-phase of step 2 makes copies of its all-reduces, messages and gathers alike, at about 1% cost on
-native Linux (§4.7).
+fact: under WSL2 a host-staged cross-device copy, or one device's wait for the other, stalls while an
+exchange kernel spins on its source device, and the two ranks then wait on each other until the spin
+limit. The round's structure fits it: a round whose logits, accepted counts and draft tokens travel
+as copies has all of verification's exchanges before its first copy, while its draft phase
+interleaves copies with the MTP head's all-reduces.
+
+Messages and gather lanes (§4.2) took every cross-device copy out of an MTP round on the mailbox, but
+v0.20.0 left one wait in it, rank 1's for rank 0 behind the gather of the logits, and the round hung
+all the same (issue #178, two RTX 5060 Ti). Worse, it did not step down: the late rank read a message
+its peer had already written over, used the words as token indices and stopped on an illegal address,
+which leaves the CUDA context unusable. Since v0.21.0 a message that may be stale reads as zeros, a
+row or token id decoded from summed digits is bounded, step 2 is copies from the logits on, and the
+wait is there only between gathers with no exchange in between, which an MTP round does not have.
+Whether step 1 now holds under WSL2 has not been tried. The draft phase of step 2 makes copies of its
+all-reduces, messages and gathers alike; what that costs on native Linux is in §4.7.
 
 ## 6. State and KV at tp 2
 

@@ -274,8 +274,8 @@ public:
     Qwen4RoutedExpertRuntime qwen4_routed;
     // PLE: n-gram gather, staging, deferred decode rows (empty without PLE).
     Qwen4PleRuntime qwen4_ple;
-    // Rank 1's commit work (fold) joined into rank 0's stream when the commit does not wait.
-    std::optional<CudaCompletionEvent> qwen4_peer_commit_event;
+    // tp 2: rank 1's enqueued work as rank 0's stream last joined it (join_peer_stream).
+    std::optional<CudaCompletionEvent> peer_stream_event;
     // Validation and diagnostic hooks of the rounds (null when none is set).
     std::unique_ptr<ValidationHooks> validation;
     std::optional<execution::ForwardRuntime> forward_runtime_record;
@@ -365,6 +365,15 @@ private:
 
     [[nodiscard]] qwen3_5::PagedKVCacheView text_kv_view(const SequenceState& sequence) const;
     [[nodiscard]] qwen3_5::PagedKVCacheView mtp_kv_view(const SequenceState& sequence) const;
+
+    // The StateImage slots of the lane's next execution (a prompt call or a decode round), which
+    // appends its QSA index records to the destination's rings: a pending Fork's are carried there
+    // first.
+    [[nodiscard]] StateImageSelectors execution_state_slots(SequenceState& sequence);
+
+    // tp 2: rank 0's stream follows everything enqueued on rank 1's. A decode round is one graph
+    // launched on rank 0's stream, so it follows rank 1's own stream only through this.
+    void join_peer_stream();
 
 #include "models/qwen3_5/program/tp2/program_impl_private.inc"
 };

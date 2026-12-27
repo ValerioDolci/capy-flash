@@ -16,7 +16,7 @@ namespace ninfer::models::qwen3_5 {
 
 inline constexpr std::int32_t kKvInt8QuantGroup = 64;
 // Active KV in RAM: the Host planes' RAM grows and shrinks in steps of this many pages (8,192
-// tokens; about 75 MiB per KV head at int8 over the 12 attention layers of Qwen3.8-Flash-Next).
+// tokens; about 50 MiB per KV head at int8 over the 12 attention layers of Qwen3.8-Flash-Next).
 inline constexpr std::uint32_t kActiveKvHostStepPages = 128;
 inline constexpr std::int32_t kKvFp8QuantGroup        = 256;
 
@@ -32,20 +32,20 @@ struct DecoderStateSpec {
     std::uint32_t text_physical_page_groups = 0;
     std::uint32_t mtp_physical_page_groups  = 0;
     // Qwen4Exp: the indexer head dimension, 0 without QSA. Every attention layer then also keeps
-    // the QSA index planes (ops::QsaIndexPlanes: records BF16 [dim+8,64,1,pages] and pooled block
-    // keys BF16 [dim/4,64,1,pages]) in the same page pool, so they share the K/V frontier, paging,
-    // prefix reuse and page copies.
+    // its pooled block keys (ops::QsaIndexPlanes, BF16 [dim/4,64,1,pages]) in the same page pool,
+    // so they share the K/V frontier, paging, prefix reuse and page copies. The raw records of the
+    // open block live in the StateImage (StateImageSpec::index_rings).
     std::int32_t qsa_index_dim = 0;
-    // Active KV in RAM (--kv-ram-active, docs/maintainer/active-kv-in-ram.md): the K/V, scale and
-    // QSA record planes of the text and MTP pools live in page-locked, device-mapped Host memory
-    // whose RAM follows the pages in use (an ElasticMemory::Host arena per pool,
-    // kActiveKvHostStepPages at a time); only the QSA block keys stay in device memory. A
+    // Active KV in RAM (--kv-ram-active, docs/maintainer/active-kv-in-ram.md): the K/V and scale
+    // planes of the text and MTP pools live in page-locked, device-mapped Host memory whose RAM
+    // follows the pages in use (an ElasticMemory::Host arena per pool, kActiveKvHostStepPages at a
+    // time); only the QSA block keys stay in device memory. A
     // persistent device region (ops::QsaStagingRegion) serves the attention: `staging_cache_blocks`
     // 4-token blocks per attention layer (0 = default, raised so the region holds one layer of
     // `capacity`, at most `staging_region_tokens`, 0 = 262,144: longer prompt chunks stage the
     // union of their selections instead) plus an overflow area for `staging_window` columns of
     // each of the `kv_table_rows` lanes, of `staging_selection_groups` blocks each
-    // (ceil(max_selected / 4)). Requires the QSA index planes.
+    // (ceil(max_selected / 4)). Requires the QSA block keys.
     bool kv_ram_active                    = false;
     std::int32_t staging_window           = 1;
     std::int32_t staging_selection_groups = 0;
@@ -132,7 +132,7 @@ public:
 
     [[nodiscard]] bool has_qsa_index() const noexcept { return qsa_index_; }
 
-    // The QSA index planes of attention layer `layer`, with the batched execution tables (the K/V
+    // The QSA block keys of attention layer `layer`, with the batched execution tables (the K/V
     // tables: every row addresses the same pages in every plane). Requires has_qsa_index().
     [[nodiscard]] ops::QsaIndexPlanes qsa_index_planes(std::uint32_t layer) const;
 

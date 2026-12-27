@@ -118,6 +118,13 @@ public:
     void set_mtp_proposal_extent(std::uint32_t extent) noexcept { mtp_proposal_extent_ = extent; }
 
     void set_linear_state_slots(std::int32_t source_slot, std::int32_t destination_slot);
+
+    // The state destination of each lane of the speculative calls that follow, I32 [B] per rank
+    // (rank 1's at tp 2): the StateImage slots whose QSA index record rings they append to.
+    void set_index_ring_slots(const Tensor& slots, const Tensor& peer_slots) noexcept {
+        index_ring_slots_ = {slots, peer_slots};
+    }
+
     void set_gdn_state_action(GdnStateAction action, const GdnReplayRecords* replay_records);
 
     // The Program's runtime inputs of the Text forward (expert backend, PLE states and staging;
@@ -265,6 +272,9 @@ private:
     // Rank `rank`'s Main KV cache, with its QSA index planes for a model with QSA (`call` names
     // the execution in the error).
     [[nodiscard]] const qwen3_5::PagedKVCache& qwen4_text_cache(int rank, const char* call) const;
+    // Rank `rank`'s index record rings of the Main KV cache's QSA layers, or of the MTP cache's;
+    // empty without QSA.
+    [[nodiscard]] Tensor qwen4_index_rings(int rank, bool mtp) const;
     // The complete logits on rank 0 from each rank's output head input (vocabulary-split at tp 2).
     void qwen4_logits(const RankTensors& x, Tensor& logits);
     // Each rank's copy of rank 0's device ids (rank 1's: qwen4_ids_on_rank1).
@@ -372,11 +382,12 @@ private:
     std::int32_t rope_delta_                    = 0;
     std::int32_t linear_state_source_slot_      = 0;
     std::int32_t linear_state_destination_slot_ = 0;
-    GdnStateAction gdn_state_action_            = GdnStateAction::UpdateInPlace;
-    const GdnReplayRecords* replay_records_     = nullptr;
-    std::int64_t prefill_split_frontier_        = -1;
-    Tensor* rewrite_checkpoint_hidden_output_   = nullptr;
-    std::uint32_t mtp_proposal_extent_          = 0;
+    std::array<Tensor, 2> index_ring_slots_{};
+    GdnStateAction gdn_state_action_          = GdnStateAction::UpdateInPlace;
+    const GdnReplayRecords* replay_records_   = nullptr;
+    std::int64_t prefill_split_frontier_      = -1;
+    Tensor* rewrite_checkpoint_hidden_output_ = nullptr;
+    std::uint32_t mtp_proposal_extent_        = 0;
 
     const Weight* embed_                        = nullptr;
     const LinearParameters* lm_head_            = nullptr;

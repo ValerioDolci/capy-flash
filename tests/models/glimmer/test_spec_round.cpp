@@ -25,6 +25,7 @@
 //
 // Usage: --artifact PATH [--tp 1|2] [--prompt FILE]... [--max-new N] [--draft-tokens K,K,...]
 //        [--adaptive] [--rows B,B,...] [--seeds S,S,...] [--no-greedy] [--eager] [--json OUT]
+//        [--lora FILE] (with that adapter on the text layers; the drafter has none)
 // A prompt file is a JSON object with "ids" (the token ids, e.g. tools/ref_gl prompts) or a list
 // of ids; without one, a fixed synthetic prompt (with --rows, one per row). Without an artifact, or
 // with an artifact without the dflash2 component, it skips (77).
@@ -33,6 +34,7 @@
 #include "core/device.h"
 #include "models/glimmer/execution/parameters.h"
 #include "models/glimmer/load.h"
+#include "models/glimmer/load/lora.h"
 #include "models/glimmer/program/execution.h"
 #include "models/glimmer/program/program_impl.h"
 #include "models/glimmer/program/speculative/shape.h"
@@ -51,6 +53,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <sstream>
@@ -89,6 +92,7 @@ struct Options {
     bool graph    = true;
     bool adaptive = false;
     std::filesystem::path json;
+    LoraOptions lora;
 };
 
 // How the drafter draws: the values of the two switches (null: unset, the default).
@@ -485,9 +489,16 @@ int run(const Options& options) {
     ExecutionContext execution(ids);
     auto model = gl::materialize_model(std::move(plan), execution);
     if (!model->weights().dflash2) { throw std::runtime_error("the drafter was not bound"); }
-    const gl::execution::Parameters parameters(*model, 0);
+    std::optional<gl::loading::Lora> lora;
+    if (!options.lora.path.empty()) {
+        lora = gl::loading::load_lora(options.lora, model->config().text, options.tp);
+    }
+    const gl::loading::Lora* const adapter = lora ? &*lora : nullptr;
+    const gl::execution::Parameters parameters(*model, 0, adapter);
     std::unique_ptr<const gl::execution::Parameters> peer;
-    if (options.tp == 2) { peer = std::make_unique<const gl::execution::Parameters>(*model, 1); }
+    if (options.tp == 2) {
+        peer = std::make_unique<const gl::execution::Parameters>(*model, 1, adapter);
+    }
     if (!options.rows.empty()) {
         return run_rows(options, parameters, peer.get(), execution, false) +
                run_rows(options, parameters, peer.get(), execution, true);
@@ -611,10 +622,12 @@ int main(int argc, char** argv) {
                 options.graph = false;
             } else if (arg == "--json") {
                 options.json = value();
+            } else if (arg == "--lora") {
+                options.lora.path = value();
             } else {
                 std::cerr << "usage: --artifact PATH [--tp 1|2] [--prompt FILE]... [--max-new N] "
                              "[--draft-tokens K,...] [--adaptive] [--rows B,...] [--seeds S,...] "
-                             "[--no-greedy] [--eager] [--json OUT]\n";
+                             "[--no-greedy] [--eager] [--json OUT] [--lora FILE]\n";
                 return 2;
             }
         }

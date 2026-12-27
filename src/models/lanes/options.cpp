@@ -6,7 +6,7 @@
 namespace ninfer::models::lanes {
 
 void validate_engine_options(const EngineOptions& options, const ExecutionContext& execution,
-                             std::string_view model) {
+                             std::string_view model, bool k8v4) {
     const std::string name(model);
     if (options.tp != 1 && options.tp != 2) {
         throw std::invalid_argument(name + " runs on one or two GPUs: pass --tp 1 or --tp 2");
@@ -28,8 +28,11 @@ void validate_engine_options(const EngineOptions& options, const ExecutionContex
         throw std::invalid_argument(name +
                                     " context cache has no disk tier: remove --disk-cache-dir");
     }
-    if (options.kv_cache != KvCacheStorage::BFloat16) {
-        throw std::invalid_argument(name + " keeps its KV cache in BF16: pass --kv-dtype bf16");
+    if (options.kv_cache != KvCacheStorage::BFloat16 &&
+        !(k8v4 && options.kv_cache == KvCacheStorage::Fp8KeyNvfp4Value)) {
+        throw std::invalid_argument(
+            name + (k8v4 ? " keeps its KV cache in BF16 or K8V4: pass --kv-dtype bf16 or k8v4"
+                         : " keeps its KV cache in BF16: pass --kv-dtype bf16"));
     }
 }
 

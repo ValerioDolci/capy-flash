@@ -1593,4 +1593,41 @@ void allreduce_sum_f32(const std::array<Tensor, 2>& partial, const std::array<Te
     }
 }
 
+bool allreduce_sum_pair_fits(std::size_t buffer_bytes, std::size_t partial_bytes,
+                             const ExecutionContext& ec, const PeerEvents& events) {
+    if (buffer_bytes == 0 || partial_bytes == 0 || buffer_bytes % 16 != 0) { return false; }
+    const CurrentDeviceGuard guard;
+    return detail::captured_mailbox_for(PeerMailbox::pair_bytes(buffer_bytes, partial_bytes), ec,
+                                        events) != nullptr;
+}
+
+void allreduce_sum_pair(const std::array<Tensor, 2>& buffer, const std::array<Tensor, 2>& staging,
+                        const std::array<Tensor, 2>& partial,
+                        const std::array<Tensor, 2>& partial_staging, const ExecutionContext& ec,
+                        const PeerEvents& events) {
+    detail::require_allreduce_sum_arguments(buffer, staging, ec, events);
+    require_sum_f32_arguments(partial, partial_staging, nullptr, ec, events);
+    const std::size_t bytes         = buffer[0].bytes();
+    const std::size_t partial_bytes = partial[0].bytes();
+    bool shared                     = allreduce_sum_pair_fits(bytes, partial_bytes, ec, events);
+    for (int rank = 0; rank < 2; ++rank) {
+        shared = shared && reinterpret_cast<std::uintptr_t>(buffer[rank].data) % 16 == 0 &&
+                 reinterpret_cast<std::uintptr_t>(partial[rank].data) % 16 == 0;
+    }
+    if (!shared) {
+        allreduce_sum(buffer, staging, ec, events);
+        allreduce_sum_f32(partial, partial_staging, nullptr, ec, events);
+        return;
+    }
+    const CurrentDeviceGuard guard;
+    PeerMailbox* mailbox = events.mailbox();
+    const int slot = mailbox->take_capture_slot(PeerMailbox::pair_bytes(bytes, partial_bytes));
+    for (int rank = 0; rank < 2; ++rank) {
+        const DeviceContext& local = *ec.dev[rank];
+        CurrentDeviceGuard::set(local.device);
+        mailbox->enqueue_exchange_sum_pair(rank, slot, buffer[rank].data, bytes, partial[rank].data,
+                                           partial_bytes, local.stream);
+    }
+}
+
 } // namespace ninfer::ops

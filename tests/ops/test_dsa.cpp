@@ -34,6 +34,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -666,7 +667,10 @@ struct IndexLayer {
     DeviceBuffer d_codes, d_scales, d_tables, d_rows;
     ops::DsaKvLayerView view;
 
-    IndexLayer(int lanes_, int capacity_, std::uint32_t seed, const std::vector<bool>& identical)
+    // The keys of an `identical` lane are all equal. Those of the others repeat after `period`, or
+    // with a negative one all but every -period-th are equal (0: every key differs).
+    IndexLayer(int lanes_, int capacity_, std::uint32_t seed, const std::vector<bool>& identical,
+               int period = 0)
         : lanes(lanes_), capacity(capacity_), pages_per_lane((capacity_ + kPage - 1) / kPage),
           pages(lanes_ * pages_per_lane + 2), table_stride(pages_per_lane + 1) {
         std::vector<int> physical(static_cast<std::size_t>(pages));
@@ -684,8 +688,20 @@ struct IndexLayer {
         scales.assign(static_cast<std::size_t>(pages) * kPage, 0.0F);
         std::vector<float> x(kIndex);
         for (int b = 0; b < lanes; ++b) {
+            Group e;
+            int encoded = -1; // the key in `e`
             for (int s = 0; s < capacity; ++s) {
-                const int key = identical[static_cast<std::size_t>(b)] ? 0 : s;
+                const int key       = identical[static_cast<std::size_t>(b)] ? 0
+                                      : period > 0                           ? s % period
+                                      : period < 0 && s % -period != 0       ? 1
+                                                                             : s;
+                const std::size_t r = row(b, s);
+                if (key == encoded) {
+                    std::copy(e.codes.begin(), e.codes.end(), codes.begin() + r * kIndex);
+                    scales[r] = e.scale;
+                    continue;
+                }
+                encoded = key;
                 // A LayerNorm-like key: unit-variance features, a few keys much larger.
                 const double gain = (splitmix(mix(seed, b, key, 1)) % 61) == 0 ? 6.0 : 1.0;
                 for (int d = 0; d < kIndex; ++d) {
@@ -694,8 +710,7 @@ struct IndexLayer {
                                      unit(mix(seed, b, key, d + 600)) - 1.5;
                     x[static_cast<std::size_t>(d)] = bf16(2.0 * gain * u);
                 }
-                const Group e       = encode_group(x.data(), kIndex);
-                const std::size_t r = row(b, s);
+                e = encode_group(x.data(), kIndex);
                 std::copy(e.codes.begin(), e.codes.end(), codes.begin() + r * kIndex);
                 scales[r] = e.scale;
             }
@@ -728,6 +743,7 @@ struct SelectCase {
     int top_k;
     std::uint32_t envelope;
     std::vector<bool> identical; // lanes whose keys are all equal (exact ties)
+    int period = 0;              // the equal keys of the other lanes, see IndexLayer
 };
 
 struct SelectRun {
@@ -883,7 +899,7 @@ int test_select(const SelectCase& sc, cudaStream_t stream, bool graph_too) {
     for (const int f : sc.first) { capacity = std::max(capacity, f + W); }
     std::vector<bool> identical = sc.identical;
     identical.resize(static_cast<std::size_t>(B), false);
-    const IndexLayer layer(B, capacity, 41, identical);
+    const IndexLayer layer(B, capacity, 41, identical, sc.period);
     std::vector<float> query(static_cast<std::size_t>(W) * B * 4 * kIndex),
         weights(static_cast<std::size_t>(W) * B * 4);
     for (std::size_t i = 0; i < query.size(); ++i) {
@@ -947,13 +963,275 @@ int test_selects() {
         {"prefill unstaged", 70, {24000}, {}, 2048, 24070, {}},
         {"top_k 7", 5, {3000}, {}, 7, 4096, {}},
         {"exact ties", 2, {5000, 30000}, {}, 2048, 30002, {true, true}},
+        {"prefill filtered", 40, {100000}, {}, 2048, 100040, {}},
+        {"prefill filtered, short and long lanes", 24, {20470, 60000}, {24, 19}, 2048, 60024, {}},
+        {"prefill filtered, 600k keys", 17, {600000}, {}, 2048, 600017, {}},
+        {"prefill filtered, small top_k", 20, {40000}, {}, 7, 50000, {}},
+        // Two calls of half the columns take the split radix selection: the same bytes, ties at the
+        // cut included. With six of seven keys equal, their score is the cut of some columns, just
+        // below it or far from it in others.
+        {"prefill filtered, most keys equal", 30, {40000}, {}, 2048, 40030, {}, -7},
+        {"prefill filtered, most keys equal, 100k", 30, {100000}, {}, 2048, 100030, {}, -17},
+        {"prefill filtered, repeated keys", 20, {40000}, {}, 2048, 40020, {}, 5000},
+        {"prefill filtered, exact ties", 20, {30000, 25000}, {}, 2048, 30020, {true, false}},
         {"envelope within top_k", 3, {100, 1000}, {}, 2048, 2048, {}},
     };
     int failures = 0;
     for (std::size_t i = 0; i < cases.size(); ++i) {
-        failures += test_select(cases[i], stream, i == 0 || i == 3);
+        failures += test_select(cases[i], stream, i == 0 || i == 3 || i == 8);
     }
     cuda_check(cudaStreamDestroy(stream), "stream destroy");
+    return failures;
+}
+
+// Constructed rows. Every key of a lane has the same codes and a scale of its own, an integer below
+// 2^20, so a column's scores are one factor times the scales: the order of the keys, their ties and
+// with them the selection are exact, whatever the rounding of the factor. The scales aim at the
+// decisions of the filtered top-k: how many keys reach the threshold it samples, how many lie
+// above it, and where the ties of the cut are.
+
+// The keys dsa_filter_sample_kernel reads of a row of `n` and the rank of the threshold among them.
+// A selection that samples otherwise meets the same rows, only without the aim.
+struct RowSample {
+    std::vector<int> keys;
+    int rank = 0;
+};
+
+RowSample row_sample(int n, int top_k) {
+    int shift = 0;
+    while ((n >> shift) > 16384) { ++shift; }
+    RowSample out;
+    for (int i = 0; i < (n >> shift); ++i) {
+        const std::uint32_t jitter = (static_cast<std::uint32_t>(i) * 0x9E3779B1U) >> 16;
+        out.keys.push_back((i << shift) + static_cast<int>(jitter & ((1U << shift) - 1U)));
+    }
+    const auto samples = static_cast<int>(out.keys.size());
+    const float rank =
+        static_cast<float>(top_k) * static_cast<float>(samples) / static_cast<float>(n);
+    out.rank = std::min(samples, static_cast<int>(rank + 4.0F * std::sqrt(rank)) + 4);
+    return out;
+}
+
+constexpr int kRowScales = 1 << 20;
+
+enum class Place { Random, First, Last }; // where the keys the sample does not read lie
+
+// A row of `capacity` keys whose first `n` hold `above` keys over the sampled threshold and `equal`
+// at it (-1: every other key), as far as the sample of `n` keys allows. The keys above differ from
+// each other, or share `values` scales.
+std::vector<int> threshold_row(int capacity, int n, int top_k, int above, int equal, Place place,
+                               int values, std::uint32_t seed) {
+    constexpr int kThreshold = kRowScales / 2;
+    std::mt19937 random(seed);
+    const RowSample sample = row_sample(n, top_k);
+    std::vector<int> sampled(sample.keys);
+    std::vector<char> read(static_cast<std::size_t>(n), 0);
+    for (const int key : sampled) { read[static_cast<std::size_t>(key)] = 1; }
+    std::vector<int> other;
+    for (int key = 0; key < n; ++key) {
+        if (read[static_cast<std::size_t>(key)] == 0) { other.push_back(key); }
+    }
+    std::shuffle(sampled.begin(), sampled.end(), random);
+    if (place == Place::Random) { std::shuffle(other.begin(), other.end(), random); }
+    if (place == Place::Last) { std::reverse(other.begin(), other.end()); }
+    std::vector<int> row(static_cast<std::size_t>(capacity), equal < 0 ? kThreshold : 0);
+    if (equal >= 0) {
+        for (int& scale : row) { scale = 1 + static_cast<int>(random() % (kThreshold - 1)); }
+    }
+    std::size_t next_sampled = 0, next_other = 0;
+    const auto take = [&](int count, int from_sample, auto&& scale) {
+        for (int i = 0; i < count; ++i) {
+            const int key = i < from_sample || next_other == other.size() ? sampled[next_sampled++]
+                                                                          : other[next_other++];
+            row[static_cast<std::size_t>(key)] = scale(i);
+        }
+    };
+    // The sample holds rank - 1 keys above the threshold, and the threshold itself.
+    const int sampled_above = std::min(above, sample.rank - 1);
+    std::vector<int> scales(static_cast<std::size_t>(above));
+    std::iota(scales.begin(), scales.end(), 0);
+    std::shuffle(scales.begin(), scales.end(), random);
+    take(above, sampled_above, [&](int i) {
+        const int scale = scales[static_cast<std::size_t>(i)];
+        return kThreshold + 1 + (values > 0 ? scale % values : scale);
+    });
+    if (equal >= 0) {
+        take(equal, std::min(equal, sample.rank - sampled_above), [&](int) { return kThreshold; });
+    }
+    return row;
+}
+
+struct ConstructedCase {
+    std::string label;
+    int first; // cache position of column 0
+    int top_k;
+    std::vector<int> scales; // of every key up to the last column's
+};
+
+// The selections of `cases`, one lane each, in one call of `width` columns. Column w reads the
+// scales as they are, reversed (a negative weight) or as equal keys (a zero weight).
+int test_constructed_call(const std::string& label, const std::vector<ConstructedCase>& cases,
+                          int width, std::uint32_t slack, cudaStream_t stream) {
+    const auto lanes = static_cast<int>(cases.size());
+    int capacity     = 0;
+    SelectCase sc{label, width, {}, {}, cases[0].top_k, 0, {}};
+    for (const ConstructedCase& c : cases) {
+        sc.first.push_back(c.first);
+        capacity = std::max(capacity, c.first + width);
+    }
+    sc.envelope = static_cast<std::uint32_t>(capacity) + slack;
+    IndexLayer layer(lanes, capacity, 43, std::vector<bool>(static_cast<std::size_t>(lanes), true));
+    const std::size_t columns = static_cast<std::size_t>(width) * lanes;
+    std::vector<float> query(columns * 4 * kIndex, 0.0F), weights(columns * 4, 0.0F);
+    const auto& table = e4m3_table();
+    const auto sign   = [](int w) { return w % 8 == 5 ? 0 : (w % 8 == 6 ? -1 : 1); };
+    for (int b = 0; b < lanes; ++b) {
+        const std::vector<int>& scales = cases[static_cast<std::size_t>(b)].scales;
+        for (int s = 0; s < cases[static_cast<std::size_t>(b)].first + width; ++s) {
+            layer.scales[layer.row(b, s)] = static_cast<float>(scales[static_cast<std::size_t>(s)]);
+        }
+        const std::uint8_t* codes = layer.codes.data() + layer.row(b, 0) * kIndex;
+        for (int w = 0; w < width; ++w) {
+            // The first head's query is the keys' own vector: a positive product.
+            const std::size_t c = static_cast<std::size_t>(b) * width + w;
+            for (int d = 0; d < kIndex; ++d) {
+                query[c * 4 * kIndex + static_cast<std::size_t>(d)] =
+                    static_cast<float>(table[codes[d]]);
+            }
+            weights[c * 4] = static_cast<float>(sign(w));
+        }
+    }
+    layer.d_scales          = to_device(layer.scales);
+    layer.view.index_scales = Tensor(layer.d_scales.p, DType::FP32, {1, kPage, 1, layer.pages});
+    const SelectRun run     = run_select(sc, layer, query, weights, stream, false);
+    int failures            = 0;
+    for (int b = 0; b < lanes; ++b) {
+        const ConstructedCase& c = cases[static_cast<std::size_t>(b)];
+        std::array<std::vector<int>, 3> order; // best key first, by sign + 1
+        for (int way = -1; way <= 1; ++way) {
+            std::vector<int>& keys = order[static_cast<std::size_t>(way + 1)];
+            keys.resize(static_cast<std::size_t>(c.first + width));
+            std::iota(keys.begin(), keys.end(), 0);
+            std::stable_sort(keys.begin(), keys.end(), [&](int x, int y) {
+                return way * c.scales[static_cast<std::size_t>(x)] >
+                       way * c.scales[static_cast<std::size_t>(y)];
+            });
+        }
+        for (int w = 0; w < width; ++w) {
+            const int n = c.first + w + 1;
+            std::vector<int> expected;
+            for (const int key : order[static_cast<std::size_t>(sign(w) + 1)]) {
+                if (key < n) { expected.push_back(key); }
+                if (static_cast<int>(expected.size()) == c.top_k) { break; }
+            }
+            std::sort(expected.begin(), expected.end());
+            const std::size_t column = static_cast<std::size_t>(b) * width + w;
+            const auto got  = run.selected.begin() + static_cast<std::ptrdiff_t>(column * c.top_k);
+            const int count = run.counts[column];
+            if (count != static_cast<int>(expected.size()) ||
+                !std::equal(expected.begin(), expected.end(), got)) {
+                const auto at = std::mismatch(expected.begin(), expected.end(), got);
+                std::cerr << label << ", " << c.label << ", column " << w << " of " << n
+                          << " keys: count " << count << ", entry " << at.first - expected.begin()
+                          << " is not the expected key\n";
+                ++failures;
+                break;
+            }
+        }
+    }
+    return failures;
+}
+
+int test_constructed_selects() {
+    cudaStream_t stream;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+    constexpr int kWidth  = 40;
+    constexpr int kPicked = 8192; // the keys the filter's pick holds
+    int failures = 0, calls = 0;
+    const auto rows_of = [&](int first, int top_k, bool every_place) {
+        // Keys above the threshold, keys at it.
+        const std::vector<std::pair<int, int>> counts = {
+            {top_k - 2, 1},           // one too few reach it
+            {top_k - 1, 1},           // just enough
+            {top_k, 1},               // one more
+            {kPicked - 1, 1},         // as many as the pick holds
+            {kPicked, 1},             // one more: those above
+            {kPicked + 1, 1},         // too many above too
+            {top_k - 1, kPicked},     // the cut is the first tie
+            {top_k, kPicked},         // the ties lie just below the cut
+            {top_k + 1, kPicked},     // and a key further
+            {0, kPicked},             // equal keys, as many as the pick holds
+            {0, kPicked + 1},         // and one more
+            {top_k / 2, kPicked},     // the cut amid the ties
+            {top_k / 2, -1},          // every other key ties
+            {0, -1},                  // every key ties
+            {kPicked + 100, kPicked}, // too many above and too many ties
+        };
+        const int capacity = first + kWidth;
+        std::vector<ConstructedCase> rows;
+        const auto add = [&](const std::string& label, std::vector<int> scales) {
+            rows.push_back(
+                {label + " of " + std::to_string(first + 1), first, top_k, std::move(scales)});
+        };
+        for (const auto& [above, equal] : counts) {
+            if (above < 0) { continue; }
+            for (const Place place : {Place::Random, Place::First, Place::Last}) {
+                if (!every_place && place != Place::Random) { continue; }
+                for (const int values : {0, 3}) {
+                    add(std::to_string(above) + " above, " + std::to_string(equal) + " equal, " +
+                            std::to_string(values) + " values, place " +
+                            std::to_string(static_cast<int>(place)),
+                        threshold_row(capacity, first + 1, top_k, above, equal, place, values,
+                                      static_cast<std::uint32_t>(rows.size()) + 5U));
+                }
+            }
+        }
+        std::mt19937 random(97);
+        for (const int values : {2, 50, 5000, kRowScales - 1}) {
+            std::vector<int> scales(static_cast<std::size_t>(capacity));
+            for (int& scale : scales) { scale = 1 + static_cast<int>(random() % values); }
+            add(std::to_string(values) + " random scales", std::move(scales));
+        }
+        std::vector<int> rising(static_cast<std::size_t>(capacity));
+        std::iota(rising.begin(), rising.end(), 1);
+        std::vector<int> falling(rising.rbegin(), rising.rend());
+        // The keys the sample reads all above the others: far too few reach the threshold; all
+        // below them: far too many.
+        std::vector<int> sampled_high(rising), sampled_low(falling);
+        for (const int key : row_sample(first + 1, top_k).keys) {
+            sampled_high[static_cast<std::size_t>(key)] += capacity;
+            sampled_low[static_cast<std::size_t>(key)] = 1 + key % 7;
+        }
+        for (const int key : {0, 31, 32, first}) {
+            sampled_low[static_cast<std::size_t>(key)] = kRowScales - 1;
+        }
+        add("rising scales", std::move(rising));
+        add("falling scales", std::move(falling));
+        add("the sampled keys highest", std::move(sampled_high));
+        add("the sampled keys lowest", std::move(sampled_low));
+        return rows;
+    };
+    const auto run = [&](const std::string& label, const std::vector<ConstructedCase>& rows,
+                         int width, std::uint32_t slack) {
+        failures += test_constructed_call(label, rows, width, slack, stream);
+        ++calls;
+    };
+    // 20,481 keys: the first row that is filtered (inside the call). 32,769 and 65,537: the sample
+    // halves inside the call. 140,000: one tile a pass.
+    const std::vector<std::pair<int, int>> shapes = {{40000, 2048}, {20465, 2048}, {32760, 2048},
+                                                     {65530, 2047}, {40000, 1},    {50001, 100},
+                                                     {140000, 2048}};
+    for (const auto& [first, top_k] : shapes) {
+        const std::vector<ConstructedCase> rows = rows_of(first, top_k, first == 40000);
+        for (const ConstructedCase& row : rows) { run("one lane", {row}, kWidth, 0); }
+        // Lanes of one call that take different ways.
+        for (std::size_t i = 0; i + 3 < rows.size(); i += 5) {
+            run("three lanes", {rows[i], rows[rows.size() - 1 - i], rows[i + 3]}, 16, 3000);
+        }
+    }
+    cuda_check(cudaStreamDestroy(stream), "stream destroy");
+    std::cout << (failures == 0 ? "OK " : "FAIL ") << "dsa_select constructed rows: " << calls
+              << " calls, " << failures << " wrong rows\n";
     return failures;
 }
 
@@ -1599,6 +1877,7 @@ int main(int argc, char** argv) {
         failures += test_append(DsaKvProfile::Fp8E4M3G128);
         failures += test_append(DsaKvProfile::BFloat16);
         failures += test_selects();
+        failures += test_constructed_selects();
         failures += test_attention(DsaKvProfile::Fp8E4M3G128);
         failures += test_attention(DsaKvProfile::BFloat16);
         const char* dump       = std::getenv("NINFER_TEST_DSA_REF");

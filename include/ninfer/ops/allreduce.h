@@ -586,6 +586,19 @@ void allreduce_sum_f32(const std::array<Tensor, 2>& partial, const std::array<Te
                        const PeerEvents& events);
 
 /**
+ * allreduce_sum(buffer, staging) and allreduce_sum_f32(partial, partial_staging) of two operands
+ * that are ready together, with the bits and the contracts of the two calls. Inside a two-device
+ * capture whose PeerMailbox carries both in one slot (allreduce_sum_pair_fits()) they share one
+ * exchange, one round trip between the devices instead of two; otherwise the two calls run.
+ */
+void allreduce_sum_pair(const std::array<Tensor, 2>& buffer, const std::array<Tensor, 2>& staging,
+                        const std::array<Tensor, 2>& partial,
+                        const std::array<Tensor, 2>& partial_staging, const ExecutionContext& ec,
+                        const PeerEvents& events);
+[[nodiscard]] bool allreduce_sum_pair_fits(std::size_t buffer_bytes, std::size_t partial_bytes,
+                                           const ExecutionContext& ec, const PeerEvents& events);
+
+/**
  * Split-phase allreduce_sum_f32() without `bf16_out`, on `lane`: the FP32 form of
  * allreduce_sum_begin() / allreduce_sum_finish(), under the same rules
  * (allreduce_sum_split_available(), the lanes and their buffers are the same). finish takes the
@@ -623,10 +636,10 @@ struct PeerCopy {
  *
  * With a captured mailbox (CAPTURED MAILBOX above) up to PeerMailbox::kMessageRanges ranges of
  * together at most PeerMailbox::kMessageBytes travel in one message, a kernel of a few
- * microseconds per device. Otherwise each range is one driver copy on the receiver's stream behind
- * inputs_ready(source_rank) -- captured without peer access a device-to-host and a host-to-device
- * node, ~15 us whatever the size. In that form the sources must keep their values until the
- * receiver's stream has passed the call.
+ * microseconds per device; if the exchange times out the destinations hold zeros. Otherwise each
+ * range is one driver copy on the receiver's stream behind inputs_ready(source_rank) -- captured
+ * without peer access a device-to-host and a host-to-device node, ~15 us whatever the size. In that
+ * form the sources must keep their values until the receiver's stream has passed the call.
  */
 void peer_send(int source_rank, std::span<const PeerCopy> ranges, const ExecutionContext& ec,
                const PeerEvents& events);

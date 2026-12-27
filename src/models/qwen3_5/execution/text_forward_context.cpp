@@ -512,6 +512,16 @@ const qwen3_5::PagedKVCache& TextContext::qwen4_text_cache(int rank, const char*
     return *cache;
 }
 
+Tensor TextContext::qwen4_index_rings(int rank, bool mtp) const {
+    if (!config_.sparse_attention) { return {}; }
+    const Tensor& rings     = forward_runtimes()[static_cast<std::size_t>(rank)]->index_rings;
+    const std::int32_t text = dimension(config_.full_attention_layers);
+    if (rings.data == nullptr || rings.ne[2] < text + (mtp ? 1 : 0)) {
+        throw std::logic_error("the Text forward runtime has no index record rings of its layers");
+    }
+    return mtp ? rings.slice(2, text, 1) : rings.slice(2, 0, text);
+}
+
 void TextContext::qwen4_logits(const RankTensors& x, Tensor& logits) {
     if (tp2()) {
         logits_tp2(x, logits);
@@ -783,9 +793,10 @@ PrefillChunkResult TextContext::forward_prefill(std::span<const int> ids,
                      .destination_slot = linear_state_destination_slot_,
                      .first_position   = base_i,
                      .envelope         = &chunk_envelope},
-                {.kv      = &qwen4_text_cache(rank, "prefill"),
-                     .linear  = &rank_state(rank),
-                     .runtime = runtime[r]});
+                {.kv          = &qwen4_text_cache(rank, "prefill"),
+                     .index_rings = qwen4_index_rings(rank, false),
+                     .linear      = &rank_state(rank),
+                     .runtime     = runtime[r]});
         }
         TextForward<WorkspaceArena> forward = text_forward(ranks, len);
         std::optional<Qwen4SinkTap> feature_tap;
@@ -1027,10 +1038,12 @@ void TextContext::forward_ordinary_decode(const Tensor& ids, const Tensor& cache
                                        .prefill           = false,
                                        .source_slots      = &sources[r],
                                        .destination_slots = &destinations[r],
+                                       .ring_slots        = &destinations[r],
                                        .envelope          = &envelope},
-                                      {.kv      = &qwen4_text_cache(rank, "decode"),
-                                       .linear  = &rank_state(rank),
-                                       .runtime = runtime[r]});
+                                      {.kv          = &qwen4_text_cache(rank, "decode"),
+                                       .index_rings = qwen4_index_rings(rank, false),
+                                       .linear      = &rank_state(rank),
+                                       .runtime     = runtime[r]});
         }
         // Rank 0's carried wide residual is the call's hidden; rank 1's only feeds its
         // vocabulary half through the replicated output mixer.
@@ -1131,11 +1144,13 @@ void TextContext::forward_target_verify(
                                        .prefill           = false,
                                        .source_slots      = &source_slots[r],
                                        .destination_slots = &source_slots[r],
+                                       .ring_slots        = &index_ring_slots_[r],
                                        .replay_records    = &rank_replay_records(rank),
                                        .envelope          = &envelope},
-                                      {.kv      = &qwen4_text_cache(rank, "verification"),
-                                       .linear  = &rank_state(rank),
-                                       .runtime = runtime[r]});
+                                      {.kv          = &qwen4_text_cache(rank, "verification"),
+                                       .index_rings = qwen4_index_rings(rank, false),
+                                       .linear      = &rank_state(rank),
+                                       .runtime     = runtime[r]});
         }
         RankTensors flat_ids, wide;
         for (int rank = 0; rank < width; ++rank) {
@@ -1228,21 +1243,24 @@ void TextContext::qwen4_mtp_forward_decode(const RankTensors& ids, const RankTen
     RankTensors flat_ids, in, out;
     for (int rank = 0; rank < width; ++rank) {
         const auto r = static_cast<std::size_t>(rank);
-        ranks[r]     = qwen4_rank(
-            rank,
-            {.width               = W,
-                 .batch               = B,
-                 .cache_positions     = &cache_positions[r],
-                 .rope_positions      = &rope_positions[r],
-                 .valid_columns       = &valid_columns[r],
-                 .moe_last_valid_only = true,
-                 .table_rows          = &kv_table_rows[r],
-                 .max_visible         = envelope.max_visible_keys,
-                 .prefill             = false},
-            {.kv = &rank_mtp_cache(rank), .linear = &rank_state(rank), .runtime = runtime[r]});
-        flat_ids[r] = rank_ids[r].view({T});
-        in[r]       = hidden[r].view({wide_rows, T});
-        out[r]      = mtp_hidden[r].view({wide_rows, T});
+        ranks[r]     = qwen4_rank(rank,
+                                  {.width               = W,
+                                   .batch               = B,
+                                   .cache_positions     = &cache_positions[r],
+                                   .rope_positions      = &rope_positions[r],
+                                   .valid_columns       = &valid_columns[r],
+                                   .moe_last_valid_only = true,
+                                   .table_rows          = &kv_table_rows[r],
+                                   .max_visible         = envelope.max_visible_keys,
+                                   .prefill             = false,
+                                   .ring_slots          = &index_ring_slots_[r]},
+                                  {.kv          = &rank_mtp_cache(rank),
+                                   .index_rings = qwen4_index_rings(rank, true),
+                                   .linear      = &rank_state(rank),
+                                   .runtime     = runtime[r]});
+        flat_ids[r]  = rank_ids[r].view({T});
+        in[r]        = hidden[r].view({wide_rows, T});
+        out[r]       = mtp_hidden[r].view({wide_rows, T});
     }
     TextForward<WorkspaceArena> forward = text_forward(ranks, T);
     forward.run_mtp(mtp, flat_ids, nullptr, in, out, false);
@@ -1475,15 +1493,19 @@ void TextContext::qwen4_mtp_columns(const std::array<const Qwen4MtpParameters*, 
         const auto r = static_cast<std::size_t>(rank);
         ranks[r]     = qwen4_rank(
             rank,
-            {.width           = count,
-                 .batch           = 1,
-                 .cache_positions = &positions[r],
-                 .rope_positions  = &rope_positions[r],
-                 .valid_columns   = nullptr,
-                 .table_rows      = rank == 0 ? &io_.backend_kv_table_row : &tp_->backend_kv_table_row,
-                 .max_visible     = max_visible,
-                 .prefill         = true},
-            {.kv = &rank_mtp_cache(rank), .linear = &rank_state(rank), .runtime = runtime[r]});
+            {.width            = count,
+                 .batch            = 1,
+                 .cache_positions  = &positions[r],
+                 .rope_positions   = &rope_positions[r],
+                 .valid_columns    = nullptr,
+                 .table_rows       = rank == 0 ? &io_.backend_kv_table_row : &tp_->backend_kv_table_row,
+                 .max_visible      = max_visible,
+                 .prefill          = true,
+                 .destination_slot = linear_state_destination_slot_},
+            {.kv          = &rank_mtp_cache(rank),
+                 .index_rings = qwen4_index_rings(rank, true),
+                 .linear      = &rank_state(rank),
+                 .runtime     = runtime[r]});
     }
     TextForward<WorkspaceArena> forward = text_forward(ranks, count);
     forward.run_mtp(mtp, ids, embeddings, hidden, out, append_only);

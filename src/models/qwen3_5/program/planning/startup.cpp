@@ -123,6 +123,20 @@ bool qsa_split_topk(const SequencePlanImpl& plan) {
     return config.qwen4() && static_cast<bool>(config.sparse_attention);
 }
 
+// The positions of a QSA layer's record ring (ops::QsaRecordRings). A call needs the records of the
+// block its first column is in, up to 3 positions back; the ring must still hold them after every
+// position the sequence appended before it resumed there:
+//   * Text layers: a round verifies at most W columns from its frontier F and keeps at least one,
+//     so the next call starts at F + 1 or later: positions F - 2 .. F + W - 1;
+//   * MTP layer: a round aligns at most W columns from F, then drafts at most D - 1 positions past
+//     them. A request that ends after the round's first token leaves the frontier F + 1, and its
+//     resume appends column F again: positions F - 3 .. F + W + D - 2.
+constexpr std::uint32_t kQsaBlockTokens = 4;
+static_assert(std::max(kMtpDecodeMaximumWidth, kDFlashDecodeMaximumWidth) + kQsaBlockTokens - 2U <=
+              ops::kQsaRecordRing);
+static_assert(kMtpDecodeMaximumWidth + kMtpDecodeMaximumDrafts + kQsaBlockTokens - 2U <=
+              ops::kQsaRecordRing);
+
 // Active KV in RAM: the 4-token groups of one column's QSA selection.
 std::int32_t qsa_selection_groups(const TextConfig& config) {
     if (!config.qwen4() || !config.sparse_attention) { return 0; }
@@ -257,6 +271,13 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan, int rank_index)
             .layers = 1U,
             .rows = checked_i32(std::uint64_t(config.ple->conv_history()) * config.residual_width(),
                                 "Qwen4Exp PLE state rows exceed int32")};
+    }
+    if (config.sparse_attention) {
+        state_image_spec.index_rings = qwen3_5::IndexRingStateSpec{
+            .layers = config.full_attention_layers + (plan.inputs.features.mtp() ? 1U : 0U),
+            .words =
+                ops::qsa_index_record_words(dimension(config.sparse_attention->indexer_head_dim)),
+            .positions = ops::kQsaRecordRing};
     }
     {
         const auto* draft =

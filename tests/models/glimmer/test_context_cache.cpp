@@ -28,7 +28,8 @@
 // and the others start from its end, reading what follows in the chunks they have from the root and
 // drafting at once, in any lane, with the drafter's context of the block; rounds of drafts over
 // several of them, none of which writes the pages they share; requests with the same block that
-// arrive together; blocks too short, or images too few, which are neither shared nor read apart; a
+// arrive together; long prompts read beside another request, in other calls than alone and with the
+// same values; blocks too short, or images too few, which are neither shared nor read apart; a
 // new block that takes the place of others the second time it is seen; a block that goes while
 // conversations use its pages; an answer that needs every page; the client's marks; cancellations
 // and failures; a long random mix on one to sixteen lanes. After every step the pool counts as many
@@ -88,6 +89,9 @@ constexpr std::uint32_t kWindow      = 40; // local attention window
 constexpr std::uint32_t kRing        = kWindow + 15;
 constexpr std::uint32_t kDraftWindow = 24;
 constexpr std::uint32_t kNowhere     = ~0U;
+// Prompt calls of more than kNarrowTokens (PromptCall::route_tokens) compute values of their own.
+constexpr std::uint32_t kNarrowTokens = 300;
+constexpr std::uint64_t kWideRoute    = 1ULL << 40U;
 
 [[nodiscard]] std::uint64_t mix(std::uint64_t state, std::uint64_t word) {
     state ^= word + 0x9e3779b97f4a7c15ULL + (state << 6U) + (state >> 2U);
@@ -259,13 +263,14 @@ public:
                                    const ninfer::ResolvedSamplingParameters* select,
                                    const ninfer::models::vision::Chunk* vision,
                                    ninfer::runtime::RowConstraint*, ninfer::models::PromptEnd* end,
-                                   std::uint32_t drafted_at) override {
+                                   std::uint32_t drafted_at, std::uint32_t route_tokens) override {
         require(vision == nullptr, "a text prompt reads an image");
         chunks_.push_back({position, std::uint32_t(tokens.size())});
         const std::uint32_t after = position + std::uint32_t(tokens.size());
         require(after <= drafted_at, "a chunk ends past the position it prepares");
         const std::uint32_t from = std::max(position, context_.reads_from(drafted_at));
-        const std::uint64_t last = run(lane, tokens, position, after - std::min(after, from));
+        const std::uint64_t last = run(lane, tokens, position, after - std::min(after, from),
+                                       route_tokens > kNarrowTokens ? kWideRoute : 0U);
         if (end != nullptr) {
             require(select != nullptr, "a chunk that chooses no token is a prompt's last");
             *end = {.frontier = after, .argmax = token_of(last), .logits = {float(token_of(last))}};
@@ -484,8 +489,9 @@ private:
     }
 
     // Runs the tokens; returns the value at the last one. The last `fed` are fed to the drafter.
+    // `route` tells the values of a route from the ones of another.
     std::uint64_t run(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
-                      std::uint32_t fed) {
+                      std::uint32_t fed, std::uint64_t route = 0) {
         State& state = lanes_.at(lane).state;
         require(position == state.frontier, "a call does not start at the lane's frontier");
         std::uint64_t prefix = 1;
@@ -499,7 +505,7 @@ private:
         if (fed > 0) { context_.feed(lane, fed_from, fed); }
         std::uint64_t value = 0;
         for (const TokenId token : tokens) {
-            value = mix(prefix, std::uint64_t(token));
+            value = mix(prefix, std::uint64_t(token) ^ route);
             for (std::uint32_t p = position - std::min(position, kWindow); p < position; ++p) {
                 const Cell& cell = state.ring[p % kRing];
                 require(cell.position == p, "a ring does not hold its window");
@@ -969,9 +975,11 @@ private:
             capture(lane, std::move(*progress.capture));
         }
         if (!progress.pending) { return; }
-        check(active.chunks == active.planned, "a prompt takes " + std::to_string(active.chunks) +
-                                                   " chunks, " + std::to_string(active.planned) +
-                                                   " were planned");
+        // Chunks wider than the ones beside other lanes, by which a prompt is planned, are fewer.
+        const bool wide = shape_.chunk > gl::detail::kSharedPrefillTokens;
+        check(active.chunks == active.planned || (wide && active.chunks < active.planned),
+              "a prompt takes " + std::to_string(active.chunks) + " chunks, " +
+                  std::to_string(active.planned) + " were planned");
         active.decodes            = true;
         const std::uint32_t row[] = {lane};
         commit(std::move(*progress.pending), row);
@@ -2437,6 +2445,76 @@ void same_block_together(const Shape& base) {
     }
 }
 
+// A prompt read beside another request gives the answer it gives alone: its calls are others, and
+// each takes the route of the lone prompt's call that reads those tokens. From the root, from a
+// shared block and from its own conversation's endpoint; the other request runs all along, ends
+// after some of the prompt's calls or arrives after the first.
+void read_beside_another(const Shape& base) {
+    enum class From : std::uint8_t { Root, Block, Endpoint };
+
+    struct Other {
+        std::uint32_t after;  // prompt calls before it arrives
+        std::uint32_t output; // 0: there is none
+    };
+
+    Shape shape                      = sharing(base, 2, 8);
+    shape.one_prompt                 = false;
+    shape.chunk                      = 4096;
+    shape.capacity                   = 8192;
+    shape.pool_pages                 = 4 * shape.capacity / kPage;
+    const std::vector<TokenId> block = text(400, 500);
+    for (const std::uint32_t tokens : {100U, 2148U, 4196U, 6153U, 6244U}) {
+        std::vector<TokenId> alone;
+        for (const From from : {From::Root, From::Block, From::Endpoint}) {
+            std::vector<FakeExecution::Chunk> lone;
+            bool cut = false;
+            for (const Other& other : {Other{0, 0}, Other{0, 400}, Other{0, 2}, Other{0, 3},
+                                       Other{1, 400}, Other{1, 2}}) {
+                const std::string what = std::to_string(tokens) + " tokens from " +
+                                         std::to_string(int(from)) + " beside " +
+                                         std::to_string(other.output) + " after " +
+                                         std::to_string(other.after);
+                Session session(shape);
+                Request asked        = asks(block, text(401, tokens), 12);
+                const Request before = asks(block, text(402, 60));
+                if (from != From::Root) {
+                    const Answer first = session.run(before);
+                    if (from == From::Endpoint) {
+                        asked.prompt =
+                            joined(joined(before.prompt, first.tokens), text(401, tokens));
+                    }
+                }
+                const std::size_t begin = session.execution().chunks().size();
+                const Request beside{.prompt = text(403, 50), .output = other.output};
+                if (other.output != 0 && other.after == 0) {
+                    session.submit(beside);
+                    do { session.step(); } while (session.reads_prompt());
+                }
+                const std::size_t id = session.submit(asked);
+                if (other.after != 0) {
+                    for (std::uint32_t call = 0; call < other.after; ++call) { session.step(); }
+                    session.submit(beside);
+                }
+                session.drain();
+                const Answer& answer = session.answer(id);
+                std::vector<FakeExecution::Chunk> calls(session.execution().chunks().begin() +
+                                                            std::ptrdiff_t(begin),
+                                                        session.execution().chunks().end());
+                std::erase(calls, FakeExecution::Chunk(0, 50));
+                if (other.output == 0) {
+                    lone = calls;
+                    if (from != From::Block) { alone = answer.tokens; }
+                }
+                cut = cut || calls != lone;
+                check(answer.complete && answer.tokens == alone, what + ": another answer");
+                session.close();
+            }
+            check(cut == (tokens > gl::detail::kSharedPrefillTokens),
+                  std::to_string(tokens) + " tokens: the other request does not cut the calls");
+        }
+    }
+}
+
 // What is not shared and not read apart: a block below the threshold, one that is the whole
 // prompt, a prompt without one, and any block when the images do not leave one to every lane. The
 // prompt is read in the chunks it has without a block, and a sole conversation has its anchor.
@@ -3207,6 +3285,7 @@ int main() {
             drafts_from_a_block(shape);
             rounds_from_a_block(shape);
             same_block_together(shape);
+            read_beside_another(shape);
             not_shared(shape);
             every_lane_its_image(shape);
             block_under_pressure(shape);

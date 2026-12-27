@@ -24,14 +24,20 @@
 //   - the routing log of the MTP layer: every window observes exactly its own calls;
 //   - the expert trace keeps every publish of a window whose MTP layer runs several times;
 //   - columns that route nothing (ids -1) are not counted as tokens by the cache policy;
+//   - elastic columns that share their memory with the indexer keys (ElasticIndexVram): every
+//     resize keeps the budget, the pages in use and right partials, a failed mapping included;
 //   - the resident backend gives the oracle's bits (decode and prompt widths, TP2 partitions).
 // Exit 77 without a CUDA device or AVX2.
 
 #include "core/settled_copy.h"
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/elastic_arena.h"
+#include "core/layout.h"
 #include "models/mistral5/execution/m5_experts.h"
 #include "models/mistral5/m5_layer_profile.h"
+#include "models/mistral5/program/storage/elastic_index.h"
+#include "models/mistral5/state/decoder_state.h"
 #include "ninfer/ops/moe_relu2.h"
 #include "ops/host_relu2/host_relu2_executor.h"
 
@@ -49,6 +55,7 @@
 #include <iostream>
 #include <memory>
 #include <random>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -780,6 +787,413 @@ void test_slot_profile() {
     check(ring == 5 && E::may_lend(b, 28, ring, 2), "profile: the ring lendable at 96 slots");
 }
 
+// The memory of a conversation's indexer keys and of the last slots of every layer
+// (program/storage/elastic_index.h). Two ranks on one device: rank 0 has the offload backend's
+// slots, rank 1 only the memory that has to follow.
+struct ElasticRig {
+    struct Rank {
+        std::unique_ptr<ElasticArena> index, slots;
+        std::unique_ptr<DeviceArena> main;
+        std::unique_ptr<models::mistral5::DecoderState> state;
+        std::size_t budget = 0;
+    };
+
+    // A range of the index arena: `fixed` pages always backed, the others with the pool's.
+    struct Plane {
+        std::size_t page_bytes = 0;
+        std::uint32_t fixed    = 0;
+        std::uint32_t pages    = 0;
+        bool mtp               = false;
+    };
+
+    static constexpr std::uint32_t kTokens = 65536; // capacity: 1,024 pages, 8 steps
+    static constexpr std::uint32_t kStep   = models::mistral5::kActiveKvHostStepPages;
+
+    Fixture& f;
+    models::mistral5::DecoderStateLayout layout;
+    std::shared_ptr<models::mistral5::DsaHostKv> host;
+    std::vector<Plane> planes;
+    std::array<Rank, 2> ranks;
+    std::size_t column_bytes = static_cast<std::size_t>(M5OffloadExperts::slot_bytes(kLayers));
+    std::int32_t columns     = 0;
+    std::unique_ptr<M5OffloadExperts> experts;
+    std::unique_ptr<models::mistral5::detail::ElasticIndexVram> elastic;
+
+    explicit ElasticRig(Fixture& fixture) : f(fixture) {
+        models::mistral5::DecoderStateSpec spec;
+        spec.attention_layers          = 8;
+        spec.mtp_layers                = 1;
+        spec.enable_mtp                = true;
+        spec.capacity                  = kTokens;
+        spec.text_physical_page_groups = kTokens / kPagedKVPageSize;
+        spec.mtp_physical_page_groups  = kTokens / kPagedKVPageSize;
+        spec.kv_ram_active             = true;
+        spec.text_top_k                = 64;
+        spec.mtp_top_k                 = 64;
+        spec.staging_cache_blocks      = 256;
+        spec.staging_region_tokens     = kTokens / 4;
+        LayoutBuilder main, index;
+        layout                        = models::mistral5::plan_decoder_state(main, spec, &index);
+        const std::size_t main_bytes  = main.finish(256, "decoder state");
+        const std::size_t index_bytes = index.finish(256, "index arena");
+        const auto pool = [&](const models::mistral5::DsaKvCacheLayout& cache, bool mtp) {
+            const std::uint32_t pages = cache.pages.spec.page_group_count;
+            for (const auto& plane : cache.pages.planes) {
+                if (plane.geometry.host) { continue; }
+                planes.push_back({plane.storage.region.bytes / pages, 0, pages, mtp});
+            }
+            const auto& staging = *cache.staging;
+            const auto total    = static_cast<std::uint32_t>(staging.state.total_pages());
+            const auto fixed    = static_cast<std::uint32_t>(staging.state.fixed_pages());
+            for (const TensorRegion* plane : {&staging.k_codes, &staging.v_codes,
+                                              staging.k_scales ? &*staging.k_scales : nullptr,
+                                              staging.v_scales ? &*staging.v_scales : nullptr}) {
+                if (plane != nullptr) {
+                    planes.push_back({plane->region.bytes / total, fixed, total, mtp});
+                }
+            }
+        };
+        pool(layout.text_kv, false);
+        pool(*layout.mtp_kv, true);
+
+        const std::array<int, 1> devices{0};
+        host = std::make_shared<models::mistral5::DsaHostKv>(devices, layout);
+        for (std::size_t r = 0; r < ranks.size(); ++r) {
+            Rank& rank = ranks[r];
+            rank.index = std::make_unique<ElasticArena>(
+                0, index_bytes, models::mistral5::detail::elastic_index_ranges(layout));
+            rank.main  = std::make_unique<DeviceArena>(main_bytes);
+            rank.state = std::make_unique<models::mistral5::DecoderState>(
+                rank.main->alloc_bytes(main_bytes, 256), layout, host, r == 0, rank.index->span());
+        }
+        // The columns that hold the whole capacity's keys, at most a granule per plane more.
+        const ElasticArena& keys = *ranks[0].index;
+        const std::size_t whole  = index_bytes + keys.range_count() * keys.granule();
+        columns = static_cast<std::int32_t>((whole - keys.physical_bytes() + column_bytes - 1) /
+                                            column_bytes);
+        const std::size_t base = column_bytes * static_cast<std::size_t>(kSlots);
+        const ElasticRangeSpec tail{base, column_bytes * static_cast<std::size_t>(columns),
+                                    column_bytes * static_cast<std::size_t>(columns)};
+        for (Rank& rank : ranks) {
+            rank.slots = std::make_unique<ElasticArena>(
+                0, base + tail.bytes, std::span<const ElasticRangeSpec>(&tail, 1));
+            rank.budget = rank.index->physical_bytes() + rank.slots->physical_bytes();
+        }
+        M5OffloadOptions o                    = f.options();
+        o.elastic_columns                     = columns;
+        o.freeze_after_prompt                 = false;
+        o.insert_cap                          = 0; // every miss becomes resident
+        M5OffloadExperts::DeviceMemory memory = f.memory.view;
+        const auto offsets                    = M5OffloadExperts::slot_plane_offsets();
+        for (std::size_t q = 0; q < 4; ++q) {
+            memory.pool[q] = static_cast<std::byte*>(ranks[0].slots->span().data) + offsets[q];
+        }
+        experts = std::make_unique<M5OffloadExperts>(f.views, o, memory, 0, f.stream);
+        std::vector<models::mistral5::detail::ElasticIndexVram::Rank> owners;
+        for (Rank& rank : ranks) {
+            owners.push_back({rank.index.get(), rank.slots.get(), rank.state.get(), f.stream});
+        }
+        elastic = std::make_unique<models::mistral5::detail::ElasticIndexVram>(std::move(owners),
+                                                                               layout, *experts);
+    }
+
+    DeviceKVPagePool& pool(std::size_t r, bool mtp = false) {
+        return mtp ? ranks[r].state->mtp_kv->page_pool() : ranks[r].state->text_kv.page_pool();
+    }
+
+    // The bytes that back `pages` of a pool's planes, plane by plane.
+    std::vector<std::size_t> prefixes(std::uint32_t text, std::uint32_t mtp) const {
+        std::vector<std::size_t> out;
+        for (const Plane& p : planes) {
+            out.push_back(p.page_bytes * std::min(p.pages, std::max(p.fixed, p.mtp ? mtp : text)));
+        }
+        return out;
+    }
+
+    // Every page the pools may hand out and every column the cache holds has its memory on both
+    // ranks, within the budget. After a resize that did not throw nothing else has.
+    void consistent(const std::string& when, bool complete) {
+        const std::uint32_t text = pool(0).backed_pages(), mtp = pool(0, true).backed_pages();
+        check(pool(1).backed_pages() == text && pool(1, true).backed_pages() == mtp,
+              when + ": both ranks claim the same pages");
+        const auto wanted = prefixes(text, mtp);
+        const std::size_t slots =
+            column_bytes * static_cast<std::size_t>(experts->active_columns());
+        for (std::size_t r = 0; r < ranks.size(); ++r) {
+            const Rank& rank = ranks[r];
+            const auto who   = when + ", rank " + std::to_string(r);
+            bool backed = true, exact = rank.slots->range(0).mapped == slots;
+            for (std::size_t i = 0; i < wanted.size(); ++i) {
+                backed = backed && rank.index->range(i).mapped >= wanted[i];
+                exact  = exact && rank.index->range(i).mapped == wanted[i];
+            }
+            check(backed && rank.slots->range(0).mapped >= slots,
+                  who + ": claimed pages and active columns are backed");
+            check(!complete || exact, who + ": nothing else is backed");
+            check(rank.index->physical_bytes() + rank.slots->physical_bytes() <= rank.budget,
+                  who + ": within the budget");
+        }
+    }
+
+    // The resize kept as many columns as the budget holds next to the pages.
+    void most_columns(const std::string& when) {
+        const std::int32_t active = experts->active_columns();
+        const std::size_t more    = column_bytes * static_cast<std::size_t>(active + 1);
+        const Rank& rank          = ranks[0];
+        check(active == columns ||
+                  static_cast<std::int64_t>(rank.index->physical_bytes() +
+                                            rank.slots->physical_bytes()) +
+                          rank.slots->physical_delta(std::span<const std::size_t>(&more, 1)) >
+                      static_cast<std::int64_t>(rank.budget),
+              when + ": one more column would fit");
+    }
+
+    // The indexer planes of pages [first, last) of both ranks' Main pools.
+    template <class Visit>
+    void each_key_plane(std::uint32_t first, std::uint32_t last, Visit&& visit) {
+        for (std::size_t r = 0; r < ranks.size(); ++r) {
+            for (std::size_t i = 0; i < layout.text_kv.pages.planes.size(); ++i) {
+                if (layout.text_kv.pages.planes[i].geometry.host) { continue; }
+                const Tensor& plane     = pool(r).plane(i);
+                const std::size_t bytes = plane.bytes() / pool(r).capacity_pages();
+                visit(static_cast<std::byte*>(plane.data) + first * bytes, (last - first) * bytes,
+                      static_cast<int>(r * 64 + i + 1));
+            }
+        }
+    }
+
+    void write_keys(std::uint32_t first, std::uint32_t last) {
+        each_key_plane(first, last, [](std::byte* at, std::size_t bytes, int value) {
+            CUDA_CHECK(cudaMemset(at, value, bytes));
+        });
+    }
+
+    bool keys_kept(std::uint32_t first, std::uint32_t last) {
+        bool kept = true;
+        each_key_plane(first, last, [&](std::byte* at, std::size_t bytes, int value) {
+            std::vector<std::uint8_t> read(bytes);
+            CUDA_CHECK(cudaMemcpy(read.data(), at, bytes, cudaMemcpyDeviceToHost));
+            kept = kept && std::all_of(read.begin(), read.end(),
+                                       [&](std::uint8_t b) { return b == value; });
+        });
+        return kept;
+    }
+
+    // Decode windows over 48 experts of each layer, their partials against the oracle's.
+    void decode(const std::string& when) {
+        double worst      = 0.0;
+        std::int64_t hits = 0;
+        for (std::int32_t w = 0; w < 4 || (hits == 0 && w < 1000); ++w) {
+            std::vector<Call> calls;
+            for (std::int32_t l = 0; l < kLayers; ++l) {
+                std::uint64_t s = seed;
+                Call call{l, {}};
+                call.columns.push_back(experts_from(0, kResidentSet, s));
+                call.columns.push_back(experts_from(kMissFirst, kMissCount, s));
+                call.columns.push_back(experts_from(kMissFirst, kMissCount, s));
+                calls.push_back(std::move(call));
+                ++seed;
+            }
+            const auto out = f.window(*experts, M5Window::Decode, calls, seed);
+            hits += experts->last_window().device_hits;
+            for (std::size_t c = 0; c < calls.size(); ++c) {
+                const auto ref = f.mapped(calls[c], seed + c);
+                for (std::int32_t t = 0; t < 3; ++t) {
+                    worst = std::max(worst, column_distance(out[c], ref, t));
+                }
+            }
+        }
+        check(worst < kCpuRelativeBound, when + ": right partials");
+        check(hits > 0, when + ": experts are resident");
+    }
+
+    std::uint64_t seed = 5000;
+};
+
+// Takes the free memory of the device.
+class MemoryHog {
+public:
+    static constexpr std::size_t kGranules = 64;
+
+    explicit MemoryHog(std::size_t granule)
+        : granule_(granule), range_{0, kGranules * granule, kGranules / 2 * granule},
+          fine_(0, range_.bytes, std::span<const ElasticRangeSpec>(&range_, 1)) {
+        for (std::size_t size = std::size_t{1} << 30; size >= granule; size /= 2) {
+            void* p = nullptr;
+            while (cudaMalloc(&p, size) == cudaSuccess) { blocks_.push_back(p); }
+        }
+        (void)cudaGetLastError(); // the calls that found nothing more
+    }
+
+    ~MemoryHog() {
+        for (void* p : blocks_) { (void)cudaFree(p); }
+    }
+
+    MemoryHog(const MemoryHog&)            = delete;
+    MemoryHog& operator=(const MemoryHog&) = delete;
+
+    // Takes what is free now, then gives `spare` granules back.
+    void leave(std::size_t spare, cudaStream_t stream) {
+        const auto hold = [&](std::size_t bytes) {
+            fine_.set_mapped(std::span<const std::size_t>(&bytes, 1), stream);
+        };
+        try {
+            while (held() < range_.bytes) { hold(held() + granule_); }
+        } catch (const std::exception&) {} // nothing is free any more
+        hold(held() - std::min(held(), spare * granule_));
+    }
+
+private:
+    [[nodiscard]] std::size_t held() const { return fine_.range(0).mapped; }
+
+    std::size_t granule_;
+    ElasticRangeSpec range_;
+    ElasticArena fine_;
+    std::vector<void*> blocks_;
+};
+
+void elastic_index(Fixture& f) {
+    ElasticRig rig(f);
+    auto& elastic             = *rig.elastic;
+    M5OffloadExperts& experts = *rig.experts;
+    std::printf("  %d base slots + %d columns per layer, %.1f MiB per rank\n", kSlots, rig.columns,
+                static_cast<double>(rig.ranks[0].budget) / 1048576.0);
+    check(experts.active_columns() == rig.columns && rig.pool(0).backed_pages() == rig.kStep,
+          "elastic: every column and the first step of keys at startup");
+    rig.consistent("startup", true);
+    rig.decode("startup");
+
+    // Requests of every length: whole steps of pages and as many columns as fit beside them.
+    for (const std::uint32_t tokens : {8192U, 8193U, 30000U, 65536U, 20000U, 50000U, 1U}) {
+        const auto when = "prompt of " + std::to_string(tokens);
+        elastic.rebalance(tokens, tokens / 2);
+        const auto stepped = [&](std::uint32_t n) {
+            const std::uint32_t pages = (n + kPagedKVPageSize - 1) / kPagedKVPageSize;
+            return std::max(1U, (pages + rig.kStep - 1) / rig.kStep) * rig.kStep;
+        };
+        check(rig.pool(0).backed_pages() == stepped(tokens) &&
+                  rig.pool(0, true).backed_pages() == stepped(tokens / 2),
+              when + ": the prompt's pages are backed");
+        rig.consistent(when, true);
+        rig.most_columns(when);
+        rig.decode(when);
+    }
+    check(experts.active_columns() == rig.columns, "elastic: every column is back");
+
+    // A conversation that grows past its backing takes columns, and gets none in the middle.
+    DeviceKVPagePool& pool = rig.pool(0);
+    auto reservation       = pool.reserve(pool.capacity_pages());
+    check(reservation.has_value(), "elastic: the whole pool is free");
+    std::vector<DeviceKVPageLease> pages;
+    pages.reserve(pool.capacity_pages());
+    std::uint32_t written = 0;
+    const auto grow_to    = [&](std::uint32_t count) {
+        pool.materialize(*reservation, count, pages);
+        check(rig.keys_kept(0, written), "elastic: keys survive the growth");
+        rig.write_keys(written, count);
+        written = count;
+    };
+    for (const std::uint32_t count : {100U, 128U, 129U, 500U, 1024U}) {
+        const auto when           = "grown to " + std::to_string(count) + " pages";
+        const std::int32_t before = experts.active_columns();
+        grow_to(count);
+        check(pool.backed_pages() >= count && experts.active_columns() <= before, when);
+        rig.consistent(when, true);
+        rig.decode(when);
+    }
+    // A short request next to it keeps the live pages; with half of them gone the memory follows.
+    const std::int32_t whole = experts.active_columns();
+    elastic.rebalance(1, 1);
+    check(pool.backed_pages() == 1024 && experts.active_columns() >= whole,
+          "elastic: a request next to a long one keeps its pages");
+    pool.dematerialize(*reservation, 400, pages);
+    elastic.rebalance(1, 1);
+    rig.consistent("shortened", true);
+    rig.most_columns("shortened");
+    check(pool.backed_pages() == 512 && experts.active_columns() > whole,
+          "elastic: the freed pages' memory holds columns");
+    auto mirrored = rig.pool(1).reserve(1024);
+    std::vector<DeviceKVPageLease> own;
+    own.reserve(1024);
+    std::string refused;
+    try {
+        rig.pool(1).materialize(*mirrored, 1024, own);
+    } catch (const std::logic_error& e) { refused = e.what(); }
+    check(refused.find("mirror pool") != std::string::npos,
+          "elastic: a mirror pool never grows the memory");
+
+    // Mappings that fail on either rank, growing and shrinking: the pools claim what both ranks
+    // have, the cache keeps the columns it has, and the same request works once memory is free.
+    // Rank 0 fails where the MTP pool's pages grow alone: no column goes, so nothing is given up.
+    // After a request that is not tried again the next one finds what the failure left: rank 0
+    // with its columns back and rank 1 without, or both without the columns the keys were to take.
+    struct Request {
+        std::uint32_t text = 0, mtp = 0; // tokens
+        bool again = true;               // with more memory each time, until it works
+    };
+
+    constexpr std::array<Request, 10> requests{{{40000, 16000},
+                                                {1, 1, false},
+                                                {40000, 65536},
+                                                {48000, 48000},
+                                                {57000, 57000},
+                                                {65536, 16000},
+                                                {65536, 65536},
+                                                {41000, 41000},
+                                                {33000, 33000},
+                                                {60000, 60000, false}}};
+    std::array<int, 2> failed{};
+    {
+        MemoryHog hog(rig.ranks[0].index->granule());
+        for (const Request& request : requests) {
+            for (std::size_t spare = 0;; ++spare) {
+                hog.leave(spare, f.stream);
+                std::string error;
+                try {
+                    elastic.rebalance(request.text, request.mtp);
+                } catch (const std::exception& e) { error = e.what(); }
+                const auto when = "prompt of " + std::to_string(request.text) + " + " +
+                                  std::to_string(request.mtp) + " with " + std::to_string(spare) +
+                                  " granules free";
+                rig.consistent(when, error.empty());
+                check(rig.pool(0).backed_pages() >= pool.allocated_extent(),
+                      when + ": the live pages stay");
+                if (error.empty()) {
+                    check(request.again, when + ": fails");
+                    break;
+                }
+                const bool rank0_done =
+                    rig.ranks[0].index->physical_bytes() != rig.ranks[1].index->physical_bytes() ||
+                    rig.ranks[0].slots->physical_bytes() != rig.ranks[1].slots->physical_bytes();
+                ++failed[rank0_done ? 1 : 0];
+                rig.decode(when);
+                check(rig.keys_kept(0, 100), when + ": keys kept");
+                if (!request.again) { break; }
+                if (spare + 1 >= MemoryHog::kGranules) {
+                    check(false, when + ": never works: " + error);
+                    break;
+                }
+            }
+        }
+    }
+    std::printf("  failed mappings: %d on rank 0, %d on rank 1\n", failed[0], failed[1]);
+    check(failed[0] > 0 && failed[1] > 0, "elastic: mappings failed on both ranks");
+    // The columns the last request gave up in vain come back at the next one's start, not to a
+    // conversation that grows.
+    const std::int32_t left = experts.active_columns();
+    written                 = 400;
+    grow_to(pool.backed_pages() + 1);
+    check(experts.active_columns() <= left, "elastic: a growing conversation gets no column");
+    rig.consistent("grown after a failure", true);
+    rig.decode("grown after a failure");
+    pages.clear();
+    reservation.reset();
+    elastic.rebalance(1, 1);
+    rig.consistent("end", true);
+    check(experts.active_columns() == rig.columns, "elastic: every column is back at the end");
+    rig.decode("end");
+}
+
 // The resident backend computes the oracle's bits: every expert of the GPU's partition copied once
 // into its pool, each rank's partial holding its partition (the two ranks' sum is the call).
 void resident(Fixture& f) {
@@ -870,6 +1284,7 @@ int main() {
             {"MTP routing log", mtp_routing_log},
             {"MTP trace", mtp_trace},
             {"unrouted columns", unrouted_columns},
+            {"elastic index", elastic_index},
             {"resident", resident},
         };
         for (const auto& [name, body] : cases) {

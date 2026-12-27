@@ -32,7 +32,12 @@ struct PlannedPool {
     std::size_t bytes = 0;
 };
 
-PlannedPool plan_pool(bool dflash, std::int32_t slots = 4, bool dflash2 = false, bool ple = false) {
+// QSA record rings of 3 layers at an indexer dimension of 128: 32 records of 136 BF16 words.
+constexpr context::IndexRingStateSpec kIndexRings{.layers = 3, .words = 136, .positions = 32};
+constexpr std::size_t kIndexRingBytes = 3U * 136U * 32U * 2U;
+
+PlannedPool plan_pool(bool dflash, std::int32_t slots = 4, bool dflash2 = false, bool ple = false,
+                      bool rings = false) {
     context::StateImageSpec spec{
         .linear =
             {
@@ -58,6 +63,7 @@ PlannedPool plan_pool(bool dflash, std::int32_t slots = 4, bool dflash2 = false,
     }
     // Qwen4Exp PLE convolution history: (kernel-1)*dilation = 9 columns of 5 channels.
     if (ple) { spec.ple = context::PleStateSpec{.layers = 1, .rows = 45}; }
+    if (rings) { spec.index_rings = kIndexRings; }
     ninfer::LayoutBuilder builder;
     context::StateImageDeviceLayout layout = context::plan_state_image_device_pool(builder, spec);
     return {.layout = std::move(layout), .bytes = builder.finish(256)};
@@ -79,6 +85,17 @@ void expect_bytes(const ninfer::Tensor& tensor, unsigned char expected, std::str
     }
 }
 
+// Layer `layer`'s index record ring in `slot`.
+ninfer::Tensor ring_of(const context::StateImageDevicePool& pool, std::int32_t layer,
+                       std::int32_t slot) {
+    return pool.index_rings().slice(3, slot, 1).slice(2, layer, 1);
+}
+
+std::int32_t ring_layers(const context::StateImageDevicePool& pool) {
+    const ninfer::Tensor rings = pool.index_rings();
+    return rings.data == nullptr ? 0 : rings.ne[2];
+}
+
 void fill_slot(context::StateImageDevicePool& pool, std::int32_t slot, unsigned char base) {
     for (std::uint32_t layer = 0; layer < pool.linear().layer_count(); ++layer) {
         set_bytes(pool.linear().conv_slot(layer, slot), static_cast<unsigned char>(base + layer));
@@ -89,6 +106,9 @@ void fill_slot(context::StateImageDevicePool& pool, std::int32_t slot, unsigned 
     for (std::uint32_t layer = 0; layer < pool.ple_layers(); ++layer) {
         set_bytes(pool.ple_states(layer).slice(1, slot, 1),
                   static_cast<unsigned char>(base + 0x50 + layer));
+    }
+    for (std::int32_t layer = 0; layer < ring_layers(pool); ++layer) {
+        set_bytes(ring_of(pool, layer, slot), static_cast<unsigned char>(base + 0x60 + layer));
     }
     if (ninfer::CyclicKVCache* local = pool.dflash_local(); local != nullptr) {
         for (std::uint32_t layer = 0; layer < local->layer_count(); ++layer) {
@@ -102,8 +122,8 @@ void fill_slot(context::StateImageDevicePool& pool, std::int32_t slot, unsigned 
     CUDA_CHECK(cudaDeviceSynchronize());
 }
 
-void expect_slot(context::StateImageDevicePool& pool, std::int32_t slot, unsigned char base,
-                 std::string_view label) {
+void expect_slot_without_rings(context::StateImageDevicePool& pool, std::int32_t slot,
+                               unsigned char base, std::string_view label) {
     for (std::uint32_t layer = 0; layer < pool.linear().layer_count(); ++layer) {
         expect_bytes(pool.linear().conv_slot(layer, slot), static_cast<unsigned char>(base + layer),
                      label);
@@ -127,6 +147,20 @@ void expect_slot(context::StateImageDevicePool& pool, std::int32_t slot, unsigne
     }
 }
 
+void expect_rings(context::StateImageDevicePool& pool, std::int32_t slot, unsigned char base,
+                  std::string_view label) {
+    for (std::int32_t layer = 0; layer < ring_layers(pool); ++layer) {
+        expect_bytes(ring_of(pool, layer, slot), static_cast<unsigned char>(base + 0x60 + layer),
+                     label);
+    }
+}
+
+void expect_slot(context::StateImageDevicePool& pool, std::int32_t slot, unsigned char base,
+                 std::string_view label) {
+    expect_slot_without_rings(pool, slot, base, label);
+    expect_rings(pool, slot, base, label);
+}
+
 void expect_zero_slot(context::StateImageDevicePool& pool, std::int32_t slot,
                       std::string_view label) {
     for (std::uint32_t layer = 0; layer < pool.linear().layer_count(); ++layer) {
@@ -136,6 +170,9 @@ void expect_zero_slot(context::StateImageDevicePool& pool, std::int32_t slot,
     expect_bytes(pool.continuation_hidden_slot(slot), 0, label);
     for (std::uint32_t layer = 0; layer < pool.ple_layers(); ++layer) {
         expect_bytes(pool.ple_states(layer).slice(1, slot, 1), 0, label);
+    }
+    for (std::int32_t layer = 0; layer < ring_layers(pool); ++layer) {
+        expect_bytes(ring_of(pool, layer, slot), 0, label);
     }
     if (ninfer::CyclicKVCache* local = pool.dflash_local(); local != nullptr) {
         for (std::uint32_t layer = 0; layer < local->layer_count(); ++layer) {
@@ -147,8 +184,8 @@ void expect_zero_slot(context::StateImageDevicePool& pool, std::int32_t slot,
 }
 
 void test_host_roundtrip(bool dflash, ninfer::DeviceContext& device, bool dflash2 = false,
-                         bool ple = false) {
-    PlannedPool planned = plan_pool(dflash, 2, dflash2, ple);
+                         bool ple = false, bool rings = false) {
+    PlannedPool planned = plan_pool(dflash, 2, dflash2, ple, rings);
     if (dflash2) {
         expect(context::dflash_local_transfer_work(planned.layout.host).payload_bytes ==
                    40ULL * 1024 * 1024,
@@ -188,10 +225,12 @@ void test_host_roundtrip(bool dflash, ninfer::DeviceContext& device, bool dflash
 }
 
 // tp 2: rank 1's pool mirrors rank 0's slots; a Host image holds rank 0's image, then rank 1's
-// (here without the drafter rings, as when the DFlash2 drafter is whole on rank 0).
-void test_mirrored_host_roundtrip(ninfer::DeviceContext& device, bool dflash, bool ple) {
-    PlannedPool origin_plan = plan_pool(dflash, 2, false, ple);
-    PlannedPool mirror_plan = plan_pool(false, 2, false, ple);
+// (here without the drafter rings, as when the DFlash2 drafter is whole on rank 0). The index
+// record rings are on both: each rank publishes its own copy of the block keys.
+void test_mirrored_host_roundtrip(ninfer::DeviceContext& device, bool dflash, bool ple,
+                                  bool rings = false) {
+    PlannedPool origin_plan = plan_pool(dflash, 2, false, ple, rings);
+    PlannedPool mirror_plan = plan_pool(false, 2, false, ple, rings);
     ninfer::DeviceArena origin_arena(origin_plan.bytes);
     ninfer::DeviceArena mirror_arena(mirror_plan.bytes);
     context::StateImageDevicePool origin({origin_arena.base(), origin_arena.capacity()},
@@ -227,6 +266,83 @@ void test_mirrored_host_roundtrip(ninfer::DeviceContext& device, bool dflash, bo
     CUDA_CHECK(cudaDeviceSynchronize());
     expect_slot(origin, 1, 0x21, "mirrored Host roundtrip, rank 0");
     expect_slot(mirror, 1, 0x71, "mirrored Host roundtrip, rank 1");
+
+    if (rings) {
+        origin.zero_slot(1, device.stream);
+        origin.copy_index_rings(0, 1, device.stream);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        expect_rings(origin, 1, 0x21, "mirrored index ring copy, rank 0");
+        expect_rings(mirror, 1, 0x71, "mirrored index ring copy, rank 1");
+
+        // A rank without the rings, or with rings of another size, is another model's pool.
+        PlannedPool bare_plan = plan_pool(false, 2, false, ple);
+        ninfer::DeviceArena bare_arena(bare_plan.bytes);
+        context::StateImageDevicePool bare({bare_arena.base(), bare_arena.capacity()},
+                                           bare_plan.layout);
+        ninfer::DeviceArena lone_arena(origin_plan.bytes);
+        context::StateImageDevicePool lone({lone_arena.base(), lone_arena.capacity()},
+                                           origin_plan.layout);
+        bool bare_rejected = false;
+        try {
+            lone.attach_mirror(bare, device.device, device.stream, device.transfer_stream, &order);
+        } catch (const std::invalid_argument&) { bare_rejected = true; }
+        expect(bare_rejected, "StateImage mirror without the index rings is rejected");
+    }
+}
+
+// The rings follow the whole image in every copy, and copy_index_rings moves them alone.
+void test_index_rings(ninfer::DeviceContext& device) {
+    PlannedPool planned = plan_pool(false, 4, false, true, true);
+    ninfer::DeviceArena arena(planned.bytes);
+    context::StateImageDevicePool pool({arena.base(), arena.capacity()}, planned.layout);
+    const ninfer::Tensor rings = pool.index_rings();
+    expect(rings.dtype == ninfer::DType::BF16 && rings.ne[0] == kIndexRings.words &&
+               rings.ne[1] == kIndexRings.positions && rings.ne[2] == 3 && rings.ne[3] == 4 &&
+               rings.is_contiguous(),
+           "StateImage index ring geometry");
+
+    fill_slot(pool, 0, 0x11);
+    fill_slot(pool, 1, 0x32);
+    pool.copy_slot(0, 2, device.stream);
+    pool.copy_index_rings(1, 3, device.stream);
+    pool.copy_index_rings(1, 0, device.stream);
+    device.synchronize();
+    expect_slot(pool, 2, 0x11, "StateImage index ring D2D destination");
+    expect_rings(pool, 3, 0x32, "copy_index_rings destination");
+    expect_slot_without_rings(pool, 0, 0x11, "copy_index_rings leaves the rest of the image");
+    expect_rings(pool, 0, 0x32, "copy_index_rings replaces every ring");
+    expect_slot(pool, 1, 0x32, "copy_index_rings source isolation");
+    pool.copy_slot(1, 2, device.stream, /*index_rings=*/false);
+    device.synchronize();
+    expect_slot_without_rings(pool, 2, 0x32, "copy_slot without the rings copies the rest");
+    expect_rings(pool, 2, 0x11, "copy_slot without the rings keeps the destination's");
+    pool.zero_slot(1, device.stream);
+    device.synchronize();
+    expect_zero_slot(pool, 1, "StateImage index ring zero");
+    expect_rings(pool, 0, 0x32, "StateImage index ring zero isolation");
+    pool.zero_all(device.stream);
+    device.synchronize();
+    for (std::int32_t slot = 0; slot < 4; ++slot) {
+        expect_zero_slot(pool, slot, "StateImage index ring zero_all");
+    }
+
+    const auto common = context::state_image_transfer_work(plan_pool(false).layout.host);
+    const auto ringed =
+        context::state_image_transfer_work(plan_pool(false, 4, false, false, true).layout.host);
+    expect(ringed.payload_bytes == common.payload_bytes + kIndexRingBytes &&
+               ringed.copy_operations == common.copy_operations + 1,
+           "StateImage transfer work counts one copy of one image's index rings");
+
+    PlannedPool bare_plan = plan_pool(false, 2);
+    ninfer::DeviceArena bare_arena(bare_plan.bytes);
+    context::StateImageDevicePool bare({bare_arena.base(), bare_arena.capacity()},
+                                       bare_plan.layout);
+    expect(bare.index_rings().data == nullptr, "a StateImage without index rings has none");
+    bool rejected = false;
+    try {
+        bare.copy_index_rings(0, 1, device.stream);
+    } catch (const std::logic_error&) { rejected = true; }
+    expect(rejected, "copy_index_rings needs index rings");
 }
 
 } // namespace
@@ -300,6 +416,12 @@ int main() {
     test_mirrored_host_roundtrip(device, false, false);
     test_mirrored_host_roundtrip(device, true, false);
     test_mirrored_host_roundtrip(device, false, true);
+
+    // Qwen4Exp: the QSA record rings are StateImage state too.
+    test_index_rings(device);
+    test_host_roundtrip(false, device, false, true, true);
+    test_host_roundtrip(true, device, false, false, true);
+    test_mirrored_host_roundtrip(device, false, true, true);
 
     return failures == 0 ? 0 : 1;
 }

@@ -1,6 +1,7 @@
 #include "models/qwen3_5/config.h"
 
 #include "artifact/schema.h"
+#include "models/config_members.h"
 
 #include <algorithm>
 #include <cmath>
@@ -42,16 +43,6 @@ bool is_prime(std::uint64_t value) {
         if (value % divisor == 0) { return false; }
     }
     return true;
-}
-
-float positive_float(const Json& config, const char* name) {
-    const auto& value = config.at(name);
-    if (!value.is_number()) { throw ArtifactError(std::string(name) + " must be a real value"); }
-    const float result = value.get<float>();
-    if (!std::isfinite(result) || result <= 0) {
-        throw ArtifactError(std::string(name) + " must be positive finite FP32");
-    }
-    return result;
 }
 
 std::string architecture(const Json& config) {

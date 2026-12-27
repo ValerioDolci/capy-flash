@@ -55,14 +55,18 @@ Int8KvCausalPlan make_int8_kv_causal_plan(int heads, int width, int batch,
         envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys)
         throw std::invalid_argument("INT8 attention: invalid plan inputs");
     constexpr int grouped_limit = Int8KvCausalPlan::kTokenTile;
-    const auto family           = width <= grouped_limit             ? Int8KvFamily::Grouped
+    const auto family           = width <= grouped_limit ? Int8KvFamily::Grouped
+                                  : width <= Int8KvCausalPlan::kWideTokenTile ? Int8KvFamily::Wide
                                   : width <= kGroupedPrefillMaxWidth ? Int8KvFamily::ParallelGrouped
                                                                      : Int8KvFamily::Tiled;
     const int tiles =
         family == Int8KvFamily::ParallelGrouped ? (width + grouped_limit - 1) / grouped_limit : 1;
     const int independent_tiles = batch * (heads == 24 ? 4 : 2) * tiles;
+    // A wide CTA fills an SM.
     const auto shape =
-        grouped_shape(heads, family == Int8KvFamily::Grouped ? width : grouped_limit);
+        family == Int8KvFamily::Wide
+            ? GroupedShape{1, 5}
+            : grouped_shape(heads, family == Int8KvFamily::Grouped ? width : grouped_limit);
     // Split rule: a row takes as many splits as it has key tiles, up to one wave of the launching
     // device (the schedule's resident CTAs per SM times its SMs, shared with the other rows, KV
     // heads and query tiles). Past one wave the partition is balanced: the fewest splits that

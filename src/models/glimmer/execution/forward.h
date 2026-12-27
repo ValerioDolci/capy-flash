@@ -30,6 +30,10 @@
 // all-reduce moving on its slice's HostExchange lane while the other slices compute and its combine
 // folded into the slice's next residual step, with the bits of the chunk as one call.
 //
+// With a LoRA adapter (docs/maintainer/glimmer-lora.md) each Linear's output takes B (A x) before
+// its first reader, and a row-parallel projection's partial before the all-reduce. Without one the
+// forward launches exactly the Ops above.
+//
 // This header declares the forward. Its members are defined by responsibility in forward/ (core,
 // layer, attention, ffn, overlap, head) and instantiated once for execution and once for planning
 // in forward.cpp; callers include this header only.
@@ -134,6 +138,10 @@ struct ForwardCollectives {
 // The global attention's envelope: [min_visible_keys, max_visible_keys] bounds the largest p + 1
 // of the call's queries over every row. Zero (one row only): the call's own first_position +
 // width. A captured call that replays at other positions passes the range it replays over.
+//
+// `route_tokens`: when the call is a piece of a longer one whose bits it must give, the tokens of
+// that one (0: the call's own tokens per row). The Ops whose bits depend on the tokens of a call
+// choose their route by it (ops::GlimmerAttentionEnvelope), in the slices of a chunk too.
 struct ForwardColumns {
     std::int32_t width             = 0;
     std::int32_t first_position    = 0;
@@ -141,6 +149,7 @@ struct ForwardColumns {
     std::int32_t rows              = 1;
     std::uint32_t min_visible_keys = 0;
     std::uint32_t max_visible_keys = 0;
+    std::uint32_t route_tokens     = 0;
 };
 
 // Rank 0's logits of the last `logit_columns` columns: FP32 [Vp, n], capped as the head computes
@@ -159,6 +168,7 @@ struct ForwardBounds {
     std::int32_t max_rows          = 1;
     std::int32_t max_row_columns   = 0;
     std::uint32_t max_context      = 1;
+    KvCacheStorage kv_storage      = KvCacheStorage::BFloat16; // of the global layers
 };
 
 // The slices of a tp 2 prompt chunk (forward/overlap.h): [i width, (i + 1) width), the last one to
@@ -262,16 +272,28 @@ private:
     // Rank r's Linear; in planning its scratch over every planned width.
     void linear(int r, const Tensor& x, const LinearParameters& p, ops::LinearPolicy policy,
                 Tensor& out);
+    // out += b (a x) of rank r's adapter `p`, both products BF16; nothing when p is absent.
+    void lora_add(int r, const Tensor& x, const LoraParameters& p, Tensor& out);
+
+    // Every rank's adapter of layer l's operand `p`.
+    [[nodiscard]] std::array<const LoraParameters*, 2> lora(std::uint32_t l,
+                                                            LoraParameters LayerLora::* p) const {
+        return {&(layer(0, l).lora.*p), width_ == 2 ? &(layer(1, l).lora.*p) : nullptr};
+    }
+
     // The row-parallel projection of every rank's `x` by its `w` into the exchanged `y` (one
-    // Linear at width 1). In a block of a slice it only begins the all-reduce, on the slice's lane,
-    // and the slice's next block finishes it (close_slice).
+    // Linear at width 1), each rank's partial with its adapter `lora`. In a block of a slice it
+    // only begins the all-reduce, on the slice's lane, and the slice's next block finishes it
+    // (close_slice).
     void row_parallel(const RankTensors& x, std::array<const LinearParameters*, 2> w,
-                      ops::LinearPolicy policy, RankTensors& y);
+                      ops::LinearPolicy policy, std::array<const LoraParameters*, 2> lora,
+                      RankTensors& y);
     // The same projection of u = silu_mul(gate_up) from every rank's gate|up projection `gate_up`
     // (ops::swiglu_linear, which then never stores u past the decode widths), with row_parallel()'s
-    // all-reduce.
+    // all-reduce. An adapter stores u for itself.
     void row_parallel_swiglu(const RankTensors& gate_up, std::array<const LinearParameters*, 2> w,
-                             ops::LinearPolicy policy, RankTensors& y);
+                             ops::LinearPolicy policy, std::array<const LoraParameters*, 2> lora,
+                             RankTensors& y);
 
     // At tp 2, for each rank's next captured exchange of a [H, T_] BF16 value: the leading rows of
     // that rank's `next` weight (the GEMM after the exchange), up to the mailbox's prefetch budget,
@@ -364,12 +386,14 @@ private:
     int width_ = 1;
     ForwardCollectives tp_;
     ForwardBounds bounds_;
-    // The executing call's columns and batch rows (T_ / B_ columns each) and its envelope.
+    // The executing call's columns and batch rows (T_ / B_ columns each), its envelope and the
+    // tokens per row its Ops choose their route by (ForwardColumns::route_tokens; planning: 0).
     std::int32_t T_              = 1;
     std::int32_t B_              = 1;
     std::int32_t first_position_ = 0;
     std::uint32_t min_keys_      = 1;
     std::uint32_t max_keys_      = 1;
+    std::uint32_t route_tokens_  = 0;
     ForwardTap* tap_             = nullptr;
     // The slice whose block is being issued, or null.
     Slice* slice_ = nullptr;

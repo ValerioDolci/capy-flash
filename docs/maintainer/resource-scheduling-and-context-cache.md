@@ -415,6 +415,11 @@ The Program chooses Move or Fork based on the complete post-state. A Fork source
 destination's first state-writing commit completes; that settlement belongs to the active model
 transaction and cannot overlap a new global resource transition.
 
+Rounds read the recurrent state from the source and write it to the destination, but they write the
+QSA index record rings in place. The first execution after a Fork therefore copies the source's rings
+into the destination, once (`ContextStore::carry_index_rings`), and a settlement without that copy is
+an error.
+
 The active State binding also records which lifetime the read source belongs to. For Root, Move,
 Restore and active-capture Fork, the initial read is provided by the current sequence; when a Fork is
 created from a retained source, or from a consumed source that still has a surviving checkpoint

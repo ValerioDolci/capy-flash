@@ -36,8 +36,10 @@ namespace ninfer::ops {
  *   writes nothing. out and staging overlap neither each other nor part[0]. Ordering follows the
  *   pull discipline of allreduce.h with the same events: rank 0's stream reads part[1] after
  *   rank 1's stream completed it (inputs_ready(1)), and rank 1's stream is ordered after that
- *   read (pull_done(0)), so rank 1 may overwrite part[1] afterwards. On return out is ordered on
- *   rank 0's stream. The caller's current device is preserved.
+ *   read (pull_done(0)), so rank 1 may overwrite part[1] afterwards. Through the mailbox's lanes
+ *   (below) rank 1's own kernel reads part[1], and rank 1 waits for rank 0 only before a gather
+ *   with no exchange between it and the last. On return out is ordered on rank 0's stream. The
+ *   caller's current device is preserved.
  *
  * Workspace:
  *   staging (caller owned, rank 0).

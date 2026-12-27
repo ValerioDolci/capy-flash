@@ -116,6 +116,9 @@ struct ForwardRuntime {
     const Qwen4ExpertBank* mtp_expert_bank = nullptr;
     // PLE convolution states of the PLE layer, BF16 [rows, slots] (StateImage).
     Tensor ple_states;
+    // QSA: the index record rings of the rank's StateImages (ops::QsaRecordRings), BF16 [words,
+    // positions, layers, slots]: the Text attention layers', then the MTP layer's.
+    Tensor index_rings;
     // Speculative verification: the PLE convolution inputs of the round, BF16 [rows, K+1,
     // max_concurrency]; the commit advances the history by each row's accepted prefix (the
     // record/fold contract). Empty without a speculative backend.

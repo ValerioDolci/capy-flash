@@ -12,6 +12,11 @@
 //   template struct ninfer::models::lanes::ProgramContract<ProgramFamily>;
 namespace ninfer::models::lanes {
 
+// Device memory the startup takes beyond a layout without a drafter's round allowance (the
+// instantiation of the decode graph, for a moment) or without a graph allowance (the kernels' code
+// of the first launches).
+constexpr std::size_t kStartupMarginBytes = std::size_t{24} << 20;
+
 template <class Family>
 ProgramContract<Family>::CaptureAssessment::CaptureAssessment() = default;
 
@@ -872,6 +877,8 @@ typename ProgramContract<Family>::SequencePlanner ProgramContract<Family>::make_
     curve.minimum_device_reservation_bytes =
         layout.fixed_bytes + layout.page_group_bytes * lane_pages;
     curve.bytes_per_additional_main_page_group = layout.page_group_bytes;
+    curve.startup_margin_bytes =
+        layout.draft_tokens > 0 && layout.cuda_graph ? 0 : kStartupMarginBytes;
     return SequencePlanner(std::move(planner));
 }
 

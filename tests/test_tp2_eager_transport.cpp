@@ -5,6 +5,8 @@
 
 #include "models/qwen3_5/program/tp2/eager_transport.h"
 
+#include "models/mistral5/program/tp2/eager_transport.h"
+
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -29,6 +31,17 @@ bool reference_host_exchange(bool peer_access, bool elastic_kv, std::string_view
 
 int main() {
     int failures = 0;
+    // Mistral 5: exactly one transport; elastic indexer keys put a prompt chunk's workspace into
+    // memory a peer cannot read.
+    for (const bool peer : {false, true}) {
+        for (const bool elastic : {false, true}) {
+            const auto t = ninfer::models::mistral5::detail::tp2_eager_transport(peer, elastic);
+            failures += check(
+                t.host_exchange == (!peer || elastic) && t.peer_lanes == !t.host_exchange &&
+                    t.peer_lanes_direct == t.peer_lanes,
+                "mistral5 peer=" + std::to_string(peer) + " elastic=" + std::to_string(elastic));
+        }
+    }
     // Only "1" (HostExchange) and "force" (lanes) mean something; any other value decides as
     // unset.
     const std::string_view host_envs[]    = {"", "0", "1", "2", "on"};

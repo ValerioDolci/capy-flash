@@ -1096,15 +1096,19 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
     const std::uint32_t index = Access::lane(sequence).value;
     // A leading block ends a chunk, whether anybody shares it or not: the request that starts from
     // it reads the rest in the same chunks, and so computes the same bits.
-    const std::uint32_t end = lane->prefilled < lane->cut ? lane->cut : lane->prompt_tokens;
-    // Wide calls when no other lane is running, and past the last image: a call ends where one
-    // begins.
-    const bool alone =
-        !lane->vision_prefill && std::none_of(lanes_.begin(), lanes_.end(), [&](const Lane& other) {
-            return &other != lane && other.occupied;
-        });
-    std::uint32_t chunk = prompt_call(end - lane->prefilled, plan_.layout.prefill_chunk, alone);
+    const bool in_block       = lane->prefilled < lane->cut;
+    const std::uint32_t start = in_block ? lane->reused : std::max(lane->reused, lane->cut);
+    const std::uint32_t end   = in_block ? lane->cut : lane->prompt_tokens;
+    // Wide calls when no other lane is running.
+    const bool alone = std::none_of(lanes_.begin(), lanes_.end(), [&](const Lane& other) {
+        return &other != lane && other.occupied;
+    });
+    PromptCall call  = prompt_call(lane->prefilled - start, end - lane->prefilled,
+                                   plan_.layout.prefill_chunk, alone);
     if (lane->vision_prefill) {
+        // The images cut the calls, and the same ones whatever the other lanes do.
+        call.tokens =
+            std::min({end - lane->prefilled, plan_.layout.prefill_chunk, kSharedPrefillTokens});
         // Each rank's workspace holds the merged embeddings of one image at a time.
         for (const Lane& other : lanes_) {
             if (&other != lane && other.vision_prefill &&
@@ -1121,18 +1125,20 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
         // A chunk with an image ends before the next image's rows (PrefillSession::prepare_chunk).
         std::optional<vision::Chunk> images;
         if (lane->vision_prefill) {
-            images = lane->vision_prefill->session->prepare_chunk(lane->prefilled, chunk);
-            chunk  = static_cast<std::uint32_t>(images->length);
+            images = lane->vision_prefill->session->prepare_chunk(lane->prefilled, call.tokens);
+            call.tokens = call.route_tokens = static_cast<std::uint32_t>(images->length);
         }
-        const bool ends = lane->prefilled + chunk == lane->prompt_tokens;
+        const bool ends = lane->prefilled + call.tokens == lane->prompt_tokens;
         selected =
             again
                 ? execution_->choose(lane->end, lane->sampling, constraints_[0])
                 : execution_->prefill(
-                      index, std::span<const TokenId>(lane->tokens).subspan(lane->prefilled, chunk),
+                      index,
+                      std::span<const TokenId>(lane->tokens).subspan(lane->prefilled, call.tokens),
                       lane->prefilled, ends ? &lane->sampling : nullptr,
                       images ? &*images : nullptr, constraints_[0],
-                      ends && lane->summary.publish_continuation ? &lane->end : nullptr, end);
+                      ends && lane->summary.publish_continuation ? &lane->end : nullptr, end,
+                      call.route_tokens);
     } catch (...) {
         if (failed_timing != nullptr) {
             failed_timing->device_wait_ns = nanoseconds_between(begin, Clock::now());
@@ -1140,8 +1146,8 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
         throw;
     }
     const auto finished = Clock::now();
-    const bool last     = lane->prefilled + chunk == lane->prompt_tokens;
-    lane->prefilled += chunk;
+    const bool last     = lane->prefilled + call.tokens == lane->prompt_tokens;
+    lane->prefilled += call.tokens;
     lane->executed = lane->prefilled;
     lane->timings.prefill_seconds += seconds_between(begin, finished);
     if (lane->vision_prefill) {
@@ -1164,7 +1170,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
     progress.summary                 = runtime::BeginSummary{.prompt_tokens        = lane->prompt_tokens,
                                                              .reused_prompt_tokens = lane->reused,
                                                              .prefix_reuse_path    = lane->path};
-    progress.processed_prompt_tokens = chunk;
+    progress.processed_prompt_tokens = call.tokens;
     progress.complete                = last;
     progress.timing.device_wait_ns   = nanoseconds_between(begin, finished);
     if (lane->capture && lane->prefilled == lane->cut) {

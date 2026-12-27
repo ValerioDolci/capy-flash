@@ -164,6 +164,17 @@ auto TextForward<Arena>::qsa_columns(int r) const -> QsaColumns {
 }
 
 template <class Arena>
+ops::QsaRecordRings TextForward<Arena>::qsa_rings(int r, std::uint32_t kv_layer) const {
+    const ForwardColumns& col = c(r);
+    const Tensor rings = state(r).index_rings.slice(2, static_cast<std::int32_t>(kv_layer), 1);
+    if (col.prefill) { return {rings.slice(3, col.destination_slot, 1), Tensor{}}; }
+    if (col.ring_slots == nullptr || col.ring_slots->data == nullptr) {
+        throw std::logic_error("a QSA decode call names no index record rings");
+    }
+    return {rings, *col.ring_slots};
+}
+
+template <class Arena>
 void TextForward<Arena>::qsa_indexer(std::size_t layer, int r, const Tensor& x, QsaBuffers& b,
                                      std::uint32_t kv_layer, bool attend) {
     const std::size_t i     = at(r);
@@ -180,10 +191,10 @@ void TextForward<Arena>::qsa_indexer(std::size_t layer, int r, const Tensor& x, 
     if constexpr (kExecute) {
         if (!branch) { return; }
         const QsaColumns at_columns = qsa_columns(r);
-        ops::qsa_append_index(b.index_key[i].view({b.geometry.index_dim, c(0).width, c(0).batch}),
-                              at_columns.rope, at_columns.positions, at_columns.valid,
-                              *c(r).table_rows, qp.indexer_key_norm, b.geometry,
-                              state(r).kv->qsa_index_planes(kv_layer), stream);
+        ops::qsa_append_index(
+            b.index_key[i].view({b.geometry.index_dim, c(0).width, c(0).batch}), at_columns.rope,
+            at_columns.positions, at_columns.valid, *c(r).table_rows, qp.indexer_key_norm,
+            b.geometry, state(r).kv->qsa_index_planes(kv_layer), qsa_rings(r, kv_layer), stream);
         if (attend) { qsa_choose(layer, r, b, kv_layer, stream); }
         close_branch(r);
     } else {
@@ -287,7 +298,8 @@ void TextForward<Arena>::qsa_rank(std::size_t layer, int r, QsaBuffers& b, std::
             ops::qsa_append(k4, v4, b.index_key[i].view({b.geometry.index_dim, W, B}),
                             at_columns.rope, at_columns.positions, at_columns.valid,
                             *col.table_rows, qp.indexer_key_norm, b.geometry, kv,
-                            state(r).kv->qsa_index_planes(kv_layer), stream);
+                            state(r).kv->qsa_index_planes(kv_layer), qsa_rings(r, kv_layer),
+                            stream);
             if (attend) { qsa_choose(layer, r, b, kv_layer, stream); }
         }
         if (!attend) { return; }

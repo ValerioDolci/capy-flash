@@ -63,8 +63,10 @@ __global__ void argmax_split_select_kernel(const __nv_bfloat16* candidates,
         const auto bits = static_cast<unsigned short>((digit_value(c[4 * r + 0]) << 8U) |
                                                       digit_value(c[4 * r + 1]));
         value[r]        = __bfloat162float(__ushort_as_bfloat16(bits));
-        row[r]          = static_cast<std::int32_t>((digit_value(c[4 * r + 2]) << 8U) |
-                                                    digit_value(c[4 * r + 3]));
+        // As in the pack: after an exchange that timed out the digits may be anything.
+        row[r] = static_cast<std::int32_t>(
+            min((digit_value(c[4 * r + 2]) << 8U) | digit_value(c[4 * r + 3]),
+                static_cast<std::uint32_t>(rows_per_rank - 1)));
     }
     // Rank 1's rows all follow rank 0's, so only a strictly larger value moves the argmax there.
     out[t] = value[1] > value[0] ? rows_per_rank + row[1] : row[0];

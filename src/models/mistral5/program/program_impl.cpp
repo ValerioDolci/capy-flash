@@ -1,4 +1,5 @@
 #include "models/mistral5/program/program_impl.h"
+#include "models/mistral5/program/storage/elastic_index.h"
 #include "models/context/planning/context_work.h"
 #include "models/mistral5/program/planning/graph_profiles.h"
 #include "models/mistral5/program/context.h"
@@ -71,6 +72,12 @@ DeviceContext* peer_device_of(ExecutionContext* execution) noexcept {
 
 } // namespace
 
+std::unique_ptr<ElasticArena> make_index_arena(const PersistentLayout& layout, int device) {
+    if (layout.index_bytes == 0) { return nullptr; }
+    return std::make_unique<ElasticArena>(device, layout.index_bytes,
+                                          elastic_index_ranges(layout.decoder));
+}
+
 ProgramImpl::ProgramImpl(const execution::ProgramParameters& parameters_in,
                          const SequencePlanImpl& plan, DeviceContext& device_in,
                          const StartupObserver& startup_observer, ExecutionContext* execution_in,
@@ -84,6 +91,7 @@ ProgramImpl::ProgramImpl(const execution::ProgramParameters& parameters_in,
       round_columns(plan.inputs.round_columns), use_cuda_graph(plan.inputs.use_cuda_graph),
       kv_payload_bytes(plan.persistent.kv_payload_bytes),
       graph_allowance_bytes(plan.graph_allowance_bytes), workspace_plan(plan.workspace),
+      index_arena(make_index_arena(plan.persistent, device_in.device)),
       persistent(plan.persistent.bytes, tensor_parallel_zero_fill(plan)),
       workspace_storage(plan.workspace.rank_capacity(0, plan.inputs.features.vision_rank),
                         tensor_parallel_zero_fill(plan)),
@@ -128,7 +136,8 @@ ProgramImpl::ProgramImpl(const execution::ProgramParameters& parameters_in,
     construct_tensor_parallel(plan, execution_in, peer_parameters_in);
     const DeviceSpan backing = persistent.alloc_bytes(plan.persistent.bytes, 256);
     decoder =
-        std::make_unique<mistral5::DecoderState>(backing, plan.persistent.decoder, host_kv, true);
+        std::make_unique<mistral5::DecoderState>(backing, plan.persistent.decoder, host_kv, true,
+                                                 index_arena ? index_arena->span() : DeviceSpan{});
     state_images =
         std::make_unique<mistral5::StateImageDevicePool>(backing, plan.persistent.state_images);
     // Mirrors first: a mirrored pool's Host records hold both ranks' halves, so every Host layout
@@ -251,7 +260,7 @@ ProgramImpl::ProgramImpl(const execution::ProgramParameters& parameters_in,
         routed_experts.construct(*this, plan.inputs.experts,
                                  speculative_backend == SpeculativeBackend::Mtp,
                                  free > reserved ? free - reserved : 0, plan.workspace.prompt,
-                                 plan.inputs.validation.expert_freeze);
+                                 plan.inputs.validation.expert_freeze, plan.persistent.decoder);
         if (tp_execution) { tp_execution->experts = routed_experts.rank(1); }
     }
 

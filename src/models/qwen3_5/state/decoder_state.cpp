@@ -81,9 +81,9 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
 
     const bool qsa_index = qsa_index_dim != 0;
     if (host_kv != nullptr && !qsa_index) {
-        throw std::invalid_argument("active KV in RAM needs the QSA index planes");
+        throw std::invalid_argument("active KV in RAM needs the QSA block keys");
     }
-    // Active KV in RAM: K/V, scales and the QSA records go to Host memory; block keys stay.
+    // Active KV in RAM: K/V and scales go to Host memory; the QSA block keys stay.
     const bool host = host_kv != nullptr;
     KVPageGeometry geometry;
     geometry.planes.reserve(static_cast<std::size_t>(layers) * layer_storage.planes_per_layer());
@@ -103,10 +103,8 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
                                        host});
         }
     }
-    // QSA index planes follow every layer's K/V planes, so K/V plane ordinals are unchanged.
+    // The QSA block keys follow every layer's K/V planes, so K/V plane ordinals are unchanged.
     for (std::uint32_t layer = 0; qsa_index && layer < layers; ++layer) {
-        geometry.planes.push_back(
-            {DType::BF16, ops::qsa_index_record_words(qsa_index_dim), 1, 256, host});
         geometry.planes.push_back({DType::BF16, ops::qsa_block_key_words(qsa_index_dim), 1, 256});
     }
     LayoutBuilder host_builder;
@@ -192,7 +190,7 @@ PagedKVCache::PagedKVCache(int device, DeviceSpan backing, const PagedKVCacheLay
       max_context_(layout.max_context), kv_heads_(layout.kv_heads),
       layer_storage_(layout.layer_storage), qsa_index_(layout.qsa_index) {
     if (pages_.plane_count() != static_cast<std::size_t>(layers_) *
-                                    (layer_storage_.planes_per_layer() + (qsa_index_ ? 2U : 0U))) {
+                                    (layer_storage_.planes_per_layer() + (qsa_index_ ? 1U : 0U))) {
         throw std::invalid_argument("Paged KV layer plane inventory is inconsistent");
     }
     if (host_) { pages_.set_host_backing(*host_, kActiveKvHostStepPages, kActiveKvHostStepPages); }
@@ -317,12 +315,11 @@ PagedKVBatchLayerView PagedKVCache::batch_layer_view(std::uint32_t layer) const 
 
 ops::QsaIndexPlanes PagedKVCache::qsa_index_planes(std::uint32_t layer) const {
     if (!qsa_index_ || layer >= layers_) {
-        throw std::out_of_range("Paged KV has no QSA index planes for this layer");
+        throw std::out_of_range("Paged KV has no QSA block keys for this layer");
     }
-    const std::size_t base = static_cast<std::size_t>(layers_) * layer_storage_.planes_per_layer() +
-                             2U * static_cast<std::size_t>(layer);
-    return ops::QsaIndexPlanes{.records      = pages_.plane(base),
-                               .block_keys   = pages_.plane(base + 1),
+    return ops::QsaIndexPlanes{.block_keys   = pages_.plane(static_cast<std::size_t>(layers_) *
+                                                                layer_storage_.planes_per_layer() +
+                                                            static_cast<std::size_t>(layer)),
                                .block_tables = execution_tables_.matrix()};
 }
 

@@ -77,6 +77,10 @@ public:
 
     [[nodiscard]] HostRelu2Isa isa() const noexcept { return isa_; }
 
+    template <class T>
+    using RowDots = void (*)(const std::uint8_t* codes, const std::uint8_t* scales, std::int32_t k,
+                             const T* const* inputs, std::int32_t n, float* out);
+
     // The kernels of one ISA (host_relu2_avx512.cpp, host_relu2_avx2.cpp).
     struct Kernels {
         // The K exact BF16 weights of one mxfp4 row (K / 2 code bytes, K / 32 scale words).
@@ -84,6 +88,11 @@ public:
                            std::uint16_t* out);
         // FP32 dot of two BF16 vectors of length k (a multiple of 32), in one fixed order.
         float (*dot)(const std::uint16_t* a, const std::uint16_t* b, std::int32_t k);
+        // decode_row and dot of one stored row against `n` operands in one pass over the codes,
+        // out[n], with the bits of the two calls. Each ISA has one of the two forms: the operands
+        // as BF16, or widened to FP32.
+        RowDots<std::uint16_t> row_dots = nullptr;
+        RowDots<float> row_dots_f32     = nullptr;
     };
 
 private:
@@ -91,6 +100,13 @@ private:
     void member(std::int32_t member);
     void up_item(std::int32_t item, std::uint16_t* row);
     void down_item(std::int32_t item, std::uint16_t* row, float* acc);
+    // The items of a narrow call: the rows from r0 on of the call's expert `u` for all its pairs,
+    // on the operands of `row_dots`.
+    template <class T>
+    void up_rows(RowDots<T> row_dots, const T* x, T* hidden, std::size_t u, std::int32_t r0);
+    template <class T>
+    void down_rows(RowDots<T> row_dots, const T* hidden, std::size_t u, std::int32_t r0,
+                   float* acc);
 
     HostCpuPool& pool_;
     std::int32_t max_tokens_, max_top_k_;
@@ -100,11 +116,16 @@ private:
     // Current call: pairs grouped by expert, experts ascending, positions ascending within one.
     const HostRelu2Layer* layer_ = nullptr;
     const HostMoeJob* job_       = nullptr;
-    std::vector<std::int32_t> unique_;                   // [U] expert id
-    std::vector<std::int32_t> pair_begin_;               // [U + 1]
-    std::vector<std::int32_t> pair_token_;               // [P]
-    std::vector<float> pair_weight_;                     // [P]
-    std::vector<std::uint16_t> hidden_;                  // [P][I] h of each pair
+    std::vector<std::int32_t> unique_;     // [U] expert id
+    std::vector<std::int32_t> pair_begin_; // [U + 1]
+    std::vector<std::int32_t> pair_token_; // [P]
+    std::vector<float> pair_weight_;       // [P]
+    std::vector<std::uint16_t> hidden_;    // [P][I] h of each pair
+    // A narrow call: at most kNarrowTokens columns, and pairs per expert. It runs
+    // Kernels::row_dots, or row_dots_f32 on x and h widened to FP32.
+    static constexpr std::int32_t kNarrowTokens = 8;
+    bool narrow_                                = false;
+    std::vector<float> x_f32_, hidden_f32_;
     std::vector<std::vector<std::uint16_t>> member_row_; // per member: one decoded row [I]
     std::vector<std::vector<float>> member_acc_;         // per member: [max_tokens][16]
 

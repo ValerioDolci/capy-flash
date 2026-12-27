@@ -330,7 +330,7 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                 checked_i32(frontier, "ordinary batch RoPE position") + sequence.rope_delta;
             ordinary_host_ingress->text_kv_table_rows[row] =
                 text_kv_addresses->bound_row(sequence.kv->text);
-            const StateImageSelectors selectors                 = state_selectors(sequence);
+            const StateImageSelectors selectors                 = execution_state_slots(sequence);
             ordinary_host_ingress->state_source_slots[row]      = selectors.source;
             ordinary_host_ingress->state_destination_slots[row] = selectors.destination;
             ordinary_host_ingress->sampling[row]                = request.sampling_host;
@@ -671,7 +671,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                 text_kv_addresses->bound_row(sequence.kv->text);
             mtp_host_ingress->mtp_kv_table_rows[row] =
                 backend_kv_addresses->bound_row(*sequence.kv->backend);
-            const StateImageSelectors selectors            = state_selectors(sequence);
+            const StateImageSelectors selectors            = execution_state_slots(sequence);
             mtp_host_ingress->state_source_slots[row]      = selectors.source;
             mtp_host_ingress->state_destination_slots[row] = selectors.destination;
             mtp_host_ingress->rope_deltas[row]             = sequence.rope_delta;
@@ -971,7 +971,7 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             dflash_host_ingress->text_kv_table_rows[row] =
                 text_kv_addresses->bound_row(sequence.kv->text);
             dflash_host_ingress->active_lanes[row]       = static_cast<std::int32_t>(sequence.lane);
-            const StateImageSelectors selectors          = state_selectors(sequence);
+            const StateImageSelectors selectors          = execution_state_slots(sequence);
             dflash_host_ingress->state_source_slots[row] = selectors.source;
             dflash_host_ingress->state_destination_slots[row] = selectors.destination;
             dflash_host_ingress->sampling[row]                = request.sampling_host;

@@ -799,6 +799,9 @@ struct ActiveStateBinding {
     StateImageHandle write;
     bool fork_pending                 = false;
     StateReadOwnership read_ownership = StateReadOwnership::Primary;
+    // A pending Fork whose index record rings `write` already holds (ContextStore::
+    // carry_index_rings): executions append to them in place.
+    bool index_rings_carried = false;
 
     // A non-primary read source is pinned only for the pending Fork. Its allocation belongs to a
     // surviving same-lineage checkpoint or external owner, never to the primary binding.

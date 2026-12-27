@@ -115,11 +115,20 @@ Partials allocate_partials(Allocator& allocator, std::int32_t query_heads, std::
     return partials;
 }
 
+// The most tokens per row of a global call that takes the split route: a piece of a longer call
+// takes that one's.
+std::int32_t split_tokens(GlimmerAttentionEnvelope envelope) {
+    const std::int32_t most = glimmer_query_bits_tokens(envelope.max_visible_keys);
+    return envelope.route_tokens > static_cast<std::uint32_t>(most) ? detail::kGlimmerSplitMaxTokens
+                                                                    : most;
+}
+
 // Capacity for every T in [min_tokens, max_tokens]: the split route's partials grow with T up to
-// its bound; longer calls need none.
+// one launch's columns; calls of more than `split` tokens need none.
 std::size_t partials_capacity(AttentionHeadGeometry geometry, std::int32_t batch,
-                              std::int32_t min_tokens, std::int32_t max_tokens, int max_visible) {
-    if (min_tokens > detail::kGlimmerSplitMaxTokens) return 0;
+                              std::int32_t min_tokens, std::int32_t max_tokens, int max_visible,
+                              std::int32_t split) {
+    if (min_tokens > split) return 0;
     const std::int32_t tokens = std::min(max_tokens, detail::kGlimmerSplitMaxTokens);
     WorkspaceLayoutBuilder layout;
     (void)allocate_partials(layout, geometry.query_heads, tokens * batch,
@@ -165,22 +174,39 @@ attention_operands(const char* op, const Tensor& q, const Tensor& k, const Tenso
     return operands;
 }
 
+// Calls of up to `split` tokens per row take the split route. One row of more than its launch holds
+// goes in consecutive launches, each reading the K/V rows the ones before it appended, with the
+// same partials.
 template <class Store>
 void execute(const char* op, detail::GlimmerAttentionOperands operands, const Store& store,
-             int max_visible, const Tensor& arrivals, WorkspaceArena& workspace,
+             int max_visible, std::int32_t split, const Tensor& arrivals, WorkspaceArena& workspace,
              cudaStream_t stream) {
-    auto scope = workspace.scope();
-    if (operands.tokens <= detail::kGlimmerSplitMaxTokens) {
-        operands.arrivals =
-            require_arrivals(op, arrivals, operands.tokens * operands.batch, operands.kv_heads);
-        operands.slots      = detail::glimmer_chunk_bound(max_visible);
-        const auto partials = allocate_partials(workspace, operands.query_heads,
-                                                operands.tokens * operands.batch, operands.slots);
-        operands.partial_o  = static_cast<float*>(partials.o.data);
-        operands.partial_m  = static_cast<float*>(partials.m.data);
-        operands.partial_z  = static_cast<float*>(partials.z.data);
+    auto scope           = workspace.scope();
+    const std::int32_t T = operands.tokens;
+    if (T > split) {
+        detail::glimmer_attention_launch(operands, store, max_visible, stream);
+        return;
     }
-    detail::glimmer_attention_launch(operands, store, max_visible, stream);
+    const std::int32_t widest  = std::min(T, detail::kGlimmerSplitMaxTokens);
+    const std::int32_t columns = widest * operands.batch;
+    operands.arrivals          = require_arrivals(op, arrivals, columns, operands.kv_heads);
+    operands.slots             = detail::glimmer_chunk_bound(max_visible);
+    const auto partials =
+        allocate_partials(workspace, operands.query_heads, columns, operands.slots);
+    operands.partial_o = static_cast<float*>(partials.o.data);
+    operands.partial_m = static_cast<float*>(partials.m.data);
+    operands.partial_z = static_cast<float*>(partials.z.data);
+    for (std::int32_t first = 0; first < T; first += widest) {
+        operands.tokens = std::min(widest, T - first);
+        detail::glimmer_attention_launch(operands, store, max_visible, stream);
+        const std::int64_t rows = static_cast<std::int64_t>(widest) * operands.query_heads * D;
+        operands.q += rows;
+        operands.out += rows;
+        operands.k += widest * operands.k_stride[0];
+        operands.v += widest * operands.v_stride[0];
+        if (operands.gate != nullptr) operands.gate += widest * operands.g_stride[0];
+        operands.positions += widest;
+    }
 }
 
 } // namespace
@@ -242,7 +268,8 @@ void glimmer_local_attention(const Tensor& q, const Tensor& k, const Tensor& v, 
     store.capacity = static_cast<std::int32_t>(ring.capacity);
     store.window   = window;
     store.lanes    = ring.k.ne[3];
-    execute(kLocal, operands, store, window, ring.arrivals, workspace, stream);
+    execute(kLocal, operands, store, window, detail::kGlimmerSplitMaxTokens, ring.arrivals,
+            workspace, stream);
 }
 
 std::size_t glimmer_local_attention_workspace_bytes(AttentionHeadGeometry geometry,
@@ -250,7 +277,8 @@ std::size_t glimmer_local_attention_workspace_bytes(AttentionHeadGeometry geomet
                                                     std::int32_t max_tokens) {
     require_geometry(kLocal, geometry);
     require_interval(kLocal, batch, min_tokens, max_tokens);
-    return partials_capacity(geometry, batch, min_tokens, max_tokens, kWindow);
+    return partials_capacity(geometry, batch, min_tokens, max_tokens, kWindow,
+                             detail::kGlimmerSplitMaxTokens);
 }
 
 void glimmer_global_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor* gate,
@@ -276,8 +304,8 @@ void glimmer_global_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     store.logical_pages   = table.ne[0];
     store.rows            = table.ne[1];
     store.pages           = std::min(cache.k_pages.ne[3], cache.v_pages.ne[3]);
-    execute(kGlobal, operands, store, static_cast<int>(envelope.max_visible_keys), cache.arrivals,
-            workspace, stream);
+    execute(kGlobal, operands, store, static_cast<int>(envelope.max_visible_keys),
+            split_tokens(envelope), cache.arrivals, workspace, stream);
 }
 
 std::size_t glimmer_global_attention_workspace_bytes(AttentionHeadGeometry geometry,
@@ -288,7 +316,7 @@ std::size_t glimmer_global_attention_workspace_bytes(AttentionHeadGeometry geome
     require_envelope(kGlobal, envelope);
     require_interval(kGlobal, batch, min_tokens, max_tokens);
     return partials_capacity(geometry, batch, min_tokens, max_tokens,
-                             static_cast<int>(envelope.max_visible_keys));
+                             static_cast<int>(envelope.max_visible_keys), split_tokens(envelope));
 }
 
 } // namespace ninfer::ops

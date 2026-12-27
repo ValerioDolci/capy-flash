@@ -38,7 +38,9 @@
 //
 // FAULTS. A poller that waits too long for its peer (kPeerSpinLimit, qualified below the 2 s
 // display watchdog by test_allreduce) gives up, skips its combine and sets a sticky hang word;
-// hang_reported() exposes it to the owner, which fails that round and every later one.
+// hang_reported() exposes it to the owner, which fails that round and every later one. The rest of
+// the round still runs, so a message or a gathered row that did not arrive is written as zeros:
+// a message's words are indices, which the kernels behind it address memory with.
 //
 // ENTRY. A rank may reach its first captured exchange only after the peer has finished every
 // cross-device copy still owed from it: under WSL2 an outstanding copy stalls behind the peer's
@@ -132,6 +134,14 @@ public:
     void enqueue_exchange_sum_f32(int rank, int slot, void* data, std::size_t bytes, void* bf16_out,
                                   cudaStream_t stream) const;
 
+    // enqueue_exchange_sum() of `bf16_bytes` at `bf16` and enqueue_exchange_sum_f32() (without a
+    // BF16 output) of `f32_bytes` at `f32` in one exchange, with the bits of the two calls. The
+    // slot is taken for pair_bytes(bf16_bytes, f32_bytes), what the payload occupies in it.
+    [[nodiscard]] static std::size_t pair_bytes(std::size_t bf16_bytes,
+                                                std::size_t f32_bytes) noexcept;
+    void enqueue_exchange_sum_pair(int rank, int slot, void* bf16, std::size_t bf16_bytes,
+                                   void* f32, std::size_t f32_bytes, cudaStream_t stream) const;
+
     // Rank `rank`'s half of a message: the sender (`sends`) reads its `ranges` (at most
     // kMessageRanges, kMessageBytes together), the receiver writes its own, of the same sizes in
     // the same order. Both halves are issued for one slot taken by take_capture_slot(), under the
@@ -148,9 +158,14 @@ public:
 
     [[nodiscard]] std::size_t gather_bytes() const noexcept { return gather_.bytes; }
 
+    // Called once per gather, before its halves, with the id of its capture: true when no exchange
+    // was captured since that capture's previous gather, so nothing yet orders rank 1 behind rank
+    // 0's read of the lanes.
+    [[nodiscard]] bool gather_follows_gather(unsigned long long capture) noexcept;
+
     // Rank 1's half: publishes the `bytes` of `block` (whole aligned 16-byte vectors, at most
     // gather_bytes()). The caller issues both halves in one capture and orders rank 1's stream
-    // behind rank 0's half before the next gather.
+    // behind rank 0's half before the next gather (gather_follows_gather()).
     void enqueue_gather_publish(const void* block, std::size_t bytes, cudaStream_t stream) const;
     // Rank 0's half: `columns` columns of its own `own_bytes` followed by rank 1's `peer_bytes`
     // into `out`; both are whole 16-byte vectors, `own` and `out` 16-byte aligned.
@@ -161,8 +176,8 @@ public:
     // diverged, so the owner must not trust any later round.
     [[nodiscard]] bool hang_reported() const noexcept;
 
-    // When true, the pipelined exchange kernels (BF16 and FP32) release the next kernel of their
-    // stream once their own dependency wait is over: a programmatic dependent may then start
+    // When true, the pipelined exchange kernels (BF16, FP32 and pair) release the next kernel of
+    // their stream once their own dependency wait is over: a programmatic dependent may then start
     // while the exchange waits on the peer, so it must not read the exchanged data before its
     // dependency wait. Off by default (kernels such as the Q4/Q5 GEMVs launched as dependents read
     // their input before waiting); Qwen4Exp turns it on (its dependents are the hyper-connection
@@ -172,11 +187,11 @@ public:
     [[nodiscard]] bool release_dependents() const noexcept { return release_dependents_; }
 
     // L2 PREFETCH (peer_exchange.cuh). The next pipelined exchange enqueued for `rank`
-    // (BF16 or FP32) also prefetches `ranges` -- rank `rank`'s device memory, at most
-    // kL2PrefetchRanges of them, e.g. the leading rows of the weight the kernel after the exchange
-    // streams -- into that device's L2 from blocks of its own, while the exchange waits on PCIe.
-    // The ranges are consumed by that one launch (a later exchange prefetches nothing unless set
-    // again); each is shrunk to whole 16-byte units, empty ones dropped. A hint never changes a
+    // (BF16, FP32 or a pair of them) also prefetches `ranges` -- rank `rank`'s device memory, at
+    // most kL2PrefetchRanges of them, e.g. the leading rows of the weight the kernel after the
+    // exchange streams -- into that device's L2 from blocks of its own, while the exchange waits on
+    // PCIe. The ranges are consumed by that one launch (a later exchange prefetches nothing unless
+    // set again); each is shrunk to whole 16-byte units, empty ones dropped. A hint never changes a
     // result bit.
     static constexpr int kL2PrefetchRanges = 8; // a Q8 weight takes two (codes, scales)
     void set_l2_prefetch(int rank, std::span<const PeerL2Range> ranges);
@@ -223,6 +238,9 @@ private:
         std::uint32_t* flags           = nullptr;
         std::uint32_t* device_words[2] = {nullptr, nullptr};
         std::size_t bytes              = 0;
+        // The last captured gather: its capture and the exchanges carried by then.
+        unsigned long long capture = 0;
+        std::uint64_t exchanges    = 0;
     };
 
     void release() noexcept;

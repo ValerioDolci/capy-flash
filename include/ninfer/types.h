@@ -166,6 +166,13 @@ struct LoopContrastOptions {
     bool operator==(const LoopContrastOptions&) const = default;
 };
 
+// One LoRA adapter for the life of the Engine; a model family without LoRA support refuses it.
+// An empty path loads none.
+struct LoraOptions {
+    std::filesystem::path path;
+    float scale = 1.0F; // multiplies the adapter's own scaling
+};
+
 enum class StartupPhase : std::uint8_t {
     EngineStartup,
     CudaInitialize,
@@ -402,7 +409,8 @@ struct RoutedExpertOptions {
     // Mistral 5: at most this many consecutive prompt chunks on the lent workspace run as one pass,
     // layer by layer, so a layer's experts are copied once for all of them; at most two at tp 2 and
     // 32768 columns together, fewer when the expert slots cannot lend their residual streams. The
-    // chunks and their results do not change. 1: every chunk alone.
+    // chunks do not change, except that the last full one hands columns to a rest too narrow to
+    // join the pass. 1: every chunk alone.
     std::uint32_t prompt_pass_chunks = 4;
     // Elastic expert columns per GPU (see ElasticKvOptions): resolved by the Engine when
     // ElasticKvOptions::enabled and slots_per_layer is 0; set by hand only with both explicit.
@@ -535,6 +543,7 @@ struct EngineOptions {
     std::uint32_t rope_original_max_position = 262144;
     SpeculativeOptions speculative;
     LoopContrastOptions loop_contrast;
+    LoraOptions lora;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;
     // Zero selects a bounded worker count from the detected host concurrency.
@@ -583,11 +592,11 @@ struct EngineOptions {
     LossyPrefillOptions lossy_prefill;
     RoutedExpertOptions routed_experts;
     ElasticKvOptions elastic_kv;
-    // Active KV in RAM (Qwen4Exp, docs/maintainer/active-kv-in-ram.md): the text KV pool's K/V and
-    // QSA index records live in pinned Host memory (only the QSA block keys stay in VRAM), whose
-    // RAM follows the pages in use (the kv_capacity pages at most); each step brings the
-    // indexer's selected blocks of every decoding request into a VRAM cache, prefill stages the
-    // visible pages of each layer. Frees the KV's VRAM for expert slots or for more requests.
+    // Active KV in RAM (Qwen4Exp, docs/maintainer/active-kv-in-ram.md): the text KV pool's K/V
+    // lives in pinned Host memory (only the QSA block keys stay in VRAM), whose RAM follows the
+    // pages in use (the kv_capacity pages at most); each step brings the indexer's selected blocks
+    // of every decoding request into a VRAM cache, prefill stages the visible pages of each layer.
+    // Frees the KV's VRAM for expert slots or for more requests.
     bool kv_ram_active = false;
     // With kv_ram_active: tokens per layer of the VRAM staging region of a prefill, and 4-token
     // blocks per text attention layer of the VRAM block cache. 0: NINFER_KVRAM_REGION_TOKENS /
@@ -1761,6 +1770,16 @@ struct ContextCostSummary {
     std::filesystem::path preset_path;
 };
 
+// The LoRA adapter loaded with the model (EngineOptions::lora).
+struct LoraSummary {
+    std::string name;
+    std::filesystem::path path;
+    float scale                  = 1.0F;
+    std::size_t sites            = 0; // adapted projections
+    std::uint32_t max_rank       = 0;
+    std::uint64_t bytes_per_rank = 0; // Device bytes on each GPU; not in LoadDeviceSummary.
+};
+
 // Resident weight bytes of one tensor-parallel rank. The sharded, replicated and local counts are
 // the placed parents' and slices' own bytes, and capacity_bytes adds the alignment between them.
 // At tp 1 every device-resident parent counts as replicated.
@@ -1844,6 +1863,7 @@ struct LoadSummary {
     // a shape no fused Op registers shows up as generic. Rank 0's blocks (tp 2 ranks agree).
     std::string projection_routes;
     ContextCostSummary context_cost;
+    std::optional<LoraSummary> lora; // set when an adapter is loaded
 };
 
 } // namespace ninfer

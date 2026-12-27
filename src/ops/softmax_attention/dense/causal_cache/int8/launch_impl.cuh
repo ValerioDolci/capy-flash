@@ -22,9 +22,23 @@ void grouped(const CausalAttentionOperands& p, Int8KvCacheView<Writable> cache, 
 }
 
 template <class G, class Input, bool Writable>
+void wide(const CausalAttentionOperands& p, Int8KvCacheView<Writable> cache, Input input,
+          CausalKvPartition partition, CausalPartialView partial, cudaStream_t stream) {
+    using Instance = Int8KvWideInstance<G>;
+    dispatch_causal_batch_mask(p, cache.valid_columns, [&]<bool MultiBatch, bool Masked>() {
+        launch_int8_kv_wide_mma<G, typename Instance::Schedule, MultiBatch, Masked>(
+            p, cache, input, partition, partial, stream);
+        launch_causal_natural_merge<G, typename Instance::Merge, MultiBatch, Masked, false>(
+            p, cache.valid_columns, partition, partial, stream);
+    });
+}
+
+template <class G, class Input, bool Writable>
 void grouped_instance(const CausalAttentionOperands& p, Int8KvCacheView<Writable> cache,
                       Input input, CausalKvPartition partition, CausalPartialView partial,
                       cudaStream_t stream) {
+    if (p.width > Int8KvCausalPlan::kTokenTile)
+        return wide<G>(p, cache, input, partition, partial, stream);
     switch (p.width) {
 #define NINFER_INT8_GROUPED(T)                                                                     \
     case T:                                                                                        \

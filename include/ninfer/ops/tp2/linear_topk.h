@@ -66,9 +66,11 @@ void topk_split_pack(const Tensor& candidate_ids, const Tensor& candidate_scores
  * The complete top sixteen from the summed `candidates` `[kTopKSplitCandidateRows,U]` of
  * topk_split_pack: the sixteen largest of the 32 keys of each column, in descending key order,
  * decoded into `candidate_ids` I32 `[16,U]` and `candidate_scores` FP32 `[16,U]` exactly as
- * linear_topk decodes its keys. No workspace or other state; outputs must not overlap the input.
+ * linear_topk decodes its keys. The packed ids lie in [0, public_token_count); an id outside it,
+ * which only an exchange that timed out can leave, is written as 0, since the ids index tables. No
+ * workspace or other state; outputs must not overlap the input.
  */
-void topk_split_merge(const Tensor& candidates, Tensor& candidate_ids, Tensor& candidate_scores,
-                      cudaStream_t stream);
+void topk_split_merge(const Tensor& candidates, std::int32_t public_token_count,
+                      Tensor& candidate_ids, Tensor& candidate_scores, cudaStream_t stream);
 
 } // namespace ninfer::ops

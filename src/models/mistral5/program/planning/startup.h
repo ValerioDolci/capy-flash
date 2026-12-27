@@ -42,6 +42,9 @@ struct PersistentLayout {
     std::optional<TensorLayout> script_mask;
     std::size_t bytes            = 0;
     std::size_t kv_payload_bytes = 0;
+    // Elastic indexer keys: the layout of the index arena (storage/elastic_index.h); 0 = the
+    // indexer planes are part of `bytes`.
+    std::size_t index_bytes = 0;
 };
 
 // The transient workspace of each phase on one rank: `capacity` is the arena of the rank's stream
@@ -156,7 +159,7 @@ struct SequencePlanImpl {
     // `rank`'s persistent device bytes.
     [[nodiscard]] std::size_t persistent_bytes(int rank) const noexcept {
         const PersistentLayout& own = rank == 0 || !peer_persistent ? persistent : *peer_persistent;
-        return own.bytes;
+        return own.bytes + own.index_bytes;
     }
 
     // Bytes of device_reservation_bytes that `rank` does not allocate at tp 2: the persistent

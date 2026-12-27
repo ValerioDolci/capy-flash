@@ -5,6 +5,7 @@
 #include "ops/softmax_attention/dense/causal_cache/int8/grouped_mma.cuh"
 #include "ops/softmax_attention/dense/causal_cache/int8/tiled_mma.cuh"
 #include "ops/softmax_attention/dense/causal_cache/int8/tiled_pp_mma.cuh"
+#include "ops/softmax_attention/dense/causal_cache/int8/wide_mma.cuh"
 #include "ops/softmax_attention/common/causal_merge.cuh"
 #include <cstdlib>
 #include <stdexcept>
@@ -37,6 +38,32 @@ void launch_int8_kv_grouped_mma(const CausalAttentionOperands& p, Int8KvCacheVie
     const dim3 grid(G::KVHeads * (ParallelQueries ? div_up(p.width, S::kTokenTile) : 1), p.batch,
                     partition.capacity);
     kernel<<<grid, S::kThreads, bytes, stream>>>(
+        p.q, input, p.positions, cache.keys, cache.values, cache.key_scales, cache.value_scales,
+        cache.tables, cache.valid_columns, cache.table_rows, cache.table_stride, p.width,
+        p.visible_capacity, partition, p.scale, partial.acc, partial.maximum, partial.sum);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class G, class S, bool MultiBatch, bool Masked, bool Writable, class Input>
+void launch_int8_kv_wide_mma(const CausalAttentionOperands& p, Int8KvCacheView<Writable> cache,
+                             Input input, CausalKvPartition partition, CausalPartialView partial,
+                             cudaStream_t stream) {
+    static_assert(Writable == Input::writes_cache);
+    validate_quantized_causal_operands<G>(p, cache);
+    if (p.width > S::kTokenTile || MultiBatch != (p.batch > 1) ||
+        Masked != (cache.valid_columns != nullptr) || partition.capacity < 1 ||
+        partition.target > CausalKvPartition::kMaxSplits || partition.target < 1 ||
+        (1 << partition.key_shift) != S::kKeyRows || !partition.balanced ||
+        partition.capacity != partition.bound(p.visible_capacity) || !partial.acc ||
+        !partial.maximum || !partial.sum)
+        throw std::invalid_argument("INT8 wide attention: invalid schedule/partials");
+    if constexpr (Input::writes_cache)
+        if (!input.k || !input.v) throw std::invalid_argument("INT8 append requires K/V");
+    constexpr auto kernel = int8_kv_wide_mma_kernel<G, S, MultiBatch, Masked, Input>;
+    static FuncAttrPerDevice attribute;
+    attribute.ensure(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, S::kArenaBytes);
+    const dim3 grid(G::KVHeads, p.batch, partition.capacity);
+    kernel<<<grid, S::kThreads, S::kArenaBytes, stream>>>(
         p.q, input, p.positions, cache.keys, cache.values, cache.key_scales, cache.value_scales,
         cache.tables, cache.valid_columns, cache.table_rows, cache.table_stride, p.width,
         p.visible_capacity, partition, p.scale, partial.acc, partial.maximum, partial.sum);

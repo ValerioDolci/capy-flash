@@ -5,10 +5,13 @@
 
 namespace ninfer::ops::detail {
 
-enum class Int8KvFamily { Grouped, ParallelGrouped, Tiled };
+// Grouped: one CTA for all the columns, two CTAs per SM. Wide: one CTA for all the columns, one per
+// SM. ParallelGrouped: tiles of kTokenTile columns, each reads the K/V again. Tiled: the prefill.
+enum class Int8KvFamily { Grouped, Wide, ParallelGrouped, Tiled };
 
 struct Int8KvCausalPlan {
-    static constexpr int kTokenTile = 8;
+    static constexpr int kTokenTile     = 8;
+    static constexpr int kWideTokenTile = 16;
     Int8KvFamily family;
     int query_heads, width, batch;
     CausalAttentionExecutionEnvelope envelope;

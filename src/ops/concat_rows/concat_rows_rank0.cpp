@@ -62,16 +62,23 @@ void concat_rows_rank0(const std::array<Tensor, 2>& part, const Tensor& staging,
     int previous               = 0;
     CUDA_CHECK(cudaGetDevice(&previous));
     if (PeerMailbox* mailbox = gather_mailbox(part, out, ec, events)) {
-        const auto width = static_cast<std::size_t>(columns);
+        const auto width               = static_cast<std::size_t>(columns);
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        unsigned long long capture     = 0;
         CUDA_CHECK(cudaSetDevice(rank1.device));
+        CUDA_CHECK(cudaStreamGetCaptureInfo(rank1.stream, &status, &capture));
+        // Rank 0 must have read the lanes before they are written again. Behind an exchange it has:
+        // rank 1 left it on a flag that rank 0 released after the read. Only gathers back to back
+        // wait: under WSL2 one device's wait for the other seems to last as long as the other spins
+        // in its next exchange (issue #178).
+        if (mailbox->gather_follows_gather(capture)) {
+            CUDA_CHECK(cudaStreamWaitEvent(rank1.stream, events.pull_done(0), 0));
+        }
         mailbox->enqueue_gather_publish(part[1].data, bytes, rank1.stream);
         CUDA_CHECK(cudaSetDevice(rank0.device));
         mailbox->enqueue_gather_rows(part[0].data, part[0].bytes() / width, bytes / width, width,
                                      out.data, rank0.stream);
         CUDA_CHECK(cudaEventRecord(events.pull_done(0), rank0.stream));
-        // Rank 1's next gather publishes into the same lanes.
-        CUDA_CHECK(cudaSetDevice(rank1.device));
-        CUDA_CHECK(cudaStreamWaitEvent(rank1.stream, events.pull_done(0), 0));
         CUDA_CHECK(cudaSetDevice(previous));
         return;
     }

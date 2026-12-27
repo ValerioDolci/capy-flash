@@ -671,8 +671,8 @@ one device or split over two ranks; its Ops are in
 
 ### The DFlash2 drafter
 
-[`draft/dflash2.h`](../../src/models/inkling2/draft/dflash2.h) holds the DFlash2 drafter in the
-same form (both implement [`draft/proposer.h`](../../src/models/inkling2/draft/proposer.h), the
+[`draft/dflash2.h`](../../src/models/inkling2/draft/dflash2.h) holds the DFlash2 drafter, over the
+[core](block-specs.md#5-the-block-drafters) shared with Glimmer, in the same form (both implement [`draft/proposer.h`](../../src/models/inkling2/draft/proposer.h), the
 round's and the execution's view of a drafter); its own Ops are in
 [`dflash2_draft.h`](../../include/ninfer/ops/dflash2_draft.h).
 

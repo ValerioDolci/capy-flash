@@ -1,8 +1,9 @@
 #include "models/inkling2/config.h"
 
+#include "models/config_members.h"
+
 #include <array>
 #include <cmath>
-#include <limits>
 #include <string>
 #include <utility>
 
@@ -27,31 +28,6 @@ constexpr std::array<std::pair<const char*, std::uint32_t>, 8> kVisionGeometry{{
     {"posemb_grid_size", 32},
     {"projection_hidden_dim", 4096},
 }};
-
-std::uint32_t dimension(const Json& config, const char* name) {
-    const auto n = artifact::require_u64(config.at(name), name, true);
-    if (n > std::numeric_limits<std::int32_t>::max()) {
-        throw ArtifactError(std::string(name) + ": config dimension exceeds i32");
-    }
-    return static_cast<std::uint32_t>(n);
-}
-
-float positive_float(const Json& config, const char* name) {
-    const auto& value = config.at(name);
-    if (!value.is_number()) { throw ArtifactError(std::string(name) + " must be a real value"); }
-    const float result = value.get<float>();
-    if (!std::isfinite(result) || result <= 0) {
-        throw ArtifactError(std::string(name) + " must be positive finite FP32");
-    }
-    return result;
-}
-
-// A member the reference reads but this implementation supports at one value only.
-void fixed(const Json& config, const char* name, const Json& expected) {
-    if (config.contains(name) && config.at(name) != expected) {
-        throw ArtifactError(std::string(name) + ": supported value is " + expected.dump());
-    }
-}
 
 void equal_dimension(const Json& config, const char* name, std::uint32_t expected) {
     if (config.contains(name) && dimension(config, name) != expected) {

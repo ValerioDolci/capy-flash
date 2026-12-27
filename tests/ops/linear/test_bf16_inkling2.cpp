@@ -222,6 +222,9 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
         CHECK_CUDA(cudaDeviceSynchronize());
         const auto eager = download(route.p, count);
         CHECK_CUDA(cudaMemset(route.p, 0xFF, count * 2));
+        // The fill runs on the default stream, which the graph's non-blocking stream does not wait
+        // for: a late fill would overwrite the replay's output.
+        CHECK_CUDA(cudaDeviceSynchronize());
         cudaStream_t stream  = nullptr;
         cudaGraph_t graph    = nullptr;
         cudaGraphExec_t exec = nullptr;

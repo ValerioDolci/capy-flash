@@ -1143,10 +1143,33 @@ void ContextStore::reserve_state_entitlement(SequenceState& sequence, std::uint3
     }
 }
 
+bool ContextStore::carry_index_rings(SequenceState& sequence) {
+    ActiveStateBinding& state = sequence.state;
+    if (!state.fork_pending || state.index_rings_carried ||
+        state_images->index_rings().data == nullptr) {
+        return false;
+    }
+    const StateImageSelectors slots = state_selectors(sequence);
+    state_images->copy_index_rings(slots.source, slots.destination, device.stream);
+    state.index_rings_carried = true;
+    return true;
+}
+
+void ContextStore::copy_state_fork(SequenceState& sequence) {
+    ActiveStateBinding& state       = sequence.state;
+    const StateImageSelectors slots = state_selectors(sequence);
+    state_images->copy_slot(slots.source, slots.destination, device.stream,
+                            !state.index_rings_carried);
+    state.index_rings_carried = true;
+}
+
 void ContextStore::settle_state_fork(SequenceState& sequence) {
     if (!sequence.state.fork_pending) { return; }
     if (has_context_transaction()) {
         throw std::logic_error("StateImage Fork settlement overlaps a resource transaction");
+    }
+    if (state_images->index_rings().data != nullptr && !sequence.state.index_rings_carried) {
+        throw std::logic_error("StateImage Fork settles without its index record rings");
     }
     const StateImageHandle source      = sequence.state.read;
     const StateImageHandle destination = sequence.state.write;

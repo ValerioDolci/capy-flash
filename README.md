@@ -39,7 +39,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU), and Inkling 2 Mini, Mistral 5 and Muse Glimmer as model families of their own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.20.0**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.21.0**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA, Thinking Machines, Mistral or Meta.
 
@@ -249,14 +249,14 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
   each card holds the half with its expert ID parity, 8.65 GiB), INT8 KV, 262,144 tokens of context in VRAM, MTP with 3
   draft tokens, one request at a time, the token embedding and 4 GiB of idle conversations in RAM, prompts prefilled in
   the widest chunk of 8192, 4096, 2048 or 1024 tokens that fits (`--prefill-chunk auto`: 8192 here; the startup line
-  `capacity` names it): 14,187 / 14,273 MiB per card, ready in about 5 s with the artifact in the page cache and about
+  `capacity` names it): 13,437 / 13,523 MiB per card, ready in about 5 s with the artifact in the page cache and about
   8 s without. The expert banks are
   mapped from the artifact and copied to the cards through the page cache, not read into RAM first. The n-gram table is not loaded: it stays in the artifact file
   and its rows are read in place, so keep the artifact on an SSD; free RAM lets the page cache hold the rows in use.
   `NINFER_PORT`, `NINFER_DEVICES`, `NINFER_MAX_CONTEXT`, `NINFER_MODEL_ID` and `NINFER_CHAT_TEMPLATE` (a template file
   instead of the artifact's) change the launcher's flags; extra flags after the artifact win over the profile.
 - **Images:** add `--vision --vision-device 1 --max-vision-tokens 4096` after the artifact. The tower and its
-  workspace go on the second card (14,203 / 14,745 MiB per card); the text of a request without images is the same as
+  workspace go on the second card (13,453 / 13,995 MiB per card); the text of a request without images is the same as
   without `--vision`.
   ```bash
   ~/capy-flash/current/serve-qwen4-35b.sh ~/capy-flash/models/qwen4-35b/qwen4_35b_a3b_nvfp4_a16_vision.ninfer \
@@ -268,7 +268,7 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
   NINFER_MAX_CONTEXT=1048576 ~/capy-flash/current/serve-qwen4-35b.sh ~/capy-flash/models/qwen4-35b/qwen4_35b_a3b_nvfp4_a16_vision.ninfer \
     --kv-capacity 1048576 --kv-ram-active
   ```
-  12,747 / 12,835 MiB per card.
+  12,749 / 12,833 MiB per card.
 - **Chat format:** the artifact carries the release's tokenizer and chat template (from its `tokenizer-compat/`
   folder), and the server recognizes the Qwen4 format from that template: compact `<think>…</think>` reasoning, tool
   calls, the `developer` role. Prompts are tokenized as the release's reference encoder (`encoding_qwen4.py`) does,
@@ -651,6 +651,14 @@ FP32.
   ```
   A round of 7 drafts costs 1.5 to 1.6 ordinary steps at every context up to 786k tokens, so drafting pays at long
   contexts as at short ones.
+
+  With `--kv-dtype k8v4` after the artifact the 13 global layers keep their keys in INT8 and their values in NVFP4,
+  2,652 bytes per token instead of 6,656: the whole 1,048,576 tokens then leave 3.7 GiB free on each card, and the
+  attention of those layers takes about half the time from 64k tokens on, so a new prompt of 255k tokens is read in
+  54 s instead of 77. It is reduced precision, so it is off by default: in nine prompts of 128k tokens, each with 48
+  access codes and passwords that look alike hidden in it, it finds 361 of the 432 details where BF16 finds 360 (8
+  lost, 9 gained) and the mean probability of the right answer is 79.9 % against 80.5 % (−0.6 points, 95 % interval
+  −1.6 to +0.5) ([what was measured](docs/serving/capy-flash.md#on-muse-glimmer-15)).
 - **Several requests:** `--max-concurrency N` (N up to 16) after the artifact decodes N requests together; they share a
   K/V pool of `--kv-capacity` tokens (default the context) with the conversations the context cache keeps, and up to
   four of them draft together (7 drafts each for one or two, 4 for three, 3 for four); five or more decode without
@@ -713,11 +721,12 @@ FP32.
   per answer): GSM8K, the first 330 questions, 98.8 % (95 % interval 96.9-99.5); MMLU-Pro, the first 18 questions of
   each of its 14 subjects (252), 81.0 % (75.7-85.3). Meta's model card reports neither benchmark.
 - **Limits:** no video (the release reads it), and images only with the tower added to the artifact; two 16 GB GPUs;
-  BF16 KV only; one request at a time in the profile; the context cache keeps several conversations on the GPUs while
-  they fit ([details](docs/serving/capy-flash.md#on-muse-glimmer-15)) and has no Host or disk tier;
-  `tool_choice` automatic only; accuracy measured on the parts of GSM8K and MMLU-Pro above and on our [agentic
-  bench](docs/reports/agentic-bench.md); the whole 1,048,576 tokens of context only on two cards that run nothing
-  else.
+  BF16 KV, or `k8v4` on the global layers in reduced precision; one request at a time in the profile; the context
+  cache keeps several conversations on the GPUs while they fit
+  ([details](docs/serving/capy-flash.md#on-muse-glimmer-15)) and has no Host or disk tier; `tool_choice` automatic only;
+  accuracy measured on the parts of GSM8K and MMLU-Pro above and on our [agentic
+  bench](docs/reports/agentic-bench.md), with BF16 KV; with BF16 KV the whole 1,048,576 tokens of context only on two
+  cards that run nothing else.
 - **License:** the weights and the drafter are under the
   [Apache License 2.0](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/blob/main/LICENSE), and their use
   under Meta's [Muse Glimmer Usage Policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md);
@@ -775,7 +784,7 @@ caches); `install.sh --model flash-next-64gb` prints that command.
 
 For long contexts on Flash-Next, add `--kv-ram-active` to either Flash-Next profile (on Qwen4-35B-A3B it takes the
 context to 1,048,576 tokens: [its section](#qwen4-35b-a3b)): the KV cache stays in pinned RAM,
-taken as the conversations grow (about 2.5 GiB per GPU for 262k tokens, 4.2 GiB on one GPU), and the VRAM it frees
+taken as the conversations grow (about 1.7 GiB per GPU for 262k tokens, 3.4 GiB on one GPU), and the VRAM it frees
 goes to expert slots. Same tokens; within a few per cent of the default speed
 ([costs](docs/maintainer/active-kv-in-ram.md#cost)). For several long conversations at once add
 `--max-concurrency N --kv-capacity T` (T tokens for all of them together; the RAM follows what they use). Prompts are
@@ -952,10 +961,10 @@ Claude Opus 5): [agentic coding bench](docs/reports/agentic-bench.md).
   the start of the prompt is followed less and less often (repeat it at the end); the full list is in
   [its section](#nemochonk-nano).
 - Muse Glimmer 1.5: no video, images only with the tower added to the published artifact, two 16 GB GPUs only, one
-  request at a time in its profile (several with `--max-concurrency`), BF16 KV only, no Host or
-  disk tier for idle conversations, accuracy measured on the first 330 GSM8K and 252 MMLU-Pro questions and on our
-  agentic bench only; the whole 1,048,576 tokens of context only on two cards that run nothing else; the full list is
-  in [its section](#muse-glimmer-15).
+  request at a time in its profile (several with `--max-concurrency`), BF16 KV, or `k8v4` on the global
+  layers in reduced precision, no Host or disk tier for idle conversations, accuracy measured on the first 330 GSM8K
+  and 252 MMLU-Pro questions and on our agentic bench only; with BF16 KV the whole 1,048,576 tokens of context only on
+  two cards that run nothing else; the full list is in [its section](#muse-glimmer-15).
 - Qwen4-35B-A3B: two 16 GB GPUs only, one request at a time in its profile; its experts and projections are
   quantized from the BF16 release (KL divergence 0.095); the routed experts cannot run on the CPU, so it does not
   start on one 16 GB card.
@@ -985,6 +994,36 @@ Working on the engine: [CONTRIBUTING.md](CONTRIBUTING.md), the
 [Adding a model](docs/maintainer/adding-a-model.md).
 
 ## What's new
+
+**v0.21.0** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.21.0)): longer contexts in the
+same VRAM, a faster NemoChonk Nano, LoRA adapters on Muse Glimmer 1.5
+- Qwen4-35B-A3B and Qwen3.8-Flash-Next hold 1.46 times the context in the same KV memory with INT8 and 1.77 times with
+  NVFP4: on two RTX 5070 Ti the 35B goes from 307,904 to 449,280 tokens and from 426,368 to 755,648 with
+  `--kv-capacity auto`. The raw index records of the sparse attention no longer take room for every token, an idea and
+  an analysis by [@imyago9](https://github.com/imyago9)
+  ([#155](https://github.com/ValerioDolci/capy-flash/issues/155)).
+- NemoChonk Nano, five changes by [@Mici81](https://github.com/Mici81): 2.7 % more tokens per second with one request
+  and 3.3 % with three, a 255k-token prompt in 40.5 s instead of 44.0, and with `--kv-ram-active` 160 tok/s instead of
+  142 at one million tokens of context ([#169](https://github.com/ValerioDolci/capy-flash/pull/169),
+  [#170](https://github.com/ValerioDolci/capy-flash/pull/170),
+  [#171](https://github.com/ValerioDolci/capy-flash/pull/171),
+  [#174](https://github.com/ValerioDolci/capy-flash/pull/174),
+  [#175](https://github.com/ValerioDolci/capy-flash/pull/175)).
+- Muse Glimmer 1.5 with one million tokens of context: `--kv-dtype k8v4` keeps the full-context layers in 8-bit keys
+  and 4-bit values: 3.7 GiB free per card instead of 0.2, four requests at once, a 255k-token prompt read in 54 s
+  instead of 77, and 361 of 432 look-alike details found at 128k tokens where BF16 finds 360 (158 of 240 at one
+  million, BF16 150). Reduced precision, off by default.
+- Muse Glimmer 1.5 in long conversations: 64 new tokens on a 128k-token conversation start in 56 ms instead of 167.
+- Muse Glimmer 1.5 takes a LoRA adapter at start (`--lora`), converted from PEFT with `tools/convert/glimmer_lora.py`,
+  by [@bitdolg](https://github.com/bitdolg) ([#173](https://github.com/ValerioDolci/capy-flash/pull/173)). A rank-16
+  adapter on every projection costs 18 % of the decode speed and 35 % of the prompt speed; without one nothing changes.
+- Qwen3.8-27B: a round that verifies 9 to 16 tokens reads the K/V once: with 15 drafts and a 113k-token prompt it
+  takes 9 % less time, with the same text ([#176](https://github.com/ValerioDolci/capy-flash/issues/176), measured
+  by [@jemo19](https://github.com/jemo19)).
+- Qwen4-35B-A3B decodes 3 % faster with one request.
+- Two cards under WSL2: v0.20.0 stopped at startup with speculative decoding. Fixed, and checked on native Linux with
+  one card held back; we have no WSL2 machine to try it on
+  ([#178](https://github.com/ValerioDolci/capy-flash/issues/178)).
 
 **v0.20.0** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.20.0)): faster on six models,
 images on Muse Glimmer 1.5, structured output on every chat model

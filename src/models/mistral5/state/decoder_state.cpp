@@ -21,16 +21,18 @@ std::int32_t checked(std::uint64_t value, const char* what) {
 }
 
 // The staging region of a pool with Host K/V planes, in the main persistent layout: it holds at
-// least one layer of `region_tokens`.
+// least one layer of `region_tokens`. With `index` the K/V planes go there and also hold the whole
+// pages of `page_tokens`.
 DsaStagingLayout plan_staging(LayoutBuilder& builder, std::uint32_t layers,
                               ops::DsaKvProfile profile, const DecoderStateSpec& spec,
-                              std::int32_t top_k, std::uint32_t region_tokens) {
+                              std::int32_t top_k, std::uint32_t region_tokens,
+                              std::uint32_t page_tokens, LayoutBuilder* index) {
     const auto layer_planes = ops::dsa_kv_planes(profile);
     DsaStagingLayout out;
     const auto add_planes = [&](std::int32_t pages) {
         const auto plane = [&](const KVPlaneGeometry& g, const char* label) {
-            return builder.add_tensor(g.dtype, {g.leading_extent, kPagedKVPageSize, 1, pages}, 256,
-                                      label);
+            return (index != nullptr ? *index : builder)
+                .add_tensor(g.dtype, {g.leading_extent, kPagedKVPageSize, 1, pages}, 256, label);
         };
         if (profile == ops::DsaKvProfile::Fp8E4M3G128) {
             out.k_codes  = plane(layer_planes[0], "DSA staging region K codes");
@@ -49,18 +51,20 @@ DsaStagingLayout plan_staging(LayoutBuilder& builder, std::uint32_t layers,
                                  .column_blocks = top_k, // every entry may name its own block
                                  .cache_blocks  = spec.staging_cache_blocks,
                                  .region_tokens = region_tokens,
+                                 .page_tokens   = index != nullptr ? page_tokens : 0U,
                                  .statistics    = ops::kDsaStagingStatCount},
                                 add_planes);
     return out;
 }
 
+// `planes`: the memory of the K/V planes.
 ops::DsaStagingRegion bind_staging(const DsaStagingLayout& layout, DeviceSpan backing,
-                                   ops::DsaKvProfile profile) {
+                                   DeviceSpan planes, ops::DsaKvProfile profile) {
     ops::DsaStagingRegion region{layout.state.bind(backing), {}};
-    region.pages.k_codes      = layout.k_codes.bind(backing);
-    region.pages.v_codes      = layout.v_codes.bind(backing);
-    region.pages.k_scales     = layout.k_scales ? layout.k_scales->bind(backing) : Tensor();
-    region.pages.v_scales     = layout.v_scales ? layout.v_scales->bind(backing) : Tensor();
+    region.pages.k_codes      = layout.k_codes.bind(planes);
+    region.pages.v_codes      = layout.v_codes.bind(planes);
+    region.pages.k_scales     = layout.k_scales ? layout.k_scales->bind(planes) : Tensor();
+    region.pages.v_scales     = layout.v_scales ? layout.v_scales->bind(planes) : Tensor();
     region.pages.block_tables = layout.state.block_table.bind(backing);
     region.pages.profile      = profile;
     return region;
@@ -71,7 +75,8 @@ ops::DsaStagingRegion bind_staging(const DsaStagingLayout& layout, DeviceSpan ba
 DsaKvCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std::uint32_t capacity,
                             std::int32_t table_rows, std::uint32_t physical_page_groups,
                             ops::DsaKvProfile profile, const DecoderStateSpec* host_kv = nullptr,
-                            std::int32_t top_k = 0, std::uint32_t region_tokens = 0) {
+                            std::int32_t top_k = 0, std::uint32_t region_tokens = 0,
+                            LayoutBuilder* index = nullptr) {
     if (layers == 0 || capacity == 0 || table_rows <= 0) {
         throw std::invalid_argument("DSA KV cache geometry is invalid");
     }
@@ -90,20 +95,22 @@ DsaKvCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std::u
     LayoutBuilder host_builder;
     DsaKvCacheLayout out;
     out.pages =
-        plan_device_kv_page_pool(builder,
+        plan_device_kv_page_pool(index != nullptr ? *index : builder,
                                  DeviceKVPagePoolSpec{.page_group_count = physical_page_groups,
                                                       .geometry         = std::move(geometry)},
                                  host ? &host_builder : nullptr);
     out.execution_tables = plan_kv_execution_tables(
         builder,
         KVExecutionTableSpec{.logical_page_capacity = logical_pages, .table_rows = table_rows});
-    out.layers      = layers;
-    out.max_context = capacity;
-    out.profile     = profile;
+    out.layers        = layers;
+    out.max_context   = capacity;
+    out.profile       = profile;
+    out.elastic_index = index != nullptr;
     if (host) {
         out.host_bytes = host_builder.finish(2U << 20, "active KV Host planes");
         out.staging    = plan_staging(builder, layers, profile, *host_kv, top_k,
-                                      std::min(region_tokens, capacity));
+                                      std::min(region_tokens, capacity),
+                                   region_tokens != 0 ? capacity : 0U, index);
     }
     return out;
 }
@@ -120,8 +127,9 @@ std::size_t dsa_kv_token_bytes(ops::DsaKvProfile profile) {
 }
 
 DsaKvCache::DsaKvCache(DeviceSpan backing, const DsaKvCacheLayout& layout, ElasticArena* host,
-                       bool grows_host)
-    : pages_(backing, layout.pages, host != nullptr ? host->span() : DeviceSpan{}),
+                       bool grows_host, DeviceSpan index)
+    : pages_(layout.elastic_index ? index : backing, layout.pages,
+             host != nullptr ? host->span() : DeviceSpan{}),
       execution_tables_(backing, layout.execution_tables, pages_), layers_(layout.layers),
       max_context_(layout.max_context), profile_(layout.profile),
       planes_per_layer_(ops::dsa_kv_planes(layout.profile).size()) {
@@ -136,7 +144,8 @@ DsaKvCache::DsaKvCache(DeviceSpan backing, const DsaKvCacheLayout& layout, Elast
     if (grows_host) {
         pages_.set_host_backing(*host, kActiveKvHostStepPages, kActiveKvHostStepPages);
     }
-    staging_ = bind_staging(*layout.staging, backing, profile_);
+    staging_ =
+        bind_staging(*layout.staging, backing, layout.elastic_index ? index : backing, profile_);
     CUDA_CHECK(cudaGetDevice(&staging_device_));
     initialize_kv_staging(*staging_, staging_->pages.block_tables);
     // Every rewrite of committed page bytes or of a row's binding forgets the cached blocks.
@@ -178,20 +187,24 @@ std::size_t DecoderStateLayout::host_kv_bytes() const noexcept {
     return text_kv.host_bytes + (mtp_kv ? mtp_kv->host_bytes : 0);
 }
 
-DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderStateSpec& spec) {
+DecoderStateLayout plan_decoder_state(LayoutBuilder& builder, const DecoderStateSpec& spec,
+                                      LayoutBuilder* index) {
+    if (index != nullptr && !spec.kv_ram_active) {
+        throw std::invalid_argument("an elastic index arena needs the K/V in RAM");
+    }
     // Active KV in RAM moves both pools' K/V; the Main region holds one layer of the context (up
     // to the region cap), the MTP region its decode cache and overflow only: its prompt columns
     // only append, and its few prefill columns stage the union of their selections.
     const DecoderStateSpec* host = spec.kv_ram_active ? &spec : nullptr;
     DecoderStateLayout layout;
-    layout.text_kv =
-        plan_cache(builder, spec.attention_layers, spec.capacity, spec.kv_table_rows,
-                   spec.text_physical_page_groups, spec.text_profile, host, spec.text_top_k,
-                   spec.staging_region_tokens != 0 ? spec.staging_region_tokens : spec.capacity);
+    layout.text_kv = plan_cache(
+        builder, spec.attention_layers, spec.capacity, spec.kv_table_rows,
+        spec.text_physical_page_groups, spec.text_profile, host, spec.text_top_k,
+        spec.staging_region_tokens != 0 ? spec.staging_region_tokens : spec.capacity, index);
     if (spec.enable_mtp) {
-        layout.mtp_kv =
-            plan_cache(builder, spec.mtp_layers, spec.capacity, spec.kv_table_rows,
-                       spec.mtp_physical_page_groups, spec.mtp_profile, host, spec.mtp_top_k, 0);
+        layout.mtp_kv = plan_cache(builder, spec.mtp_layers, spec.capacity, spec.kv_table_rows,
+                                   spec.mtp_physical_page_groups, spec.mtp_profile, host,
+                                   spec.mtp_top_k, 0, index);
     }
     return layout;
 }
@@ -234,11 +247,12 @@ DecoderStateSpec decoder_state_spec(const TextConfig& config, std::uint32_t capa
 }
 
 DecoderState::DecoderState(DeviceSpan backing, const DecoderStateLayout& layout,
-                           std::shared_ptr<DsaHostKv> host, bool grows_host)
+                           std::shared_ptr<DsaHostKv> host, bool grows_host, DeviceSpan index)
     : host_kv(std::move(host)),
-      text_kv(backing, layout.text_kv, host_kv ? host_kv->text() : nullptr, grows_host) {
+      text_kv(backing, layout.text_kv, host_kv ? host_kv->text() : nullptr, grows_host, index) {
     if (layout.mtp_kv) {
-        mtp_kv.emplace(backing, *layout.mtp_kv, host_kv ? host_kv->mtp() : nullptr, grows_host);
+        mtp_kv.emplace(backing, *layout.mtp_kv, host_kv ? host_kv->mtp() : nullptr, grows_host,
+                       index);
     }
 }
 

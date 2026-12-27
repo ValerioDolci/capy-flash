@@ -90,9 +90,10 @@ struct Layer {
     PagedKVStorageLayout layout;
     std::vector<int> table_row, tables;
     DeviceBuffer d_tables, d_rows;
-    DeviceBuffer k_pages, v_pages, k_scales, v_scales, records, block_keys;
+    DeviceBuffer k_pages, v_pages, k_scales, v_scales, rings, block_keys;
     PagedKVBatchLayerView kv{};
     ops::QsaIndexPlanes index{};
+    ops::QsaRecordRings record_rings{};
 
     Layer(std::int32_t lanes_, std::int32_t capacity_, KvCacheStorage storage_,
           std::int32_t kv_heads_)
@@ -131,14 +132,15 @@ struct Layer {
         kv.head_dim     = kHeadDim;
         kv.num_kv_heads = kv_heads;
         kv.storage      = storage;
-        records = DeviceBuffer(static_cast<std::size_t>(ops::qsa_index_record_words(128)) * kPage *
-                               pages * 2);
-        records.fill(0);
+        record_rings.records =
+            Tensor(nullptr, DType::BF16,
+                   {ops::qsa_index_record_words(128), ops::kQsaRecordRing, 1, lanes});
+        rings = DeviceBuffer(record_rings.records.bytes());
+        rings.fill(0);
+        record_rings.records.data = rings.p;
         block_keys = DeviceBuffer(static_cast<std::size_t>(ops::qsa_block_key_words(128)) * kPage *
                                   pages * 2);
         block_keys.fill(0);
-        index.records =
-            Tensor(records.p, DType::BF16, {ops::qsa_index_record_words(128), kPage, 1, pages});
         index.block_keys =
             Tensor(block_keys.p, DType::BF16, {ops::qsa_block_key_words(128), kPage, 1, pages});
         index.block_tables = kv.block_tables;
@@ -202,7 +204,7 @@ void append_all(Layer& layer, int first_head, int tokens, const DeviceBuffer& ke
                         Tensor(dr.p, DType::I32, {static_cast<std::int32_t>(columns), 3}),
                         Tensor(dc.p, DType::I32, {W, B}), Tensor(dvalid.p, DType::I32, {B}),
                         layer.rows(), Tensor(key_norm.p, DType::BF16, {kIndexDim}), kGeometry,
-                        layer.kv, layer.index, nullptr);
+                        layer.kv, layer.index, layer.record_rings, nullptr);
         cuda_check(cudaDeviceSynchronize(), "qsa_append");
     }
 }

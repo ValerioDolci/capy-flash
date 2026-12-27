@@ -16,7 +16,7 @@ void qsa_append_launch(const Tensor& k, const Tensor& v, const Tensor& index_key
                        const Tensor& valid_columns, const Tensor& table_rows,
                        const Tensor& key_norm, const QsaGeometry& geometry,
                        const PagedKVBatchLayerView& kv, const QsaIndexPlanes& index,
-                       cudaStream_t stream);
+                       const QsaRecordRings& rings, cudaStream_t stream);
 void qsa_append_kv_launch(const Tensor& k, const Tensor& v, const Tensor& cache_positions,
                           const Tensor& valid_columns, const Tensor& table_rows,
                           const PagedKVBatchLayerView& kv, cudaStream_t stream);
@@ -24,7 +24,7 @@ void qsa_append_index_launch(const Tensor& index_keys, const Tensor& rope_positi
                              const Tensor& cache_positions, const Tensor& valid_columns,
                              const Tensor& table_rows, const Tensor& key_norm,
                              const QsaGeometry& geometry, const QsaIndexPlanes& index,
-                             cudaStream_t stream);
+                             const QsaRecordRings& rings, cudaStream_t stream);
 
 // Selection runs in passes of whole column tiles (columns of one lane); a pass scores into one
 // FP32 [max_blocks, kQsaSelectPassColumns] scratch row block.

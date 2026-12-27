@@ -112,6 +112,30 @@ int main() {
                                                            margined, 1800);
     failures += check(kept.main_page_groups == 4 && kept.automatic_headroom_bytes == 500,
                       "automatic KV headroom above the startup margin changed");
+    // An automatic refusal names the startup margin when that is the larger of the two.
+    const std::string raised_message = failure_message([&] {
+        (void)ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::automatic(50),
+                                                   margined, 1099);
+    });
+    failures += check(raised_message ==
+                          "automatic KV capacity requires 1100 bytes total (1000 bytes minimum "
+                          "Engine runtime reservation + 100 bytes startup margin), but only 1099 "
+                          "bytes are available after weights",
+                      "automatic KV capacity error does not name the startup margin it keeps");
+    const std::string margin_alone = failure_message([&] {
+        (void)ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::automatic(50),
+                                                   margined, 99);
+    });
+    failures += check(margin_alone == "startup margin requires 100 bytes, but only 99 bytes are "
+                                      "available after weights",
+                      "automatic KV capacity error does not name a startup margin that cannot fit");
+    const std::string headroom_alone = failure_message([&] {
+        (void)ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::automatic(500),
+                                                   margined, 499);
+    });
+    failures += check(headroom_alone == "automatic KV headroom requires 500 bytes, but only 499 "
+                                        "bytes are available after weights",
+                      "automatic KV capacity error does not name a headroom that cannot fit");
 
     // An explicit capacity that does not fit names the largest one that does, on the tightest
     // rank and beside the startup margin; the named capacity resolves, one page more does not.

@@ -825,6 +825,52 @@ int run_mailbox_hang_case(const ExecutionContext& ec) {
     return failures;
 }
 
+// A message carries indices, so after a hang its receiver must write zeros, never what it finds.
+// `late`: the sender publishes, gives up and runs on through two sums, the second over the
+// message's slot, before the receiver starts: the slot's flag then admits it and the payload is the
+// sum's. Otherwise the sender never comes.
+int run_message_hang_case(const char* label, const ExecutionContext& ec, bool late) {
+    constexpr std::size_t kWords    = 6;
+    constexpr std::size_t kSumBytes = 256;
+    ops::PeerMailbox mailbox(ec, kSumBytes);
+    set_device(ec, 0);
+    GuardedDeviceBuffer source(kWords * 4);
+    GuardedDeviceBuffer sum(kSumBytes);
+    source.copy_from_host(std::vector<std::int32_t>{1, 2, 3, 4, 5, 6}.data(), kWords * 4);
+    sum.fill(0x47); // 50944 in every BF16
+    set_device(ec, 1);
+    GuardedDeviceBuffer destination(kWords * 4);
+    destination.fill(0xff);
+    retire_staging(ec);
+    const std::array<ops::PeerMessageRange, 2> sent{
+        {{source.data(), 8}, {static_cast<std::int32_t*>(source.data()) + 2, 16}}};
+    const std::array<ops::PeerMessageRange, 2> received{
+        {{destination.data(), 8}, {static_cast<std::int32_t*>(destination.data()) + 2, 16}}};
+    const int slot = mailbox.take_capture_slot();
+    if (late) {
+        set_device(ec, 0);
+        const cudaStream_t stream = ec.dev[0]->stream;
+        mailbox.enqueue_message(0, slot, true, sent, stream);
+        for (int i = 0; i < 2; ++i) {
+            mailbox.enqueue_exchange_sum(0, mailbox.take_capture_slot(), sum.data(), kSumBytes,
+                                         stream);
+        }
+        cuda_check(cudaStreamSynchronize(stream), "message hang, the sender");
+    }
+    set_device(ec, 1);
+    mailbox.enqueue_message(1, slot, false, received, ec.dev[1]->stream);
+    cuda_check(cudaStreamSynchronize(ec.dev[1]->stream), "message hang, the receiver");
+    int failures = verify_exact(label, from_device<std::int32_t>(destination.data(), kWords),
+                                std::vector<std::int32_t>(kWords, 0));
+    failures += destination.verify_guards(label);
+    if (!mailbox.hang_reported()) {
+        std::cerr << label << ": a missing peer was not reported\n";
+        ++failures;
+    }
+    std::cout << (failures != 0 ? "FAIL " : "OK ") << label << '\n';
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -940,6 +986,8 @@ int main() {
     }
 
     failures += run_mailbox_hang_case(ec);
+    failures += run_message_hang_case("message hang, late receiver", ec, true);
+    failures += run_message_hang_case("message hang, no sender", ec, false);
 
     failures += run_microbenchmark(ec, events);
     run_captured_microbenchmark("staged", ec, events);

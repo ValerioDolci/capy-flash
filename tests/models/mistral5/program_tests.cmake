@@ -9,7 +9,8 @@ set(NINFER_TEST_M5_ARTIFACT "" CACHE FILEPATH
 # draft position, a cancelled row, continuation through the MTP bridge; at tp 1 and tp 2.
 ninfer_add_test(ninfer_mistral5_mtp_engine_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_m5_mtp.cpp"
-  LIBRARIES ninfer_engine ninfer_core)
+  LIBRARIES ninfer_engine ninfer_core ${CMAKE_DL_LIBS})
+set_target_properties(ninfer_mistral5_mtp_engine_test PROPERTIES ENABLE_EXPORTS TRUE)
 add_test(NAME ninfer_mistral5_mtp_engine_tp2_test
   COMMAND ninfer_mistral5_mtp_engine_test --tp 2)
 
@@ -39,12 +40,14 @@ add_test(NAME ninfer_mistral5_prefix_reuse_disk_mtp_tp2_test
   COMMAND ninfer_mistral5_prefix_reuse_test --tp 2 --spec 3 --disk 1 --chat 0)
 
 # Long prompts whose wide chunks run as passes against the same chunks one by one: tokens, resumes,
-# a cancelled prefill, two lanes; at tp 1 and tp 2 with MTP rounds.
+# a cancelled prefill, two lanes, a narrow rest; at tp 1 and tp 2 with MTP rounds. The chunk is the
+# one the slots of the released artifact lend on 16 GB, and the KV pool leaves them that room.
 ninfer_add_test(ninfer_mistral5_prompt_pass_engine_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_m5_prompt_pass.cpp"
-  LIBRARIES ninfer_engine)
+  LIBRARIES ninfer_engine
+  ARGS --wide 8192 --capacity 8)
 add_test(NAME ninfer_mistral5_prompt_pass_engine_tp2_test
-  COMMAND ninfer_mistral5_prompt_pass_engine_test --tp 2)
+  COMMAND ninfer_mistral5_prompt_pass_engine_test --tp 2 --wide 16384 --capacity 8)
 
 set_tests_properties(
   ninfer_mistral5_mtp_engine_test

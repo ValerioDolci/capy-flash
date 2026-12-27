@@ -1,7 +1,7 @@
 // Qualification of include/ninfer/ops/glimmer_attention.h against independent FP64 oracles:
 // glimmer_qk_prep, glimmer_local_attention (cyclic ring) and glimmer_global_attention (pages).
-// Usage: ninfer_glimmer_attention_test [qk_prep|local|global|batch|columns|graph]... (default:
-// all).
+// Usage: ninfer_glimmer_attention_test [qk_prep|local|global|batch|columns|long_columns|graph]...
+// (default: all).
 
 #include "ninfer/ops/glimmer_attention.h"
 #include "ninfer/ops/sigmoid_mul.h"
@@ -704,7 +704,7 @@ public:
                 }
                 const std::string what = id + (which == 0 ? " tokenwise" : " halves");
                 const auto split_got   = from_device<std::uint16_t>(split_out.data(), q.size());
-                if (T <= 16)
+                if (query_bits(L + T, T) && query_bits(L + T / 2, T / 2))
                     failures += verify_exact((what + " out bits").c_str(), split_got, got);
                 else
                     failures += check_attention(what, split_got, expected, totals_);
@@ -739,6 +739,12 @@ public:
     }
 
 private:
+    // Whether a call of T tokens that ends at `visible` keys has per-query bits.
+    bool query_bits(int visible, int T) const {
+        return T <= 16 || (mode_ == Mode::Paged && T <= ops::glimmer_query_bits_tokens(
+                                                            static_cast<std::uint32_t>(visible)));
+    }
+
     int retained_from(int length) const {
         return mode_ == Mode::Ring ? std::max(0, length - kCapacity) : 0;
     }
@@ -1025,9 +1031,10 @@ int qualify_batch(AttentionTotals& totals) {
     return failures;
 }
 
-// T columns of B rows in one global call against one column per call, bit for bit (outputs and
-// stores). Every call has the envelope of a long store, as the model's decode and verification
-// graphs do, whatever its positions; the pages of a row are scattered over the store.
+// T columns of B rows in one global call against one column per call, or against pieces that carry
+// the route of the one call, bit for bit (outputs and stores). Every call has the envelope of a
+// long store, as the model's decode and verification graphs do, whatever its positions; the pages
+// of a row are scattered over the store.
 class ColumnsCase {
 public:
     ColumnsCase(int Hq, int Hkv, int max_length, std::uint32_t seed)
@@ -1039,8 +1046,9 @@ public:
         store_.v_->copy_from_host(v.data(), v.size() * 2);
     }
 
-    // `lengths` holds the committed length of each row; row b uses table row 1 - b.
-    int run(const std::vector<int>& lengths, int T) {
+    // `lengths` holds the committed length of each row; row b uses table row 1 - b. `pieces`: the
+    // tokens of each piece of the one row (empty: one column per call).
+    int run(const std::vector<int>& lengths, int T, std::vector<int> pieces = {}) {
         const int B = static_cast<int>(lengths.size()), C = T * B;
         const std::int64_t columns = static_cast<std::int64_t>(2 * Hq_ + 2 * Hkv_) * D;
         const std::size_t outs     = static_cast<std::size_t>(C) * Hq_ * D;
@@ -1057,9 +1065,15 @@ public:
             id += (b != 0 ? "," : "") + std::to_string(lengths[b]);
         }
         auto d_pos = to_device(positions), d_rows = to_device(rows);
-        const ops::GlimmerAttentionEnvelope wide{1, static_cast<std::uint32_t>(max_length_)};
+        ops::GlimmerAttentionEnvelope wide{1, static_cast<std::uint32_t>(max_length_)};
+        if (pieces.empty()) {
+            pieces.assign(static_cast<std::size_t>(C), 1);
+        } else {
+            wide.route_tokens = static_cast<std::uint32_t>(T);
+            id += " in " + std::to_string(pieces.size()) + " pieces";
+        }
         const std::size_t bytes = workspace_bytes(Mode::Paged, Hq_, Hkv_, B, T, wide);
-        DeviceBuffer scratch(bytes), together(outs * 2), single(outs * 2);
+        DeviceBuffer scratch(std::max<std::size_t>(bytes, 1)), together(outs * 2), single(outs * 2);
         auto k1 = store_.copy(*store_.k_), v1 = store_.copy(*store_.v_);
         auto k2 = store_.copy(*store_.k_), v2 = store_.copy(*store_.v_);
         DeviceContext device;
@@ -1074,7 +1088,10 @@ public:
                 static_cast<std::uint16_t*>(out.p) + at, device.stream);
         };
         call(0, T, B, *k1, *v1, together);
-        for (int c = 0; c < C; ++c) call(c, 1, 1, *k2, *v2, single);
+        for (int c = 0; const int t : pieces) {
+            call(c, t, 1, *k2, *v2, single);
+            c += t;
+        }
         cuda_synchronize(device.stream);
         int bad = verify_exact((id + " out").c_str(), from_device<std::uint16_t>(together, outs),
                                from_device<std::uint16_t>(single, outs));
@@ -1117,6 +1134,47 @@ int qualify_columns() {
         ColumnsCase c(32, 2, 66000, 62);
         for (const int L : {60, 4092, 65532}) failures += c.run({L}, 8);
         failures += c.run({65531, 4090}, 5);
+    }
+    return failures;
+}
+
+// Global calls of more than 16 tokens with per-query bits, up to the last one and past it: the
+// launches they are made of, their first envelope and the one before it; and the pieces of longer
+// calls.
+int qualify_long_columns(AttentionTotals& totals) {
+    constexpr int kFirst = 32768;
+    const int most       = ops::glimmer_query_bits_tokens(kFirst);
+    int failures         = 0;
+    if (most <= 16 || ops::glimmer_query_bits_tokens(kFirst - 1) != 16) {
+        std::cerr << "per-query bits do not begin at " << kFirst << " keys\n";
+        ++failures;
+    }
+    {
+        Sequence s("global 16/1 32k", Mode::Paged, 16, 1, kFirst + 1100, 25, totals);
+        s.history(kFirst - 18);
+        failures += s.block(17, true);
+        s.history(kFirst - 17);
+        for (const int T : {17, 16, 18, 31, 32, 33, 64, 65, most, most + 1})
+            failures += s.block(T, true);
+        failures += s.verify_store();
+    }
+    {
+        Sequence s("global 32/2 32k", Mode::Paged, 32, 2, kFirst + 100, 26, totals);
+        s.history(kFirst);
+        failures += s.block(37, true);
+        failures += s.verify_store();
+    }
+    {
+        // Every step of the chunk size inside a call, and a page in every state of filling.
+        ColumnsCase c(16, 1, 131400, 63);
+        for (const int L : {0, 57, 4000, 65500, 130990})
+            for (const int T : {17, 100, most}) failures += c.run({L}, T);
+        failures += c.run({65500}, 2148, {2048, 100});
+        failures += c.run({100}, most + 1, {17, most - 16});
+    }
+    {
+        ColumnsCase c(32, 2, 66000, 64);
+        failures += c.run({65500}, 100);
     }
     return failures;
 }
@@ -1232,6 +1290,7 @@ int main(int argc, char** argv) {
         part("global", [&] { return qualify_global(totals); });
         part("batch", [&] { return qualify_batch(totals); });
         part("columns", [&] { return qualify_columns(); });
+        part("long_columns", [&] { return qualify_long_columns(totals); });
         part("graph", [&] { return qualify_graph(); });
         std::cout << "attention cases=" << totals.cases << " max_rel_l2=" << totals.max_rel_l2
                   << " max_abs=" << totals.max_abs << " max_abs/limit=" << totals.max_ratio << '\n';

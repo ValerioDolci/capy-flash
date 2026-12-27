@@ -46,6 +46,7 @@ set(NINFER_CPU_TESTS
   ninfer_glimmer_dflash2_config_test
   ninfer_glimmer_dflash2_shard_test
   ninfer_glimmer_kv_state_test
+  ninfer_glimmer_lora_test
   ninfer_glimmer_rotary_test
   ninfer_glimmer_shard_map_test
   ninfer_glimmer_vision_layout_test

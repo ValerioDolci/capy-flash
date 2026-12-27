@@ -30,6 +30,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "models/drafters/ranks.h"
 #include "models/inkling2/config.h"
 #include "models/inkling2/draft/config.h"
 #include "models/inkling2/draft/parameters.h"
@@ -113,31 +114,32 @@ public:
                                                    std::uint32_t max_context, bool image);
 
     // Device bytes the drafter's state holds on each rank (caches, pending features, buffers).
-    [[nodiscard]] std::size_t state_bytes() const noexcept override { return state_bytes_; }
+    [[nodiscard]] std::size_t state_bytes() const noexcept override {
+        return devices_.state_bytes();
+    }
 
-    [[nodiscard]] std::size_t workspace_bytes() const noexcept override { return workspace_bytes_; }
+    [[nodiscard]] std::size_t workspace_bytes() const noexcept override {
+        return devices_.workspace_bytes();
+    }
 
 private:
     struct Rank;
 
-    template <class Body>
-    void each(Body&& body);
-
     void materialize(const std::array<Tensor, 2>& frontier, std::int32_t width);
     void copy_image(bool save);
-    // The row-parallel projection of `x` by every rank's `weight` into `out` (BF16 [H, B]).
-    void project_rows(const std::array<Tensor, 2>& x, std::array<const LinearParameters*, 2> weight,
-                      std::array<Tensor, 2>& out);
+    // Waits for the streams, empties the workspaces: `frontier` as each rank's I32 [1].
+    std::array<Tensor, 2> eager_frontier(std::int32_t frontier);
 
     DraftConfig config_;
     const TextConfig& text_;
     std::array<DraftRank, 2> ranks_;
-    int width_;
-    execution::ForwardCollectives tp_;
+    drafters::Ranks devices_;
     std::int32_t max_width_;
     std::uint32_t max_context_;
     std::array<std::unique_ptr<Rank>, 2> rank_;
-    std::size_t state_bytes_ = 0, workspace_bytes_ = 0;
+    // I32 [1] per rank: the pending features' columns that are not context yet, and where an eager
+    // materialization ends.
+    std::array<Tensor, 2> count_, frontier_;
 };
 
 } // namespace ninfer::models::inkling2::draft

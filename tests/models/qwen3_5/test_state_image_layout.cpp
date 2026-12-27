@@ -17,7 +17,7 @@ void expect(bool condition, std::string_view message) {
     std::cerr << "FAIL: " << message << '\n';
 }
 
-context::StateImageDeviceLayout plan(bool dflash) {
+context::StateImageDeviceLayout plan(bool dflash, bool index_rings = false) {
     context::StateImageSpec spec{
         .linear =
             {
@@ -35,6 +35,9 @@ context::StateImageDeviceLayout plan(bool dflash) {
     if (dflash) {
         spec.dflash_local = context::DFlashLocalStateSpec{
             .layers = 2, .capacity = 17, .kv_heads = 2, .head_dim = 4};
+    }
+    if (index_rings) {
+        spec.index_rings = context::IndexRingStateSpec{.layers = 3, .words = 136, .positions = 32};
     }
     ninfer::LayoutBuilder builder;
     return context::plan_state_image_device_pool(builder, spec);
@@ -64,6 +67,16 @@ int main() {
                full_work.copy_operations ==
                    common_work.copy_operations + local_work.copy_operations,
            "full DFlash StateImage work is not common plus local state");
+
+    // The QSA record rings of every layer are one copy of 32 records of 272 bytes per layer.
+    const context::StateImageDeviceLayout ringed = plan(true, true);
+    const auto ringed_work                       = context::state_image_transfer_work(ringed.host);
+    expect(ringed_work.payload_bytes == full_work.payload_bytes + 3ULL * 32ULL * 272ULL &&
+               ringed_work.copy_operations == full_work.copy_operations + 1,
+           "StateImage work does not match the index ring copy");
+    expect(ringed.index_rings && ringed.index_rings->shape[3] == 2 &&
+               ringed.index_rings->region.bytes == 2ULL * 3ULL * 32ULL * 272ULL,
+           "the device pool holds one set of index rings per slot");
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

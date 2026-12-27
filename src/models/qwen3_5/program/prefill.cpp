@@ -492,14 +492,9 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             defer_wait = defer_wait && terminal[row] == 0 && cancelled[row] == 0;
         }
-        if (defer_wait && peer) {
-            // The next round is one graph launched on rank 0's stream: it must also follow rank
-            // 1's fold, which ran on rank 1's stream.
-            const ScopedCurrentDevice rank1(peer->device.device);
-            if (!qwen4_peer_commit_event) { qwen4_peer_commit_event.emplace(peer->device); }
-            qwen4_peer_commit_event->record(peer->device.stream);
-            qwen4_peer_commit_event->wait(device.stream);
-        }
+        // The next round is one graph launched on rank 0's stream: it must also follow rank 1's
+        // fold.
+        if (defer_wait && peer) { join_peer_stream(); }
         if (!defer_wait) {
             timing.begin_wait();
             synchronize_devices();
@@ -636,8 +631,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             // any chunk runs and a capture cannot be reserved over an unsettled Fork. Close it here
             // the way a terminal Begin does (decode.cpp).
             if (sequence.state.fork_pending) {
-                const StateImageSelectors selectors = state_selectors(sequence);
-                state_images->copy_slot(selectors.source, selectors.destination, device.stream);
+                copy_state_fork(sequence);
                 device.synchronize();
                 settle_state_fork(sequence);
             }
@@ -648,7 +642,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 .timing  = timing.finish(),
             };
         }
-        StateImageSelectors selectors = state_selectors(sequence);
+        StateImageSelectors selectors = execution_state_slots(sequence);
         Tensor rewrite_capture_hidden;
         Tensor peer_rewrite_capture_hidden;
         Tensor* rewrite_capture_hidden_ptr      = nullptr;
@@ -767,7 +761,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             bool finalized                   = false;
             while (remaining != 0) {
                 schedule_state.text_kv_base           = staged.cursor;
-                selectors                             = state_selectors(sequence);
+                selectors                             = execution_state_slots(sequence);
                 schedule_state.state_source_slot      = selectors.source;
                 schedule_state.state_destination_slot = selectors.destination;
                 bind_rewrite_capture_hidden();

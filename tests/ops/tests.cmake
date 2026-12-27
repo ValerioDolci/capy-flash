@@ -221,6 +221,11 @@ add_test(NAME ninfer_softmax_attention_packed_test
   COMMAND ninfer_softmax_attention_test --packed-only)
 set_tests_properties(ninfer_softmax_attention_packed_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# Bit identity of the INT8 kernel for 9..16 columns with the grouped kernel's tiles of 8.
+ninfer_add_op_test(ninfer_int8_wide_attention_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_int8_wide_attention.cu"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_sliding_window_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sliding_window_attention.cpp"
   LIBRARIES ninfer_ops)
@@ -231,6 +236,10 @@ ninfer_add_op_test(ninfer_relative_sink_attention_test
 
 ninfer_add_op_test(ninfer_glimmer_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_attention.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_glimmer_attention_k8v4_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_attention_k8v4.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_kv_cache_append_test

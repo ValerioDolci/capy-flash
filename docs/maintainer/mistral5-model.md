@@ -289,6 +289,9 @@ times:
 3. **X2**, the shared expert or dense FFN output (down projection, row-parallel): BF16 partials,
    one BF16 all-reduce.
 
+In captured decode the X1 and X2 of a Text MoE block travel in one mailbox exchange
+(`ops::allreduce_sum_pair`, the bits of the two calls): two round trips a block instead of three.
+
 The head computes each rank's vocabulary half in FP32 and gathers it on rank 0, which samples.
 K, V and indexer keys come from replicated Linears and deterministic Ops, so both ranks write
 identical KV bytes. Routed experts are partitioned by ID parity (rank r computes `e % 2 == r`,
@@ -328,14 +331,24 @@ slots of them. S and the block buffers are per call, not state.
 ### KV in RAM
 
 With `--kv-ram-active` the K/V planes of both pools live in page-locked host memory, one copy for
-both ranks (`DsaHostKv`, an `ElasticArena` mapped for every device): rank 0's pool grows and
-trims it in steps of 128 pages, rank 1's writes the same bytes at the same addresses. The indexer
-planes stay in VRAM. Each attention call stages the rows it reads into a device region
+both ranks (`DsaHostKv`, an `ElasticArena` mapped for every device): rank 0's pool grows and trims
+it in steps of 128 pages, rank 1's writes the same bytes at the same addresses. The indexer planes
+stay in VRAM, in an elastic arena backed up to the pages in use in the same steps; the rest of their
+memory holds elastic columns of the expert slot pool, one slot per layer each, which a growing
+conversation takes back between expert windows
+([`storage/elastic_index.h`](../../src/models/mistral5/program/storage/elastic_index.h)). Each
+attention call stages the rows it reads into a device region
 ([`execution/kv_staging.h`](../../src/models/mistral5/execution/kv_staging.h)): decode and
 verification the selected 4-token blocks through a per-layer block cache (`--kv-ram-cache-blocks`,
-4,096 by default); a prompt chunk the visible pages while one layer of `--kv-ram-region-tokens`
-(by default the whole context) holds them, else the union of its selections. The attention reads
-the same bytes in the same order, so results are bit-identical to VRAM placement
+4,096 by default); a prompt chunk the visible pages, or the union of its selections when that is
+less. One layer of `--kv-ram-region-tokens` (262,144 by default) is always backed for them, the
+pages past it follow the conversation in the elastic arena. CausalScoring, resident experts and a
+fixed slot count (`RoutedExpertOptions::slots_per_layer`, which `ninfer-serve` always leaves
+automatic) keep both fixed: there the region holds the whole context by default, and with a smaller
+one a chunk whose visible pages do not fit stages the union of its selections. With the elastic
+arena the sums, the logits and the token ids of a prompt cross between two GPUs through host memory,
+also with peer access: a wide chunk works in expert slots, which a peer cannot read. The attention
+reads the same bytes in the same order, so results are bit-identical to VRAM placement
 ([Active KV in RAM](active-kv-in-ram.md) describes the mode for Qwen4Exp).
 
 ## Execution
@@ -360,7 +373,7 @@ Each rank runs a block on two streams ([`forward/blocks.h`](../../src/models/mis
 | M1 | M | pending write, mixer read and shortcut read; records `shortcut_ready` |
 | R1-R2 | R | waits `shortcut_ready`; router, `moe/down`, routed experts into P; records `routed_ready` |
 | M2-M3 | M | mixer (X0), its write, the FFN read |
-| M4 | M | shared expert (X2); waits `routed_ready`; X1, latent norm, `moe/up` |
+| M4 | M | shared expert (X2); waits `routed_ready`; X1 (captured decode: with X2), latent norm, `moe/up` |
 
 The collectives run on the ExecutionContext's streams, so X1 sits on M after the join; each
 stream has its own arena. The serial order on M (`ForwardRank::routed` empty) issues the same Ops
@@ -393,13 +406,18 @@ from `RoutedExpertOptions` (`--experts offload|resident`; the mapped backend thr
 - **Prompt passes** (prefill streaming, chunks of at least 4,096 columns on the lent workspace):
   consecutive chunks run as one pass, block by block, every chunk of a block before the next block
   (`Forward::run_pass`), so a layer's experts are copied once for all of them. The chunks are
-  those of one call each, with the same widths and the same cuts at the capture frontiers, and so
-  are the kernels; from the second chunk on the GDP state advances in place in the destination
-  slot. Each further chunk keeps S and its pending write on the lent workspace: a pass takes as
-  many chunks as the slots can lend, at most `RoutedExpertOptions::prompt_pass_chunks` (4; 2 at
-  tp 2) and the 32,768 columns of a prefill step, so progress and cancellation keep their steps.
+  those of one call each (but for a narrow rest, below), with the same widths and the same cuts at
+  the capture frontiers, and so are the kernels; from the second chunk on the GDP state advances in
+  place in the destination slot. Each further chunk keeps S and its pending write on the lent
+  workspace: a pass takes as many chunks as the slots can lend, at most
+  `RoutedExpertOptions::prompt_pass_chunks` (4; 2 at tp 2) and the 32,768 columns of a prefill step,
+  so progress and cancellation keep their steps.
   Chunks of a prompt with images run one by one, and so does every chunk when `--stream-min-tokens`
   is above 4,096: a later chunk of the pass could then be too narrow to stream.
+  A rest of fewer than 4,096 columns could not join either and would copy every layer's experts once
+  more for itself. Where the prompt (or its split frontier) ends in the prefill step and the pass has
+  room for one more chunk, the chunk before the rest hands it the columns it lacks
+  (17,215 tokens: 13,056 and 4,159 instead of 16,384 and 831).
 - **Resident**: every expert of the rank's parity copied once to the device at startup.
 - **Mapped**: every expert read in place from the host bank over PCIe.
 
@@ -419,7 +437,7 @@ can differ in the last bits of P and, at near ties, in tokens.
 |---|---|---|
 | BF16 Linear, family shapes ([`shapes/mistral5.cu`](../../src/ops/linear/bf16/shapes/mistral5.cu)) | T ≤ 16: GEMV | T > 16: TMA tensor-core tiles, the generic tiled kernel's bits |
 | GDP | decode and verification: `gdp_decode_layer` (conv, step or records, gate-norm in one launch) | prefill: `gdp_conv_silu`, `gated_delta_product` (recurrent below 4 columns, chunked from 4), `gdp_output_gate_norm` |
-| `dsa_select` | visible keys ≤ 2048: all of them, no scores | scores and top-k |
+| `dsa_select` | visible keys ≤ 2048: all of them, no scores | scores and top-k; from 16 columns, rows past 20,480 keys pass a filter before the exact top-k, same selection |
 | `dsa_attention` | the call's width decides how each column's keys split over CTAs | |
 | Routed experts | `moe_slots_relu2`, slices of ≤ 8 columns | `moe_grouped_relu2` (prompt chunks); same bits per column, up to the FP32 sum order |
 | `moe_sigmoid_route` | per-column routes | from `kMoeSigmoidRouteWideMinColumns` columns the wide route, same bits |
@@ -652,7 +670,8 @@ once (`rmsnorm_f32`); the head's logits are FP32 (`head_f32`). Each Op's header 
    against a fresh Engine, an unrelated prompt from the root), and the same with the KV in RAM:
    `ninfer_mistral5_mtp_engine_kvram{,_tp2}_test`, `ninfer_mistral5_prefix_reuse_kvram{,_mtp_tp2}_test`;
    `ninfer_mistral5_prompt_pass_engine{,_tp2}_test` (long prompts with and without passes: tokens,
-   resumes, a cancelled prefill, two lanes; only the released artifact has the expert slots).
+   resumes, a cancelled prefill, two lanes, a narrow rest; only the released artifact has the
+   expert slots).
 
 The Program reads its validation hooks from `EngineOptions::validation` (`ValidationOptions` in
 [`types.h`](../../include/ninfer/types.h)) once, at construction
@@ -673,7 +692,10 @@ reads no environment variable. The hooks that change tokens refuse to start with
 | `top2_log` | per decoded position: the target's two largest logits | validation drivers |
 
 A change whose produced values are bit-identical, proven by exact comparison of two dumps (with
-frozen expert residency), needs only that proof.
+frozen expert residency), needs only that proof. With `FreezeAfterPrompt`, set
+`NINFER_QWEN4_FILL_PUBLISH_LAG=1` too ([diagnostics](../capy-flash/diagnostics.md)): the layers a wide
+prompt chunk borrowed get their experts back during the first decode rounds, and without it the speed
+of those copies decides which experts the CPU still computes.
 
 ## Where things are
 

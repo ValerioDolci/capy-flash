@@ -46,6 +46,7 @@ KvStagingState KvStagingLayout::bind(DeviceSpan backing) const {
     state.table_rows      = table_rows;
     state.cache_blocks    = cache_blocks;
     state.overflow_blocks = overflow_blocks;
+    state.page_blocks     = page_blocks;
     return state;
 }
 
@@ -68,10 +69,12 @@ KvStagingLayout plan_kv_staging(LayoutBuilder& builder, const KvStagingSpec& spe
         region > u64(out.overflow_blocks)
             ? (region - u64(out.overflow_blocks) + spec.layers - 1U) / spec.layers
             : 1U;
-    out.cache_blocks         = whole_pages(std::max<std::uint64_t>(
+    out.cache_blocks          = whole_pages(std::max<std::uint64_t>(
         needed, spec.cache_blocks != 0 ? spec.cache_blocks : kDefaultCacheBlocks));
-    const std::int32_t pages = checked(
-        (u64(out.layers) * u64(out.cache_blocks) + u64(out.overflow_blocks)) / kBlocksPerPage);
+    const std::uint64_t fixed = u64(out.layers) * u64(out.cache_blocks) + u64(out.overflow_blocks);
+    const std::uint64_t whole = u64(kv_pages_for_tokens(spec.page_tokens)) * u64(kBlocksPerPage);
+    if (whole > fixed) { out.page_blocks = whole_pages(whole - fixed); }
+    const std::int32_t pages = checked((fixed + u64(out.page_blocks)) / kBlocksPerPage);
     add_planes(pages);
     const auto add = [&](DType dtype, std::initializer_list<std::int32_t> shape,
                          const char* label) {

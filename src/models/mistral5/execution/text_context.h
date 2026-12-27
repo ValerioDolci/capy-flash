@@ -369,6 +369,10 @@ private:
                                                            const ForwardState& state) const;
     [[nodiscard]] ForwardCollectives collectives() const noexcept;
 
+    // Rank 0's `source` into rank 1's `destination`, after rank 0's stream. Eagerly through the
+    // HostExchange where one is attached: a wide prompt chunk works in the expert slots, and with
+    // elastic slots a peer cannot address them.
+    void copy_to_rank1(const Tensor& source, const Tensor& destination);
     // Each rank's copy of rank 0's device ids (rank 1's in its arena, after rank 0's stream).
     [[nodiscard]] RankTensors rank_ids(const Tensor& ids);
     // The complete logits on rank 0 from each rank's head input (vocabulary-split at tp 2).

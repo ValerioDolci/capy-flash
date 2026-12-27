@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -128,8 +129,15 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
         if (destination.data == nullptr) { continue; }
         accepted[copies++] = {source.data, destination.data, source.bytes()};
     }
-    ops::peer_send(0, std::span(accepted).first(copies), *execution.tp->execution,
-                   *execution.tp->events);
+    {
+        // After a step-down the mailbox carries the verification's all-reduces and nothing behind
+        // them: the logits and this acceptance are copies, as the draft phase that follows
+        // (ProgramImpl::degrade_peer_mailbox).
+        std::optional<ops::PeerEvents::StagedScope> staged;
+        if (execution.tp->staged_draft_collectives) { staged.emplace(*execution.tp->events); }
+        ops::peer_send(0, std::span(accepted).first(copies), *execution.tp->execution,
+                       *execution.tp->events);
+    }
     const DeviceContext& rank1 = *execution.tp->execution->dev[1];
     const ScopedCurrentDevice scope(rank1.device);
     ops::speculative_select_accepted_hidden(peer.target_hidden, peer.accepted_drafts,

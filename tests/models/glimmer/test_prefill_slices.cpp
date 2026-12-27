@@ -1,9 +1,10 @@
 // How a Glimmer prompt is cut into calls (prompt_call) and a call into slices (prefill_slices),
 // over every length (CPU only): the slices are consecutive, start on the columns where the Ops'
 // token tiles do and are never narrow enough to change an Op's route, and their exchange lanes hold
-// them; the calls of a prompt read it once, are never more than its scheduler quanta count, and put
-// a token in a narrow call (up to 16 columns, whose bits are their own) at every prefill chunk and
-// beside every load or at none.
+// them; the calls of a prompt read it once, are never more than its scheduler quanta count, put a
+// token in a narrow call (up to 16 columns, whose bits are their own) at every prefill chunk and
+// beside every load or at none, and beside every load are pieces of the calls of the lone prompt,
+// whose tokens they carry.
 
 #include "models/glimmer/execution/forward.h"
 #include "models/glimmer/program/program_impl.h"
@@ -13,7 +14,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -61,38 +64,51 @@ void slices() {
 
 void calls() {
     constexpr std::uint32_t kUnit = gl::kSharedPrefillTokens;
+
+    struct Load {
+        bool alone;   // whether no other lane runs at the prompt's first call
+        bool changes; // whether that changes after every call
+    };
+
     for (std::uint32_t prompt = 1; prompt <= 5 * kUnit; ++prompt) {
-        // The tokens at the end of the prompt that a narrow call reads.
-        const auto narrow = [&](std::uint32_t chunk, bool alone, bool changes) {
-            const std::string what = std::to_string(prompt) + " tokens in chunks of " +
-                                     std::to_string(chunk) + (alone ? " alone" : "");
-            std::uint32_t read = 0, made = 0, tail = 0;
-            while (read < prompt) {
-                const std::uint32_t tokens = gl::prompt_call(prompt - read, chunk, alone);
-                check(tokens > 0 && tokens <= chunk && tokens <= prompt - read,
-                      what + ": a call outside the prompt or the chunk");
-                check(alone || tokens <= kUnit, what + ": a wide call beside other lanes");
-                if (tokens == 0) { break; }
-                read += tokens;
-                ++made;
-                if (tokens <= gl::kMaxRoundWidth) { tail = tokens; }
-                alone = alone != changes;
-            }
-            const std::uint32_t quantum = std::min(chunk, kUnit);
-            check(made <= (prompt + quantum - 1U) / quantum, what + ": more calls than quanta");
-            return tail;
-        };
-        const std::uint32_t expected = narrow(kUnit, true, false);
-        for (const std::uint32_t chunk : {3072U, 4096U, 6144U, 8192U}) {
-            for (const bool alone : {true, false}) {
-                for (const bool changes : {true, false}) {
-                    check(narrow(chunk, alone, changes) == expected,
-                          std::to_string(prompt) + " tokens: the narrow call depends on the chunk");
+        std::optional<std::uint32_t> narrow; // the last tokens, read by a call of up to 16
+        for (const std::uint32_t chunk : {1024U, 1500U, kUnit, 3072U, 4096U, 6144U, 8192U}) {
+            std::vector<std::uint32_t> lone; // where the calls end when no other lane ever runs
+            for (const Load& load :
+                 {Load{true, false}, Load{false, false}, Load{true, true}, Load{false, true}}) {
+                const std::string what = std::to_string(prompt) + " tokens in chunks of " +
+                                         std::to_string(chunk) + (load.alone ? " alone" : "") +
+                                         (load.changes ? ", then not" : "");
+                const bool first   = lone.empty();
+                std::uint32_t read = 0, made = 0, tail = 0, from = 0;
+                std::size_t at = 0; // the lone call that starts at `from`
+                for (bool alone = load.alone; read < prompt; alone = alone != load.changes) {
+                    const auto [tokens, route] = gl::prompt_call(read, prompt - read, chunk, alone);
+                    check(tokens > 0 && tokens <= chunk && tokens <= prompt - read,
+                          what + ": a call outside the prompt or the chunk");
+                    check(alone || tokens <= kUnit, what + ": a wide call beside other lanes");
+                    if (tokens == 0) { return; }
+                    read += tokens;
+                    ++made;
+                    if (tokens <= gl::kMaxRoundWidth) { tail = tokens; }
+                    if (first) { lone.push_back(read); }
+                    check(at < lone.size() && read <= lone[at] && route == lone[at] - from,
+                          what +
+                              ": a call is not a piece of the lone prompt's, or not of its route");
+                    if (at < lone.size() && read == lone[at]) { from = lone[at++]; }
+                }
+                const std::uint32_t quantum = std::min(chunk, kUnit);
+                check(made <= (prompt + quantum - 1U) / quantum, what + ": more calls than quanta");
+                if (chunk >= kUnit) {
+                    check(tail == narrow.value_or(tail),
+                          what + ": the narrow call depends on the chunk or on the load");
+                    narrow = tail;
                 }
             }
         }
     }
-    check(gl::prompt_call(9000, 4096, true) == 4096 && gl::prompt_call(9000, 1024, true) == 1024,
+    check(gl::prompt_call(0, 9000, 4096, true).tokens == 4096 &&
+              gl::prompt_call(0, 9000, 1024, true).tokens == 1024,
           "a full call is the prefill chunk");
 }
 

@@ -1,12 +1,15 @@
 #include "ops/host_relu2/host_relu2_executor.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 namespace ninfer::ops::host {
 
@@ -39,6 +42,23 @@ const HostRelu2Executor::Kernels& kernels_of(HostRelu2Isa isa) {
     }
     return isa == HostRelu2Isa::Avx512Bf16 ? host_relu2_avx512_kernels()
                                            : host_relu2_avx2_kernels();
+}
+
+float widen_bf16(std::uint16_t v) {
+    const std::uint32_t u = std::uint32_t{v} << 16;
+    float f               = 0.0F;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// A BF16 value as an operand of Kernels::row_dots or row_dots_f32.
+template <class T>
+T operand(std::uint16_t v) {
+    if constexpr (std::is_same_v<T, float>) {
+        return widen_bf16(v);
+    } else {
+        return v;
+    }
 }
 
 } // namespace
@@ -78,6 +98,11 @@ HostRelu2Executor::HostRelu2Executor(HostCpuPool& pool, std::int32_t max_tokens,
     pair_token_.resize(pairs);
     pair_weight_.resize(pairs);
     hidden_.resize(pairs * kIntermediate);
+    if (kernels_.row_dots_f32 != nullptr) {
+        const auto columns = static_cast<std::size_t>(std::min(max_tokens, kNarrowTokens));
+        x_f32_.resize(columns * kHidden);
+        hidden_f32_.resize(columns * static_cast<std::size_t>(max_top_k) * kIntermediate);
+    }
     member_row_.resize(static_cast<std::size_t>(pool.size()));
     member_acc_.resize(static_cast<std::size_t>(pool.size()));
     for (auto& row : member_row_) { row.resize(kIntermediate); }
@@ -121,6 +146,16 @@ HostMoeCallStats HostRelu2Executor::run(const HostRelu2Layer& layer, const HostM
         pair_weight_[p] = job.alpha[pairs[p].index];
     }
     pair_begin_.push_back(static_cast<std::int32_t>(pairs.size()));
+    narrow_ = job.tokens <= kNarrowTokens;
+    // A column routes to an expert once; ids that repeat one keep the general path.
+    for (std::size_t u = 0; u < unique_.size(); ++u) {
+        narrow_ = narrow_ && pair_begin_[u + 1] - pair_begin_[u] <= kNarrowTokens;
+    }
+    if (narrow_ && kernels_.row_dots_f32 != nullptr) {
+        for (std::size_t i = 0; i < static_cast<std::size_t>(job.tokens) * kHidden; ++i) {
+            x_f32_[i] = widen_bf16(job.x[i]);
+        }
+    }
     layer_ = &layer;
     job_   = &job;
     next_up_.store(0, std::memory_order_relaxed);
@@ -157,9 +192,64 @@ void HostRelu2Executor::member(std::int32_t member) {
     }
 }
 
+template <class T>
+void HostRelu2Executor::up_rows(RowDots<T> row_dots, const T* x, T* hidden, std::size_t u,
+                                std::int32_t r0) {
+    const std::int64_t e       = unique_[u];
+    const std::uint8_t* codes  = layer_->up_codes + e * layer_->up_codes_stride;
+    const std::uint8_t* scales = layer_->up_scales + e * layer_->up_scales_stride;
+    const auto p0              = static_cast<std::size_t>(pair_begin_[u]);
+    const auto n               = static_cast<std::size_t>(pair_begin_[u + 1]) - p0;
+    std::array<const T*, kNarrowTokens> inputs{};
+    std::array<float, kNarrowTokens> a{};
+    for (std::size_t j = 0; j < n; ++j) {
+        inputs[j] = x + static_cast<std::size_t>(pair_token_[p0 + j]) * kHidden;
+    }
+    for (std::int64_t r = r0; r < r0 + kUpRows; ++r) {
+        row_dots(codes + r * (kHidden / 2), scales + r * (kHidden / 32), kHidden, inputs.data(),
+                 static_cast<std::int32_t>(n), a.data());
+        for (std::size_t j = 0; j < n; ++j) {
+            hidden[(p0 + j) * kIntermediate + static_cast<std::size_t>(r)] =
+                operand<T>(relu2_bf16(a[j]));
+        }
+    }
+}
+
+template <class T>
+void HostRelu2Executor::down_rows(RowDots<T> row_dots, const T* hidden, std::size_t u,
+                                  std::int32_t r0, float* acc) {
+    const std::int64_t e       = unique_[u];
+    const std::uint8_t* codes  = layer_->down_codes + e * layer_->down_codes_stride;
+    const std::uint8_t* scales = layer_->down_scales + e * layer_->down_scales_stride;
+    const auto p0              = static_cast<std::size_t>(pair_begin_[u]);
+    const auto n               = static_cast<std::size_t>(pair_begin_[u + 1]) - p0;
+    std::array<const T*, kNarrowTokens> inputs{};
+    std::array<float, kNarrowTokens> o{};
+    for (std::size_t j = 0; j < n; ++j) { inputs[j] = hidden + (p0 + j) * kIntermediate; }
+    for (std::int64_t r = 0; r < kDownRows; ++r) {
+        row_dots(codes + (r0 + r) * (kIntermediate / 2), scales + (r0 + r) * (kIntermediate / 32),
+                 kIntermediate, inputs.data(), static_cast<std::int32_t>(n), o.data());
+        for (std::size_t j = 0; j < n; ++j) {
+            const float product = pair_weight_[p0 + j] * o[j];
+            float& slot         = acc[static_cast<std::size_t>(pair_token_[p0 + j]) * kDownRows +
+                              static_cast<std::size_t>(r)];
+            slot                = slot + product;
+        }
+    }
+}
+
 void HostRelu2Executor::up_item(std::int32_t item, std::uint16_t* row) {
     constexpr std::int32_t kSlices = kIntermediate / kUpRows;
     const std::int32_t u = item / kSlices, r0 = item % kSlices * kUpRows;
+    if (narrow_) {
+        if (kernels_.row_dots != nullptr) {
+            up_rows(kernels_.row_dots, job_->x, hidden_.data(), static_cast<std::size_t>(u), r0);
+        } else {
+            up_rows(kernels_.row_dots_f32, std::as_const(x_f32_).data(), hidden_f32_.data(),
+                    static_cast<std::size_t>(u), r0);
+        }
+        return;
+    }
     const std::int64_t e       = unique_[static_cast<std::size_t>(u)];
     const std::uint8_t* codes  = layer_->up_codes + e * layer_->up_codes_stride;
     const std::uint8_t* scales = layer_->up_scales + e * layer_->up_scales_stride;
@@ -182,6 +272,14 @@ void HostRelu2Executor::down_item(std::int32_t item, std::uint16_t* row, float* 
     const std::int32_t r0 = item * kDownRows, tokens = job_->tokens;
     std::fill(acc, acc + static_cast<std::size_t>(tokens) * kDownRows, 0.0F);
     for (std::size_t u = 0; u < unique_.size(); ++u) {
+        if (narrow_) {
+            if (kernels_.row_dots != nullptr) {
+                down_rows(kernels_.row_dots, std::as_const(hidden_).data(), u, r0, acc);
+            } else {
+                down_rows(kernels_.row_dots_f32, std::as_const(hidden_f32_).data(), u, r0, acc);
+            }
+            continue;
+        }
         const std::int64_t e       = unique_[u];
         const std::uint8_t* codes  = layer_->down_codes + e * layer_->down_codes_stride;
         const std::uint8_t* scales = layer_->down_scales + e * layer_->down_scales_stride;

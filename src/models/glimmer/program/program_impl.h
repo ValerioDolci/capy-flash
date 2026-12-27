@@ -37,17 +37,28 @@ inline constexpr std::uint32_t kSharedPrefixTokens = 1024;
 // The most prompt tokens of one call while other lanes decode: they take a step after every call.
 inline constexpr std::uint32_t kSharedPrefillTokens = 2048;
 
-// The tokens of the next call over a stretch of a prompt with `left` tokens to read: a prefill
-// chunk of `widest`, above kSharedPrefillTokens in whole multiples of it and only when `alone`.
-// Up to kMaxRoundWidth columns compute the bits of one column and wider calls their own, so the
-// tokens that kSharedPrefillTokens at a time would leave to such a narrow last call get it here
-// too: a prompt computes the same bits whatever the other lanes do.
-[[nodiscard]] constexpr std::uint32_t prompt_call(std::uint32_t left, std::uint32_t widest,
-                                                  bool alone) noexcept {
+// A call over a prompt: its tokens, and those of the call that reads them when no other lane is
+// running, by which the Ops choose between routes with bits of their own
+// (ops::GlimmerAttentionEnvelope::route_tokens).
+struct PromptCall {
+    std::uint32_t tokens       = 0;
+    std::uint32_t route_tokens = 0;
+};
+
+// The next call over a stretch of a prompt with `read` tokens behind it and `left` to read. With no
+// other lane running (`alone`) the calls are the stretch's prefill chunks of `widest`, above
+// kSharedPrefillTokens in whole multiples of it. Up to kMaxRoundWidth columns compute the bits of
+// one column, so the tokens that kSharedPrefillTokens at a time would leave to such a narrow last
+// call get it here too. Beside other lanes the same calls are cut every kSharedPrefillTokens: with
+// their route_tokens a prompt computes the same bits whatever the other lanes do.
+[[nodiscard]] constexpr PromptCall prompt_call(std::uint32_t read, std::uint32_t left,
+                                               std::uint32_t widest, bool alone) noexcept {
     constexpr std::uint32_t kUnit = kSharedPrefillTokens;
-    if (widest > kUnit) { widest = alone ? widest / kUnit * kUnit : kUnit; }
-    const std::uint32_t tokens = std::min(widest, left), tail = tokens % kUnit;
-    return tokens > kUnit && tail <= kMaxRoundWidth ? tokens - tail : tokens;
+    if (widest > kUnit) { widest = widest / kUnit * kUnit; }
+    std::uint32_t from = read - read % widest, to = std::min(from + widest, read + left);
+    const std::uint32_t tail = (to - from) % kUnit;
+    if (to - from > kUnit && tail <= kMaxRoundWidth) { (read < to - tail ? to : from) = to - tail; }
+    return {alone ? to - read : std::min(to - read, kUnit), to - from};
 }
 
 // Per-rank layout chosen at startup. One Main KV page group holds `page_tokens` positions of every
@@ -58,6 +69,7 @@ struct SequenceLayout {
     std::uint32_t max_concurrency = 0;
     std::uint32_t prefill_chunk   = 0;
     std::uint32_t page_tokens     = 0;
+    KvCacheStorage kv_cache       = KvCacheStorage::BFloat16; // of the global layers
     std::size_t fixed_bytes       = 0; // per rank, independent of the KV page count
     std::size_t page_group_bytes  = 0; // per rank, one Main KV page group
     std::size_t workspace_bytes   = 0; // per rank, the forward's (rank_workspace_bytes)

@@ -49,7 +49,17 @@ add_test(NAME ninfer_glimmer_spec_round_adaptive_tp2_test
 add_test(NAME ninfer_glimmer_spec_round_adaptive_tp2_real_test
   COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_real_args} --tp 2 --max-new 128
   --draft-tokens 7 --adaptive --seeds 1)
+# With an adapter on the text layers (NINFER_TEST_GLIMMER_SYNTH_LORA, tests.cmake), greedy and
+# sampled: the drafter reads the adapted layers' outputs and the adapted model verifies.
+set(glimmer_spec_lora_args)
+if(glimmer_synth_args AND NINFER_TEST_GLIMMER_SYNTH_LORA)
+  set(glimmer_spec_lora_args ${glimmer_synth_args} --lora "${NINFER_TEST_GLIMMER_SYNTH_LORA}")
+endif()
+add_test(NAME ninfer_glimmer_spec_round_lora_tp2_test
+  COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_spec_lora_args} --tp 2 --max-new 48
+  --draft-tokens 1,3,7,15 --seeds 1)
 set_tests_properties(
+  ninfer_glimmer_spec_round_lora_tp2_test
   ninfer_glimmer_spec_round_tp2_test
   ninfer_glimmer_spec_round_eager_tp2_test
   ninfer_glimmer_spec_round_tp2_real_test

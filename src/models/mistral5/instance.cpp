@@ -31,6 +31,10 @@ void validate_options(const EngineOptions& options, const ExecutionContext& exec
         throw std::invalid_argument(
             "masked scripts and loop contrast are not supported on Mistral 5");
     }
+    if (!options.chat_template_path.empty()) {
+        throw std::invalid_argument("Mistral 5 builds its prompts from its own chat format, not "
+                                    "from a Jinja template: drop --chat-template");
+    }
     if (options.tp != 1 && options.tp != 2) {
         throw std::invalid_argument("Mistral 5 runs on one or two GPUs: pass --tp 1 or --tp 2");
     }

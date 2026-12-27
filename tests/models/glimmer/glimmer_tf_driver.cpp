@@ -28,11 +28,17 @@
 //   chunks    a prompt of --length tokens (the ids over and over) read in calls of each width of
 //             --block against calls of 512 columns, which run whole while the widths from 768 up
 //             run in slices (forward/overlap.h): the K/V of every layer on every rank and the
-//             logits of the last columns, bit for bit.
+//             logits of the last columns, bit for bit. A width W/C: calls of W, each with the
+//             route of the call of C it is a piece of, against calls of C.
+//   lora      with --lora, an adapter of all four operands: each operand's part alone, the other
+//             three left out, against no adapter, in blocks of each width of --block. Every
+//             column's logits must differ: a route of the forward that drops an operand's adapter
+//             leaves them bit-identical.
 // Ids: a whitespace-separated text file, or a reference JSON whose prompt_ids (+ generated_ids
 // when scoring) are used. --embedding-host loads every mode's model with the token embedding in
 // one mapped page-locked host copy (LoadOptions::embedding_host). Exit 77 without the artifact or
-// the CUDA devices.
+// the CUDA devices. --kv k8v4 keeps the K/V of the global layers in K8V4. --lora FILE
+// [--lora-scale S] applies that adapter (docs/maintainer/glimmer-lora.md) to every load of the run.
 
 #include "core/settled_copy.h"
 #include "artifact/reader.h"
@@ -45,6 +51,7 @@
 #include "models/glimmer/execution/parameters.h"
 #include "models/glimmer/execution/tp.h"
 #include "models/glimmer/load.h"
+#include "models/glimmer/load/lora.h"
 #include "models/glimmer/state/kv_state.h"
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/m5_head.h"
@@ -70,6 +77,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -306,6 +314,15 @@ private:
 // --embedding-host, for every Session of the run.
 bool embedding_host = false;
 
+// --kv, for every Session of the run.
+KvCacheStorage kv_storage = KvCacheStorage::BFloat16;
+
+// --lora, --lora-scale, for every Session of the run.
+LoraOptions lora_options;
+
+// The one operand (an index of loading::LoraLayer) whose adapter a Session keeps; empty: all.
+std::optional<std::size_t> lora_operand;
+
 std::uint64_t used_bytes(int device) {
     const ScopedCurrentDevice scope(device);
     std::size_t free = 0, total = 0;
@@ -337,10 +354,23 @@ public:
         bounds_                = {.max_tokens        = max_block,
                                   .max_logit_columns = std::max<std::int32_t>(max_logits, std::int32_t(lanes)),
                                   .max_rows          = std::int32_t(lanes),
-                                  .max_context       = max_context};
+                                  .max_context       = max_context,
+                                  .kv_storage        = kv_storage};
+        std::optional<gl::loading::Lora> lora;
+        if (!lora_options.path.empty()) {
+            lora = gl::loading::load_lora(lora_options, config_, tp);
+            for (auto& layers : lora->ranks) {
+                for (auto& layer : layers) {
+                    for (std::size_t g = 0; g < layer.size(); ++g) {
+                        if (lora_operand && g != *lora_operand) { layer[g] = {}; }
+                    }
+                }
+            }
+        }
         for (int r = 0; r < tp; ++r) {
             const ScopedCurrentDevice scope(r);
-            parameters_[r] = std::make_unique<exec::Parameters>(*model_, r);
+            parameters_[r] =
+                std::make_unique<exec::Parameters>(*model_, r, lora ? &*lora : nullptr);
         }
         const std::int32_t columns = std::max(max_block, std::int32_t(lanes));
         if (tp == 2 && !peer_) {
@@ -362,7 +392,8 @@ public:
         for (int r = 0; r < tp; ++r) {
             const ScopedCurrentDevice scope(r);
             LayoutBuilder builder;
-            layout_[r]  = gl::plan_kv_state(builder, rank_config_, max_context, lanes);
+            layout_[r] =
+                gl::plan_kv_state(builder, rank_config_, max_context, lanes, 0, kv_storage);
             backing_[r] = std::make_unique<DeviceBuffer>(layout_[r].bytes);
             backing_[r]->fill(0);
             state_[r] = std::make_unique<gl::KvState>(
@@ -406,9 +437,9 @@ public:
     }
 
     // Runs `ids` (at most max_block) on `lane` at its position; the capped logits of the last
-    // `logits` columns land in logits() on rank 0.
+    // `logits` columns land in logits() on rank 0. `route_tokens` as exec::ForwardColumns.
     void step(const std::vector<std::int32_t>& ids, std::int32_t logits, exec::ForwardTap* tap,
-              std::uint32_t lane = 0) {
+              std::uint32_t lane = 0, std::uint32_t route_tokens = 0) {
         const auto T = static_cast<std::int32_t>(ids.size());
         std::vector<std::int32_t> positions(ids.size());
         std::iota(positions.begin(), positions.end(), position_[lane]);
@@ -419,7 +450,11 @@ public:
         bind_logits(logits);
         {
             const ScopedCurrentDevice scope(0);
-            forward.run(ids_tensors(T), exec::ForwardColumns{T, position_[lane], logits},
+            forward.run(ids_tensors(T),
+                        exec::ForwardColumns{.width          = T,
+                                             .first_position = position_[lane],
+                                             .logit_columns  = logits,
+                                             .route_tokens   = route_tokens},
                         exec::ForwardLogits{&logits_}, tap);
         }
         synchronize();
@@ -944,7 +979,11 @@ int run_chunks(const Options& o) {
     prompt.resize(std::size_t(o.length));
     std::int32_t widest = kWhole;
     const auto widths   = split_list(o.block);
-    for (const auto& w : widths) { widest = std::max(widest, std::stoi(w)); }
+    const auto chunk_of = [](const std::string& w) {
+        const auto slash = w.find('/');
+        return slash == std::string::npos ? 0 : std::stoi(w.substr(slash + 1));
+    };
+    for (const auto& w : widths) { widest = std::max({widest, std::stoi(w), chunk_of(w)}); }
     Session session(o.artifact, o.tp, widest, kLogits, std::uint32_t(o.length));
 
     struct Read {
@@ -952,7 +991,8 @@ int run_chunks(const Options& o) {
         std::vector<std::vector<std::byte>> state;
     };
 
-    const auto read = [&](std::int32_t width) {
+    // In calls of `width`; with `chunk`, as pieces of the calls of so many.
+    const auto read = [&](std::int32_t width, std::int32_t chunk = 0) {
         session.reset();
         for (std::size_t first = 0; first < prompt.size(); first += std::size_t(width)) {
             const std::vector<std::int32_t> call(
@@ -963,16 +1003,26 @@ int run_chunks(const Options& o) {
             if (call.size() <= 16) {
                 throw std::invalid_argument("chunks: a call of up to 16 tokens ends the prompt");
             }
-            session.step(call, std::min(kLogits, std::int32_t(call.size())), nullptr);
+            const std::size_t route =
+                chunk == 0
+                    ? 0
+                    : std::min(std::size_t(chunk),
+                               prompt.size() - first / std::size_t(chunk) * std::size_t(chunk));
+            session.step(call, std::min(kLogits, std::int32_t(call.size())), nullptr, 0,
+                         std::uint32_t(route));
         }
         Read out{session.logits_host(), {}};
         for (int r = 0; r < o.tp; ++r) { out.state.push_back(session.state_host(r)); }
         return out;
     };
-    const Read whole     = read(kWhole);
+    const Read usual     = read(kWhole);
     std::size_t failures = 0;
     for (const auto& w : widths) {
-        const Read wide    = read(std::stoi(w));
+        const std::int32_t chunk = chunk_of(w);
+        const Read wide          = read(std::stoi(w), chunk);
+        std::optional<Read> chunks;
+        if (chunk != 0) { chunks = read(chunk); }
+        const Read& whole  = chunks ? *chunks : usual;
         const auto columns = std::min(whole.logits.size(), wide.logits.size());
         const auto last    = [&](const Read& from) {
             return std::vector<std::vector<float>>(from.logits.end() - std::ptrdiff_t(columns),
@@ -988,7 +1038,45 @@ int run_chunks(const Options& o) {
         failures += logits + state;
         std::printf("calls of %s against calls of %d: %zu of the last %zu logit columns and %zu "
                     "bytes of state differ\n",
-                    w.c_str(), kWhole, logits, columns, state);
+                    w.c_str(), chunk == 0 ? kWhole : chunk, logits, columns, state);
+    }
+    return failures == 0 ? 0 : 1;
+}
+
+int run_lora(const Options& o) {
+    constexpr std::array kOperands{"attention_input", "attention_output", "ffn_input", "ffn_down"};
+    if (lora_options.path.empty()) { throw std::invalid_argument("lora needs --lora"); }
+    const Ids ids       = read_ids(o.ids);
+    const auto length   = static_cast<std::int32_t>(ids.prompt.size());
+    std::int32_t widest = 1;
+    const auto widths   = split_list(o.block);
+    for (const auto& w : widths) { widest = std::max(widest, std::stoi(w)); }
+    widest = std::min(widest, length);
+    // The logits of every column, per width.
+    const auto read = [&] {
+        Session session(o.artifact, o.tp, widest, widest, static_cast<std::uint32_t>(length));
+        std::vector<std::vector<std::vector<float>>> out;
+        for (const auto& w : widths) {
+            out.push_back(score(session, ids.prompt, std::min(std::stoi(w), length)));
+        }
+        return out;
+    };
+    const LoraOptions adapter = std::exchange(lora_options, {});
+    const auto base           = read();
+    lora_options              = adapter;
+    std::size_t failures      = 0;
+    for (std::size_t g = 0; g < kOperands.size(); ++g) {
+        lora_operand       = g;
+        const auto adapted = read();
+        for (std::size_t w = 0; w < widths.size(); ++w) {
+            std::size_t same = 0;
+            for (std::size_t t = 0; t < base[w].size(); ++t) {
+                same += adapted[w][t] == base[w][t] ? 1U : 0U;
+            }
+            failures += same;
+            std::printf("adapter of %s alone, blocks of %s: %zu columns, %zu as without it\n",
+                        kOperands[g], widths[w].c_str(), base[w].size(), same);
+        }
     }
     return failures == 0 ? 0 : 1;
 }
@@ -1041,13 +1129,23 @@ int main(int argc, char** argv) {
                 o.context = static_cast<std::uint32_t>(std::stoul(next()));
             } else if (arg == "--embedding-host") {
                 embedding_host = true;
+            } else if (arg == "--kv") {
+                const std::string kv = next();
+                if (kv != "bf16" && kv != "k8v4") {
+                    throw std::invalid_argument("--kv takes bf16 or k8v4");
+                }
+                kv_storage = kv == "k8v4" ? gl::kKvStateK8v4 : KvCacheStorage::BFloat16;
+            } else if (arg == "--lora") {
+                lora_options.path = next();
+            } else if (arg == "--lora-scale") {
+                lora_options.scale = std::stof(next());
             } else {
                 std::cerr << "usage: --artifact PATH --ids FILE [--mode score|generate|tp-parity|"
-                             "blocks|chunks] [--tp 1|2] [--block N[,N...]] [--lanes B] "
+                             "blocks|chunks|lora] [--tp 1|2] [--block N[,N...]] [--lanes B] "
                              "[--length N] [--out PATH] "
                              "[--rows SPEC] [--logit-rows SPEC] [--max-new N] [--eos ID] "
                              "[--context N] [--kl-mean X --kl-max X] [--graph [--graph-check]] "
-                             "[--embedding-host]\n";
+                             "[--embedding-host] [--kv bf16|k8v4] [--lora FILE [--lora-scale S]]\n";
                 return 2;
             }
         }
@@ -1073,6 +1171,8 @@ int main(int argc, char** argv) {
             rc = run_blocks(o);
         } else if (o.mode == "chunks") {
             rc = run_chunks(o);
+        } else if (o.mode == "lora") {
+            rc = run_lora(o);
         } else {
             throw std::invalid_argument("unknown mode " + o.mode);
         }

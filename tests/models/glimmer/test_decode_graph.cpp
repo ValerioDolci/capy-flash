@@ -8,9 +8,10 @@
 // drafter: a round, two steps, a round, K + 1 steps (more than a round's width pending, at most 16
 // columns, caught up before the next round), again, greedy (the prompt's continuation repeats, so
 // the rounds accept drafts); the rounds' licensed tokens must be the same too. With both, B up to 4
-// sequences take their rounds and steps together, each at its own position.
-// Usage: --artifact PATH [--tp 1|2] [--steps N] [--lanes B] [--auto K]; without an artifact it
-// skips (77).
+// sequences take their rounds and steps together, each at its own position. --kv k8v4 keeps the
+// K/V of the global layers in K8V4.
+// Usage: --artifact PATH [--tp 1|2] [--steps N] [--lanes B] [--auto K] [--kv bf16|k8v4]; without
+// an artifact it skips (77).
 
 #include "artifact/reader.h"
 #include "core/device.h"
@@ -56,7 +57,7 @@ std::optional<std::size_t> first_difference(const std::vector<std::uint8_t>& a,
 }
 
 int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uint32_t lanes,
-        std::uint32_t K) {
+        std::uint32_t K, KvCacheStorage kv) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < tp) {
         std::cout << "SKIP: needs " << tp << " CUDA devices\n";
@@ -86,6 +87,7 @@ int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uin
     options.prefill_chunk         = kContext;
     options.context_cache.enabled = false;
     options.use_cuda_graph        = true;
+    options.kv_cache              = kv;
     if (K > 0) {
         options.speculative.backend      = SpeculativeBackend::Auto;
         options.speculative.draft_tokens = K;
@@ -216,6 +218,7 @@ int main(int argc, char** argv) {
         std::filesystem::path path;
         int tp              = 2;
         std::uint32_t steps = 24, lanes = 1, K = 0;
+        auto kv = KvCacheStorage::BFloat16;
         for (int i = 1; i < argc; ++i) {
             const std::string arg(argv[i]);
             if (arg == "--artifact" && i + 1 < argc) {
@@ -228,9 +231,13 @@ int main(int argc, char** argv) {
                 lanes = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             } else if (arg == "--auto" && i + 1 < argc) {
                 K = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+            } else if (arg == "--kv" && i + 1 < argc) {
+                if (std::string_view(argv[++i]) == "k8v4") {
+                    kv = KvCacheStorage::Fp8KeyNvfp4Value;
+                }
             } else {
                 std::cerr << "usage: --artifact PATH [--tp 1|2] [--steps N] [--lanes B] [--auto "
-                             "K]\n";
+                             "K] [--kv bf16|k8v4]\n";
                 return 2;
             }
         }
@@ -242,7 +249,7 @@ int main(int argc, char** argv) {
         if (K > 15 || (K > 0 && lanes > gl::speculative::kMaxRows)) {
             throw std::invalid_argument("--auto takes 1..15, at up to 4 lanes");
         }
-        const int failures = run(path, tp, steps, lanes, K);
+        const int failures = run(path, tp, steps, lanes, K, kv);
         if (failures == 77) { return 77; }
         std::cout << (failures ? "FAIL" : "OK") << " glimmer decode graph against eager, tp " << tp
                   << ", lanes " << lanes << '\n';

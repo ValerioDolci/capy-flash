@@ -709,9 +709,8 @@ runtime::ExecutionTiming ContextStore::resolve_non_speculative_pending(
     // first state-mutating decode commit closes it. A suffix prefill already closed its Fork at
     // the committed prefill frontier.
     if (request.pending.kind == PendingKind::Begin && terminal && sequence.state.fork_pending) {
-        const StateImageSelectors selectors = state_selectors(sequence);
         timing.resume_submit();
-        state_images->copy_slot(selectors.source, selectors.destination, device.stream);
+        copy_state_fork(sequence);
         timing.begin_wait();
         device.synchronize();
         timing.end_wait();

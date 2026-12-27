@@ -132,7 +132,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
             std::uint32_t cursor = base;
             while (cursor < end) {
                 const std::uint32_t count           = std::min(prefill_chunk, end - cursor);
-                const StateImageSelectors selectors = state_selectors(sequence);
+                const StateImageSelectors selectors = execution_state_slots(sequence);
                 const std::optional<execution::TpExecution> tp = prefill_tp_binding(sequence);
                 execution::PrefillContext schedule_state{
                     {device, parameters, work, state_images->linear(),

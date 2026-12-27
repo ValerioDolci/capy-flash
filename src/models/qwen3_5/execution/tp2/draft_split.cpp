@@ -30,7 +30,7 @@ std::size_t dflash2_candidates_split_workspace_bytes(const ProposalParameters& h
 
 void dflash2_candidates_split(const std::array<Tensor, 2>& hidden,
                               const std::array<const ProposalParameters*, 2>& head, bool broadcast,
-                              Tensor& ids, Tensor& scores,
+                              std::int32_t public_token_count, Tensor& ids, Tensor& scores,
                               const std::array<WorkspaceArena*, 2>& workspace,
                               const ExecutionContext& execution, const ops::PeerEvents& events,
                               Tensor* peer_ids, Tensor* peer_scores) {
@@ -87,11 +87,12 @@ void dflash2_candidates_split(const std::array<Tensor, 2>& hidden,
     }
     const ScopedCurrentDevice restore;
     ScopedCurrentDevice::select(execution.dev[0]->device);
-    ops::topk_split_merge(packed[0], ids, scores, execution.dev[0]->stream);
+    ops::topk_split_merge(packed[0], public_token_count, ids, scores, execution.dev[0]->stream);
     if (peer_ids != nullptr) {
         // Rank 1 holds the same union: its merge writes the same top sixteen.
         ScopedCurrentDevice::select(execution.dev[1]->device);
-        ops::topk_split_merge(packed[1], *peer_ids, *peer_scores, execution.dev[1]->stream);
+        ops::topk_split_merge(packed[1], public_token_count, *peer_ids, *peer_scores,
+                              execution.dev[1]->stream);
     }
 }
 

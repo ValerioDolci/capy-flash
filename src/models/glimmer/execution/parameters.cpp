@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/device_scope.h"
+#include "models/glimmer/load/lora.h"
 
 #include <algorithm>
 #include <array>
@@ -178,11 +179,12 @@ std::vector<float> rotary_inverse_frequencies(const TextConfig& config) {
     return out;
 }
 
-Parameters::Parameters(const Model& source, int device)
+Parameters::Parameters(const Model& source, int device, const loading::Lora* lora)
     : model(source), device(device), text(Prepare(source, device).text()) {
     if (source.weights().vision) {
         vision = Prepare(source, device).vision(*source.weights().vision);
     }
+    if (lora != nullptr) { upload_lora(*lora); }
     const std::vector<float> table = rotary_inverse_frequencies(source.config().text);
     if (table.empty()) { return; }
     // The table lives on the device of the rank's weights.
@@ -192,6 +194,44 @@ Parameters::Parameters(const Model& source, int device)
     inv_freq_ = DeviceBuffer(table.size() * sizeof(float));
     inv_freq_.copy_from_host(table.data(), table.size() * sizeof(float));
     text.inv_freq = Tensor(inv_freq_.p, DType::FP32, {static_cast<std::int32_t>(table.size())});
+}
+
+void Parameters::upload_lora(const loading::Lora& lora) {
+    const auto rank    = static_cast<std::size_t>(device);
+    const auto& layers = lora.ranks.at(rank);
+    if (layers.size() != text.layers.size()) {
+        throw std::logic_error("the LoRA adapter is not sharded for this rank");
+    }
+    cudaPointerAttributes where{};
+    CUDA_CHECK(cudaPointerGetAttributes(&where, text.final_norm.data));
+    const ScopedCurrentDevice scope(where.device);
+    lora_              = DeviceBuffer(lora.rank_bytes(rank));
+    std::size_t offset = 0;
+    const auto upload  = [&](const loading::LoraMatrix& matrix) {
+        const std::size_t bytes = matrix.values.size() * sizeof(std::uint16_t);
+        lora_.copy_from_host(matrix.values.data(), bytes, offset);
+        LinearParameters out; // A16Only
+        Weight& w       = out.weight;
+        w.payload       = static_cast<const std::byte*>(lora_.p) + offset;
+        w.payload_bytes = bytes;
+        w.qtype         = QType::BF16;
+        w.layout        = QuantLayout::Contiguous;
+        w.ndim          = 2;
+        w.n = w.shape[0] = w.padded_shape[0] = extent(matrix.rows);
+        w.k = w.shape[1] = w.padded_shape[1] = extent(matrix.columns);
+        w.qdata                              = w.payload;
+        offset += loading::Lora::device_bytes(matrix);
+        return out;
+    };
+    for (std::size_t l = 0; l < layers.size(); ++l) {
+        LayerLora& to = text.layers[l].lora;
+        LoraParameters* const operand[]{&to.attention_input, &to.attention_output, &to.ffn_input,
+                                        &to.ffn_down};
+        for (std::size_t g = 0; g < layers[l].size(); ++g) {
+            const auto& group = layers[l][g];
+            if (group.present()) { *operand[g] = {upload(group.a), upload(group.b)}; }
+        }
+    }
 }
 
 } // namespace ninfer::models::glimmer::execution

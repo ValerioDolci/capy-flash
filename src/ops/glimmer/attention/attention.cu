@@ -136,30 +136,15 @@ __device__ __forceinline__ void load_tile(const GlimmerAttentionOperands& op, co
     }
 }
 
-// One warp's share of a tile for 16 query rows: s = q.k over `Keys` keys from `key0` of the tile,
-// scaled to log2 units and masked by `visible(col, row)`, the online softmax update of (m, l)
-// and o += bf16(exp2(s - m)) . v. Rows i = 0, 1 are this lane's rows g4 and g4 + 8.
+// The online softmax of a warp's 16 query rows over `Keys` keys from `key0` of a tile: scales the
+// scores x = q.k to log2 units, masks them by `visible(col, row)`, updates (m, l), leaves in alpha
+// the factor of the sums taken under the old maximum and in pa the probabilities bf16(exp2(x - m))
+// as MMA operands. Rows i = 0, 1 are this lane's rows g4 and g4 + 8.
 template <int Keys, class Visible>
 __device__ __forceinline__ void
-tile_step(const unsigned (&qa)[D / 16][4], unsigned k_base, unsigned v_base, int key0, float c,
-          const Visible& visible, float (&m)[2], float (&l)[2], float (&o)[D / 8][4]) {
-    const int lane       = threadIdx.x % kWarp;
-    const int q4         = lane % 4;
-    float x[Keys / 8][4] = {};
-#pragma unroll
-    for (int kk = 0; kk < D / 16; ++kk) {
-#pragma unroll
-        for (int np = 0; np < Keys / 16; ++np) {
-            const int key = key0 + np * 16 + (lane / 16) * 8 + lane % 8;
-            const int d   = kk * 16 + ((lane / 8) % 2) * 8;
-            unsigned b0, b1, b2, b3;
-            ldmatrix_x4(b0, b1, b2, b3, k_base + (key * kRow + d) * 2);
-            mma_bf16(x[2 * np][0], x[2 * np][1], x[2 * np][2], x[2 * np][3], qa[kk][0], qa[kk][1],
-                     qa[kk][2], qa[kk][3], b0, b1);
-            mma_bf16(x[2 * np + 1][0], x[2 * np + 1][1], x[2 * np + 1][2], x[2 * np + 1][3],
-                     qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b2, b3);
-        }
-    }
+tile_probabilities(float (&x)[Keys / 8][4], int key0, float c, const Visible& visible,
+                   float (&m)[2], float (&l)[2], float (&alpha)[2], unsigned (&pa)[Keys / 16][4]) {
+    const int q4 = threadIdx.x % 4;
     float top[2] = {-INFINITY, -INFINITY};
 #pragma unroll
     for (int nt = 0; nt < Keys / 8; ++nt)
@@ -169,7 +154,7 @@ tile_step(const unsigned (&qa)[D / 16][4], unsigned k_base, unsigned v_base, int
             x[nt][e]      = visible(col, e / 2) ? __fmul_rn(x[nt][e], c) : -INFINITY;
             top[e / 2]    = fmaxf(top[e / 2], x[nt][e]);
         }
-    float shift[2], alpha[2];
+    float shift[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         top[i]            = fmaxf(top[i], __shfl_xor_sync(0xffffffffU, top[i], 1));
@@ -180,7 +165,6 @@ tile_step(const unsigned (&qa)[D / 16][4], unsigned k_base, unsigned v_base, int
         m[i]              = fresh;
         l[i]              = __fmul_rn(l[i], alpha[i]);
     }
-    unsigned pa[Keys / 16][4];
 #pragma unroll
     for (int kc = 0; kc < Keys / 16; ++kc) {
         float p[2][4];
@@ -198,6 +182,33 @@ tile_step(const unsigned (&qa)[D / 16][4], unsigned k_base, unsigned v_base, int
         pa[kc][2] = pack_bf16x2(p[1][0], p[1][1]);
         pa[kc][3] = pack_bf16x2(p[1][2], p[1][3]);
     }
+}
+
+// One warp's share of a tile for 16 query rows over `Keys` keys from `key0` of the tile: the scores
+// q.k, their softmax and o += bf16(exp2(s - m)) . v.
+template <int Keys, class Visible>
+__device__ __forceinline__ void
+tile_step(const unsigned (&qa)[D / 16][4], unsigned k_base, unsigned v_base, int key0, float c,
+          const Visible& visible, float (&m)[2], float (&l)[2], float (&o)[D / 8][4]) {
+    const int lane       = threadIdx.x % kWarp;
+    float x[Keys / 8][4] = {};
+#pragma unroll
+    for (int kk = 0; kk < D / 16; ++kk) {
+#pragma unroll
+        for (int np = 0; np < Keys / 16; ++np) {
+            const int key = key0 + np * 16 + (lane / 16) * 8 + lane % 8;
+            const int d   = kk * 16 + ((lane / 8) % 2) * 8;
+            unsigned b0, b1, b2, b3;
+            ldmatrix_x4(b0, b1, b2, b3, k_base + (key * kRow + d) * 2);
+            mma_bf16(x[2 * np][0], x[2 * np][1], x[2 * np][2], x[2 * np][3], qa[kk][0], qa[kk][1],
+                     qa[kk][2], qa[kk][3], b0, b1);
+            mma_bf16(x[2 * np + 1][0], x[2 * np + 1][1], x[2 * np + 1][2], x[2 * np + 1][3],
+                     qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b2, b3);
+        }
+    }
+    float alpha[2];
+    unsigned pa[Keys / 16][4];
+    tile_probabilities<Keys>(x, key0, c, visible, m, l, alpha, pa);
 #pragma unroll
     for (int nd = 0; nd < D / 8; ++nd) {
         o[nd][0] = __fmul_rn(o[nd][0], alpha[0]);
@@ -466,16 +477,112 @@ __global__ void __launch_bounds__(kSplitThreads)
 constexpr int kSharedColumns = 4;
 constexpr int kSharedThreads = kSharedColumns * kSplitThreads;
 
+// Three key tiles, two value tiles and the query rows of the block's columns, all without padding:
+// permuted() keeps ldmatrix free of bank conflicts.
+struct SharedSplitTiles {
+    __nv_bfloat16 k[3][kTile][D];
+    __nv_bfloat16 v[2][kTile][D];
+    __nv_bfloat16 q[kSharedColumns][kGlimmerGroup][D];
+};
+
+static_assert(2 * sizeof(SplitReduction) <= sizeof(SharedSplitTiles));
+
+// Byte offset of dimensions d .. d + 7 of a row: the low bits of the row permute its 16-byte
+// groups.
+__device__ __forceinline__ unsigned permuted(unsigned row, unsigned d) {
+    return row * (D * 2) + ((d * 2) ^ ((row & 7) * 16));
+}
+
+// tile_step's scores over 16 keys, with the query rows in shared memory.
+__device__ __forceinline__ void shared_scores(unsigned q_base, unsigned k_base, int key0,
+                                              float (&x)[2][4]) {
+    const int lane = threadIdx.x % kWarp;
+    const int key  = key0 + (lane / 16) * 8 + lane % 8;
+#pragma unroll
+    for (int kk = 0; kk < D / 16; ++kk) {
+        unsigned a0, a1, a2, a3, b0, b1, b2, b3;
+        ldmatrix_x4(a0, a1, a2, a3, q_base + permuted(lane % 16, kk * 16 + (lane / 16) * 8));
+        ldmatrix_x4(b0, b1, b2, b3, k_base + permuted(key, kk * 16 + ((lane / 8) % 2) * 8));
+        mma_bf16(x[0][0], x[0][1], x[0][2], x[0][3], a0, a1, a2, a3, b0, b1);
+        mma_bf16(x[1][0], x[1][1], x[1][2], x[1][3], a0, a1, a2, a3, b2, b3);
+    }
+}
+
+// tile_step's sums over 16 keys. The products of 16 dimensions follow their rescaling, so they
+// overlap the rescaling of the next ones.
+__device__ __forceinline__ void shared_values(unsigned v_base, int key0, const float (&alpha)[2],
+                                              const unsigned (&pa)[4], float (&o)[D / 8][4]) {
+    const int lane = threadIdx.x % kWarp;
+    const int key  = key0 + ((lane / 8) % 2) * 8 + lane % 8;
+#pragma unroll
+    for (int np = 0; np < D / 16; ++np) {
+        unsigned b0, b1, b2, b3;
+        ldmatrix_x4_t(b0, b1, b2, b3, v_base + permuted(key, np * 16 + (lane / 16) * 8));
+        float (&lo)[4] = o[2 * np];
+        float (&hi)[4] = o[2 * np + 1];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            lo[e] = __fmul_rn(lo[e], alpha[e / 2]);
+            hi[e] = __fmul_rn(hi[e], alpha[e / 2]);
+        }
+        mma_bf16(lo[0], lo[1], lo[2], lo[3], pa[0], pa[1], pa[2], pa[3], b0, b1);
+        mma_bf16(hi[0], hi[1], hi[2], hi[3], pa[0], pa[1], pa[2], pa[3], b2, b3);
+    }
+}
+
+// One plane (K or V) of a KV head as a thread of the shared block loads it: two vectors of 8
+// dimensions of every tile, 32 keys apart.
+struct SharedPlane {
+    const __nv_bfloat16* cached;   // the first vector in page frame 0
+    const __nv_bfloat16* input;    // the same dimensions of the call's first key
+    int frame_stride, half_stride; // elements of a page and of 32 keys
+    std::int64_t input_stride;
+};
+
+// Loads the thread's vectors of keys s0 .. s0 + 63: `cached` tells that the page `frame` holds them
+// all; otherwise the keys from L on are the call's own and those from `end` on are zero.
+__device__ __forceinline__ void load_plane(const SharedPlane& plane, bool cached, int frame, int s0,
+                                           int L, int end, __nv_bfloat16 (*tile)[D]) {
+    constexpr int kVectors = D / 8; // of a key
+    constexpr int kHalf    = kTile / 2;
+    static_assert(kHalf * kVectors == kSharedThreads);
+    const int key = threadIdx.x / kVectors, d = threadIdx.x % kVectors * 8;
+    unsigned char* at = reinterpret_cast<unsigned char*>(tile) + permuted(key, d);
+    const __nv_bfloat16* from =
+        plane.cached + static_cast<std::int64_t>(frame) * plane.frame_stride;
+    if (cached) {
+        __pipeline_memcpy_async(at, from, 16);
+        __pipeline_memcpy_async(at + kHalf * D * 2, from + plane.half_stride, 16);
+        return;
+    }
+    for (int half = 0; half < 2; ++half) {
+        const int s = s0 + key + half * kHalf;
+        void* to    = at + half * kHalf * D * 2;
+        if (s < end)
+            __pipeline_memcpy_async(to,
+                                    s < L ? from + half * plane.half_stride
+                                          : plane.input + (s - L) * plane.input_stride,
+                                    16);
+        else
+            *static_cast<uint4*>(to) = make_uint4(0, 0, 0, 0);
+    }
+}
+
 // Split over pages for several columns of a row. The visible keys of every column start at 0 and
 // chunks are whole tiles, so the columns read the same key tiles: one block per (group of
 // kSharedColumns adjacent columns, chunk slot, KV head) loads a tile once, and four warps per
 // column run on it the steps of split_kernel (the same chunks, warps and order of sums, hence the
 // same partials). A column masks the later columns' keys of its last tile. The groups of a chunk
 // are adjacent in the grid, so they run together and find its rows in L2.
+// The last two columns work half a tile ahead of the first two: in one round of the loop they add
+// the values of its tile and take the scores and softmax of the next, while the first two take the
+// scores, softmax and values of its tile. So one pair's softmax overlaps the other pair's matrix
+// products, and a tile needs one barrier. A warp starts the loads of the next rows between its two
+// steps, so the matrix products begin with the round.
 __global__ void __launch_bounds__(kSharedThreads)
     shared_split_kernel(GlimmerAttentionOperands op, PageAccess cache) {
     extern __shared__ __align__(16) unsigned char split_smem[];
-    auto& sh          = *reinterpret_cast<SplitShared<2>*>(split_smem);
+    auto& sh          = *reinterpret_cast<SharedSplitTiles*>(split_smem);
     const int groups  = (op.tokens + kSharedColumns - 1) / kSharedColumns; // of a row
     const int b       = blockIdx.x / groups;
     const int t0      = (blockIdx.x % groups) * kSharedColumns;
@@ -485,7 +592,6 @@ __global__ void __launch_bounds__(kSharedThreads)
     const int member  = threadIdx.x / kSplitThreads;
     const int warp    = threadIdx.x / kWarp % kSplitWarps;
     const int lane    = threadIdx.x % kWarp;
-    const int g4 = lane / 4, q4 = lane % 4;
     {
         // The guess of split_kernel, for the group's first column.
         const int p     = max(__ldcg(op.positions + column0), 0);
@@ -519,36 +625,103 @@ __global__ void __launch_bounds__(kSharedThreads)
         }
     }
     if (begin >= end) return;
-    const bool live = own_begin < own_end;
-    const int h0    = g * kGlimmerGroup;
-    unsigned qa[D / 16][4];
-    load_query(op, live ? column0 + member : column0, h0, g4, q4, qa);
-    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
-    float o[D / 8][4] = {};
-    const float c     = __fmul_rn(op.scale, kLog2e);
-    const int tiles   = (end - begin + kTile - 1) / kTile;
-    load_tile(op, cache, row, g, b, L, begin, begin, end, sh.k[0], sh.v[0]);
+    const bool live  = own_begin < own_end;
+    const bool ahead = member >= kSharedColumns / 2;
+    const int h0     = g * kGlimmerGroup;
+    const int tiles  = (end - begin + kTile - 1) / kTile;
+
+    // A tile is a page of the store. Its frame is read a round before its rows.
+    const GlimmerPages& pages = cache.pages;
+    const std::int32_t* frames =
+        pages.block_table + (begin / kTile) * pages.table_stride[0] + row * pages.table_stride[1];
+    const auto frame_of = [&](int tile) {
+        return tile < tiles ? frames[tile * pages.table_stride[0]] : 0;
+    };
+    const int key = threadIdx.x / (D / 8), d = threadIdx.x % (D / 8) * 8;
+    const SharedPlane k_plane{pages.k + g * pages.k_stride[1] + key * pages.k_stride[0] + d,
+                              input_row(op.k, op.k_stride, 0, b, g) + d,
+                              static_cast<int>(pages.k_stride[2]),
+                              static_cast<int>(kTile / 2 * pages.k_stride[0]), op.k_stride[0]};
+    const SharedPlane v_plane{pages.v + g * pages.v_stride[1] + key * pages.v_stride[0] + d,
+                              input_row(op.v, op.v_stride, 0, b, g) + d,
+                              static_cast<int>(pages.v_stride[2]),
+                              static_cast<int>(kTile / 2 * pages.v_stride[0]), op.v_stride[0]};
+    const int cached     = (min(L, end) - begin) / kTile; // leading tiles of cached keys only
+    const auto load_keys = [&](int tile, int frame, int buffer) {
+        if (tile < tiles)
+            load_plane(k_plane, tile < cached, frame, begin + tile * kTile, L, end, sh.k[buffer]);
+    };
+    const auto load_values = [&](int tile, int frame, int buffer) {
+        if (tile < tiles)
+            load_plane(v_plane, tile < cached, frame, begin + tile * kTile, L, end, sh.v[buffer]);
+    };
+    const int frame0 = frame_of(0);
+    int frame1 = frame_of(1), frame2 = frame_of(2);
+    load_keys(0, frame0, 0);
+#pragma unroll
+    for (int i = threadIdx.x; i < kSharedColumns * kGlimmerGroup * (D / 8); i += kSharedThreads) {
+        const int r = i / (D / 8);
+        const int t = t0 + r / kGlimmerGroup, h = h0 + r % kGlimmerGroup;
+        if (t < op.tokens)
+            __pipeline_memcpy_async(
+                reinterpret_cast<unsigned char*>(sh.q) + permuted(r, d),
+                op.q + (static_cast<std::int64_t>(b * op.tokens + t) * op.query_heads + h) * D + d,
+                16);
+    }
     __pipeline_commit();
+    load_keys(1, frame1, 1);
+    load_values(0, frame0, 0);
+    __pipeline_commit();
+
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f}, alpha[2] = {1.0f, 1.0f};
+    unsigned pa[1][4]     = {};
+    float o[D / 8][4]     = {};
+    const float c         = __fmul_rn(op.scale, kLog2e);
+    const unsigned q_base = smem_addr(&sh.q[member][0][0]);
+    const auto own        = [&](int tile) {
+        const int s0 = begin + tile * kTile;
+        return s0 >= own_begin && s0 < own_end;
+    };
+    const auto softmax = [&](int tile) {
+        const int s0  = begin + tile * kTile;
+        float x[2][4] = {};
+        shared_scores(q_base, smem_addr(&sh.k[tile % 3][0][0]), warp * 16, x);
+        tile_probabilities<16>(
+            x, warp * 16, c, [&](int key, int) { return s0 + key < own_end; }, m, l, alpha, pa);
+    };
+    const auto values = [&](int tile) {
+        shared_values(smem_addr(&sh.v[tile % 2][0][0]), warp * 16, alpha, pa[0], o);
+    };
+    __pipeline_wait_prior(1);
+    __syncthreads();
+    if (ahead && own(0)) softmax(0);
+    __pipeline_wait_prior(0);
+    __syncthreads();
     for (int tile = 0; tile < tiles; ++tile) {
-        const int s0     = begin + tile * kTile;
-        const int buffer = tile & 1;
-        if (tile + 1 < tiles)
-            load_tile(op, cache, row, g, b, L, begin, s0 + kTile, end, sh.k[buffer ^ 1],
-                      sh.v[buffer ^ 1]);
-        __pipeline_commit();
-        __pipeline_wait_prior(1);
-        __syncthreads();
-        if (s0 >= own_begin && s0 < own_end)
-            tile_step<16>(
-                qa, smem_addr(&sh.k[buffer][0][0]), smem_addr(&sh.v[buffer][0][0]), warp * 16, c,
-                [&](int key, int) { return s0 + key < own_end; }, m, l, o);
+        const auto load_next = [&] {
+            load_keys(tile + 2, frame2, (tile + 2) % 3);
+            load_values(tile + 1, frame1, (tile + 1) % 2);
+            __pipeline_commit();
+            frame1 = frame2;
+            frame2 = frame_of(tile + 3);
+        };
+        if (ahead) {
+            if (own(tile)) values(tile);
+            load_next();
+            if (own(tile + 1)) softmax(tile + 1);
+        } else {
+            if (own(tile)) softmax(tile);
+            load_next();
+            if (own(tile)) values(tile);
+        }
+        __pipeline_wait_prior(0);
         __syncthreads();
     }
     // The tiles' memory holds the reductions of two columns at a time.
     auto& red = reinterpret_cast<SplitReduction*>(split_smem)[member % 2];
     for (int pair = 0; pair < kSharedColumns / 2; ++pair) {
         const bool turn = live && member / 2 == pair;
-        if (turn) deposit_warp(red, warp, g4, q4, m, l, o);
+        if (turn) deposit_warp(red, warp, lane / 4, lane % 4, m, l, o);
         __syncthreads();
         if (turn) write_partials(op, red, column0 + member, h0, chunk, threadIdx.x % kSplitThreads);
         __syncthreads();
@@ -781,7 +954,7 @@ void launch_split(const GlimmerAttentionOperands& op, const Cache& cache, std::s
 
 void launch_shared_split(const GlimmerAttentionOperands& op, const PageAccess& cache,
                          cudaStream_t stream) {
-    constexpr int kBytes = sizeof(SplitShared<2>);
+    constexpr int kBytes = sizeof(SharedSplitTiles);
     static FuncAttrPerDevice attribute;
     attribute.ensure(shared_split_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes);
     const int groups = (op.tokens + kSharedColumns - 1) / kSharedColumns * op.batch;

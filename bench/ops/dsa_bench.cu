@@ -190,20 +190,17 @@ void bench_select(int tokens, int width, bench::L2FlushBuffer& flush, cudaStream
     report("dsa_select", tokens, width, time_graph(body, flush, stream, o));
 }
 
-// qsa_select of Qwen3.8-Flash-Next at the same extent, over random index planes.
+// qsa_select of Qwen3.8-Flash-Next at the same extent, over random block keys.
 void bench_qsa_select(int tokens, int width, bench::L2FlushBuffer& flush, cudaStream_t stream,
                       const Options& o) {
     const ops::QsaGeometry g = ops::qwen3_8_flash_next_qsa_geometry();
     const int pages          = (tokens + kPage - 1) / kPage + 1;
     const std::size_t rows   = static_cast<std::size_t>(pages) * kPage;
-    DeviceBuffer records    = bench::make_bf16(rows * ops::qsa_index_record_words(g.index_dim), 31),
-                 block_keys = bench::make_bf16(rows * ops::qsa_block_key_words(g.index_dim), 32);
+    DeviceBuffer block_keys  = bench::make_bf16(rows * ops::qsa_block_key_words(g.index_dim), 32);
     std::vector<int> table(static_cast<std::size_t>(pages));
     std::iota(table.begin(), table.end(), 0);
     DeviceBuffer tables = i32(table), rows_buf = i32({0});
     ops::QsaIndexPlanes index{};
-    index.records =
-        Tensor(records.p, DType::BF16, {ops::qsa_index_record_words(g.index_dim), kPage, 1, pages});
     index.block_keys =
         Tensor(block_keys.p, DType::BF16, {ops::qsa_block_key_words(g.index_dim), kPage, 1, pages});
     index.block_tables = Tensor(tables.p, DType::I32, {pages, 1});
@@ -401,7 +398,9 @@ int run(const Options& o, const std::string& only) {
         chain_attention(stream, o);
     }
     if (want("prefill")) {
+        bench_select(16384, 16384, flush, stream, o); // the first chunk of a prompt
         bench_select(65536, 2048, flush, stream, o);
+        bench_select(524288, 2048, flush, stream, o);
         bench_qsa_select(65536, 2048, flush, stream, o);
         bench_attention(65536, 2048, true, flush, stream, o);
     }

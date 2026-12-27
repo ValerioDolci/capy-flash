@@ -204,6 +204,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--response-store-max-records N] [--response-store-max-mib N] "
            "[--kv-dtype bf16|int8|fp8|nvfp4|k8v4] [--spec mtp|dflash2|auto|off --draft-tokens N] "
            "[--loopcd off|hidden|logits|adaptive --loopcd-omega W [--loopcd-pass B]] "
+           "[--lora FILE [--lora-scale S]] "
            "[--rope-yarn-factor F] [--rope-original-max-position N] "
            "[--default-max-tokens N] [--default-thinking-budget N] "
            "[--answer-reserve N|--no-answer-reserve] [--default-reasoning-effort E] "
@@ -522,6 +523,13 @@ std::string serve_usage_text(const char* argv0) {
            "  --loopcd-pass <B>\n"
            "    Reference pass, before the last (default 1).\n"
            "\n"
+           "LoRA adapter (Muse Glimmer 1.5):\n"
+           "  --lora <FILE>\n"
+           "    Apply one adapter converted with tools/convert/glimmer_lora.py to every\n"
+           "    request. default: none\n"
+           "  --lora-scale <S>\n"
+           "    Multiply the adapter's own scaling by S (0..4). default: 1\n"
+           "\n"
            "Prefill and response store:\n"
            "  --prefill-chunk <N|auto>\n"
            "    Prefill chunk size in tokens, a multiple of 128. auto: the widest of 8192, 4096, "
@@ -741,6 +749,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     bool prefill_miss_tuned        = false;
     std::optional<std::size_t> vram_headroom_mib;
     std::optional<float> loopcd_omega;
+    std::optional<float> lora_scale;
     if (argc >= 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
         options.help_requested = true;
         return options;
@@ -1184,6 +1193,13 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--loopcd-pass") {
             options.loop_contrast.reference_pass = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--loopcd-pass"), "loopcd-pass"));
+        } else if (arg == "--lora") {
+            options.lora.path = require_value("--lora");
+            if (options.lora.path.empty()) {
+                throw std::invalid_argument("--lora needs an adapter file");
+            }
+        } else if (arg == "--lora-scale") {
+            lora_scale = parse_float_in(require_value("--lora-scale"), "lora-scale", 0.0f, 4.0f);
         } else if (arg == "--default-max-tokens") {
             options.default_max_tokens =
                 parse_nonnegative_int(require_value("--default-max-tokens"), "default-max-tokens");
@@ -1423,6 +1439,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         options.loop_contrast.strength = kDefaultAdaptiveLoopContrastStrength;
     } else if (options.loop_contrast.mode != LoopContrast::Off) {
         throw std::invalid_argument("--loopcd hidden and logits need --loopcd-omega");
+    }
+    if (lora_scale) {
+        if (options.lora.path.empty()) { throw std::invalid_argument("--lora-scale needs --lora"); }
+        options.lora.scale = *lora_scale;
     }
     if (options.load_wait_seconds != 0 && !options.load_min_free_mib &&
         !options.load_min_free_auto) {

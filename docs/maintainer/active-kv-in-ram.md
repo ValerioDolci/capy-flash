@@ -22,19 +22,17 @@ contracts are in [`sparse_attention.h`](../../include/ninfer/ops/sparse_attentio
 ## Placement
 
 QSA (Qwen Sparse Attention, [model reference](qwen4-exp-model.md)) stores, per attention layer and
-per token: K and V codes and scales (INT8-G64: 2 x 264 B per KV head), the indexer record (272 B:
-the raw 128-word key and three positions) and the pooled block key (64 B; one 4-token block key is
-spread over its 4 token slots).
+per token: K and V codes and scales (INT8-G64: 2 x 264 B per KV head) and the pooled block key (64 B;
+one 4-token block key is spread over its 4 token slots). The raw records of the last tokens, which
+the open block still needs, are not in the pages: they are a small ring in the StateImage, in VRAM.
 
 * `qsa_append` writes all of them.
-* The block-publication step reads the record of the 4 tokens of a completed block.
 * `qsa_select` scans every block key of the context at every call.
 * `qsa_attention` reads the K/V rows of the selected positions (up to `budget + 3 = 2051` per
   column).
 
 With the option, `plan_decoder_state` (`src/models/qwen3_5/state/decoder_state.cpp`) marks the K/V
-code/scale planes and the record planes of the **Main Text** pool and of the **MTP** pool
-`KVPlaneGeometry::host`:
+code/scale planes of the **Main Text** pool and of the **MTP** pool `KVPlaneGeometry::host`:
 
 * `plan_device_kv_page_pool` lays those planes out in a separate host layout;
 * each pool's `PagedKVCache` reserves that layout as one `ElasticArena` of `ElasticMemory::Host` per rank (CUDA
@@ -68,8 +66,8 @@ plane is a plane whose bytes are in host memory.
 
   | | default, tp 1 | default, tp 2 per GPU | with the option, either |
   |---|---|---|---|
-  | Main Text pool | 16.3 KiB | 10.1 KiB | 0.75 KiB |
-  | MTP pool | 1.36 KiB | 0.84 KiB | 0.06 KiB |
+  | Main Text pool | 13.1 KiB | 6.9 KiB | 0.75 KiB |
+  | MTP pool | 1.09 KiB | 0.58 KiB | 0.06 KiB |
 
 * **Host memory:** the planes of the pages in use, at most `kv_capacity` tokens
   ([Cost](#memory)).
@@ -171,7 +169,7 @@ installs `qsa_staging_invalidate` as that listener, with the region's device cur
   had written, so its first position goes back at most rounds and its cached blocks are dropped
   then (a new generation of that layer only).
 * **Elastic VRAM.** The elastic arena backs only the block-key planes (12 x 4 KiB per page), so a KV
-  grow step takes about 14x less from the expert columns. As in the default placement, the split
+  grow step takes about 9x less from the expert columns at tp 2. As in the default placement, the split
   between base slots and elastic columns leaves enough columns for the KV to grow to the whole
   pool (`kv_capacity`), with any number of requests.
 * **Idle conversations.** They still move to the host KV tier (`--host-kv-mib`). For host planes
@@ -187,8 +185,8 @@ on PCIe gen5 x8, no P2P), a Ryzen 9 9900X with 96 GB DDR5, CUDA 13.1, with `--pr
 ### Memory
 
 * **Pinned host RAM:** the planes of the pages in use, rounded up to 8,192 tokens per pool: with
-  int8 KV and MTP about 16.9 KiB per token (tp 1) or 10.2 KiB per token and rank (tp 2), 4.2 GiB
-  (tp 1) or 2.5 GiB per rank (tp 2) for 262,144 tokens, plus up to one 2 MiB granule per Host
+  int8 KV and MTP about 13.4 KiB per token (tp 1) or 6.7 KiB per token and rank (tp 2), 3.4 GiB
+  (tp 1) or 1.7 GiB per rank (tp 2) for 262,144 tokens, plus up to one 2 MiB granule per Host
   plane (the scale planes are smaller than a granule: about 52 MiB per rank for the 26 of
   Flash-Next). The whole pool (`kv_capacity`) counts in the page-locked limit
   (`--host-pinned-max-gib`) from the start.

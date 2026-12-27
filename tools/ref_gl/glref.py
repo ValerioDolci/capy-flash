@@ -25,6 +25,10 @@ Attention: scale 1/sqrt(head_dim); query i sees the keys [i - window + 1, i] on 
 vLLM's per_layer_sliding_window, FlashAttention window (2047, 0)), every key <= i on the full layers; GQA head h reads
 KV head h // (Hq / Hkv); no logit softcap. The model runs any number of sequences at once (segments), each with its
 own KV cache, so the same code does a teacher-forced prefill and a batched greedy decode.
+LoRA (Model lora=Lora(PEFT_DIR), ref_dump --lora): every adapted projection becomes y = W x + scaling B (A x), read from
+the PEFT files themselves (adapter_config.json, adapter_model.safetensors), not from the engine's converted adapter. x is
+the projection's input before any A4 fake quant. ideal and fp64 round nothing; the floor modes round where the engine
+does: scaling B once, A x, B (A x) and the corrected y, each to BF16.
 gpu_noise (set_gpu_noise, ref_dump --gpu-noise TABLE.json --noise-seed N): the FP32 result of every product a GPU
 computes, before its BF16 rounding, times (1 + sigma * N(0,1)), sigma from the table by kind: `nvfp4:a16:K` and
 `nvfp4:a4:K` for the linears (K = the reduction length; a missing K takes the nearest K of its kind), `attn:local`
@@ -42,6 +46,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
 from pathlib import Path
 
@@ -153,6 +158,35 @@ def group(ckpt, prefixes, shared):
     return [Matrix(ckpt, p) for p in prefixes]
 
 
+LORA_NAME = (
+    r"base_model\.model\.model\.(?:language_model\.)?layers\.(\d+)\.((?:self_attn|mlp)\.\w+_proj)"
+    r"\.lora_([AB])(?:\.default)?\.weight"
+)
+
+
+class Lora:
+    """A PEFT adapter: {(layer, "self_attn.q_proj"): (A [r, K], B [N, r], scaling)}, the factors as trained."""
+
+    def __init__(self, path):
+        from safetensors.torch import load_file
+
+        cfg = json.loads((Path(path) / "adapter_config.json").read_text())
+        parts = {}
+        for name, t in load_file(str(Path(path) / "adapter_model.safetensors")).items():
+            m = re.fullmatch(LORA_NAME, name)
+            if m is None:
+                raise ValueError(f"unexpected adapter tensor {name}")
+            parts.setdefault((int(m[1]), m[2]), {})[m[3]] = t
+        self.sites = {}
+        for (layer, module), ab in parts.items():
+            # PEFT: the first pattern that matches the end of the module's path, at a dot.
+            path = f"model.language_model.layers.{layer}.{module}"
+            patterns = (cfg.get("alpha_pattern") or {}).items()
+            alpha = next((v for k, v in patterns if re.fullmatch(rf"(?:.*\.)?(?:{k})", path)), cfg["lora_alpha"])
+            r = ab["A"].shape[0]
+            self.sites[layer, module] = (ab["A"], ab["B"], alpha / (math.sqrt(r) if cfg.get("use_rslora") else r))
+
+
 # -- numerics --------------------------------------------------------------------------------------------------------
 
 
@@ -213,13 +247,14 @@ class Seq:
 
 
 class Model:
-    def __init__(self, ckpt, mode, window=2048, rope_style="neox", hook=None, chunk_rows=2048):
+    def __init__(self, ckpt, mode, window=2048, rope_style="neox", hook=None, chunk_rows=2048, lora=None):
         if mode not in MODES:
             raise ValueError(mode)
         if mode.startswith("floor") and not ckpt.nvfp4:
             raise ValueError(f"{mode} needs the ModelOpt NVFP4 checkpoint")
         c = ckpt.cfg
         self.c, self.mode, self.hook, self.chunk_rows = ckpt, mode, hook, chunk_rows
+        self.lora = lora
         self.dt = torch.float64 if mode == "fp64" else torch.float32
         self.floor = mode.startswith("floor")
         self.a4 = mode == "floor"  # NVFP4 fake quant of the FFN activations
@@ -283,6 +318,20 @@ class Model:
                 out[:, col + r0 : col + r1] = x @ w.T
             col += m.n
         return self.r(self.noisy(out, f"nvfp4:{act}:{x.shape[1]}"))
+
+    def adapt(self, l, x, y, modules):
+        """y plus the adapter's scaling B (A x) of layer l's `modules`, whose outputs are y's columns in order."""
+        if self.lora is None:
+            return y
+        out, col = y.clone(), 0
+        for name, n in modules:
+            if (l, name) in self.lora.sites:
+                a, b, scaling = self.lora.sites[l, name]
+                b = self.r(b.to(self.dt) * scaling)
+                d = self.r(self.r(x @ a.to(self.dt).T) @ b.T)
+                out[:, col : col + n] = self.r(out[:, col : col + n] + d)
+            col += n
+        return out
 
     def norm1p(self, x, w, eps):
         return self.r(rms(x, eps) * (w.to(self.dt) + 1.0))
@@ -368,6 +417,8 @@ class Model:
         qkv = group(c, [b + "self_attn." + m for m in ("q_proj", "k_proj", "v_proj")], self.floor)
         proj = self.lin(h, qkv + [Matrix(c, b + "self_attn.gate_proj")])
         nq, nkv = self.Hq * self.D, self.Hkv * self.D
+        widths = (("q_proj", nq), ("k_proj", nkv), ("v_proj", nkv), ("gate_proj", nq))
+        proj = self.adapt(l, h, proj, [("self_attn." + m, n) for m, n in widths])
         q, k, v, g = proj.split([nq, nkv, nkv, nq], -1)
         q, k, v = q.reshape(t, self.Hq, self.D), k.reshape(t, self.Hkv, self.D), v.reshape(t, self.Hkv, self.D)
         self.v_absmax[l] = max(self.v_absmax[l], float(v.abs().max()))
@@ -397,7 +448,7 @@ class Model:
             a = torch.sigmoid(g) * a
         if self.hook:
             self.hook("gated", l, out=a)
-        y = self.lin(a, [Matrix(c, b + "self_attn.o_proj")])
+        y = self.adapt(l, a, self.lin(a, [Matrix(c, b + "self_attn.o_proj")]), [("self_attn.o_proj", self.H)])
         x = self.r(x + self.norm1p(y, w["post_attention_layernorm"], self.post_eps))
         h2 = self.norm1p(x, w["pre_feedforward_layernorm"], self.eps)
         gu = group(c, [b + "mlp.gate_proj", b + "mlp.up_proj"], self.floor)
@@ -407,16 +458,18 @@ class Model:
         else:
             h2q = h2
         G = self.lin(h2q, gu, "a4" if self.a4 else "a16")
+        G = self.adapt(l, h2, G, [("mlp.gate_proj", self.F), ("mlp.up_proj", self.F)])
         if self.hook:
             self.hook("ffn", l, h=h2, h_quant=h2q, out=G)
         gate, up = G.split([self.F, self.F], -1)
         if self.floor:
-            u = self.r(self.r(F.silu(gate)) * up)
+            u = uq = self.r(self.r(F.silu(gate)) * up)
             if self.a4:
-                u = fake_quant_nvfp4(u, c.scalar(b + "mlp.down_proj.input_scale"))
+                uq = fake_quant_nvfp4(u, c.scalar(b + "mlp.down_proj.input_scale"))
         else:
-            u = F.silu(gate) * up
-        z = self.lin(u, [Matrix(c, b + "mlp.down_proj")], "a4" if self.a4 else "a16")
+            u = uq = F.silu(gate) * up
+        z = self.lin(uq, [Matrix(c, b + "mlp.down_proj")], "a4" if self.a4 else "a16")
+        z = self.adapt(l, u, z, [("mlp.down_proj", self.H)])
         return self.r(x + self.norm1p(z, w["post_feedforward_layernorm"], self.post_eps))
 
     def final_norm(self, x):

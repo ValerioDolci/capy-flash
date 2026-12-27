@@ -47,7 +47,6 @@ void validate_layout(const Model& model) {
 struct Startup {
     using Instance                          = ModelInstance;
     static constexpr const char* kSignature = "inkling2-text";
-    static constexpr bool kHintsKvCapacity  = false;
 
     // What this Program implements: up to kMaximumEngineConcurrency requests at a time, images with
     // --vision (the artifact's vision component), speculative decoding with the artifact's

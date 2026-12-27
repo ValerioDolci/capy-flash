@@ -13,6 +13,8 @@
 //    no lanes).
 // 4. The bytes of one lane's rings (a state image) at 1, 3 and 8 lanes: the lane's slice of every
 //    plane, no byte of another lane or of the global pages.
+// 5. The global pages in K8V4: codes and scales of K and V, 2 652 B a token at tp 2, the rings and
+//    the tables as with BF16; the storages the state does not have are rejected.
 
 #include "artifact/fixture.h"
 #include "core/layout.h"
@@ -20,6 +22,7 @@
 #include "models/glimmer/execution/tp.h"
 #include "models/glimmer/state/kv_state.h"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -228,6 +231,65 @@ void copied_page(const glimmer::TextConfig& logical) {
                               "a page too many");
 }
 
+// The global pages in K8V4 beside the same state in BF16.
+void k8v4_pages(const glimmer::TextConfig& logical) {
+    for (const int tp : {1, 2}) {
+        const auto c    = tp == 2 ? glimmer::execution::shard_text_config(logical, 2) : logical;
+        const auto kv   = std::int32_t(c.num_key_value_heads);
+        const auto k8v4 = glimmer::kKvStateK8v4;
+        constexpr std::uint32_t context = 1048576;
+        LayoutBuilder plain_builder, builder;
+        const auto plain       = glimmer::plan_kv_state(plain_builder, c, context);
+        const auto layout      = glimmer::plan_kv_state(builder, c, context, 1, 0, k8v4);
+        const std::size_t page = glimmer::global_page_bytes(c, k8v4);
+        require(page == std::size_t(64) * 2652 * kv &&
+                    glimmer::global_page_bytes(c, KvCacheStorage::BFloat16) ==
+                        std::size_t(64) * 6656 * kv,
+                "bytes of a page of every global layer");
+        const auto is = [&](const std::vector<TensorRegion>& planes, DType dtype, int row) {
+            return planes.size() == 13 && planes[12].dtype == dtype &&
+                   planes[12].shape == std::array<std::int32_t, 4>{row, 64, kv, 16384};
+        };
+        require(layout.storage == k8v4 && layout.pages == 16384 &&
+                    is(layout.global_k, DType::U8, 128) &&
+                    is(layout.global_k_scales, DType::FP16, 2) &&
+                    is(layout.global_v, DType::U8, 64) && is(layout.global_v_scales, DType::U8, 8),
+                "codes and scales of K and V per global layer");
+        require(plain.global_k_scales.empty() && plain.global_v_scales.empty(),
+                "BF16 pages have no scales");
+        require(plain.bytes - layout.bytes ==
+                    (glimmer::global_page_bytes(c, KvCacheStorage::BFloat16) - page) * 16384,
+                "the rest of the state is the same");
+        for (const std::uint32_t at : {0U, 16383U}) {
+            const auto ranges = glimmer::page_ranges(layout, at);
+            require(ranges.size() == 52, "a page has one range per plane");
+            std::size_t bytes = 0;
+            for (std::size_t l = 0; l < 13; ++l) {
+                const TensorRegion* planes[] = {&layout.global_k[l], &layout.global_k_scales[l],
+                                                &layout.global_v[l], &layout.global_v_scales[l]};
+                for (std::size_t p = 0; p < 4; ++p) {
+                    const auto& range       = ranges[4 * l + p];
+                    const std::size_t slice = planes[p]->region.bytes / 16384;
+                    require(range.bytes == slice &&
+                                range.offset == planes[p]->region.offset + at * slice,
+                            "a page's range in a plane");
+                    bytes += range.bytes;
+                }
+            }
+            require(bytes == page, "the bytes of a page on every plane");
+        }
+        std::printf("tp %d: K8V4 pages %zu B a token, %u-token lane %zu B\n", tp, page / 64,
+                    context, layout.bytes);
+    }
+    for (const KvCacheStorage other : {KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
+                                       KvCacheStorage::Nvfp4Group16}) {
+        LayoutBuilder builder;
+        rejects<std::invalid_argument>(
+            [&] { (void)glimmer::plan_kv_state(builder, logical, 4096, 1, 0, other); },
+            "a storage the global layers do not have");
+    }
+}
+
 // The bytes a state image copies: lane l's slice of every ring plane, as the forward addresses it
 // (the plane's last axis), and nothing of another lane or of the global pages.
 void ring_lanes(const glimmer::TextConfig& logical) {
@@ -283,6 +345,7 @@ int main() {
         pool(c);
         ring_lanes(c);
         copied_page(c);
+        k8v4_pages(c);
         std::cout << "OK glimmer kv state\n";
         return 0;
     } catch (const std::exception& error) {

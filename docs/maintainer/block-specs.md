@@ -15,7 +15,7 @@ no graph, no table of blocks interpreted at run time, no lookup by name.
 |---|---|---|---|
 | Kernel | extents, schedule, what the accumulator does before it is rounded | a type with `static constexpr` members, a template argument of the kernel | `Geometry`, `Schedule`, `Output` and `Epilogue` of the [Linear kernels](linear-tuning.md); `RopeAxialGrid` and `RopePixtralGrid` of [`rope_grid.cuh`](../../src/ops/kernel/rope_grid.cuh); `PackedAttentionHead<D>` of [`packed/profile.h`](../../src/ops/softmax_attention/dense/packed/profile.h); [`QsaStaging`](../../src/ops/sparse_attention/staging.cu) and [`DsaStaging`](../../src/ops/dsa_staging/dsa_staging.cu), the arguments of [`kv_staging.cuh`](../../src/ops/common/kv_staging.cuh); `Q4RowSplit`, `Q5RowSplit` and `Q6RowSplit` of [`rowsplit_format.cuh`](../../src/ops/linear/rowsplit/rowsplit_format.cuh) |
 | Block | which Op computes each step | a `constexpr` structure of enums, a template argument of the block | `EncoderBlockSpec` ([`encoder_block.h`](../../src/models/vision/encoder_block.h)) |
-| Host service | the computation behind a shared protocol | a typed value handed to the constructor | `HostExpertService` ([`host_moe_mailbox.h`](../../src/ops/host_moe/host_moe_mailbox.h)) |
+| Host service | the computation behind a shared protocol, the bounds of a shared state | a typed value handed to the constructor | `HostExpertService` ([`host_moe_mailbox.h`](../../src/ops/host_moe/host_moe_mailbox.h)), `DFlash2Extents` ([`dflash2_core.h`](../../src/models/drafters/dflash2_core.h)) |
 
 What the checkpoint's configuration states (widths, head counts, epsilons, RoPE base) stays a
 run-time value next to the specification: the Ops select on the shape themselves.
@@ -81,7 +81,33 @@ layout for the devices given, and `DeviceKVPagePool::set_host_backing` grows and
 ([`paged_kv_cache.h`](../../src/core/paged_kv_cache.h)). The device list is the parameter: Qwen4 gives
 each rank an arena of its own, Mistral 5 maps one arena for both ranks, which then share a single copy.
 
-## 5. Fused Ops
+## 5. The block drafters
+
+[`src/models/drafters/`](../../src/models/drafters) holds what the families' block drafters share.
+`Ranks` ([`ranks.h`](../../src/models/drafters/ranks.h)) is the one or two devices a drafter runs on:
+streams, buffers, workspaces, the row-parallel projection and the sum between them. `DFlash2Core`
+([`dflash2_core.h`](../../src/models/drafters/dflash2_core.h)) is the DFlash2 drafter of Glimmer and
+Inkling 2: the context rings and their images, the layers, the candidates and the selector's walk. Each
+family's `draft/dflash2.cpp` composes a round from the core's steps and does its own between them:
+
+| | Glimmer | Inkling 2 |
+|---|---|---|
+| target states | five layers' outputs, joined by column by the forward | four states, joined by the drafter |
+| pending columns | per lane, counted by the caller | one sequence, counted on the device |
+| embedding | the token's | the token's, normed |
+| blocks | up to 4 rows of K + 1 columns (`ByLanes`) | one of 8 columns (`Single`) |
+| attention input | query and key\|value are two parents | one parent |
+| unary scores | `glimmer_head`, raw logits | the output head's logits |
+| walk | the target sampler's noise | greedy |
+
+`DFlash2Extents` states the attention Op, the largest round and materialization, the lanes and the
+images; the plan's bytes and the buffers come from the same value. The operands are read by
+`read_dflash2_operands`, where the family says only how its attention input is stored, and the common
+part of the component's config by `parse_dflash2_geometry`. The Qwen drafters are not on the core:
+they compose fused Ops of their own (`attn_input_proj`, `linear_dynamic_grouped_conv_add`,
+`linear_topk`; [`draft.cpp`](../../src/models/qwen3_5/execution/draft.cpp)).
+
+## 6. Fused Ops
 
 A fused Op is a Linear with something in its epilogue or in its input quantizer, not another kernel:
 
@@ -100,7 +126,7 @@ value next to the weights and reads it while it plans and captures: `Qwen4FusedR
 summary goes to the startup log. A fused Op is admitted when it has the bits of the steps it covers,
 or when its own numerical qualification replaces them ([Op development](op-development.md)).
 
-## 6. Parameter or separate code
+## 7. Parameter or separate code
 
 A difference is a parameter when all of these hold:
 
@@ -122,7 +148,7 @@ It stays separate code when:
   ([Linear tuning](linear-tuning.md#3-dispatch-and-interval-quality)).
 - **the shapes were tuned apart.** A shape's schedule belongs to its registration.
 
-## 7. Checking a merge
+## 8. Checking a merge
 
 1. Compare the machine code of every kernel before and after. A merge changes names and removes
    copies; no kernel changes. If one does, it needs the Op's numerical tests and a speed comparison.

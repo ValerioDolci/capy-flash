@@ -8,8 +8,12 @@
 //
 // `ext-select` is a bench-local reference: ninfer-ext's selection route (giveen/ninfer-ext
 // src/ops/sparse_attention/kernels.cu @9c933f01, Apache-2.0: qsa_score_kernel recomputing pooled
-// keys from the raw records at every call, one-CTA-per-column radix qsa_select_kernel) run on the
-// same index records, so the two selection designs are compared on identical data.
+// keys from raw index records at every call, one-CTA-per-column radix qsa_select_kernel). It reads
+// the records of the whole history, which the bench keeps for it from the raw keys it appends, so
+// the two selection designs are compared on identical data.
+//
+// Every replay appends the same window again, so a depth is a multiple of 4: the window then reads
+// no record of a block the history left open.
 #include "ninfer/ops/sparse_attention.h"
 #include "ninfer_bench_common.h"
 
@@ -358,6 +362,11 @@ Options parse(int argc, char** argv) {
             std::exit(a == "-h" || a == "--help" ? 0 : 1);
         }
     }
+    for (const int depth : o.depths) {
+        if (depth < 0 || depth % 4 != 0) {
+            throw std::invalid_argument("--depth must be a multiple of 4");
+        }
+    }
     return o;
 }
 
@@ -434,18 +443,41 @@ int run(const Options& o) {
             kv.head_dim     = kHeadDim;
             kv.num_kv_heads = g.kv_heads;
             kv.storage      = storage;
-            DeviceBuffer records(static_cast<std::size_t>(ops::qsa_index_record_words(kIndexDim)) *
-                                 kPage * pages * 2);
+
+            constexpr int kRecord = ops::qsa_index_record_words(kIndexDim);
+            DeviceBuffer ring(static_cast<std::size_t>(kRecord) * ops::kQsaRecordRing * 2);
             DeviceBuffer blocks(static_cast<std::size_t>(ops::qsa_block_key_words(kIndexDim)) *
                                 kPage * pages * 2);
-            records.fill(0);
+            ring.fill(0);
             blocks.fill(0);
             const ops::QsaIndexPlanes index{
-                Tensor(records.p, DType::BF16,
-                       {ops::qsa_index_record_words(kIndexDim), kPage, 1, pages}),
                 Tensor(blocks.p, DType::BF16,
                        {ops::qsa_block_key_words(kIndexDim), kPage, 1, pages}),
                 kv.block_tables};
+            const ops::QsaRecordRings rings{
+                Tensor(ring.p, DType::BF16, {kRecord, ops::kQsaRecordRing, 1, 1}), Tensor{}};
+            // The raw record of every token, in the pages' layout, for ext-select and the oracle.
+            const bool reference = storage == KvCacheStorage::BFloat16;
+            std::vector<std::uint16_t> raw(
+                reference ? static_cast<std::size_t>(kRecord) * kPage * pages : 0U);
+            const auto keep_raw = [&](const DeviceBuffer& keys, int first, int count) {
+                if (!reference) { return; }
+                std::vector<std::uint16_t> host(static_cast<std::size_t>(kIndexDim) * count);
+                keys.copy_to_host(host.data(), host.size() * 2);
+                for (int t = 0; t < count; ++t) {
+                    const int token = first + t;
+                    std::uint16_t* record =
+                        raw.data() +
+                        (static_cast<std::size_t>(table[token / kPage]) * kPage + token % kPage) *
+                            kRecord;
+                    std::copy_n(host.data() + static_cast<std::size_t>(t) * kIndexDim, kIndexDim,
+                                record);
+                    for (int axis = 0; axis < 3; ++axis) {
+                        record[kIndexDim + 2 * axis] = static_cast<std::uint16_t>(token & 0xffff);
+                        record[kIndexDim + 2 * axis + 1] = static_cast<std::uint16_t>(token >> 16);
+                    }
+                }
+            };
             DeviceBuffer key_norm   = bench::make_bf16(kIndexDim, 3, -0.3F, 0.3F);
             DeviceBuffer query_norm = bench::make_bf16(kIndexDim, 4, -0.3F, 0.3F);
             const Tensor tkn(key_norm.p, DType::BF16, {kIndexDim});
@@ -480,9 +512,12 @@ int run(const Options& o) {
                                     Tensor(ik.p, DType::BF16, {kIndexDim, n, 1}),
                                     Tensor(rope.p, DType::I32, {n, 3}),
                                     Tensor(pos.p, DType::I32, {n, 1}), Tensor{}, rows, tkn, g, kv,
-                                    index, stream);
+                                    index, rings, stream);
+                    // Also ends the append before the next chunk's keys and positions replace its
+                    // inputs.
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    keep_raw(ik, first, n);
                 }
-                CUDA_CHECK(cudaStreamSynchronize(stream));
             }
 
             for (const int W : o.widths) {
@@ -518,7 +553,7 @@ int run(const Options& o) {
                     ops::qsa_append(Tensor(k.p, DType::BF16, {kHeadDim, g.kv_heads, W, 1}),
                                     Tensor(v.p, DType::BF16, {kHeadDim, g.kv_heads, W, 1}),
                                     Tensor(ik.p, DType::BF16, {kIndexDim, W, 1}), trope, tpos,
-                                    Tensor{}, rows, tkn, g, kv, index, s);
+                                    Tensor{}, rows, tkn, g, kv, index, rings, s);
                 };
                 const auto select = [&](cudaStream_t s) {
                     ops::qsa_select(Tensor(iq.p, DType::BF16, {kIndexDim * 4, W, 1}), trope, tpos,
@@ -531,6 +566,7 @@ int run(const Options& o) {
                 };
                 append(stream);
                 CUDA_CHECK(cudaStreamSynchronize(stream));
+                keep_raw(ik, depth, W);
                 const char* sname = storage == KvCacheStorage::BFloat16      ? "bf16"
                                     : storage == KvCacheStorage::Int8Group64 ? "int8"
                                                                              : "fp8";
@@ -549,8 +585,10 @@ int run(const Options& o) {
                                         attend(s);
                                     },
                                     flush, stream, o));
-                if (storage == KvCacheStorage::BFloat16) {
+                if (reference) {
                     // ninfer-ext's raw-record selection on the same records and queries.
+                    DeviceBuffer records(raw.size() * 2);
+                    records.copy_from_host(raw.data(), raw.size() * 2);
                     ext::SelectArgs args{};
                     args.index_query     = static_cast<const __nv_bfloat16*>(iq.p);
                     args.query_positions = static_cast<const std::int32_t*>(rope.p);
@@ -588,16 +626,8 @@ int run(const Options& o) {
                                           cudaMemcpyDeviceToHost));
                     CUDA_CHECK(cudaMemcpy(mc.data(), cnt.p, W * 4, cudaMemcpyDeviceToHost));
                     CUDA_CHECK(cudaMemcpy(tc.data(), ecnt.p, W * 4, cudaMemcpyDeviceToHost));
-                    // FP64 oracle of the selection from the stored raw records (contract
-                    // semantics), to tell which route departs from it and by how much.
-                    const auto rec = [&] {
-                        std::vector<std::uint16_t> h(
-                            static_cast<std::size_t>(ops::qsa_index_record_words(kIndexDim)) *
-                            kPage * pages);
-                        CUDA_CHECK(
-                            cudaMemcpy(h.data(), records.p, h.size() * 2, cudaMemcpyDeviceToHost));
-                        return h;
-                    }();
+                    // FP64 oracle of the selection from the raw records (contract semantics), to
+                    // tell which route departs from it and by how much.
                     const auto host_bf16 = [](const DeviceBuffer& b, std::size_t n) {
                         std::vector<std::uint16_t> h(n);
                         CUDA_CHECK(cudaMemcpy(h.data(), b.p, n * 2, cudaMemcpyDeviceToHost));
@@ -656,9 +686,9 @@ int run(const Options& o) {
                                 const std::size_t base =
                                     (static_cast<std::size_t>(table[tok / kPage]) * kPage +
                                      tok % kPage) *
-                                    ops::qsa_index_record_words(kIndexDim);
+                                    kRecord;
                                 for (int d = 0; d < 128; ++d) {
-                                    std::uint32_t u = static_cast<std::uint32_t>(rec[base + d])
+                                    std::uint32_t u = static_cast<std::uint32_t>(raw[base + d])
                                                       << 16;
                                     float f;
                                     std::memcpy(&f, &u, 4);

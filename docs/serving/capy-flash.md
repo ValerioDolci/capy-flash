@@ -447,7 +447,8 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   ```
 
   Where the run is repeatable, the tokens are the same as with the K/V in VRAM. The VRAM it frees goes to the
-  expert cache, which matters most with several long requests.
+  expert cache, which matters most with several long requests. On two GPUs with P2P this mode sends the exchanges of
+  a prompt through host memory; without `--kv-ram-active` they keep the direct copy.
 - The context cache keeps finished conversations in VRAM and in the Host tiers the launcher sets
   (`--host-kv-mib 4096 --host-state-slots 8`); at `--tp 2` a parked K/V page is kept once in RAM, since both GPUs
   hold the same K/V. With `--disk-cache-dir` the conversations of more than 4,096 tokens also go to disk, after
@@ -491,13 +492,30 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   largest, against 0.3 for a 2,048-token chunk of a text prompt. The profile's 786,432 tokens of context stay, with 58
   MiB less free on GPU 0 and 158 on GPU 1, and the whole 1,048,576 still start, with 170 MiB free on GPU 1. Text
   answers and their speed are those without `--vision`.
+- LoRA adapters: `--lora FILE` applies one PEFT adapter trained on Muse Glimmer 1.5 to every request, on the artifact
+  you already have; `--lora-scale S` (0 to 4) changes its strength. The adapter is converted once, from the repository
+  root with PyTorch, NumPy and safetensors, in seconds, on the CPU and without the model:
+
+  ```bash
+  python3 -m tools.convert.glimmer_lora --adapter /path/to/peft-directory --out /path/to/NAME.lora.ninfer
+  ./serve-muse-glimmer.sh /path/to/muse-glimmer-1.5-nvfp4.ninfer --lora /path/to/NAME.lora.ninfer
+  ```
+
+  Ranks 1 to 64 on the attention and feed-forward projections of the text layers; the converter refuses an adapter with
+  anything else. On two RTX 5070 Ti rank 16 on all eight projections takes 252 MiB per GPU, 18 % of the decode speed
+  (20 % without the drafter) and 35 % of the prompt speed; rank 1 on two of them 58 MiB, 8 % (9 %) and 17 %. In decode
+  the cost goes with the number of projections, hardly with the rank. The drafter does not know the adapter: the further
+  it takes the answers from the model's style, the fewer drafts are accepted. The profile's 786,432 tokens of context
+  stay; the whole 1,048,576 start with that rank 1 and not with that rank 16, and the server then says how many fit.
+  File format and limits: [Glimmer LoRA adapters](../maintainer/glimmer-lora.md).
 - Two GPUs (`--tp 2`): each holds 16 of the 32 query heads and one of the two KV heads, half of the feed-forward width
   and half of the output head's rows; the token embedding, the norms and the residual stream are replicated, and the
   two partial sums of each layer's attention and feed-forward outputs are added across the GPUs. Nothing runs on the
   CPU. The released model does not fit one 16 GB board; its launcher refuses a single id in `NINFER_DEVICES`.
 - Attention: of the 52 layers, 39 attend over a sliding window of 2,048 tokens with RoPE, and 13 (every fourth) over
   the whole context without RoPE. The windowed layers keep a fixed ring of K/V per layer, so only the 13 global layers
-  grow with the context: BF16 K/V pages of 6,656 bytes per token on each GPU. `--kv-dtype` must be `bf16`.
+  grow with the context: K/V pages of 6,656 bytes per token on each GPU in BF16, the default, or of 2,652 with
+  `--kv-dtype k8v4` (the windowed layers stay BF16; what it costs is below). Other formats stop the start.
 - Context: `--max-context` up to the model's 1,048,576 positions. The profile's 786,432 leave about 1.5 GiB free on
   each 16 GB GPU after startup (the startup line `capacity | KV … | free …`), with 430 MiB in the further state images
   of the context cache (below). The whole 1,048,576 fits two GPUs that run nothing else, with about 0.2 GiB free on
@@ -506,6 +524,28 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   ```bash
   NINFER_MAX_CONTEXT=1048576 ./serve-muse-glimmer.sh /path/to/muse-glimmer-1.5-nvfp4.ninfer
   ```
+- `--kv-dtype k8v4` is reduced precision and off by default: the global layers keep their keys in INT8, with an FP16
+  scale per 64 values, and their values in NVFP4, both as they are (on the Qwen models `k8v4` is FP8 keys and NVFP4
+  values, both rotated). Their K/V take 2.5 times less memory and are read faster. Measured on two RTX 5070 Ti against
+  BF16 K/V on the same engine:
+
+  - Memory: 1,048,576 tokens take 2.59 GiB of K/V pages per GPU instead of 6.50. With the profile they leave 3.7 GiB
+    free on each GPU, with the eight further state images of the context cache, where BF16 leaves 0.2 GiB with one;
+    with `--max-concurrency 4` they leave 3.5 GiB, where BF16 does not start.
+  - Speed: from 64k tokens of context on, the attention of a global layer takes about half the time or less: for one
+    token 31 µs instead of 57 at 64k and 169 instead of 403 at 512k, for the eight tokens of a round 106 instead of 231
+    at 128k, for a prompt chunk of 4,096 tokens 22 ms instead of 41 at 64k. At 2k tokens they cost about the same.
+    On the server a new prompt of 64k tokens is read in 8.9 s instead of 10.3, one of 127k in 20.6 instead of 26.3 and
+    one of 255k in 54.1 instead of 77.0.
+  - Accuracy at 128k tokens of context, nine prompts. 48 access codes and passwords that look alike are hidden in each
+    one and asked for at its end: it finds 361 of the 432 details where BF16 finds 360 (8 lost, 9 gained), and the mean
+    probability of the right answer is 79.9 % against 80.5 % (−0.6 points, 95 % interval −1.6 to +0.5). The 6-digit
+    codes lose a little (−1.4 points, −2.9 to −0.1), the passwords do not (+1.2, −0.6 to +3.1). Ordinary text at the
+    same length (books, encyclopedia, code, the assistant's turns of agent sessions) is predicted 0.10 % worse (0.03 to
+    0.17 %), and in the four prompts where both were kept the likeliest token is the same at 98.5 % of the positions.
+  - Accuracy at one million tokens, one prompt with 240 such details: it finds 158 where BF16 finds 150 (10 gained, 2
+    lost), and the mean probability of the right answer is 54.7 % against 53.2 % (95 % interval of the difference +0.3
+    to +2.7 points). Reading and scoring that prompt took 8.6 minutes instead of 14.4.
 - Precision: the feed-forward projections run W4A4 with the checkpoint's static activation scales on prompt chunks of
   more than 16 tokens, and with BF16 activations (W4A16) when decoding and verifying drafts; the attention
   projections, the token embedding and the output head are W4A16. The output head applies the checkpoint's output
@@ -552,7 +592,7 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   the end of their prompts). To keep more or longer conversations raise `--max-context`, or `--kv-capacity` with
   several requests. `--no-prefix-reuse` turns the cache off. No Host or disk tier: `--disk-cache-dir` stops the start.
 - Stops the start: `--vision` on an artifact without its `vision` component, `--loopcd`, `--mask-scripts`, a
-  `--kv-dtype` other than `bf16`, `--spec` other than
+  `--kv-dtype` other than `bf16` and `k8v4`, `--spec` other than
   `dflash2`, `auto` or `off`, `--draft-tokens` above 15 (above 7 with `--spec auto`), `--lm-head-draft`,
   `--max-concurrency` above 16, `--disk-cache-dir`, a `--max-context` above the model's 1,048,576 positions. Refused
   per request: `tool_choice` other than automatic.

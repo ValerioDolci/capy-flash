@@ -1,4 +1,5 @@
 #include "core/device.h"
+#include "models/context/context_store.h"
 #include "models/context/storage/host_kv_store.h"
 #include "models/context/storage/kv_store.h"
 #include "models/context/storage/state_store.h"
@@ -7,11 +8,17 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <new>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -164,6 +171,208 @@ void test_state_store(ninfer::DeviceContext& device) {
     expect(images.release(*host_source) && images.release(*moved_device) &&
                images.release(*fork_one) && images.release(*fork_two) && host.occupied() == 0,
            "State Host/Device replica ownership closes without leaked slots");
+}
+
+// A ContextStore with StateImages and no model: only its Forks are used.
+struct ForkStore final : store::ContextStore {
+    ForkStore(ninfer::DeviceContext& device, const store::StateImageSpec& spec)
+        : ContextStore({}, options(), device, nullptr) {
+        ninfer::LayoutBuilder builder;
+        const store::StateImageDeviceLayout layout =
+            store::plan_state_image_device_pool(builder, spec);
+        arena.emplace(builder.finish(256));
+        state_images = std::make_unique<store::StateImageDevicePool>(
+            ninfer::DeviceSpan{arena->base(), arena->capacity()}, layout);
+        state_store = std::make_unique<store::StateImageStore>(
+            *state_images, nullptr, static_cast<std::uint32_t>(state_images->slot_count()));
+    }
+
+    ~ForkStore() override {
+        state_store.reset();
+        state_images.reset();
+    }
+
+    using ContextStore::carry_index_rings;
+    using ContextStore::copy_state_fork;
+    using ContextStore::settle_state_fork;
+
+    std::optional<ninfer::DeviceArena> arena;
+
+private:
+    static store::ContextStoreOptions options() {
+        store::ContextStoreOptions out;
+        out.capacity = out.kv_capacity              = 64;
+        out.max_concurrency                         = 1;
+        out.prefill_chunk                           = 64;
+        out.context_cache.max_private_continuations = 1;
+        return out;
+    }
+
+    [[noreturn]] static void no_model() { throw std::logic_error("the test store runs no model"); }
+
+    void reset_prefill_controls() override { no_model(); }
+
+    void install_request(store::SequenceState&, store::RequestControl&,
+                         const store::AdmissionCandidateImpl&) override {
+        no_model();
+    }
+
+    ninfer::runtime::PrefillStepResult
+    advance_prefill_raw(std::uint32_t, ninfer::runtime::ExecutionTiming*) override {
+        no_model();
+    }
+
+    ninfer::runtime::BatchedGeneratedRound decode_raw(std::span<const std::uint32_t>,
+                                                      std::span<const ninfer::runtime::RoundBudget>,
+                                                      ninfer::runtime::ExecutionTiming*) override {
+        no_model();
+    }
+
+    ninfer::runtime::ExecutionTiming
+    resolve_pending_raw(std::span<const std::uint32_t>, std::span<const std::uint32_t>,
+                        std::span<const std::uint8_t>, std::span<const std::uint8_t>,
+                        std::span<const std::optional<std::uint32_t>>,
+                        ninfer::runtime::ExecutionTiming*) override {
+        no_model();
+    }
+
+    void synchronize_devices() const override { device.synchronize(); }
+
+    void publish_kv_rows(const store::SequenceState&) override { no_model(); }
+
+    void validate_prompt(const store::PreparedPromptData&) const override { no_model(); }
+
+    void start_media_prefill(store::RequestControl::Prefill&) override { no_model(); }
+
+    std::vector<float> causal_score(store::PreparedPromptData&&, std::uint32_t) override {
+        no_model();
+    }
+
+    ninfer::runtime::ExecutionTiming
+    append_forced_tokens(std::span<const store::SequenceHandle>, std::span<const ninfer::TokenId>,
+                         std::uint32_t, std::span<const std::optional<std::uint32_t>>,
+                         ninfer::runtime::ExecutionTiming*) override {
+        no_model();
+    }
+
+    bool sampling_bypass_hooks() const noexcept override { return false; }
+
+    ninfer::ExpertCacheRuntimeStats expert_cache_stats() const noexcept override { return {}; }
+
+    ninfer::MemorySummary memory_summary() const noexcept override { return {}; }
+
+    void reset_memory_peaks() noexcept override {}
+
+    const store::TpTransportStatus& tp_transport() const noexcept override { return transport_; }
+
+    bool peer_exchange_timed_out() const noexcept override { return false; }
+
+    std::string recover_peer_transport() override { return {}; }
+
+    store::TpTransportStatus transport_;
+};
+
+// The lane's executions after a Fork read the source's image and write the destination's, but they
+// append to the destination's index record rings in place: the source's go there once, first.
+void test_state_fork(ninfer::DeviceContext& device, bool rings) {
+    store::StateImageSpec spec{
+        .linear =
+            {
+                .layers         = 1,
+                .conv_channels  = 8,
+                .conv_width     = 3,
+                .value_heads    = 2,
+                .value_head_dim = 4,
+                .key_head_dim   = 4,
+                .slot_count     = 2,
+                .conv_dtype     = ninfer::DType::BF16,
+            },
+        .hidden = 8,
+    };
+    if (rings) {
+        spec.index_rings = store::IndexRingStateSpec{.layers = 2, .words = 136, .positions = 32};
+    }
+    ForkStore forks(device, spec);
+    const store::StateImageDevicePool& images = *forks.state_images;
+
+    // Bytes of an image: `rest` stands for every part but the rings, on the carried hidden.
+    const auto fill = [&](const ninfer::Tensor& part, unsigned char value) {
+        CUDA_CHECK(cudaMemsetAsync(part.data, value, part.bytes(), device.stream));
+    };
+    const auto rings_of = [&](std::int32_t slot) { return images.index_rings().slice(3, slot, 1); };
+    const auto all      = [&](const ninfer::Tensor& part, unsigned char value) {
+        device.synchronize();
+        std::vector<unsigned char> host(part.bytes());
+        CUDA_CHECK(cudaMemcpy(host.data(), part.data, host.size(), cudaMemcpyDeviceToHost));
+        return std::all_of(host.begin(), host.end(),
+                                [&](unsigned char byte) { return byte == value; });
+    };
+    const auto holds = [&](std::int32_t slot, unsigned char rest, unsigned char ring) {
+        return all(images.continuation_hidden_slot(slot), rest) &&
+               (!rings || all(rings_of(slot), ring));
+    };
+
+    store::SequenceState sequence;
+    store::StateImageSelectors slots{};
+    // A pending Fork at the lane's frontier; the destination holds what its last owner left.
+    const auto fork = [&] {
+        const auto source = forks.state_store->reserve_reset(device.stream);
+        forks.state_store->freeze(*source);
+        const auto destination = forks.state_store->reserve_destination();
+        slots                  = forks.state_store->begin_fork(*source, *destination);
+        sequence.state =
+            store::ActiveStateBinding{.read = *source, .write = *destination, .fork_pending = true};
+        fill(images.continuation_hidden_slot(slots.source), 0x11);
+        fill(images.continuation_hidden_slot(slots.destination), 0x33);
+        if (rings) {
+            fill(rings_of(slots.source), 0x22);
+            fill(rings_of(slots.destination), 0x44);
+        }
+    };
+    const auto settle = [&] {
+        forks.settle_state_fork(sequence);
+        const bool settled =
+            !sequence.state.fork_pending && sequence.state.read == sequence.state.write &&
+            forks.state_store->physical_slot(sequence.state.write) == slots.destination;
+        return forks.state_store->release(sequence.state.write) && settled;
+    };
+
+    if (!rings) {
+        fork();
+        expect(!forks.carry_index_rings(sequence) && holds(slots.destination, 0x33, 0),
+               "a Fork without index rings has nothing to carry");
+        expect(settle(), "a Fork without index rings settles after its first execution");
+        return;
+    }
+
+    fork();
+    bool refused = false;
+    try {
+        forks.settle_state_fork(sequence);
+    } catch (const std::logic_error&) { refused = true; }
+    expect(refused && sequence.state.fork_pending,
+           "a Fork whose index rings stayed behind does not settle");
+    expect(forks.carry_index_rings(sequence) && holds(slots.destination, 0x33, 0x22),
+           "the first execution after a Fork finds the source's index rings, and only them");
+    fill(rings_of(slots.destination), 0x55); // that execution's records
+    expect(!forks.carry_index_rings(sequence) && holds(slots.destination, 0x33, 0x55),
+           "a later execution of the same Fork keeps the records the lane appended");
+    expect(holds(slots.source, 0x11, 0x22), "a Fork leaves its source's image alone");
+    expect(settle(), "a Fork settles once its index rings are carried");
+
+    fork();
+    expect(forks.carry_index_rings(sequence), "a new Fork carries its index rings");
+    fill(rings_of(slots.destination), 0x55);
+    forks.copy_state_fork(sequence);
+    expect(holds(slots.destination, 0x11, 0x55),
+           "a Fork closed by a copy keeps the records appended since its rings were carried");
+    expect(settle(), "a Fork closed by a copy settles");
+
+    fork();
+    forks.copy_state_fork(sequence);
+    expect(holds(slots.destination, 0x11, 0x22),
+           "a Fork closed by a copy before any execution copies the whole image");
+    expect(settle(), "a Fork closed by a copy before any execution settles");
 }
 
 void test_kv_store(ninfer::DeviceContext& device) {
@@ -720,6 +929,7 @@ int main() {
     try {
         ninfer::DeviceContext device(0);
         test_state_store(device);
+        for (const bool rings : {false, true}) { test_state_fork(device, rings); }
         test_kv_store(device);
         device.synchronize();
     } catch (const std::exception& error) {

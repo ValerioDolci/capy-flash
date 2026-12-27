@@ -157,7 +157,11 @@ void TextForward<Arena>::hc_block(std::size_t layer, const RankTensors* ple_embe
         hc_mix(st, &Qwen4BlockParameters::ffn_hc, layer); // commits the mixer output too
     }
     if (hc_prefetch != 0) {
-        hc_stage_prefetch(hc_next_hint(layer));
+        if (moe_ffn() && can_branch({})) {
+            next_layer_ = hc_next_hint(layer);
+        } else {
+            hc_stage_prefetch(hc_next_hint(layer));
+        }
         stage_wait_prefetch(layer);
     }
     ffn(layer, st.mixed, st.y[at(st.next)], st.staging_bf16, st.staging_fp32);

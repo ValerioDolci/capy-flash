@@ -216,14 +216,21 @@ bool TextForward<Arena>::can_branch(std::initializer_list<const LinearParameters
 }
 
 template <class Arena>
-cudaStream_t TextForward<Arena>::fork_branch(int r) {
+cudaStream_t TextForward<Arena>::follow_main(int r) {
     const std::size_t i = at(r);
-    if (branched_[i]) { throw std::logic_error("Text forward: rank has an open decode branch"); }
     const ScopedCurrentDevice scope(r_[i].device);
     const cudaStream_t side = tp_.gating->side.dev[i]->stream;
     CUDA_CHECK(cudaEventRecord(tp_.gating->fork[i], s(r)));
     CUDA_CHECK(cudaStreamWaitEvent(side, tp_.gating->fork[i], 0));
-    branched_[i] = true;
+    return side;
+}
+
+template <class Arena>
+cudaStream_t TextForward<Arena>::fork_branch(int r) {
+    const std::size_t i = at(r);
+    if (branched_[i]) { throw std::logic_error("Text forward: rank has an open decode branch"); }
+    const cudaStream_t side = follow_main(r);
+    branched_[i]            = true;
     return side;
 }
 
@@ -257,16 +264,26 @@ void TextForward<Arena>::preload(int r, const LinearParameters& p) {
         const std::size_t count = std::min(rows.size(), ranges.size());
         if (count == 0) { return; }
         for (std::size_t n = 0; n < count; ++n) { ranges[n] = {rows[n].data, rows[n].bytes}; }
-        const std::size_t i = at(r);
-        const ScopedCurrentDevice scope(r_[i].device);
-        const cudaStream_t side = tp_.gating->side.dev[i]->stream;
-        CUDA_CHECK(cudaEventRecord(tp_.gating->fork[i], s(r)));
-        CUDA_CHECK(cudaStreamWaitEvent(side, tp_.gating->fork[i], 0));
+        const ScopedCurrentDevice scope(r_[at(r)].device);
         ops::l2_preload(std::span<const ops::L2PreloadRange>(ranges.data(), count), kPreloadBlocks,
-                        side);
-        preloading_[i] = true;
+                        follow_main(r));
+        preloading_[at(r)] = true;
     } else {
         (void)r, (void)p;
+    }
+}
+
+template <class Arena>
+void TextForward<Arena>::prefetch_next_layer(int r) {
+    if constexpr (kExecute) {
+        const std::size_t i = at(r);
+        if (next_layer_[i].empty()) { return; }
+        const ScopedCurrentDevice scope(r_[i].device);
+        ops::l2_prefetch(next_layer_[i], follow_main(r));
+        next_layer_[i].clear();
+        preloading_[i] = true;
+    } else {
+        (void)r;
     }
 }
 

@@ -4,6 +4,7 @@
   synthetic.py --kind gls-8l       --source ~/models/muse-glimmer-1.5-30b-nvfp4           --out DIR [--seed 1234]
   synthetic.py --kind gls-bad      --source ~/models/muse-glimmer-1.5-30b-nvfp4           --out DIR [--seed 1234]
   synthetic.py --kind gls-8l-draft --source ~/models/muse-glimmer-1.5-30b-nvfp4-assistant --out DIR [--seed 1235]
+  synthetic.py --kind gls-8l-lora                                                         --out DIR [--seed 1236]
 
 gls-8l: the text model with 8 layers (layer_types [s, s, s, f] x 2, globals 3 and 7) at the real widths (H 6656,
 F 19968, 32 / 2 heads of 128, vocabulary 202048), with the real tokenizer.json, tokenizer_config.json,
@@ -24,6 +25,10 @@ gls-8l-draft: the DFlash2 drafter in the format of the real one (dossier/glimmer
 NVFP4 with weight_scale_2 F32 [] and no input_scale, BF16 norms with the weight as scale, qk-norms with weight,
 dynamic-convolution kernels, candidate selector), real config.json with dflash_config.target_layer_ids [1, 2, 4, 5, 7]
 and num_target_layers 8 (fc reads 5 x 6656 columns), hf_quant_config.json copied.
+gls-8l-lora: a PEFT adapter for gls-8l (adapter_config.json, adapter_model.safetensors BF16) and the same adapter
+converted for the engine (gls-8l.lora.ninfer): all eight projections of every layer but 5, which has only q and down, and
+6, which has none. The ranks differ per projection (1 to 64) and the update is about LORA_GAIN times W x. It writes no
+synthetic.json.
 DIR/synthetic.json records kind, seed, knobs, defects and the sha256 of every file.
 """
 
@@ -34,6 +39,8 @@ import hashlib
 import json
 import math
 import shutil
+import sys
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -60,6 +67,20 @@ KNOBS = {
     "conv_proj_gain": 0.3,
     "codebook_std": 0.1,
 }
+
+
+# PEFT module -> rank, output and input features. LORA_GAIN: rms of the adapter's update over that of W x.
+LORA_MODULES = {
+    "self_attn.q_proj": (64, HQ * D, H),
+    "self_attn.k_proj": (4, HKV * D, H),
+    "self_attn.v_proj": (16, HKV * D, H),
+    "self_attn.gate_proj": (3, HQ * D, H),
+    "self_attn.o_proj": (1, H, HQ * D),
+    "mlp.gate_proj": (16, F, H),
+    "mlp.up_proj": (33, F, H),
+    "mlp.down_proj": (8, H, F),
+}
+LORA_ALPHA, LORA_GAIN = 24, 0.5
 
 
 class Gen:
@@ -233,6 +254,35 @@ def draft_tensors(gen, n_layers, n_targets):
     return {1: out}
 
 
+def lora_adapter(gen, layers, out):
+    """Writes the PEFT directory and its conversion."""
+    from safetensors.torch import save_file
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools.convert.glimmer_lora import MUSE_GLIMMER_1_5, convert_adapter
+
+    tensors = {}
+    for layer in range(layers):
+        for module, (r, n, k) in LORA_MODULES.items():
+            if layer == 6 or (layer == 5 and module not in ("self_attn.q_proj", "mlp.down_proj")):
+                continue
+            base = f"base_model.model.{P}layers.{layer}.{module}.lora_"
+            tensors[base + "A.weight"] = bf16(gen.normal((r, k), 1 / math.sqrt(k)))
+            tensors[base + "B.weight"] = bf16(gen.normal((n, r), LORA_GAIN * r / LORA_ALPHA / math.sqrt(r)))
+    cfg = {
+        "peft_type": "LORA",
+        "base_model_name_or_path": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+        "r": 16,
+        "lora_alpha": LORA_ALPHA,
+        "rank_pattern": {m: r for m, (r, _, _) in LORA_MODULES.items() if r != 16},
+        "target_modules": sorted({m.split(".")[1] for m in LORA_MODULES}),
+    }
+    (out / "adapter_config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    save_file(tensors, str(out / "adapter_model.safetensors"), metadata={"format": "pt"})
+    geometry = replace(MUSE_GLIMMER_1_5, num_hidden_layers=layers)
+    convert_adapter(out, out / "gls-8l.lora.ninfer", geometry=geometry)
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -271,11 +321,19 @@ def check_coverage(shards):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--kind", required=True, choices=["gls-8l", "gls-bad", "gls-8l-draft"])
-    p.add_argument("--source", required=True, help="real checkpoint whose config, quant config and tokenizer are used")
+    p.add_argument("--kind", required=True, choices=["gls-8l", "gls-bad", "gls-8l-draft", "gls-8l-lora"])
+    p.add_argument(
+        "--source", help="real checkpoint whose config, quant config and tokenizer are used (not for a LoRA)"
+    )
     p.add_argument("--out", required=True)
-    p.add_argument("--seed", type=int, default=None, help="default 1234 (target), 1235 (drafter)")
+    p.add_argument("--seed", type=int, default=None, help="default 1234 (target), 1235 (drafter), 1236 (LoRA)")
     a = p.parse_args()
+    if a.kind == "gls-8l-lora":
+        Path(a.out).mkdir(parents=True, exist_ok=True)
+        lora_adapter(Gen(a.seed if a.seed is not None else 1236), 8, Path(a.out))
+        return
+    if not a.source:
+        p.error("--source is required for this kind")
     src, out = Path(a.source), Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     seed = a.seed if a.seed is not None else (1235 if a.kind == "gls-8l-draft" else 1234)

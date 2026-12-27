@@ -72,8 +72,9 @@ auto Forward<Arena>::ffn_hint(std::size_t b, std::size_t bytes) const
         ExchangePrefetch& out    = hint[at(r)];
         std::size_t left         = bytes;
         if (p.moe) {
-            // The join waits here for the host's experts: up to half the L2, the latent up
-            // projection first (the GEMM right after the join).
+            // Up to half the L2, the latent up projection first (the GEMM right after the join).
+            // The hint rides on the exchange X2 shares with X1 (pairs_exchange), after the join's
+            // wait for the host's experts; without the pair on X2 alone, before that wait.
             left = std::max(bytes, half_l2_bytes(r_[at(r)].device));
             left -= append_prefetch_prefix(p.moe->up.weight, left, out);
         }

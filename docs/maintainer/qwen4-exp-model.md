@@ -162,7 +162,7 @@ QSA restricts which cached keys each query may see.
 The indexer computes `index_qk_proj(x)`, giving `[heads·dim | dim]` (`[4·128 | 128]` in
 Flash-Next): the query heads and one raw key. The engine implements 1 to 16 heads of 128 or 256
 (the official Qwen4 configuration defaults are 16 × 256 dense and 4 × 256 MoE).
-- **Raw key:** cached per token (a new KV-like plane), with no norm and no RoPE.
+- **Raw key:** one per token, with no norm and no RoPE, kept until its block of 4 is complete.
 - **Query heads:** offset-RMSNorm, then RoPE on their first 64 dimensions at the query position.
 
 For a query that sees cache indices `[0, n)`:
@@ -257,8 +257,8 @@ themselves. The Flash-Next recipes store the tower Q8, the merger output include
 Per sequence, State holds:
 - GDN conv and recurrent state (as Qwen3.5);
 - PLE conv history (9 × 10240) and n-gram token history (2);
-- attention K/V plus one raw indexer key per token for each of the 12 attention layers and the
-  MTP layer;
+- attention K/V plus the indexer's pooled block keys for each of the 12 attention layers and the
+  MTP layer, and the raw indexer keys of the last 32 positions;
 - the wide continuation hidden (10240).
 
 ## Artifact and loading
@@ -391,12 +391,18 @@ Program-owned inputs and taps in `execution/forward_runtime.h`), entry points in
   low rank 256 (one Down CTA per lane, Up+mix over K = 256); and the **general** route for longer
   calls and every other H (multiple of 8) and rank, BF16 or Q8 (Q8 only at the registered Linear
   shapes; NVFP4 mixers only at H = 2560).
-- **QSA**: `qsa_append` (K/V plus the index records and pooled block keys), `qsa_select`,
+- **QSA**: `qsa_append` (K/V, the pooled block keys and the record rings), `qsa_select`,
   `qsa_attention` for every call, also below the dense-equivalent extent (the selection is then all
-  visible keys). The two index planes of every attention layer live in the Main KV page pool after
-  the K/V planes (`DecoderStateSpec::qsa_index_dim`: raw keys and positions, `dim + 8` BF16 words
-  per token, and pooled block keys, `dim / 4`; 336 B per token and layer at 128, 656 B at 256), so
-  paging, prefix reuse and host tiers move them with the K/V bytes.
+  visible keys). The block keys of every attention layer live in the Main KV page pool after the K/V
+  planes (`DecoderStateSpec::qsa_index_dim`: `dim / 4` BF16 words per token, 64 B per token and layer
+  at 128, 128 B at 256), so paging, prefix reuse and host tiers move them with the K/V bytes. The raw
+  keys and positions, which only a block still open needs, are StateImage state: per layer a ring of
+  the last `kQsaRecordRing` = 32 positions (`IndexRingStateSpec`; `dim + 8` BF16 words per position,
+  8,704 B per layer at 128). A round appends at most 18 positions from the first one its sequence can
+  resume at with an open block (`startup.cpp` checks it against the round widths), so the ring still
+  holds the records of the open block at every committed frontier. Rounds write the ring in place:
+  the first execution after a fork starts with a copy of the source's rings into the destination
+  (`ContextStore::carry_index_rings`).
 - **GDN**: Linear projection, `causal_conv1d_silu_split` (Prefill) or `gdn_projected_conv_snapshot`
   (decode), `gated_delta_net[_batch_update]`, `gated_rmsnorm_sigmoid` (`gated_rmsnorm` for a
   `silu` output gate).
@@ -543,7 +549,7 @@ Program-owned inputs and taps in `execution/forward_runtime.h`), entry points in
   [tensor-parallel §13](tensor-parallel.md#13-qwen4exp-qwen38-flash-next-at-tp-2)): both ranks run
   the same schedule in lockstep on their own copy of the wide residual (hyper-connection mixers,
   router, indexer and PLE replicated, deterministic kernels, so both ranks route every token alike);
-  each rank runs its QSA heads (12 query + 1 KV, its own KV and index planes) and GDN heads (8 key
+  each rank runs its QSA heads (12 query + 1 KV, its own KV, block keys and rings) and GDN heads (8 key
   + 24 value, its own state), the routed experts of its ID parity (its own backend instance; with the
   offload backend one expert cache spans both GPUs, partitioned by ID parity: each rank runs the
   experts resident in its own slots, rank 0 publishes to the CPU every routed expert resident on
@@ -554,7 +560,9 @@ Program-owned inputs and taps in `execution/forward_runtime.h`), entry points in
   for the projections: the shared expert beside the routed ones, the GDN gating beside the
   convolution, the QSA indexer and its selection beside the QKV path), and in GDN blocks the side stream
   then reads the output projection's weights into L2 (`TextForward::preload`), DRAM the recurrence
-  leaves idle. Two exchanges per block:
+  leaves idle. Behind the routed experts the side stream prefetches the next layer's HC mixer and
+  mixer input (`TextForward::prefetch_next_layer`), ahead of the exchange that would otherwise carry
+  that hint. Two exchanges per block:
   the mixer output (row-parallel projection, BF16 all-reduce) and the MoE (`allreduce_sum_f32`,
   rounded to BF16 once). The output head is split by vocabulary and gathered to rank 0, which
   samples. Rank 1's PLE rows come from rank 0's host gather (uploaded to both), its PLE
@@ -569,17 +577,18 @@ Program-owned inputs and taps in `execution/forward_runtime.h`), entry points in
   checkpoints.
 - **MTP** (`TextForward::run_mtp`, round schedule `program/speculative/mtp.cpp`): the stem over
   the target's wide residual and the shifted token, one QSA block over the MTP KV cache (layer 0,
-  its own index planes) with the MTP experts, the MTP output mixer and the Text output head. Prompt
-  chunks append every column's K/V and index records (stem + attention mixer + `qsa_append` only);
+  its own block keys and ring) with the MTP experts, the MTP output mixer and the Text output head. Prompt
+  chunks append every column's K/V and index keys (stem + attention mixer + `qsa_append` only);
   the last prompt column runs the layer and drafts K tokens autoregressively. A round verifies the
   window `[anchor, d1..dK]` (K+1 columns per lane) through the Text forward in record mode: GDN
   writes ReplaySSM records (`gdn_projected_conv_record`, `gated_delta_net_replay_record`), PLE
-  copies its convolution inputs to `ForwardRuntime::ple_record`, QSA appends K/V and index records in
+  copies its convolution inputs to `ForwardRuntime::ple_record`, QSA appends K/V and index keys in
   place. Acceptance is tp2's (`speculative_accept_greedy_drafts`: greedy prefix match, or rejection
   sampling against the one-hot draft at temperature > 0). The commit folds the accepted prefix:
   `gdn_replay_fold` over the 36 GDN layers and `ple_conv_advance` of the recorded PLE inputs
   (`ProgramImpl::fold_qwen4_ple`); QSA needs no rollback: rejected positions are re-appended in
-  position order by the next round, which re-publishes any pooled block key they had completed. The
+  position order by the next round, which re-publishes any pooled block key they had completed from
+  the raw keys it appends and those the ring still holds. The
   PLE n-gram rows of the window's columns are gathered on the host before the launch (the drafts
   are known from the previous round's egress). The MTP experts run through the Text backend as
   one more layer (`num_hidden_layers`): with the offload backend they have their own cache layer
@@ -642,8 +651,8 @@ consumes (`close()` routes the closing projection to `y` instead of the residual
 
 **Dense gated attention** (`dense_attention`): q|k|gate|v projection, q/k RMSNorm, RoPE (tp 2: the
 fused norm+RoPE Op), causal attention over the paged KV with the call's envelope
-(`ForwardColumns::envelope`), sigmoid output gate, closing projection. Without QSA the KV cache has no
-index planes.
+(`ForwardColumns::envelope`), sigmoid output gate, closing projection. Without QSA there are no block
+keys and no record rings.
 
 **Fused routes** (`Qwen4FusedRoutes`, `Prepare::qwen4_routes`): resolved once when the Parameters
 are prepared, by asking each fused Op's `*_registered` query for the rank's actual parent format

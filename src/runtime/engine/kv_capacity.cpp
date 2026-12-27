@@ -83,11 +83,14 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
         capacity_budget =
             available_runtime_bytes > headroom ? available_runtime_bytes - headroom : 0;
         break;
-    case KvCapacityMode::Automatic:
-        headroom = std::max(headroom, policy.automatic_headroom_bytes);
+    case KvCapacityMode::Automatic: {
+        // The refusals name the one that counts.
+        const bool margin = headroom > policy.automatic_headroom_bytes;
+        headroom          = std::max(headroom, policy.automatic_headroom_bytes);
         if (available_runtime_bytes < headroom) {
             throw std::invalid_argument(
-                "automatic KV headroom requires " + std::to_string(headroom) + " bytes, but only " +
+                std::string(margin ? "startup margin" : "automatic KV headroom") + " requires " +
+                std::to_string(headroom) + " bytes, but only " +
                 std::to_string(available_runtime_bytes) + " bytes are available after weights");
         }
         capacity_budget -= headroom;
@@ -99,8 +102,8 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
                 "automatic KV capacity requires " + std::to_string(required_total) +
                 " bytes total (" + std::to_string(curve.minimum_device_reservation_bytes) +
                 " bytes minimum Engine runtime reservation + " + std::to_string(headroom) +
-                " bytes automatic headroom), but only " + std::to_string(available_runtime_bytes) +
-                " bytes are available after weights");
+                (margin ? " bytes startup margin" : " bytes automatic headroom") + "), but only " +
+                std::to_string(available_runtime_bytes) + " bytes are available after weights");
         }
         if (curve.minimum_main_page_groups < curve.maximum_main_page_groups) {
             const std::size_t additional =
@@ -112,6 +115,7 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
                 std::min<std::uint64_t>(candidate, curve.maximum_main_page_groups));
         }
         break;
+    }
     default:
         throw std::invalid_argument("unknown KV capacity policy");
     }

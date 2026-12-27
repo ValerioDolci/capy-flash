@@ -298,6 +298,7 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
             dflash2_candidates_split(
                 {hidden, hidden},
                 {&head, tp->parameters->proposal ? &*tp->parameters->proposal : nullptr}, true,
+                dimension(state.execution.parameters.model.resources().public_token_count),
                 ids_flat, scores, {&work, tp->work}, *tp->execution, *tp->events);
         } else if (head.token_ids) {
             ops::linear_topk(hidden, head.head.weight, *head.token_ids, ids_flat, scores, work,

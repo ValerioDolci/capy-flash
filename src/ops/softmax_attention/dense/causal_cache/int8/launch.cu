@@ -59,7 +59,7 @@ void int8_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               Tensor& out, cudaStream_t stream) {
     const auto plan =
         make_int8_kv_causal_plan(q.ne[1], q.ne[2], q.ne[3], envelope, causal_attention_sm_count());
-    if (plan.family != Int8KvFamily::Grouped) {
+    if (plan.family == Int8KvFamily::ParallelGrouped || plan.family == Int8KvFamily::Tiled) {
         kv_cache_append_batch_launch(k, v, positions, valid, rows, cache, stream);
         const auto p = make_causal_operands(q, positions, out, scale, envelope.max_visible_keys);
         const auto view =

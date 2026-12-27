@@ -12,6 +12,8 @@
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/peer_mailbox.h"
+#include "ninfer/ops/residual_add.h"
+#include "ninfer/ops/silu_mul.h"
 #include "ninfer/ops/swiglu_linear.h"
 #include "ninfer/ops/tp2/linear.h"
 
@@ -116,22 +118,47 @@ void Forward<Arena>::linear(int r, const Tensor& x, const LinearParameters& p,
 }
 
 template <class Arena>
+void Forward<Arena>::lora_add(int r, const Tensor& x, const LoraParameters& p, Tensor& out) {
+    if (!p.present()) { return; }
+    auto scope = work(r).scope();
+    Tensor u   = work(r).alloc(DType::BF16, {p.a.weight.n, T_});
+    Tensor d   = work(r).alloc(DType::BF16, {p.b.weight.n, T_});
+    linear(r, x, p.a, p.a.policy, u);
+    linear(r, u, p.b, p.b.policy, d);
+    if constexpr (kExecute) { ops::residual_add(d, out, s(r)); }
+}
+
+template <class Arena>
 void Forward<Arena>::row_parallel(const RankTensors& x, std::array<const LinearParameters*, 2> w,
-                                  ops::LinearPolicy policy, RankTensors& y) {
+                                  ops::LinearPolicy policy,
+                                  std::array<const LoraParameters*, 2> lora, RankTensors& y) {
     if (width_ == 1) {
         linear(0, x[0], *w[0], policy, y[0]);
+        lora_add(0, x[0], *lora[0], y[0]);
         return;
     }
+    const auto partials = [&] {
+        each([&](int r) {
+            linear(r, x[at(r)], *w[at(r)], policy, y[at(r)]);
+            lora_add(r, x[at(r)], *lora[at(r)], y[at(r)]);
+        });
+    };
     if (slice_ != nullptr) {
         // The partials of linear_row_parallel, then only the first phase of its all-reduce, on
         // the slice's lane and staging columns: the same bits once the slice's next block has
         // received it and formed the sum in its residual step.
-        each([&](int r) { linear(r, x[at(r)], *w[at(r)], policy, y[at(r)]); });
+        partials();
         close_slice(y);
         return;
     }
     const auto held = scopes();
     auto staging    = alloc(DType::BF16, {hidden(), T_});
+    if (lora[0]->present()) {
+        // linear_row_parallel's steps with the adapter between them.
+        partials();
+        if constexpr (kExecute) { ops::allreduce_sum(y, staging, *tp_.execution, *tp_.events); }
+        return;
+    }
     if constexpr (kExecute) {
         ops::linear_row_parallel(x, {w[0]->weight, w[1]->weight}, y, staging, policy,
                                  {&work(0), &work(1)}, *tp_.execution, *tp_.events);
@@ -143,7 +170,9 @@ void Forward<Arena>::row_parallel(const RankTensors& x, std::array<const LinearP
 template <class Arena>
 void Forward<Arena>::row_parallel_swiglu(const RankTensors& gate_up,
                                          std::array<const LinearParameters*, 2> w,
-                                         ops::LinearPolicy policy, RankTensors& y) {
+                                         ops::LinearPolicy policy,
+                                         std::array<const LoraParameters*, 2> lora,
+                                         RankTensors& y) {
     // row_parallel()'s steps with every rank's partial from swiglu_linear.
     const auto partials = [&] {
         each([&](int r) {
@@ -156,6 +185,15 @@ void Forward<Arena>::row_parallel_swiglu(const RankTensors& gate_up,
                             std::max(bounds_.max_tokens, bounds_.max_rows)),
                         r);
             }
+            if (!lora[at(r)]->present()) { return; }
+            const std::int32_t F = weight.k;
+            auto scope           = work(r).scope();
+            Tensor u             = work(r).alloc(DType::BF16, {F, T_});
+            if constexpr (kExecute) {
+                const Tensor& G = gate_up[at(r)];
+                ops::silu_mul(G.slice(0, 0, F), G.slice(0, F, F), u, s(r));
+            }
+            lora_add(r, u, *lora[at(r)], y[at(r)]);
         });
     };
     if (width_ == 1) {

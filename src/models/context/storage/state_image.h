@@ -34,14 +34,24 @@ struct PleStateSpec {
     std::int32_t rows    = 0;
 };
 
+// Raw index records of the sequence's last `positions` positions, which its open block still needs
+// (ops::QsaRecordRings): per QSA layer one BF16 [words, positions] ring per slot.
+struct IndexRingStateSpec {
+    std::uint32_t layers   = 0;
+    std::int32_t words     = 0;
+    std::int32_t positions = 0;
+};
+
 // The continuation state of one sequence: the recurrent and convolution state of its
 // linear-attention layers (GDN or GDP) and the carried hidden, BF16 [hidden] of the last executed
-// column; optionally a drafter's local K/V rings and the PLE convolution history.
+// column; optionally a drafter's local K/V rings, the PLE convolution history and the index record
+// rings.
 struct StateImageSpec {
     LinearAttentionStatePoolSpec linear;
     std::int32_t hidden = 0;
     std::optional<DFlashLocalStateSpec> dflash_local;
     std::optional<PleStateSpec> ple;
+    std::optional<IndexRingStateSpec> index_rings;
 };
 
 struct StateImageHostLayout {
@@ -56,6 +66,7 @@ struct StateImageHostLayout {
     std::size_t dflash_local_layer_bytes = 0;
     std::optional<LayoutRegion> ple;
     std::size_t ple_layer_bytes = 0;
+    std::optional<LayoutRegion> index_rings; // every layer's ring, as on the device
     // At tp 2 a Host image holds rank 1's own image (its layout, its half of the linear-attention
     // heads) at peer_offset, after rank 0's; image_bytes covers both. Zero without a mirror.
     std::size_t peer_offset = 0;
@@ -69,6 +80,8 @@ struct StateImageDeviceLayout {
     std::optional<CyclicKVCacheLayout> dflash_local;
     // BF16 [rows, slots, layers]: layer l is the contiguous [rows, slots] states operand.
     std::optional<TensorRegion> ple;
+    // BF16 [words, positions, layers, slots]: a slot's rings are contiguous (one copy).
+    std::optional<TensorRegion> index_rings;
     StateImageHostLayout host;
 };
 
@@ -179,6 +192,12 @@ public:
         return ple_ ? static_cast<std::uint32_t>(ple_->ne[2]) : 0U;
     }
 
+    // Index record rings of every slot, BF16 [words, positions, layers, slots]; empty without an
+    // index ring spec.
+    [[nodiscard]] Tensor index_rings() const noexcept {
+        return index_rings_ ? *index_rings_ : Tensor{};
+    }
+
     [[nodiscard]] const StateImageHostLayout& host_layout() const noexcept { return host_layout_; }
 
     // Tensor-parallel rank 1's replica of this pool. Every zero_slot/zero_all/copy_slot issued
@@ -193,9 +212,13 @@ public:
 
     void zero_slot(std::int32_t slot, cudaStream_t stream = nullptr);
     void zero_all(cudaStream_t stream = nullptr);
-    void copy_slot(std::int32_t source, std::int32_t destination, cudaStream_t stream = nullptr);
+    // The whole image; with `index_rings` false the destination keeps its own rings.
+    void copy_slot(std::int32_t source, std::int32_t destination, cudaStream_t stream = nullptr,
+                   bool index_rings = true);
     void copy_dflash_local(std::int32_t source, std::int32_t destination,
                            cudaStream_t stream = nullptr);
+    void copy_index_rings(std::int32_t source, std::int32_t destination,
+                          cudaStream_t stream = nullptr);
     void copy_to_host(std::int32_t source, HostStateImageView destination,
                       cudaStream_t stream = nullptr) const;
     void copy_from_host(HostStateImageConstView source, std::int32_t destination,
@@ -205,7 +228,10 @@ private:
     void validate_host_layout(const StateImageHostLayout* layout, const std::byte* data) const;
     void zero_slot_local(std::int32_t slot, cudaStream_t stream);
     void zero_all_local(cudaStream_t stream);
-    void copy_slot_local(std::int32_t source, std::int32_t destination, cudaStream_t stream);
+    void copy_slot_local(std::int32_t source, std::int32_t destination, cudaStream_t stream,
+                         bool index_rings);
+    void copy_index_rings_local(std::int32_t source, std::int32_t destination, cudaStream_t stream);
+    [[nodiscard]] Tensor index_rings_slot(std::int32_t slot) const;
     void copy_to_host_local(std::int32_t source, std::byte* destination, cudaStream_t stream) const;
     void copy_from_host_local(const std::byte* source, std::int32_t destination,
                               cudaStream_t stream);
@@ -214,6 +240,7 @@ private:
     Tensor continuation_hidden_;
     std::optional<CyclicKVCache> dflash_local_;
     std::optional<Tensor> ple_;
+    std::optional<Tensor> index_rings_;
     StateImageHostLayout host_layout_;
     StateImageDevicePool* mirror_               = nullptr;
     int mirror_device_                          = -1;

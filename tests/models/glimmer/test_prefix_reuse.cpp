@@ -34,9 +34,11 @@
 //   (ix)   two requests continue the same conversation at once: one resumes it, both generate them
 //   (x)    also from the block while the other lanes write
 //
+// With --lora FILE the model carries that adapter (tools/convert/glimmer_lora.py).
+//
 // Usage: ninfer_glimmer_prefix_reuse_test --artifact X.ninfer [--tp 2] [--prefill-chunk N]
 // [--draft-tokens K] (K > 0: with the artifact's DFlash2 drafter) [--lanes N] [--part shared] (only
-// (x)). Without --artifact it skips (77).
+// (x)) [--kv bf16|k8v4] (the storage of the global pages). Without --artifact it skips (77).
 
 #include "ninfer/engine.h"
 
@@ -510,16 +512,19 @@ void shared_block(Engine& engine, std::uint32_t lanes) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string artifact;
+    std::string artifact, lora;
     int tp                      = 2;
     std::uint32_t prefill_chunk = 1024;
     std::uint32_t draft_tokens  = 0;
     std::uint32_t lanes         = 1;
     bool only_shared            = false;
+    auto kv                     = KvCacheStorage::BFloat16;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string_view option = argv[i];
         if (option == "--artifact") {
             artifact = argv[i + 1];
+        } else if (option == "--lora") {
+            lora = argv[i + 1];
         } else if (option == "--tp") {
             tp = std::atoi(argv[i + 1]);
         } else if (option == "--prefill-chunk") {
@@ -530,6 +535,8 @@ int main(int argc, char** argv) {
             lanes = static_cast<std::uint32_t>(std::atoi(argv[i + 1]));
         } else if (option == "--part") {
             only_shared = std::string_view(argv[i + 1]) == "shared";
+        } else if (option == "--kv") {
+            if (std::string_view(argv[i + 1]) == "k8v4") { kv = KvCacheStorage::Fp8KeyNvfp4Value; }
         }
     }
     if (artifact.empty()) {
@@ -538,12 +545,14 @@ int main(int argc, char** argv) {
     }
     EngineOptions options;
     options.artifact_path   = artifact;
+    options.lora.path       = lora;
     options.tp              = tp;
     options.devices         = tp == 2 ? std::vector<int>{0, 1} : std::vector<int>{0};
     options.max_context     = 4096;
     options.kv_capacity     = KvCapacityPolicy::explicit_capacity(4096);
     options.max_concurrency = lanes;
     options.prefill_chunk   = prefill_chunk;
+    options.kv_cache        = kv;
     if (draft_tokens > 0) {
         options.speculative.backend      = SpeculativeBackend::DFlash2;
         options.speculative.draft_tokens = draft_tokens;

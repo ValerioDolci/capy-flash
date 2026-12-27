@@ -92,6 +92,8 @@ void Forward<Arena>::run(const RankTensors& ids, const ForwardColumns& columns,
                         : std::uint32_t(columns.first_position + columns.width);
         min_keys_ =
             columns.max_visible_keys != 0 ? std::max(1U, columns.min_visible_keys) : max_keys_;
+        route_tokens_ = columns.route_tokens != 0 ? columns.route_tokens
+                                                  : std::uint32_t(columns.width / columns.rows);
     } else {
         T_        = bounds_.max_tokens;
         B_        = 1;

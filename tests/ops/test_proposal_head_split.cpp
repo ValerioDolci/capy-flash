@@ -10,7 +10,9 @@
 //   2. the selected row equals argmax() over the whole head's logits, eagerly (staged copies) and
 //      in a replayed two-device graph through the mailbox;
 //   3. the selection on planted logits: equal maxima across and inside the halves, the maximum in
-//      either half, all -inf, and a NaN in row 0, at a tiled (65536) and a one-tile (300) block.
+//      either half, all -inf, and a NaN in row 0, at a tiled (65536) and a one-tile (300) block;
+//   4. candidates that are no digits, as an exchange that timed out may leave them, select a row
+//      of the vocabulary.
 //
 // The patterned Q4 fixture repeats a few hundred row classes, so the whole head's maximum recurs in
 // both halves and case 2 exercises the tie across the halves (rank 0 wins every column); rank 1
@@ -177,6 +179,31 @@ std::vector<int> reference_argmax(const ExecutionContext& ec, const Tensor& logi
     ops::argmax(logits, out_t, valid_rows, ec.dev[0]->stream);
     cuda_check(cudaStreamSynchronize(ec.dev[0]->stream), "cudaStreamSynchronize");
     return from_device<int>(out.data(), static_cast<std::size_t>(columns));
+}
+
+int run_no_digits(const ExecutionContext& ec) {
+    constexpr std::int32_t kRowsPerRank = 300;
+    // BF16 1.7e38, NaN, -inf, 512, -2.
+    constexpr std::array<std::uint16_t, 5> kValues{0x7f00, 0x7fc1, 0xff80, 0x4400, 0xc000};
+    const auto columns = static_cast<std::int32_t>(kValues.size());
+    SplitBuffers b(ec, columns);
+    std::vector<std::uint16_t> host;
+    for (const std::uint16_t value : kValues) {
+        host.insert(host.end(), static_cast<std::size_t>(ops::kArgmaxSplitCandidateRows), value);
+    }
+    b.candidates[0]->copy_from_host(host.data(), host.size() * sizeof(std::uint16_t));
+    retire_staging(ec);
+    set_device(ec, 0);
+    ops::argmax_split_select(b.candidates_t[0], kRowsPerRank, b.selected_t, ec.dev[0]->stream);
+    synchronize_both(ec);
+    int failures = 0;
+    for (const int row : selected_rows(ec, b, columns)) {
+        if (row < 0 || row >= 2 * kRowsPerRank) {
+            std::cerr << "proposal head split, no digits: row " << row << '\n';
+            ++failures;
+        }
+    }
+    return failures + b.verify_guards(ec, "no digits");
 }
 
 int run_head(const ExecutionContext& ec, ops::PeerMailbox& mailbox) {
@@ -377,6 +404,7 @@ int main() {
         ops::PeerMailbox mailbox(ec, 4096);
         failures += run_planted(ec, mailbox, kHalf);
         failures += run_planted(ec, mailbox, 300);
+        failures += run_no_digits(ec);
         failures += run_head(ec, mailbox);
     } catch (const std::exception& error) {
         std::cerr << "proposal head split: " << error.what() << '\n';

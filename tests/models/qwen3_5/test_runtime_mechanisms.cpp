@@ -148,32 +148,33 @@ void test_decoder_layout() {
                k8v4.mtp_kv->payload_bytes() == (k8_vector_bytes + v4_vector_bytes) * mtp_vectors,
            "K8V4 Text/MTP asymmetric physical payload bytes");
 
-    // Qwen4Exp: two QSA index planes per attention layer follow all K/V planes, so the K/V plane
-    // ordinals of the layers are unchanged.
-    // At indexer dimension 128 (Flash-Next) and 256 (the Qwen4 defaults): records [dim+8,64,1,p]
-    // and block keys [dim/4,64,1,p], 336 and 656 B per token per attention layer.
-    for (const auto& [dim, token_bytes] : {std::pair{128, 336ULL}, std::pair{256, 656ULL}}) {
+    // Qwen4Exp: one plane of QSA block keys per attention layer follows all K/V planes, so the K/V
+    // plane ordinals of the layers are unchanged. The raw index records are not in the pages: they
+    // are StateImage state (test_state_image.cpp). At indexer dimension 128 (Flash-Next) and 256
+    // (the Qwen4 defaults) the block keys [dim/4,64,1,p] are 64 and 128 B per token per layer.
+    for (const auto& [dim, token_bytes] : {std::pair{128, 64ULL}, std::pair{256, 128ULL}}) {
         q36::DecoderStateSpec qsa_spec = decoder_spec(ninfer::KvCacheStorage::Fp8E4M3Row256, true);
         qsa_spec.qsa_index_dim         = dim;
         ninfer::LayoutBuilder qsa_builder;
         const q36::DecoderStateLayout qsa = q36::plan_decoder_state(qsa_builder, qsa_spec);
         (void)qsa_builder.finish(256);
         const auto& qp = qsa.text_kv.pages.planes;
-        expect(qsa.text_kv.qsa_index && qp.size() == 12 && qsa.mtp_kv && qsa.mtp_kv->qsa_index &&
-                   qsa.mtp_kv->pages.planes.size() == 6,
-               "QSA index planes: two per attention layer, Text and MTP");
+        expect(qsa.text_kv.qsa_index && qp.size() == 10 && qsa.mtp_kv && qsa.mtp_kv->qsa_index &&
+                   qsa.mtp_kv->pages.planes.size() == 5,
+               "QSA index: one plane per attention layer, Text and MTP");
         for (std::size_t plane = 0; plane < 8; ++plane) {
             expect(qp[plane].geometry == fp8.text_kv.pages.planes[plane].geometry,
-                   "QSA index planes keep the K/V plane ordinals");
+                   "the QSA index keeps the K/V plane ordinals");
         }
-        expect(qp[8].geometry.dtype == ninfer::DType::BF16 &&
-                   qp[8].geometry.leading_extent == dim + 8 && qp[8].geometry.head_extent == 1 &&
-                   qp[9].geometry.dtype == ninfer::DType::BF16 &&
-                   qp[9].geometry.leading_extent == dim / 4 && qp[9].geometry.head_extent == 1,
-               "QSA index records [dim+8,64,1,pages] and block keys [dim/4,64,1,pages]");
+        for (std::size_t plane = 8; plane < 10; ++plane) {
+            expect(qp[plane].geometry.dtype == ninfer::DType::BF16 &&
+                       qp[plane].geometry.leading_extent == dim / 4 &&
+                       qp[plane].geometry.head_extent == 1,
+                   "QSA block keys [dim/4,64,1,pages]");
+        }
         expect(qsa.text_kv.payload_bytes() ==
                    fp8.text_kv.payload_bytes() + 2ULL * 5ULL * 64ULL * token_bytes,
-               "QSA index planes add 336 B (dim 128) or 656 B (dim 256) per token per attention "
+               "QSA block keys add 64 B (dim 128) or 128 B (dim 256) per token per attention "
                "layer");
     }
 }

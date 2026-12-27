@@ -153,6 +153,7 @@ void TextForward<Arena>::moe_combine(std::size_t layer, const RankTensors& x, Mo
             }
             routed_experts(r, layer)->run(layer_index, expert_bank(r, layer), x[i], b.ids[i],
                                           b.weights[i], b.partial[i], work(r), s(r));
+            if (pipe == nullptr) { prefetch_next_layer(r); }
             if (width_ == 1) {
                 ops::moe_combine_shared(b.partial[i], b.gate[i], b.shared[i], y[i], s(r));
             } else if (pipe != nullptr) {

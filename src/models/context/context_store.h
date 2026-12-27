@@ -928,6 +928,15 @@ protected:
                              std::vector<HostKVPageReplicaRelease>* released_host_pages) const;
     void refresh_state_views(SequenceState& sequence);
     void reserve_state_entitlement(SequenceState& sequence, std::uint32_t slots);
+    // The first execution after a Fork reads `read` and writes the whole of `write`, except the
+    // index record rings (StateImageSpec::index_rings), which it appends to in place. Copies them
+    // to `write` on every rank, once per Fork; returns whether it enqueued the copies. Call before
+    // each execution of the lane; settle_state_fork refuses a Fork whose rings stayed behind.
+    bool carry_index_rings(SequenceState& sequence);
+    // Fills the destination of a pending Fork no execution will write: the whole of `read`, except
+    // rings already carried, which hold what the lane appended since (an exact hit's MTP bridge).
+    // The caller waits for the copies, then settles the Fork.
+    void copy_state_fork(SequenceState& sequence);
     void settle_state_fork(SequenceState& sequence);
     [[nodiscard]] PhysicalResources
     release_checkpoint_reference(StateImageHandle checkpoint) noexcept;

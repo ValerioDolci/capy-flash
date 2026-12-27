@@ -50,17 +50,24 @@ void require_storage(const PagedKVBatchLayerView& kv, const char* op) {
 }
 
 void require_index(const QsaIndexPlanes& index, const QsaGeometry& g, const char* op) {
-    require(index.records.dtype == DType::BF16 && index.records.data != nullptr &&
-                index.records.ne[0] == qsa_index_record_words(g.index_dim) &&
-                index.records.ne[1] == kPagedKVPageSize && index.records.ne[2] == 1,
-            op, "index records must be BF16 [index_dim+8,64,1,pages]");
     require(index.block_keys.dtype == DType::BF16 && index.block_keys.data != nullptr &&
                 index.block_keys.ne[0] == qsa_block_key_words(g.index_dim) &&
-                index.block_keys.ne[1] == kPagedKVPageSize && index.block_keys.ne[2] == 1 &&
-                index.block_keys.ne[3] == index.records.ne[3],
-            op, "block keys must be BF16 [index_dim/4,64,1,pages] over the record pages");
+                index.block_keys.ne[1] == kPagedKVPageSize && index.block_keys.ne[2] == 1,
+            op, "block keys must be BF16 [index_dim/4,64,1,pages]");
     require(index.block_tables.dtype == DType::I32 && index.block_tables.data != nullptr, op,
             "index block tables must be I32");
+}
+
+void require_rings(const QsaRecordRings& rings, const QsaGeometry& g, std::int64_t lanes,
+                   const char* op) {
+    const Tensor& records = rings.records;
+    require(records.dtype == DType::BF16 && records.data != nullptr &&
+                records.ne[0] == qsa_index_record_words(g.index_dim) &&
+                records.ne[1] == kQsaRecordRing && records.ne[2] == 1 &&
+                records.slice(3, 0, 1).is_contiguous(),
+            op, "record rings must be BF16 [index_dim+8,32,1,rings], each ring contiguous");
+    require_optional_lanes(rings.slots, lanes, op, "ring slots");
+    require(rings.slots.data != nullptr || records.ne[3] >= lanes, op, "one record ring per lane");
 }
 
 void require_positions(const Tensor& rope_positions, std::int64_t tokens, const char* op) {
@@ -129,9 +136,10 @@ void require_append_kv(const Tensor& k, const Tensor& v, const Tensor& cache_pos
 void require_append_index(const Tensor& index_keys, const Tensor& rope_positions,
                           const Tensor& cache_positions, const Tensor& key_norm,
                           const QsaGeometry& geometry, const QsaIndexPlanes& index,
-                          const char* op) {
+                          const QsaRecordRings& rings, const char* op) {
     require_index_geometry(geometry, op);
     require_index(index, geometry, op);
+    require_rings(rings, geometry, cache_positions.ne[1], op);
     const std::int64_t tokens = cache_positions.numel();
     require_dense(index_keys, DType::BF16, op, "index keys");
     require(index_keys.numel() == tokens * geometry.index_dim, op,
@@ -147,14 +155,14 @@ void qsa_append(const Tensor& k, const Tensor& v, const Tensor& index_keys,
                 const Tensor& rope_positions, const Tensor& cache_positions,
                 const Tensor& valid_columns, const Tensor& table_rows, const Tensor& key_norm,
                 const QsaGeometry& geometry, const PagedKVBatchLayerView& kv,
-                const QsaIndexPlanes& index, cudaStream_t stream) {
+                const QsaIndexPlanes& index, const QsaRecordRings& rings, cudaStream_t stream) {
     constexpr const char* op = "qsa_append";
     require_append_columns(cache_positions, valid_columns, table_rows, op);
     require_append_kv(k, v, cache_positions, kv, op);
     require_append_index(index_keys, rope_positions, cache_positions, key_norm, geometry, index,
-                         op);
+                         rings, op);
     detail::qsa_append_launch(k, v, index_keys, rope_positions, cache_positions, valid_columns,
-                              table_rows, key_norm, geometry, kv, index, stream);
+                              table_rows, key_norm, geometry, kv, index, rings, stream);
 }
 
 void qsa_append_kv(const Tensor& k, const Tensor& v, const Tensor& cache_positions,
@@ -169,13 +177,14 @@ void qsa_append_kv(const Tensor& k, const Tensor& v, const Tensor& cache_positio
 void qsa_append_index(const Tensor& index_keys, const Tensor& rope_positions,
                       const Tensor& cache_positions, const Tensor& valid_columns,
                       const Tensor& table_rows, const Tensor& key_norm, const QsaGeometry& geometry,
-                      const QsaIndexPlanes& index, cudaStream_t stream) {
+                      const QsaIndexPlanes& index, const QsaRecordRings& rings,
+                      cudaStream_t stream) {
     constexpr const char* op = "qsa_append_index";
     require_append_columns(cache_positions, valid_columns, table_rows, op);
     require_append_index(index_keys, rope_positions, cache_positions, key_norm, geometry, index,
-                         op);
+                         rings, op);
     detail::qsa_append_index_launch(index_keys, rope_positions, cache_positions, valid_columns,
-                                    table_rows, key_norm, geometry, index, stream);
+                                    table_rows, key_norm, geometry, index, rings, stream);
 }
 
 std::size_t qsa_select_workspace_bytes(const QsaGeometry& geometry, std::uint32_t max_visible_keys,

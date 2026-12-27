@@ -34,11 +34,14 @@ namespace ninfer::ops {
  */
 inline constexpr std::int32_t kQsaMaxIndexHeads = 16;
 
-/** Index record per cached token: `index_dim` raw BF16 key words, three I32 positions, two pad
+/** Raw index record of a token: `index_dim` raw BF16 key words, three I32 positions, two pad
  * words (136 words at 128, 264 at 256). */
 [[nodiscard]] constexpr std::int32_t qsa_index_record_words(std::int32_t index_dim) noexcept {
     return index_dim + 8;
 }
+
+/** Positions of a sequence's record ring (QsaRecordRings). */
+inline constexpr std::int32_t kQsaRecordRing = 32;
 
 /** Pooled block-key plane: each of a block's `ratio`=4 token slots holds `index_dim`/4 of its
  * words. */
@@ -78,16 +81,26 @@ struct QsaGeometry {
 [[nodiscard]] QsaGeometry qwen3_8_flash_next_qsa_geometry();
 
 /**
- * Persistent QSA index planes of one attention layer, paged like the K/V planes (64 tokens per
- * page, page-major). `records` is BF16 [qsa_index_record_words(index_dim),64,1,pages];
- * `block_keys` is BF16 [qsa_block_key_words(index_dim),64,1,pages].
- * `block_tables` is I32 [table_stride, rows]; it may be the K/V table itself. Both planes are
- * opaque Op state: only qsa_append writes them and only qsa_select reads them.
+ * Persistent pooled block keys of one attention layer, paged like the K/V planes (64 tokens per
+ * page, page-major): BF16 [qsa_block_key_words(index_dim),64,1,pages]. `block_tables` is I32
+ * [table_stride, rows]; it may be the K/V table itself. Opaque Op state: only qsa_append writes the
+ * keys and only qsa_select reads them.
  */
 struct QsaIndexPlanes {
-    Tensor records;
     Tensor block_keys;
     Tensor block_tables;
+};
+
+/**
+ * Raw index records of one attention layer, which the block a sequence still has open needs until
+ * its last token is appended: BF16 [qsa_index_record_words(index_dim), kQsaRecordRing, 1, rings]
+ * with contiguous rings `nb[3]` bytes apart. A ring belongs to one sequence and holds the record
+ * of its position p in column p % kQsaRecordRing. `slots` (I32 [B]) names each lane's ring; empty,
+ * lane b uses ring b. Opaque Op state: only qsa_append reads and writes it.
+ */
+struct QsaRecordRings {
+    Tensor records;
+    Tensor slots;
 };
 
 /**
@@ -96,35 +109,41 @@ struct QsaIndexPlanes {
  * `k`/`v` are contiguous BF16 [256, kv_heads, W, B] after the attention key norm and RoPE;
  * `index_keys` is contiguous BF16 [index_dim, W, B] raw indexer keys (no norm, no RoPE);
  * `rope_positions` is I32 [W*B, 1|3] axis-major (one column means all three axes are equal);
- * `cache_positions` is I32 [W, B]; `table_rows` I32 [B] selects each lane's block-table row and
- * `valid_columns` (empty or I32 [B]) limits each lane to its first columns. `key_norm` is the
- * BF16 [index_dim] zero-centred indexer key norm weight.
+ * `cache_positions` is I32 [W, B], consecutive over a lane's valid columns; `table_rows` I32 [B]
+ * selects each lane's block-table row and `valid_columns` (empty or I32 [B]) limits each lane to
+ * its first columns. `key_norm` is the BF16 [index_dim] zero-centred indexer key norm weight. The
+ * lanes' rings are distinct.
  *
  * K/V storage is byte-identical to kv_cache_append for every cache profile (BF16 K and FP16 V;
- * FP8-row, INT8-G64, NVFP4-G16 and K8V4 with their Hadamard preparation). The raw index key and
- * the token's three positions are stored exactly. After every column of the call is stored, each
- * valid column whose position p completes a block (p % ratio == ratio-1) publishes that block's
- * pooled key
+ * FP8-row, INT8-G64, NVFP4-G16 and K8V4 with their Hadamard preparation). Each valid column whose
+ * position p completes a block (p % ratio == ratio-1) publishes that block's pooled key
  *
  *   kbar_b = RoPE(offset_rmsnorm(BF16(mean_{j<ratio} raw[ratio*b+j]), key_norm), pos(ratio*b))
  *
  * rounded once to BF16 into `block_keys`, where offset_rmsnorm(x,w) = x/sqrt(mean(x^2)+eps)*(1+w).
- * The pooled mean is rounded to BF16 as upstream does; the RMSNorm and RoPE run in FP32. A block
- * is therefore published exactly when its last token is appended; re-appending any of its tokens
- * (speculative rollback) re-publishes it because tokens are appended in position order.
- * Every addressed row is overwritten and no unrelated row is written. Inputs and every plane are
+ * The pooled mean is rounded to BF16 as upstream does; the RMSNorm and RoPE run in FP32. The raw
+ * keys and positions of the block's tokens the call carries are the call's inputs; those of its up
+ * to ratio-1 tokens before the lane's first column are the lane's ring records, as the calls that
+ * appended them last left them. Then the ring receives the raw key and the three positions,
+ * exactly, of the lane's last min(valid, kQsaRecordRing) valid columns.
+ *
+ * A block is therefore published exactly when its last token is appended; re-appending any of its
+ * tokens (speculative rollback) re-publishes it because tokens are appended in position order. A
+ * lane may resume at any position p whose open block's records [p - p % ratio, p) are still in the
+ * ring: no position at or past p - p % ratio + kQsaRecordRing was appended to it since.
+ * Every addressed row is overwritten and no unrelated row is written. Inputs, planes and rings are
  * pairwise non-overlapping. The Op owns no allocation, frontier or commit authority.
  */
 void qsa_append(const Tensor& k, const Tensor& v, const Tensor& index_keys,
                 const Tensor& rope_positions, const Tensor& cache_positions,
                 const Tensor& valid_columns, const Tensor& table_rows, const Tensor& key_norm,
                 const QsaGeometry& geometry, const PagedKVBatchLayerView& kv,
-                const QsaIndexPlanes& index, cudaStream_t stream);
+                const QsaIndexPlanes& index, const QsaRecordRings& rings, cudaStream_t stream);
 
 /**
- * The two independent halves of qsa_append, which writes the same bytes: the K/V rows, and the raw
- * index records with the block keys they complete. qsa_select reads only what the index half
- * writes, qsa_attention only what the K/V half writes, so each pair may run on its own stream.
+ * The two independent halves of qsa_append, which writes the same bytes: the K/V rows, and the
+ * block keys with the ring records. qsa_select reads only what the index half writes,
+ * qsa_attention only what the K/V half writes, so each pair may run on its own stream.
  */
 void qsa_append_kv(const Tensor& k, const Tensor& v, const Tensor& cache_positions,
                    const Tensor& valid_columns, const Tensor& table_rows,
@@ -132,7 +151,8 @@ void qsa_append_kv(const Tensor& k, const Tensor& v, const Tensor& cache_positio
 void qsa_append_index(const Tensor& index_keys, const Tensor& rope_positions,
                       const Tensor& cache_positions, const Tensor& valid_columns,
                       const Tensor& table_rows, const Tensor& key_norm, const QsaGeometry& geometry,
-                      const QsaIndexPlanes& index, cudaStream_t stream);
+                      const QsaIndexPlanes& index, const QsaRecordRings& rings,
+                      cudaStream_t stream);
 
 /**
  * Transient capacity of qsa_select for every call of at most `columns` = W*B columns whose

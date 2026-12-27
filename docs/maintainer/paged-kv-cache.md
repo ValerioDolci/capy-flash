@@ -151,7 +151,8 @@ The curve also carries \(G\) (`startup_margin_bytes`): device memory the startup
 \(B(M)\), such as the driver state of the first kernel launches and of the CUDA Graph
 instantiation and the transfer buffers. The Qwen3.5 planner sets the measured 24 MiB per device
 (`kStartupMarginBytes`, `planning/startup.cpp`); with less left free the startup fails after
-planning.
+planning. Glimmer and Inkling 2 set the same margin without a drafter or without CUDA Graphs
+(`models/lanes/program_impl.h`); with both, the allowances in \(B(M)\) cover the startup.
 
 Automatic selects:
 
@@ -690,6 +691,7 @@ The following storage does not go into growing pools:
 
 | Resource | Owner |
 |---|---|
+| QSA raw index records of the last 32 positions | fixed per-sequence StateImage |
 | DFlash2 local sliding-window K/V | fixed per-sequence StateImage |
 | DFlash2 boundary-local snapshot | fixed checkpoint StateImage |
 | Vision/query temporary K/V | Program workspace |
@@ -769,8 +771,8 @@ long as they keep the same logical Attention, persistent codec and the address c
 numerical and performance admission rules for Ops are in [Op development](op-development.md).
 
 The only exception is the opt-in [Active KV in RAM](active-kv-in-ram.md) (`--kv-ram-active`): the K/V
-code/scale and QSA record planes of the Main Text pool are marked `KVPlaneGeometry::host` and reside
-in pinned, device-mapped Host memory; before QSA attention, staging Ops copy the rows read by this
+code/scale planes of the Main Text and MTP pools are marked `KVPlaneGeometry::host` and reside in
+pinned, device-mapped Host memory; before QSA attention, staging Ops copy the rows read by this
 call into a Program-owned device staging region (decode: selected blocks via a per-layer block cache;
 prefill: the visible pages), and the bytes read by attention and their order are unchanged.
 Zero/copy/Host exchange of Host planes is done by a stream-ordered kernel in core; the pool's write

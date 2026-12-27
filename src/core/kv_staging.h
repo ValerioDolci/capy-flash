@@ -21,7 +21,8 @@ inline constexpr std::int32_t kKvStagingCounterWords = 8;
 // may name (one per concurrent request). A region is addressed in 4-token blocks: slot s occupies
 // rows (s % 16) * 4 .. +3 of region page s / 16. Layer l's cache slots are
 // [l * cache_blocks, (l + 1) * cache_blocks), shared by every table row; the overflow slots follow
-// all layers.
+// all layers, and page_blocks more follow those: only a call that stages whole pages writes them,
+// so the owner may leave their K/V planes unbacked past the page extent of its next such call.
 struct KvStagingState {
     Tensor table_row; // I32 [table_rows] = 0: the identity row, one entry per lane of a call
     // I64 [layers * cache_blocks]: (generation << 32 | key) of the block a slot holds, key =
@@ -38,13 +39,16 @@ struct KvStagingState {
     std::int32_t table_rows      = 1;
     std::int32_t cache_blocks    = 0; // per layer, a multiple of 16
     std::int32_t overflow_blocks = 0; // a multiple of 16
+    std::int32_t page_blocks     = 0; // a multiple of 16
 
+    // The blocks a selection may be staged into: the cache slots and the overflow.
     [[nodiscard]] std::int64_t total_blocks() const noexcept {
         return static_cast<std::int64_t>(layers) * cache_blocks + overflow_blocks;
     }
 
+    // The pages whole pages may be staged into.
     [[nodiscard]] std::int32_t total_pages() const noexcept {
-        return static_cast<std::int32_t>(total_blocks() / 16);
+        return static_cast<std::int32_t>((total_blocks() + page_blocks) / 16);
     }
 };
 
@@ -55,7 +59,9 @@ struct KvStagingSpec {
     std::int32_t column_blocks  = 0; // blocks a column's selection may name
     std::uint32_t cache_blocks  = 0; // per layer; 0: 4,096 (16k tokens)
     std::uint32_t region_tokens = 0; // the region holds at least one layer of this many tokens
-    std::int32_t statistics     = 0; // counters per layer
+    // Raises the pages (page_blocks) until whole pages of this many tokens fit; 0: none added.
+    std::uint32_t page_tokens = 0;
+    std::int32_t statistics   = 0; // counters per layer
 };
 
 struct KvStagingLayout {
@@ -65,6 +71,16 @@ struct KvStagingLayout {
     std::int32_t table_rows      = 1;
     std::int32_t cache_blocks    = 0;
     std::int32_t overflow_blocks = 0;
+    std::int32_t page_blocks     = 0;
+
+    [[nodiscard]] std::int32_t fixed_pages() const noexcept {
+        return static_cast<std::int32_t>(
+            (static_cast<std::int64_t>(layers) * cache_blocks + overflow_blocks) / 16);
+    }
+
+    [[nodiscard]] std::int32_t total_pages() const noexcept {
+        return fixed_pages() + page_blocks / 16;
+    }
 
     [[nodiscard]] KvStagingState bind(DeviceSpan backing) const;
 };

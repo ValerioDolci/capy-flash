@@ -161,11 +161,13 @@ struct Region {
     DeviceBuffer k, ks, v, vs, table, row, tags, claims, counters, row_starts, stats;
     ops::DsaStagingRegion region;
 
-    Region(const Pool& pool, std::int32_t layers, std::int32_t cache_blocks, std::int32_t window) {
+    Region(const Pool& pool, std::int32_t layers, std::int32_t cache_blocks, std::int32_t window,
+           std::int32_t page_blocks = 0) {
         region.layers            = layers;
         region.table_rows        = pool.rows;
         region.cache_blocks      = cache_blocks;
         region.overflow_blocks   = (window * pool.rows * kTopK + 15) / 16 * 16;
+        region.page_blocks       = page_blocks;
         const std::int32_t pages = region.total_pages();
         const auto plane         = [&](DeviceBuffer& buffer, const Tensor& like) {
             if (like.data == nullptr) { return Tensor(); }
@@ -556,15 +558,16 @@ int test_decode(ops::DsaKvProfile profile, std::int32_t heads) {
     return failures;
 }
 
-// Prefill staging: a 300-column chunk over 8000 visible tokens, then a decode reusing the region;
+// Prefill staging: a 300-column chunk over 16000 visible tokens, then a decode reusing the region;
 // a short chunk (count = n <= top_k) at the start of a sequence.
 int test_stage(ops::DsaKvProfile profile, std::int32_t heads) {
     int failures             = 0;
     const std::string prefix = std::string("stage visible pages ") + profile_name(profile) +
                                " heads " + std::to_string(heads);
-    constexpr int kFirst = 7700, kWidth = 300, kMaxVisible = 8192;
+    constexpr int kFirst = 15700, kWidth = 300, kMaxVisible = 16384;
     Pool pool(kMaxVisible / kPage, profile);
-    Region region(pool, 3, 1024, 1); // 3*1024 + 2048 blocks: more than 8192 tokens
+    // 2*64 + 2048 blocks for selections (8704 tokens), the rest of the context in page_blocks.
+    Region region(pool, 2, 64, 1, 2048);
     std::vector<int> positions;
     for (int w = 0; w < kWidth; ++w) { positions.push_back(kFirst + w); }
     const auto shared = random_blocks(kFirst / 4, 900, 0x88U);

@@ -11,8 +11,10 @@
 //
 // Oracles (all FP64 from represented inputs):
 // - qsa_append K/V: byte-identical to kv_cache_append of the same rows (every cache profile), and
-//   its two halves to one call;
-//   records exact; block keys against the FP64 pooled key, within its BF16 storage rounding.
+//   its two halves to one call; ring records exact, and no other ring written; block keys against
+//   the FP64 pooled key, within its BF16 storage rounding.
+// - block keys across calls: byte-identical to one call over all tokens, which takes every raw key
+//   from its inputs, however the sequence was stepped (test_record_ring).
 // - qsa_select: FP64 scores over the contract's pooled keys (BF16 mean, ideal FP64 norm/RoPE,
 //   then the documented BF16 storage rounding). A selected block may differ from the oracle only
 //   when its oracle score lies within kNearTie (relative to the largest score) of the cut.
@@ -56,6 +58,11 @@ constexpr std::int32_t kRatio   = 4;
 constexpr std::int32_t kRotary  = 64;
 constexpr double kEps           = 1.0e-6;
 constexpr std::int32_t kPage    = kPagedKVPageSize;
+constexpr std::int32_t kRing    = ops::kQsaRecordRing;
+// The record rings are laid out as a StateImage pool's, [words, positions, layers, slots]; the
+// lanes use the middle layer's, and the others keep the fill byte.
+constexpr std::int32_t kRingLayers = 3;
+constexpr int kRingFill            = 0x5A;
 // A selection may differ from the oracle only at a near tie of the cut. The device scores use
 // FP16 prepared queries and FP32 accumulation over the same BF16 block keys the oracle rounds to;
 // a one-ulp BF16 disagreement of a key element moves a score by ~4e-4 of its scale.
@@ -178,10 +185,11 @@ struct Layer {
     std::vector<int> table_row;         // per lane
     std::vector<std::vector<int>> page; // per lane: logical -> physical
     std::vector<int> tables;            // I32 [pages_per_lane, lanes]
-    DeviceBuffer d_tables, d_rows;
-    DeviceBuffer k_pages, v_pages, k_scales, v_scales, records, block_keys;
+    DeviceBuffer d_tables, d_rows, d_slots;
+    DeviceBuffer k_pages, v_pages, k_scales, v_scales, block_keys, ring_pool;
     PagedKVBatchLayerView kv{};
     ops::QsaIndexPlanes index{};
+    ops::QsaRecordRings rings{};
     // Host copy of the raw index keys as stored, per lane [capacity][index_dim].
     std::vector<std::vector<float>> raw;
 
@@ -225,13 +233,21 @@ struct Layer {
         kv.head_dim     = kHeadDim;
         kv.num_kv_heads = kv_heads;
         kv.storage      = storage;
-        records = DeviceBuffer(static_cast<std::size_t>(record_words()) * kPage * pages * 2);
-        records.fill(0);
         block_keys = DeviceBuffer(static_cast<std::size_t>(block_key_words()) * kPage * pages * 2);
         block_keys.fill(0);
-        index.records    = Tensor(records.p, DType::BF16, {record_words(), kPage, 1, pages});
         index.block_keys = Tensor(block_keys.p, DType::BF16, {block_key_words(), kPage, 1, pages});
         index.block_tables = kv.block_tables;
+        // Lane b's ring is in slot lanes-1-b; a single lane names none (ring 0).
+        const Tensor pool(nullptr, DType::BF16, {record_words(), kRing, kRingLayers, lanes});
+        ring_pool = DeviceBuffer(pool.bytes());
+        ring_pool.fill(kRingFill);
+        rings.records =
+            Tensor(ring_pool.p, DType::BF16, {record_words(), kRing, kRingLayers, lanes})
+                .slice(2, 1, 1);
+        if (lanes > 1) {
+            d_slots     = to_device_i32(table_row);
+            rings.slots = Tensor(d_slots.p, DType::I32, {lanes});
+        }
         raw.assign(lanes,
                    std::vector<float>(static_cast<std::size_t>(capacity) * index_dim(), 0.0F));
     }
@@ -325,11 +341,11 @@ void append(Layer& layer, const Window& window, const DeviceBuffer& key_norm, cu
     const Tensor norm(key_norm.p, DType::BF16, {index_dim()});
     if (halves) {
         ops::qsa_append_index(index_rows, rope_rows, positions, valid, layer.rows(), norm,
-                              g_geometry, layer.index, stream);
+                              g_geometry, layer.index, layer.rings, stream);
         ops::qsa_append_kv(k_rows, v_rows, positions, valid, layer.rows(), layer.kv, stream);
     } else {
         ops::qsa_append(k_rows, v_rows, index_rows, rope_rows, positions, valid, layer.rows(), norm,
-                        g_geometry, layer.kv, layer.index, stream);
+                        g_geometry, layer.kv, layer.index, layer.rings, stream);
     }
     cuda_synchronize(stream);
 }
@@ -796,7 +812,7 @@ int test_append_profiles() {
         failures += verify_exact((name + " V scales").c_str(),
                                  bytes_of(layer.kv.v_scale_pages, layer.v_scales),
                                  bytes_of(reference.kv.v_scale_pages, reference.v_scales));
-        // The two halves write the same K/V, record and block-key bytes as one call.
+        // The two halves write the same K/V, block-key and ring bytes as one call.
         Layer halves(kLanes, kTokens, storage);
         append(halves, bulk(kLanes, 0, kTokens), dkn, nullptr, true);
         const auto same = [&](const char* plane, const Tensor& t, const DeviceBuffer& one,
@@ -808,29 +824,40 @@ int test_append_profiles() {
         same("V", layer.kv.v_pages, layer.v_pages, halves.v_pages);
         same("K scales", layer.kv.k_scale_pages, layer.k_scales, halves.k_scales);
         same("V scales", layer.kv.v_scale_pages, layer.v_scales, halves.v_scales);
-        same("records", layer.index.records, layer.records, halves.records);
         same("block keys", layer.index.block_keys, layer.block_keys, halves.block_keys);
-        // Records: raw keys and the three positions, exactly.
-        const auto records = from_device<std::uint16_t>(
-            layer.records, static_cast<std::size_t>(record_words()) * kPage * layer.pages);
+        const Tensor pool(layer.ring_pool.p, DType::BF16,
+                          {record_words(), kRing, kRingLayers, kLanes});
+        same("rings", pool, layer.ring_pool, halves.ring_pool);
+        // Rings: the raw key and the three positions of each lane's last kRing tokens, exactly;
+        // the rings of the other layers are not written.
+        const auto rings =
+            from_device<std::uint16_t>(layer.ring_pool, static_cast<std::size_t>(pool.numel()));
+        const auto ring = [&](int ring_layer, int slot, int position) {
+            return ((static_cast<std::size_t>(slot) * kRingLayers + ring_layer) * kRing +
+                    position % kRing) *
+                   record_words();
+        };
         int mismatches = 0;
         for (int b = 0; b < kLanes; ++b) {
-            for (int t = 0; t < kTokens; ++t) {
-                const std::size_t base =
-                    (static_cast<std::size_t>(layer.page[b][t / kPage]) * kPage + t % kPage) *
-                    record_words();
+            for (int t = kTokens - kRing; t < kTokens; ++t) {
+                const std::size_t base = ring(1, layer.table_row[b], t);
                 for (int d = 0; d < index_dim(); ++d) {
-                    mismatches += records[base + d] != f32_to_bf16(index_key_value(b, t, d, 0));
+                    mismatches += rings[base + d] != f32_to_bf16(index_key_value(b, t, d, 0));
                 }
                 for (int a = 0; a < 3; ++a) {
                     const auto p = static_cast<std::uint32_t>(axis_position(t, a));
-                    mismatches += records[base + index_dim() + 2 * a] != (p & 0xFFFFU);
-                    mismatches += records[base + index_dim() + 2 * a + 1] != (p >> 16);
+                    mismatches += rings[base + index_dim() + 2 * a] != (p & 0xFFFFU);
+                    mismatches += rings[base + index_dim() + 2 * a + 1] != (p >> 16);
+                }
+                for (const int other : {0, 2}) {
+                    for (int d = 0; d < record_words(); ++d) {
+                        mismatches += rings[ring(other, b, t) + d] != kRingFill * 0x101;
+                    }
                 }
             }
         }
         if (mismatches != 0) {
-            std::cerr << name << ": index records differ from their inputs\n";
+            std::cerr << name << ": ring records differ from their inputs\n";
             ++failures;
         }
         if (storage == KvCacheStorage::BFloat16) {
@@ -898,6 +925,196 @@ int test_incremental_publication() {
         std::cerr << "qsa_append incremental/rollback publication differs from one call ("
                   << mismatches << " words)\n";
         ++failures;
+    }
+    return failures;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The record ring: the raw keys of an open block outlive a call only in the lane's ring. However a
+// sequence is stepped, the block keys must be the bytes one call over all its tokens publishes.
+
+// One index-only call: lane b appends its tokens [first[b], first[b] + valid[b]). The leading
+// real[b] columns carry the tokens' own keys, the others a rejected draft's (`salt`).
+struct IndexCall {
+    std::vector<int> first, valid, real;
+    int salt = 1;
+};
+
+struct IndexStepper {
+    const DeviceBuffer& key_norm;
+    bool one_axis; // [T,1] RoPE positions: the token's position on every axis
+
+    std::int32_t rope(int token, int axis) const {
+        return one_axis ? token + g_rope_offset : axis_position(token, axis);
+    }
+
+    void operator()(Layer& layer, const ops::QsaRecordRings& rings, const IndexCall& call) const {
+        const int B = layer.lanes;
+        const int W = std::max(1, *std::max_element(call.valid.begin(), call.valid.end()));
+        const std::size_t columns = static_cast<std::size_t>(W) * B;
+        std::vector<std::uint16_t> keys(columns * index_dim());
+        std::vector<int> cache(columns);
+        const int axes = one_axis ? 1 : 3;
+        std::vector<int> positions(columns * axes);
+        for (int b = 0; b < B; ++b) {
+            for (int w = 0; w < W; ++w) {
+                const std::size_t c = static_cast<std::size_t>(b) * W + w;
+                // Invalid columns repeat the last valid one, as the engine's windows do.
+                const int t = call.first[b] + std::max(0, std::min(w, call.valid[b] - 1));
+                cache[c]    = t;
+                for (int a = 0; a < axes; ++a) { positions[a * columns + c] = rope(t, a); }
+                for (int d = 0; d < index_dim(); ++d) {
+                    keys[c * index_dim() + d] =
+                        f32_to_bf16(index_key_value(b, t, d, w < call.real[b] ? 0 : call.salt));
+                }
+            }
+        }
+        DeviceBuffer dk = to_device(keys), dc = to_device_i32(cache), dr = to_device_i32(positions),
+                     dv = to_device_i32(call.valid);
+        ops::qsa_append_index(Tensor(dk.p, DType::BF16, {index_dim(), W, B}),
+                              Tensor(dr.p, DType::I32, {static_cast<std::int32_t>(columns), axes}),
+                              Tensor(dc.p, DType::I32, {W, B}), Tensor(dv.p, DType::I32, {B}),
+                              layer.rows(), Tensor(key_norm.p, DType::BF16, {index_dim()}),
+                              g_geometry, layer.index, rings, nullptr);
+        cuda_synchronize();
+    }
+};
+
+std::vector<std::uint16_t> block_key_words_of(const Layer& layer) {
+    return from_device<std::uint16_t>(
+        layer.block_keys, static_cast<std::size_t>(block_key_words()) * kPage * layer.pages);
+}
+
+// The complete blocks of every lane below `frontier` against `reference`, a layer of the same
+// lanes and capacity; `lane_name` names a lane in the report.
+template <class LaneName>
+int check_blocks_below(const Layer& layer, const std::vector<int>& frontier,
+                       const std::vector<std::uint16_t>& reference, const std::string& label,
+                       LaneName lane_name) {
+    const auto stored = block_key_words_of(layer);
+    int wrong = 0, first_lane = -1, first_block = -1;
+    for (int b = 0; b < layer.lanes; ++b) {
+        for (int blk = 0; blk < frontier[b] / kRatio; ++blk) {
+            const std::size_t base =
+                (static_cast<std::size_t>(layer.page[b][blk * kRatio / kPage]) * kPage +
+                 (blk * kRatio) % kPage) *
+                block_key_words();
+            if (!std::equal(stored.begin() + static_cast<std::ptrdiff_t>(base),
+                            stored.begin() + static_cast<std::ptrdiff_t>(base + index_dim()),
+                            reference.begin() + static_cast<std::ptrdiff_t>(base))) {
+                if (wrong++ == 0) { first_lane = b, first_block = blk; }
+            }
+        }
+    }
+    if (wrong == 0) { return 0; }
+    std::cerr << label << ": " << wrong << " block keys differ from one call's, first block "
+              << first_block << " of " << lane_name(first_lane) << '\n';
+    return 1;
+}
+
+int test_record_ring(bool one_axis) {
+    std::vector<std::uint16_t> kn(index_dim());
+    for (int d = 0; d < index_dim(); ++d) { kn[d] = f32_to_bf16(g_key_norm[d]); }
+    DeviceBuffer dkn = to_device(kn);
+    const IndexStepper step{dkn, one_axis};
+    const auto small = [](int lanes, int capacity) {
+        return std::make_unique<Layer>(lanes, capacity, KvCacheStorage::Nvfp4Group16, 1);
+    };
+    // Every lane's tokens [0, capacity) in one call: every key comes from the call's own columns.
+    const auto one_call = [&](int lanes, int capacity) {
+        const auto layer = small(lanes, capacity);
+        step(*layer, layer->rings,
+             {std::vector<int>(lanes, 0), std::vector<int>(lanes, capacity),
+              std::vector<int>(lanes, capacity)});
+        return block_key_words_of(*layer);
+    };
+    int failures = 0;
+
+    // Calls of W columns from every start modulo 4, on both sides of a page boundary, then single
+    // columns that complete the blocks left open.
+    {
+        constexpr int kLanes = 8, kCapacity = 448;
+        const auto reference = one_call(kLanes, kCapacity);
+        for (const int W : {1,  2,  3,  4,  5,  6,  7,  8,  15, 16, 17, 28, 29, 30,  31,  32,
+                            33, 34, 35, 36, 60, 61, 62, 63, 64, 65, 66, 67, 68, 128, 200, 300}) {
+            const auto layer = small(kLanes, kCapacity);
+            std::vector<int> frontier(kLanes);
+            for (int b = 0; b < kLanes; ++b) { frontier[b] = 60 + b; }
+            step(*layer, layer->rings, {std::vector<int>(kLanes, 0), frontier, frontier});
+            for (const int width : {W, 1, 1, 1, 1, 3, W, 1, 1, 1}) {
+                if (*std::max_element(frontier.begin(), frontier.end()) + width > kCapacity) {
+                    break;
+                }
+                step(*layer, layer->rings,
+                     {frontier, std::vector<int>(kLanes, width), std::vector<int>(kLanes, width)});
+                for (int& f : frontier) { f += width; }
+            }
+            failures += check_blocks_below(
+                *layer, frontier, reference, "qsa ring, calls of " + std::to_string(W),
+                [](int b) { return "the lane started at " + std::to_string(60 + b); });
+        }
+    }
+
+    // Speculative rounds from the frontier F: a verified window of W columns of which `accepted`
+    // carry the tokens' keys, then `drafts` autoregressive columns past the accepted ones, all
+    // rejected. The sequence keeps `kept` <= accepted tokens and resumes at F + kept, or one column
+    // earlier (the MTP bridge of a resumed request). One lane per case, at every F modulo 4.
+    struct Round {
+        int start, accepted, kept, back;
+    };
+
+    for (const auto& [W, drafts, back] : {std::array<int, 3>{8, 6, 1}, {16, 0, 0}}) {
+        std::vector<Round> cases;
+        for (int start = 125; start < 129; ++start) {
+            for (int accepted = 1; accepted <= W; ++accepted) {
+                for (int kept = 1; kept <= accepted; ++kept) {
+                    for (int b = 0; b <= back; ++b) { cases.push_back({start, accepted, kept, b}); }
+                }
+            }
+        }
+        const int lanes         = static_cast<int>(cases.size());
+        constexpr int kCapacity = 192;
+        const auto reference    = one_call(lanes, kCapacity);
+        const auto layer        = small(lanes, kCapacity);
+        const auto each         = [&](auto&& value) {
+            std::vector<int> out(static_cast<std::size_t>(lanes));
+            for (int b = 0; b < lanes; ++b) { out[b] = value(cases[b]); }
+            return out;
+        };
+        const auto start = each([](const Round& c) { return c.start; });
+        const auto all   = [&](int value) { return std::vector<int>(lanes, value); };
+        // The rings of a second slot per lane take the round, as after a StateImage Fork: the
+        // source's must serve a second Fork afterwards.
+        const std::size_t ring_bytes = layer->ring_pool.bytes;
+        DeviceBuffer fork(ring_bytes);
+        Tensor fork_pool(fork.p, DType::BF16, {record_words(), kRing, kRingLayers, lanes});
+        const ops::QsaRecordRings forked{fork_pool.slice(2, 1, 1), layer->rings.slots};
+        step(*layer, layer->rings, {all(0), start, start});
+        for (int round = 0; round < 2; ++round) {
+            cuda_check(cudaMemcpy(fork.p, layer->ring_pool.p, ring_bytes, cudaMemcpyDeviceToDevice),
+                       "ring fork");
+            step(*layer, forked,
+                 {start, all(W), each([](const Round& c) { return c.accepted; }), 2 + round});
+            for (int s = 0; s < drafts; ++s) {
+                step(*layer, forked,
+                     {each([&](const Round& c) { return c.start + c.accepted + s; }), all(1),
+                      all(0), 4 + round});
+            }
+            auto frontier = each([](const Round& c) { return c.start + c.kept - c.back; });
+            for (const int width : {1, 2, 1, 4, 1}) {
+                step(*layer, forked, {frontier, all(width), all(width)});
+                for (int& f : frontier) { f += width; }
+            }
+            failures += check_blocks_below(
+                *layer, frontier, reference,
+                "qsa ring, rounds of " + std::to_string(W) + " after fork " + std::to_string(round),
+                [&](int b) {
+                    const Round& c = cases[static_cast<std::size_t>(b)];
+                    return "frontier " + std::to_string(c.start) + ", " +
+                           std::to_string(c.accepted) + " accepted, " + std::to_string(c.kept) +
+                           " kept, resumed " + std::to_string(c.back) + " back";
+                });
+        }
     }
     return failures;
 }
@@ -1086,7 +1303,7 @@ int test_graph_replay() {
     const auto chain = [&] {
         ops::qsa_append(tk, tv, tik, trope, tcache, tvalid, layer.rows(),
                         Tensor(dkn.p, DType::BF16, {index_dim()}), g_geometry, layer.kv,
-                        layer.index, stream);
+                        layer.index, layer.rings, stream);
         ops::qsa_select(tiq, trope, tcache, tvalid, layer.rows(),
                         Tensor(dqn.p, DType::BF16, {index_dim()}), layer.index, g_geometry,
                         kMaxVisible, workspace, tsel, tcnt, stream);
@@ -1264,6 +1481,7 @@ int test_index_geometry(std::int32_t heads, std::int32_t dim) {
     try {
         failures += test_append_profiles();
         failures += test_incremental_publication();
+        for (const bool one_axis : {false, true}) { failures += test_record_ring(one_axis); }
         failures += test_select_and_attention(false);
         failures += test_deep_select();
         failures += test_graph_replay();
@@ -1306,6 +1524,7 @@ int main(int argc, char** argv) {
         int failures = 0;
         failures += test_append_profiles();
         failures += test_incremental_publication();
+        for (const bool one_axis : {false, true}) { failures += test_record_ring(one_axis); }
         failures += test_select_and_attention(true);
         failures += test_deep_select();
         failures += test_shard_attention();

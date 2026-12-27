@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -200,7 +201,8 @@ int run_captured_case(const ExecutionContext& ec, const ops::PeerEvents& events,
     const bool untouched =
         std::all_of(kept.begin(), kept.end(), [](std::uint16_t word) { return word == 0xffff; });
     if (untouched != streamed) {
-        std::cerr << id << (streamed ? ": went through the copies\n" : ": went through the lanes\n");
+        std::cerr << id
+                  << (streamed ? ": went through the copies\n" : ": went through the lanes\n");
         ++failures;
     }
     std::cout << (failures ? "FAIL " : "OK ") << id << ", two gathers in " << best_us << " us\n";
@@ -228,6 +230,153 @@ int run_captured(const ExecutionContext& ec, ops::PeerEvents& events) {
         ++failures;
     }
     events.attach_mailbox(nullptr);
+    return failures;
+}
+
+// The nodes rank 1's last captured kernel waits for.
+std::size_t rank1_dependencies(const ExecutionContext& ec) {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    const cudaGraphNode_t* last    = nullptr;
+    const cudaGraphEdgeData* edge  = nullptr;
+    std::size_t tails              = 0;
+    set_device(ec, 1);
+    cuda_check(cudaStreamGetCaptureInfo(ec.dev[1]->stream, &status, nullptr, nullptr, &last, &edge,
+                                        &tails),
+               "cudaStreamGetCaptureInfo");
+    if (tails != 1) { return 0; }
+    std::array<cudaGraphNode_t, 8> nodes{};
+    std::array<cudaGraphEdgeData, 8> edges{};
+    std::size_t waits = nodes.size();
+    cuda_check(cudaGraphNodeGetDependencies(*last, nodes.data(), edges.data(), &waits),
+               "cudaGraphNodeGetDependencies");
+    return waits;
+}
+
+// Three gathers through the same lanes: a sum between the first two orders them, so rank 1 waits
+// for rank 0 before the third alone. Every launch delivers the blocks it was given, also when the
+// second gather may start on rank 1 while that sum still waits for rank 0 (`release`).
+int run_gather_order(const ExecutionContext& ec, bool release) {
+    constexpr std::int32_t kRows    = 124160;
+    constexpr std::int32_t kColumns = 4;
+    constexpr std::int32_t kSum     = 2048;
+    constexpr std::size_t kCount    = std::size_t{kRows} * kColumns;
+    constexpr int kGathers          = 3;
+    ops::PeerMailbox mailbox(ec, kSum * 2);
+    mailbox.set_release_dependents(release);
+    mailbox.reserve_gather(kCount * 2);
+    ops::PeerEvents events(ec);
+    events.attach_mailbox(&mailbox);
+    std::vector<std::unique_ptr<GuardedDeviceBuffer>> owned;
+    const auto tensor = [&](int rank, std::int32_t rows, std::int32_t columns) {
+        set_device(ec, rank);
+        owned.push_back(std::make_unique<GuardedDeviceBuffer>(std::size_t(rows) * columns * 2));
+        owned.back()->fill(0);
+        return Tensor(owned.back()->data(), DType::BF16, {rows, columns});
+    };
+    std::array<std::array<Tensor, 2>, kGathers> part;
+    std::array<Tensor, kGathers> out;
+    for (int g = 0; g < kGathers; ++g) {
+        part[g] = {tensor(0, kRows, kColumns), tensor(1, kRows, kColumns)};
+        out[g]  = tensor(0, 2 * kRows, kColumns);
+    }
+    const Tensor staging = tensor(0, kRows, kColumns);
+    const std::array<Tensor, 2> sum{tensor(0, kSum, 1), tensor(1, kSum, 1)};
+    const std::array<Tensor, 2> sum_staging{tensor(0, kSum, 1), tensor(1, kSum, 1)};
+    retire_staging(ec);
+    const DecodeGraphPeerBridge bridge(ec.dev[0]->device, ec.dev[1]->device);
+    DecodeGraphDefinition definition;
+    std::array<std::size_t, kGathers> waits{};
+    set_device(ec, 0);
+    definition.capture(
+        ec.dev[0]->stream,
+        [&] {
+            for (int g = 0; g < kGathers; ++g) {
+                if (g < 2) { ops::allreduce_sum(sum, sum_staging, ec, events); }
+                ops::concat_rows_rank0(part[g], staging, out[g], ec, events);
+                waits[g] = rank1_dependencies(ec);
+            }
+            set_device(ec, 0);
+        },
+        DecodeGraphPeerCapture{.bridge = &bridge, .stream = ec.dev[1]->stream});
+    int failures = 0;
+    if (waits != std::array<std::size_t, kGathers>{1, 1, 2}) {
+        std::cerr << "gather order: rank 1 waits for " << waits[0] << ", " << waits[1] << " and "
+                  << waits[2] << " nodes, expected 1, 1 and 2\n";
+        ++failures;
+    }
+    DecodeGraphExecutable executable;
+    executable.instantiate(definition);
+    for (std::uint32_t launch = 0; launch < 20; ++launch) {
+        std::array<std::array<std::vector<std::uint16_t>, 2>, kGathers> host;
+        for (int g = 0; g < kGathers; ++g) {
+            for (int rank = 0; rank < 2; ++rank) {
+                host[g][rank] = pattern(kCount, 1000003U * (launch + 1U) + 7U * g + rank);
+                set_device(ec, rank);
+                cuda_check(cudaMemcpy(part[g][rank].data, host[g][rank].data(), kCount * 2,
+                                      cudaMemcpyHostToDevice),
+                           "gather order upload");
+            }
+        }
+        retire_staging(ec);
+        set_device(ec, 0);
+        executable.launch(ec.dev[0]->stream);
+        synchronize_both(ec);
+        set_device(ec, 0);
+        for (int g = 0; g < kGathers; ++g) {
+            std::vector<std::uint16_t> expected;
+            for (std::int32_t t = 0; t < kColumns; ++t) {
+                for (int rank = 0; rank < 2; ++rank) {
+                    const auto first =
+                        host[g][rank].begin() + static_cast<std::ptrdiff_t>(t) * kRows;
+                    expected.insert(expected.end(), first, first + kRows);
+                }
+            }
+            failures += verify_exact("gather order",
+                                     from_device<std::uint16_t>(out[g].data, 2 * kCount), expected);
+        }
+    }
+    for (const auto& buffer : owned) { failures += buffer->verify_guards("gather order"); }
+    if (mailbox.hang_reported()) {
+        std::cerr << "gather order: the mailbox reported a hang\n";
+        ++failures;
+    }
+    std::cout << (failures ? "FAIL" : "OK") << " gather order" << (release ? ", early release" : "")
+              << "\n";
+    return failures;
+}
+
+// Rank 1 never publishes: rank 0 gives up and its logits hold rank 1's rows as zeros, so whatever
+// token it picks from them is one of the vocabulary.
+int run_gather_hang(const ExecutionContext& ec) {
+    constexpr std::size_t kRows    = 12288; // a lane and a half per column
+    constexpr std::size_t kColumns = 3;
+    ops::PeerMailbox mailbox(ec, 256);
+    mailbox.reserve_gather(kRows * kColumns * 2);
+    set_device(ec, 0);
+    GuardedDeviceBuffer own(kRows * kColumns * 2);
+    GuardedDeviceBuffer out(2 * kRows * kColumns * 2);
+    const std::vector<std::uint16_t> host = pattern(kRows * kColumns, 5U);
+    own.copy_from_host(host.data(), kRows * kColumns * 2);
+    out.fill(0xff);
+    retire_staging(ec);
+    set_device(ec, 0);
+    mailbox.enqueue_gather_rows(own.data(), kRows * 2, kRows * 2, kColumns, out.data(),
+                                ec.dev[0]->stream);
+    synchronize_both(ec);
+    set_device(ec, 0);
+    std::vector<std::uint16_t> expected(2 * kRows * kColumns, 0);
+    for (std::size_t t = 0; t < kColumns; ++t) {
+        std::copy_n(host.begin() + static_cast<std::ptrdiff_t>(t * kRows), kRows,
+                    expected.begin() + static_cast<std::ptrdiff_t>(2 * t * kRows));
+    }
+    int failures = verify_exact(
+        "gather hang", from_device<std::uint16_t>(out.data(), 2 * kRows * kColumns), expected);
+    failures += out.verify_guards("gather hang");
+    if (!mailbox.hang_reported()) {
+        std::cerr << "gather hang: a missing peer was not reported\n";
+        ++failures;
+    }
+    std::cout << (failures ? "FAIL" : "OK") << " gather hang\n";
     return failures;
 }
 
@@ -260,6 +409,9 @@ int main() {
         failures += run_all(ec, events, "host exchange");
         events.attach_host_exchange(nullptr);
         failures += run_captured(ec, events);
+        failures += run_gather_order(ec, false);
+        failures += run_gather_order(ec, true);
+        failures += run_gather_hang(ec);
 
         set_device(ec, 0);
         DeviceBuffer a(64), b(64);

@@ -49,7 +49,8 @@ __global__ void topk_split_pack_kernel(const std::int32_t* __restrict__ ids,
 }
 
 __global__ void topk_split_merge_kernel(const __nv_bfloat16* __restrict__ candidates,
-                                        std::int32_t columns, std::int32_t* __restrict__ ids,
+                                        std::int32_t columns, std::uint32_t public_tokens,
+                                        std::int32_t* __restrict__ ids,
                                         float* __restrict__ scores) {
     const int lane            = static_cast<int>(threadIdx.x) & 31;
     const std::int32_t column = static_cast<std::int32_t>(blockIdx.x) * kMergeColumns +
@@ -78,7 +79,9 @@ __global__ void topk_split_merge_kernel(const __nv_bfloat16* __restrict__ candid
     }
     if (lane < kTopK) {
         const std::int64_t at = static_cast<std::int64_t>(column) * kTopK + lane;
-        ids[at]               = id_from_order_key(key);
+        // After an exchange that timed out the digits may be anything, and the ids index tables.
+        const std::int32_t id = id_from_order_key(key);
+        ids[at]               = static_cast<std::uint32_t>(id) < public_tokens ? id : 0;
         scores[at]            = score_from_order_key(key);
     }
 }
@@ -116,11 +119,14 @@ void topk_split_pack(const Tensor& candidate_ids, const Tensor& candidate_scores
     CUDA_CHECK(cudaGetLastError());
 }
 
-void topk_split_merge(const Tensor& candidates, Tensor& candidate_ids, Tensor& candidate_scores,
-                      cudaStream_t stream) {
+void topk_split_merge(const Tensor& candidates, std::int32_t public_token_count,
+                      Tensor& candidate_ids, Tensor& candidate_scores, cudaStream_t stream) {
     constexpr const char* op   = "topk_split_merge";
     const std::int32_t columns = candidates.ne[1];
     if (columns <= 0) { throw std::invalid_argument("topk_split_merge: no columns"); }
+    if (public_token_count <= 0) {
+        throw std::invalid_argument("topk_split_merge: no public tokens");
+    }
     require_matrix(candidates, DType::BF16, kTopKSplitCandidateRows, columns, op, "candidates");
     require_matrix(candidate_ids, DType::I32, kTopK, columns, op, "candidate_ids");
     require_matrix(candidate_scores, DType::FP32, kTopK, columns, op, "candidate_scores");
@@ -132,6 +138,7 @@ void topk_split_merge(const Tensor& candidates, Tensor& candidate_ids, Tensor& c
     topk_split_merge_kernel<<<static_cast<unsigned>(div_up(columns, kMergeColumns)),
                               32 * kMergeColumns, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(candidates.data), columns,
+        static_cast<std::uint32_t>(public_token_count),
         static_cast<std::int32_t*>(candidate_ids.data), static_cast<float*>(candidate_scores.data));
     CUDA_CHECK(cudaGetLastError());
 }

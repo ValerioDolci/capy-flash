@@ -85,6 +85,9 @@ template <int Dim>
 constexpr int kRecordWords = qsa_index_record_words(Dim);
 template <int Dim>
 constexpr int kBlockKeyWords = qsa_block_key_words(Dim);
+static_assert(kRecordWords<128> % 8 == 0 && kRecordWords<256> % 8 == 0,
+              "a warp reads a record's key in words of up to 16 bytes");
+static_assert((kQsaRecordRing & (kQsaRecordRing - 1)) == 0);
 
 template <int Dim>
 __device__ __forceinline__ std::int32_t read_record_position(const __nv_bfloat16* record,
@@ -92,12 +95,6 @@ __device__ __forceinline__ std::int32_t read_record_position(const __nv_bfloat16
     const auto* words = reinterpret_cast<const std::uint16_t*>(record + Dim);
     return static_cast<std::int32_t>(static_cast<std::uint32_t>(words[2 * axis]) |
                                      (static_cast<std::uint32_t>(words[2 * axis + 1]) << 16));
-}
-
-template <int Dim, typename T>
-__device__ __forceinline__ T* record_at(T* records, const std::int32_t* table, std::int32_t token) {
-    const std::int64_t page = paged_kv_physical_page(table, token);
-    return records + (page * kPagedKVPageSize + (token & kPagedKVPageMask)) * kRecordWords<Dim>;
 }
 
 // The Dim words of block b live in the four token slots of the block (ratio 4, Dim / 4 words
@@ -246,14 +243,24 @@ struct AppendArgs {
     void* v_pages;
     void* k_scales;
     void* v_scales;
-    __nv_bfloat16* records;
     __nv_bfloat16* block_keys;
     const __nv_bfloat16* key_norm;
+    __nv_bfloat16* rings; // record rings, ring_stride words apart
+    std::int64_t ring_stride;
+    const std::int32_t* ring_slots; // each lane's ring; null: lane b has ring b
     std::int32_t kv_heads;
     std::int32_t width;
     std::int32_t lanes;
     std::int32_t units; // rows written per column: the kv_heads K/V rows, then the index record
 };
+
+// The ring record of position `position` of a lane.
+template <int Dim>
+__device__ __forceinline__ __nv_bfloat16* ring_record(const AppendArgs& a, std::int32_t lane,
+                                                      std::int32_t position) {
+    const std::int64_t ring = a.ring_slots == nullptr ? lane : a.ring_slots[lane];
+    return a.rings + ring * a.ring_stride + (position & (kQsaRecordRing - 1)) * kRecordWords<Dim>;
+}
 
 template <KvCacheStorage Storage>
 constexpr bool kNvfp4Storage =
@@ -277,14 +284,14 @@ __device__ __forceinline__ void append_warp(const AppendArgs& a, AppendScratch<S
     const int head   = warp_global % a.units;
     const int column = (warp_global / a.units) % a.width;
     const int lane   = warp_global / (a.units * a.width);
-    if (column >= lane_valid(a.valid, lane, a.width)) { return; }
+    const int valid  = lane_valid(a.valid, lane, a.width);
+    if (column >= valid) { return; }
     const std::int64_t token    = static_cast<std::int64_t>(lane) * a.width + column;
     const std::int32_t position = a.cache[token];
 
     if (head == a.kv_heads) {
-        const std::int32_t* table =
-            a.index_tables + static_cast<std::int64_t>(a.table_rows[lane]) * a.index_table_stride;
-        __nv_bfloat16* record = record_at<Dim>(a.records, table, position);
+        if (column < valid - kQsaRecordRing) { return; } // a later column takes its place
+        __nv_bfloat16* record = ring_record<Dim>(a, lane, position);
         for (int d = lane_id; d < Dim; d += 32) { record[d] = a.index_keys[token * Dim + d]; }
         auto* words = reinterpret_cast<std::uint16_t*>(record + Dim);
         if (lane_id < 3) {
@@ -348,16 +355,19 @@ __global__ void __launch_bounds__(kAppendThreads) qsa_append_d256_kernel(AppendA
 }
 
 // One warp per column that completes a block: pool, normalize, rotate and publish its key. Lane l
-// holds features F*l .. F*l+F-1 of the Dim-feature key. `thread` is the kernel's threadIdx.x.
+// holds features F*l .. F*l+F-1 of the Dim-feature key. The block's tokens before the lane's first
+// column come from its ring, which this kernel reads before the append overwrites it, the others
+// from the call's inputs. `thread` is the kernel's threadIdx.x.
 template <bool Yarn, int Dim>
 __device__ __forceinline__ void publish_block(const AppendArgs& a, const IndexGeometry& g,
                                               unsigned thread) {
     constexpr int F   = Dim / 32;
-    const int column  = static_cast<int>(blockIdx.x);
+    const int token   = static_cast<int>(blockIdx.x);
     const int lane_id = static_cast<int>(thread);
-    const int lane    = column / a.width;
-    if (column % a.width >= lane_valid(a.valid, lane, a.width)) { return; }
-    const std::int32_t position = a.cache[column];
+    const int lane    = token / a.width;
+    const int column  = token % a.width;
+    if (column >= lane_valid(a.valid, lane, a.width)) { return; }
+    const std::int32_t position = a.cache[token];
     if (position % g.ratio != g.ratio - 1) { return; }
     const std::int32_t block = position / g.ratio;
     const std::int32_t* table =
@@ -366,8 +376,11 @@ __device__ __forceinline__ void publish_block(const AppendArgs& a, const IndexGe
     float x[F] = {};
     std::int32_t first_position[3];
     for (int t = 0; t < g.ratio; ++t) {
-        const __nv_bfloat16* record = record_at<Dim>(static_cast<const __nv_bfloat16*>(a.records),
-                                                     table, block * g.ratio + t);
+        const int before   = g.ratio - 1 - t; // columns before this one
+        const bool carried = column >= before;
+        const __nv_bfloat16* record =
+            carried ? a.index_keys + static_cast<std::int64_t>(token - before) * Dim
+                    : ring_record<Dim>(a, lane, position - before);
         if constexpr (F == 4) {
             const uint2 raw         = *reinterpret_cast<const uint2*>(record + 4 * lane_id);
             const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162*>(&raw.x);
@@ -388,9 +401,13 @@ __device__ __forceinline__ void publish_block(const AppendArgs& a, const IndexGe
             }
         }
         if (t == 0) {
+            const std::int64_t tokens = static_cast<std::int64_t>(a.width) * a.lanes;
 #pragma unroll
             for (int axis = 0; axis < 3; ++axis) {
-                first_position[axis] = read_record_position<Dim>(record, axis);
+                first_position[axis] =
+                    carried ? a.rope_positions[(a.rope_axes == 3 ? axis : 0) * tokens +
+                                               (token - before)]
+                            : read_record_position<Dim>(record, axis);
             }
         }
     }
@@ -2029,15 +2046,17 @@ void set_kv(AppendArgs& args, const Tensor& k, const Tensor& v, const PagedKVBat
 }
 
 void set_index(AppendArgs& args, const Tensor& index_keys, const Tensor& rope_positions,
-               const Tensor& key_norm, const QsaIndexPlanes& index) {
+               const Tensor& key_norm, const QsaIndexPlanes& index, const QsaRecordRings& rings) {
     args.index_keys         = static_cast<const __nv_bfloat16*>(index_keys.data);
     args.rope_positions     = static_cast<const std::int32_t*>(rope_positions.data);
     args.rope_axes          = rope_positions.ne[1];
     args.index_tables       = static_cast<const std::int32_t*>(index.block_tables.data);
     args.index_table_stride = index.block_tables.ne[0];
-    args.records            = static_cast<__nv_bfloat16*>(index.records.data);
     args.block_keys         = static_cast<__nv_bfloat16*>(index.block_keys.data);
     args.key_norm           = static_cast<const __nv_bfloat16*>(key_norm.data);
+    args.rings              = static_cast<__nv_bfloat16*>(rings.records.data);
+    args.ring_stride = rings.records.nb[3] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
+    args.ring_slots  = optional_i32(rings.slots);
 }
 
 [[nodiscard]] bool append_dependent(const AppendArgs& args) {
@@ -2056,7 +2075,8 @@ void launch_append(const AppendArgs& args, KvCacheStorage storage, bool d256, cu
     CUDA_CHECK(cudaGetLastError());
 }
 
-// The keys of the blocks the appended records complete.
+// The keys of the blocks the call's columns complete. Runs before the append of the same call: a
+// wide one overwrites the ring records the open block of its first column needs.
 void launch_publish(const AppendArgs& args, const QsaGeometry& geometry, cudaStream_t stream) {
     const TextRopeYarn* yarn = text_rope_yarn(geometry.rotary_dim, geometry.rope_theta);
     auto* publish =
@@ -2075,13 +2095,13 @@ void qsa_append_launch(const Tensor& k, const Tensor& v, const Tensor& index_key
                        const Tensor& valid_columns, const Tensor& table_rows,
                        const Tensor& key_norm, const QsaGeometry& geometry,
                        const PagedKVBatchLayerView& kv, const QsaIndexPlanes& index,
-                       cudaStream_t stream) {
+                       const QsaRecordRings& rings, cudaStream_t stream) {
     AppendArgs args = append_args(cache_positions, valid_columns, table_rows);
     set_kv(args, k, v, kv);
-    set_index(args, index_keys, rope_positions, key_norm, index);
+    set_index(args, index_keys, rope_positions, key_norm, index, rings);
     args.units = args.kv_heads + 1;
-    launch_append(args, kv.storage, geometry.index_dim == 256, stream);
     launch_publish(args, geometry, stream);
+    launch_append(args, kv.storage, geometry.index_dim == 256, stream);
 }
 
 void qsa_append_kv_launch(const Tensor& k, const Tensor& v, const Tensor& cache_positions,
@@ -2097,12 +2117,12 @@ void qsa_append_index_launch(const Tensor& index_keys, const Tensor& rope_positi
                              const Tensor& cache_positions, const Tensor& valid_columns,
                              const Tensor& table_rows, const Tensor& key_norm,
                              const QsaGeometry& geometry, const QsaIndexPlanes& index,
-                             cudaStream_t stream) {
+                             const QsaRecordRings& rings, cudaStream_t stream) {
     AppendArgs args = append_args(cache_positions, valid_columns, table_rows);
-    set_index(args, index_keys, rope_positions, key_norm, index);
+    set_index(args, index_keys, rope_positions, key_norm, index, rings);
     args.units = 1; // with no KV head, unit 0 is the record
-    launch_append(args, KvCacheStorage::BFloat16, geometry.index_dim == 256, stream);
     launch_publish(args, geometry, stream);
+    launch_append(args, KvCacheStorage::BFloat16, geometry.index_dim == 256, stream);
 }
 
 // The top-k of one pass. When the pass may split (qsa_topk_split_pass: a few columns, an envelope

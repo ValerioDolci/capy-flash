@@ -12,6 +12,13 @@ ninfer_add_test(ninfer_glimmer_shard_map_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_runtime)
 
+# The LoRA adapter's file checks, scaling and per-rank operands against a one-device reference
+# (CPU only).
+ninfer_add_test(ninfer_glimmer_lora_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_loading)
+
 # The per-rank KV state: its plan at tp 1 and tp 2, the draft margin and the rings' wrap simulated
 # over the planned capacity, a pool of several lanes (CPU only).
 ninfer_add_test(ninfer_glimmer_kv_state_test
@@ -67,14 +74,18 @@ set_tests_properties(
 # ids (NINFER_TEST_GLIMMER_SYNTH_IDS): prefill blocks of 1, 7 and 16 against token-by-token decode
 # and four rows decoded together against each alone, bit for bit, at tp 2 (the two-device NVFP4
 # shapes keep one arithmetic per column up to 16 columns; the one-device shapes do not); wide prompt
-# calls, cut in slices, against calls that run whole, bit for bit; the decode graph against eager.
-# Without the artifact they skip (77).
+# calls, cut in slices, against calls that run whole, bit for bit; the calls of a prompt beside
+# other lanes, whose last one alone would take another route of the global attention, against the
+# calls of the lone prompt they are pieces of, bit for bit, on BF16 and on K8V4 global pages; the
+# decode graph against eager. Without the artifact they skip (77).
 set(NINFER_TEST_GLIMMER_SYNTH_IDS "" CACHE FILEPATH
   "Token ids (text or reference JSON) for the forward tests on the synthetic Glimmer artifact")
 ninfer_add_test(ninfer_glimmer_tf_driver
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/glimmer_tf_driver.cpp"
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_glimmer_tf_driver PROPERTIES DISABLED TRUE)
+set(NINFER_TEST_GLIMMER_SYNTH_LORA "" CACHE FILEPATH
+  "Converted LoRA adapter of the synthetic Glimmer artifact (tools/ref_gl/synthetic.py gls-8l-lora)")
 set(glimmer_forward_args)
 if(NINFER_TEST_GLIMMER_SYNTH_ARTIFACT AND NINFER_TEST_GLIMMER_SYNTH_IDS)
   set(glimmer_forward_args --artifact "${NINFER_TEST_GLIMMER_SYNTH_ARTIFACT}"
@@ -93,6 +104,12 @@ add_test(NAME ninfer_glimmer_forward_blocks_tp2_test
 add_test(NAME ninfer_glimmer_forward_chunks_tp2_test
   COMMAND ninfer_glimmer_tf_driver ${glimmer_forward_args} --mode chunks --tp 2 --length 9100
   --block 768,1500,2048,2900,4096)
+add_test(NAME ninfer_glimmer_forward_pieces_tp2_test
+  COMMAND ninfer_glimmer_tf_driver ${glimmer_forward_args} --mode chunks --tp 2 --length 35016
+  --block 2048/4096)
+add_test(NAME ninfer_glimmer_forward_pieces_k8v4_tp2_test
+  COMMAND ninfer_glimmer_tf_driver ${glimmer_forward_args} --mode chunks --tp 2 --length 6344
+  --block 2048/4096 --kv k8v4)
 add_test(NAME ninfer_glimmer_forward_graph_tp2_test
   COMMAND ninfer_glimmer_tf_driver ${glimmer_forward_args} --mode generate --tp 2 --block 16
   --max-new 32 --graph-check)
@@ -100,7 +117,41 @@ set_tests_properties(
   ninfer_glimmer_forward_tp2_test
   ninfer_glimmer_forward_blocks_tp2_test
   ninfer_glimmer_forward_chunks_tp2_test
+  ninfer_glimmer_forward_pieces_tp2_test
+  ninfer_glimmer_forward_pieces_k8v4_tp2_test
   ninfer_glimmer_forward_graph_tp2_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+# The same checks with an adapter on the text layers.
+set(glimmer_lora_args)
+if(glimmer_forward_args AND NINFER_TEST_GLIMMER_SYNTH_LORA)
+  set(glimmer_lora_args ${glimmer_forward_args} --lora "${NINFER_TEST_GLIMMER_SYNTH_LORA}")
+endif()
+# The comparison with tp 1 sees a correction that misses the all-reduce, or enters on one rank only.
+add_test(NAME ninfer_glimmer_forward_lora_tp2_test
+  COMMAND ninfer_glimmer_tf_driver ${glimmer_lora_args} --mode tp-parity --block 16
+  --kl-mean 8.85e-2 --kl-max 1.88e-1)
+add_test(NAME ninfer_glimmer_forward_lora_blocks_tp2_test
+  COMMAND ninfer_glimmer_tf_driver ${glimmer_lora_args} --mode blocks --tp 2 --block 1,7,16
+  --lanes 4)
+add_test(NAME ninfer_glimmer_forward_lora_chunks_tp2_test
+  COMMAND ninfer_glimmer_tf_driver ${glimmer_lora_args} --mode chunks --tp 2 --length 9100
+  --block 768,1500,2048,2900,4096)
+add_test(NAME ninfer_glimmer_forward_lora_graph_tp2_test
+  COMMAND ninfer_glimmer_tf_driver ${glimmer_lora_args} --mode generate --tp 2 --block 16
+  --max-new 32 --graph-check)
+# Each operand's adapter reaches the logits on every route: a decode token, a block of 16 and a
+# prompt chunk, on one device and on two.
+foreach(tp 1 2)
+  add_test(NAME ninfer_glimmer_forward_lora_operands_tp${tp}_test
+    COMMAND ninfer_glimmer_tf_driver ${glimmer_lora_args} --mode lora --tp ${tp} --block 1,16,512)
+endforeach()
+set_tests_properties(
+  ninfer_glimmer_forward_lora_operands_tp1_test
+  ninfer_glimmer_forward_lora_operands_tp2_test
+  ninfer_glimmer_forward_lora_tp2_test
+  ninfer_glimmer_forward_lora_blocks_tp2_test
+  ninfer_glimmer_forward_lora_chunks_tp2_test
+  ninfer_glimmer_forward_lora_graph_tp2_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # The decode step from the captured CUDA Graphs against the same step run eagerly, through the
@@ -117,11 +168,14 @@ add_test(NAME ninfer_glimmer_decode_graph_rows_tp2_test
   COMMAND ninfer_glimmer_decode_graph_tp2_test ${glimmer_synth_args} --tp 2 --lanes 4)
 add_test(NAME ninfer_glimmer_decode_graph_tp2_real_test
   COMMAND ninfer_glimmer_decode_graph_tp2_test ${glimmer_real_args} --tp 2)
+add_test(NAME ninfer_glimmer_decode_graph_k8v4_rows_tp2_test
+  COMMAND ninfer_glimmer_decode_graph_tp2_test ${glimmer_synth_args} --tp 2 --lanes 4 --kv k8v4)
 set_tests_properties(
   ninfer_glimmer_decode_graph_tp2_test
   ninfer_glimmer_decode_graph_tp1_test
   ninfer_glimmer_decode_graph_rows_tp2_test
   ninfer_glimmer_decode_graph_tp2_real_test
+  ninfer_glimmer_decode_graph_k8v4_rows_tp2_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # Prefix reuse through the public Engine on the real artifact at tp 2 (test_prefix_reuse.cpp):
@@ -130,8 +184,8 @@ set_tests_properties(
 # conversations that share their system message; blocks of 16 make the resumed and the cold runs
 # compare bit for bit. Then the same with the drafter, and both on three lanes, where conversations
 # also resume while the other lanes write. The shared system message once more with wide blocks,
-# where only a prefill that always stops at its end gives the cold run's bits. Without the artifact
-# they skip (77).
+# where only a prefill that always stops at its end gives the cold run's bits. The lanes with the
+# drafter also on K8V4 global pages. Without the artifact they skip (77).
 ninfer_add_test(ninfer_glimmer_prefix_reuse_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_reuse.cpp"
   LIBRARIES ninfer_engine
@@ -144,12 +198,27 @@ add_test(NAME ninfer_glimmer_prefix_reuse_lanes_test
 add_test(NAME ninfer_glimmer_prefix_reuse_lanes_dflash2_test
   COMMAND ninfer_glimmer_prefix_reuse_test ${glimmer_real_args} --tp 2 --prefill-chunk 16 --lanes 3
   --draft-tokens 7)
+add_test(NAME ninfer_glimmer_prefix_reuse_k8v4_test
+  COMMAND ninfer_glimmer_prefix_reuse_test ${glimmer_real_args} --tp 2 --prefill-chunk 16 --lanes 3
+  --draft-tokens 7 --kv k8v4)
 add_test(NAME ninfer_glimmer_prefix_reuse_shared_test
   COMMAND ninfer_glimmer_prefix_reuse_test ${glimmer_real_args} --tp 2 --prefill-chunk 1024 --lanes 2
   --draft-tokens 7 --part shared)
+# With an adapter, three lanes and the drafter: what the cache keeps was computed with the adapter.
+set(NINFER_TEST_GLIMMER_LORA "" CACHE FILEPATH
+  "Converted LoRA adapter of Muse Glimmer 1.5 (tools/convert/glimmer_lora.py) for the prefix reuse test")
+set(glimmer_real_lora_args)
+if(glimmer_real_args AND NINFER_TEST_GLIMMER_LORA)
+  set(glimmer_real_lora_args ${glimmer_real_args} --lora "${NINFER_TEST_GLIMMER_LORA}")
+endif()
+add_test(NAME ninfer_glimmer_prefix_reuse_lora_test
+  COMMAND ninfer_glimmer_prefix_reuse_test ${glimmer_real_lora_args} --tp 2 --prefill-chunk 16
+  --lanes 3 --draft-tokens 7)
+set_tests_properties(ninfer_glimmer_prefix_reuse_lora_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 set_tests_properties(ninfer_glimmer_prefix_reuse_test ninfer_glimmer_prefix_reuse_dflash2_test
   ninfer_glimmer_prefix_reuse_lanes_test ninfer_glimmer_prefix_reuse_lanes_dflash2_test
-  ninfer_glimmer_prefix_reuse_shared_test
+  ninfer_glimmer_prefix_reuse_k8v4_test ninfer_glimmer_prefix_reuse_shared_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # The context cache of the Program (test_context_cache.cpp): the real Program and ResourceManager

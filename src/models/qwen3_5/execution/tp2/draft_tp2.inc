@@ -208,7 +208,8 @@ void propose_dflash2_batch_tp2(DFlashBatchContext& state, int batch, int k,
     }
     if (head0.split()) {
         dflash2_candidates_split(
-            final_hidden, {&head0, &*ranks[1].execution->parameters.proposal}, false, ids[0],
+            final_hidden, {&head0, &*ranks[1].execution->parameters.proposal}, false,
+            dimension(state.execution.parameters.model.resources().public_token_count), ids[0],
             scores[0], {&state.execution.work, &ranks[1].execution->work}, ec, *tp.events,
             selecting == 1 ? &ids[1] : nullptr, selecting == 1 ? &scores[1] : nullptr);
     } else {

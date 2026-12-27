@@ -148,7 +148,8 @@ public:
                        .max_logit_columns = max_logits_,
                        .max_rows          = std::int32_t(lanes_),
                        .max_row_columns   = std::int32_t(layout_.round_columns),
-                       .max_context       = layout_.capacity};
+                       .max_context       = layout_.capacity,
+                       .kv_storage        = layout_.kv_cache};
         if (tp_ == 2) {
             const bool peer_access = ops::enable_peer_access(execution_);
             events_.emplace(execution_);
@@ -172,9 +173,9 @@ public:
         for (int r = 0; r < tp_; ++r) {
             const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
             LayoutBuilder builder;
-            state_layout_[at(r)] =
-                plan_kv_state(builder, rank_config_, layout_.capacity, lanes_, layout_.pool_pages);
-            backing_[at(r)] = std::make_unique<DeviceBuffer>(state_layout_[at(r)].bytes);
+            state_layout_[at(r)] = plan_kv_state(builder, rank_config_, layout_.capacity, lanes_,
+                                                 layout_.pool_pages, layout_.kv_cache);
+            backing_[at(r)]      = std::make_unique<DeviceBuffer>(state_layout_[at(r)].bytes);
             // Positions the sequence has not reached hold zeros, not stale device memory.
             backing_[at(r)]->fill(0);
             state_[at(r)] = std::make_unique<KvState>(
@@ -420,13 +421,14 @@ public:
     std::optional<TokenId> prefill(std::uint32_t lane, std::span<const TokenId> tokens,
                                    std::uint32_t position, const ResolvedSamplingParameters* select,
                                    const vision::Chunk* vision, runtime::RowConstraint* constraint,
-                                   PromptEnd* end, std::uint32_t drafted_at) override {
+                                   PromptEnd* end, std::uint32_t drafted_at,
+                                   std::uint32_t route_tokens) override {
         require_mapped(lane, position, std::uint64_t(position) + tokens.size());
         bind(lane);
         const std::uint32_t after = position + std::uint32_t(tokens.size());
         const std::uint32_t from  = std::max(position, context_.reads_from(drafted_at));
         run(lane, tokens, position, select != nullptr ? 1 : 0, after - std::min(after, from),
-            vision);
+            vision, route_tokens);
         if (select == nullptr) { return std::nullopt; }
         if (end == nullptr) { return choose(*select, {}, after - 1U, false, constraint); }
         end->argmax   = argmax_of_last();
@@ -537,7 +539,7 @@ public:
         MemorySummary out;
         out.device          = execution_.dev[0]->device;
         out.max_context     = layout_.capacity;
-        out.kv_cache        = KvCacheStorage::BFloat16;
+        out.kv_cache        = layout_.kv_cache;
         const auto& weights = parameters_[0]->model.storage_stats();
         const std::size_t weight_bytes =
             tp_ == 2 ? weights.per_device_capacity_bytes[0] : weights.device_capacity_bytes;
@@ -922,9 +924,10 @@ private:
     // Runs `tokens` at `position` on every rank, on lane `lane` (batch row 0's); the head writes
     // the last `logit_columns` columns. With a drafter the states of the last `fed` columns, or of
     // the last of its window, become its context. With `vision`, the rows of its image among the
-    // tokens take the image's merged embeddings.
+    // tokens take the image's merged embeddings. `route_tokens` as exec::ForwardColumns.
     void run(std::uint32_t lane, std::span<const TokenId> tokens, std::uint32_t position,
-             std::int32_t logit_columns, std::uint32_t fed, const vision::Chunk* vision = nullptr) {
+             std::int32_t logit_columns, std::uint32_t fed, const vision::Chunk* vision = nullptr,
+             std::uint32_t route_tokens = 0) {
         const auto T = static_cast<std::int32_t>(tokens.size());
         if (T == 0 || T > bounds_.max_tokens || logit_columns > max_logits_ ||
             position + tokens.size() > layout_.capacity) {
@@ -958,7 +961,11 @@ private:
         bind_logits(logit_columns);
         {
             const ScopedCurrentDevice scope(execution_.dev[0]->device);
-            forward.run(ids, exec::ForwardColumns{T, std::int32_t(position), logit_columns},
+            forward.run(ids,
+                        exec::ForwardColumns{.width          = T,
+                                             .first_position = std::int32_t(position),
+                                             .logit_columns  = logit_columns,
+                                             .route_tokens   = route_tokens},
                         exec::ForwardLogits{&logits_});
         }
         synchronize();
@@ -1415,12 +1422,11 @@ SequenceLayout plan_sequence_layout(const exec::Parameters& parameters,
     layout.max_concurrency = options.max_concurrency;
     layout.prefill_chunk   = options.prefill_chunk;
     layout.page_tokens     = std::uint32_t(kKvStatePageTokens);
+    layout.kv_cache        = options.kv_cache;
     LayoutBuilder builder;
-    const KvStateLayout state =
-        plan_kv_state(builder, config, options.max_context, options.max_concurrency);
-    // BF16 K and V of the rank's KV heads at every global layer.
-    layout.page_group_bytes = std::size_t(kKvStatePageTokens) * 2 * 2 * config.key_width() *
-                              config.layers_of(LayerKind::Global);
+    const KvStateLayout state = plan_kv_state(builder, config, options.max_context,
+                                              options.max_concurrency, 0, layout.kv_cache);
+    layout.page_group_bytes   = global_page_bytes(config, layout.kv_cache);
     std::array<exec::ForwardRank<WorkspaceArena>, 2> ranks{};
     const std::array<const exec::Parameters*, 2> rank_parameters{&parameters, peer_parameters};
     for (int r = 0; r < tp; ++r) {
@@ -1447,7 +1453,8 @@ SequenceLayout plan_sequence_layout(const exec::Parameters& parameters,
                                          std::int32_t(std::max(layout.logit_columns, lanes)),
                                      .max_rows        = std::int32_t(lanes),
                                      .max_row_columns = std::int32_t(layout.round_columns),
-                                     .max_context     = options.max_context};
+                                     .max_context     = options.max_context,
+                                     .kv_storage      = layout.kv_cache};
     layout.workspace_bytes = exec::forward_workspace_bytes(logical, ranks, tp, bounds);
     if (options.enable_vision) {
         // One image of up to the frontend's item ceiling in the handoff; the encoding rank encodes
