@@ -168,6 +168,11 @@ public:
                                              std::to_string(layout_.prefill_chunk) + " here)");
                 }
                 events_->attach_host_exchange(&*exchange_);
+            } else {
+                // Over direct copies the split-phase sums need their lanes: without them a sum
+                // waits for its transfer and the compute beside it for the sum.
+                peer_lanes_.emplace(execution_, true);
+                events_->attach_peer_lanes(&*peer_lanes_);
             }
         }
         for (int r = 0; r < tp_; ++r) {
@@ -1353,6 +1358,7 @@ private:
     exec::ForwardBounds bounds_;
     std::optional<ops::PeerEvents> events_;
     std::optional<ops::HostExchange> exchange_;
+    std::optional<ops::PeerLanes> peer_lanes_;
     std::optional<ops::PeerMailbox> mailbox_;
     std::optional<DecodeGraphPeerBridge> bridge_;
     // The ordinary step of B batch rows (index B - 1).
