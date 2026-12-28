@@ -208,7 +208,8 @@ public:
     [[nodiscard]] bool released(std::int32_t index) const noexcept;
 
 private:
-    void worker(std::int32_t member, int cpu);
+    void stop_workers() noexcept;
+    void worker(std::int32_t member);
 
     std::int32_t size_ = 1;
     double spin_ms_    = 20.0;

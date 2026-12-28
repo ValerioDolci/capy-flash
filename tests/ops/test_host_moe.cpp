@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <map>
 #include <random>
+#include <sched.h>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -598,6 +599,24 @@ void test_hybrid_members() {
     expect(!hybrid_members(std::vector<int>{}, big), "hybrid: no members");
 }
 
+void test_pool_startup() {
+    const auto cpus = spread_cpus(3);
+    auto bad        = cpus;
+    bad.back()      = CPU_SETSIZE; // the first worker has already started
+    bool caught     = false;
+    try {
+        HostCpuPool pool(bad);
+    } catch (const std::runtime_error&) { caught = true; }
+    expect(caught, "worker affinity failure reaches the pool constructor's caller");
+
+    HostCpuPool pool(cpus);
+    std::vector<int> observed(cpus.size(), -1);
+    pool.run([](void* context,
+                std::int32_t member) { static_cast<int*>(context)[member] = sched_getcpu(); },
+             observed.data());
+    expect(observed == cpus, "a fresh pool runs each member on its assigned CPU after failure");
+}
+
 // The pool's cpus once NINFER_HOST_MOE_CPUS is applied, which is the list the hybrid check of the
 // chunk-sized gate/up items must see: an explicit list of P-cores only is not a hybrid pool.
 void test_pool_cpus_env() {
@@ -653,6 +672,7 @@ int main() {
     test_big_core_members();
     test_hybrid_members();
     test_pool_cpus_env();
+    test_pool_startup();
     test_dots(rng);
     test_layer(rng, 16, 2560, 640, true); // Flash-Next expert shape
     test_layer(rng, 5, 256, 128, false);  // small shape: one row tile, odd expert count

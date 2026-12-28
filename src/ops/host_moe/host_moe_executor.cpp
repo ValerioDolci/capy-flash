@@ -30,11 +30,14 @@ constexpr std::int32_t kMaxItemRows = 4 * kSliceRows; // rows of one Static run
 // 384 KiB no better than none). Results never change.
 constexpr std::size_t kDownPrefetchBytes = std::size_t{32} << 10;
 
-void pin_current_thread(int cpu) {
+void pin_thread(pthread_t thread, int cpu) {
     cpu_set_t set;
     CPU_ZERO(&set);
+    if (cpu < 0 || cpu >= CPU_SETSIZE) {
+        throw std::runtime_error("host MoE pool: CPU index out of range: " + std::to_string(cpu));
+    }
     CPU_SET(cpu, &set);
-    if (pthread_setaffinity_np(pthread_self(), sizeof set, &set) != 0) {
+    if (pthread_setaffinity_np(thread, sizeof set, &set) != 0) {
         throw std::runtime_error("host MoE pool: cannot pin a thread to cpu " +
                                  std::to_string(cpu));
     }
@@ -329,23 +332,31 @@ HostCpuPool::HostCpuPool(std::span<const int> cpus, double spin_ms)
     : size_(static_cast<std::int32_t>(cpus.size())), spin_ms_(spin_ms),
       cpus_(cpus.begin(), cpus.end()) {
     if (cpus.empty()) throw std::invalid_argument("host MoE pool: no cpus");
-    pin_current_thread(cpus[0]);
     threads_.reserve(cpus.size() - 1);
-    for (std::size_t i = 1; i < cpus.size(); ++i) {
-        threads_.emplace_back(
-            [this, i, cpu = cpus[i]] { worker(static_cast<std::int32_t>(i), cpu); });
+    try {
+        // Pin from the constructor so affinity errors reach the caller. Workers wait for
+        // the first run(). Pin the caller last so a failed start leaves its affinity intact.
+        for (std::size_t i = 1; i < cpus.size(); ++i) {
+            threads_.emplace_back([this, i] { worker(static_cast<std::int32_t>(i)); });
+            pin_thread(threads_.back().native_handle(), cpus[i]);
+        }
+        pin_thread(pthread_self(), cpus[0]);
+    } catch (...) {
+        stop_workers();
+        throw;
     }
 }
 
-HostCpuPool::~HostCpuPool() {
+HostCpuPool::~HostCpuPool() { stop_workers(); }
+
+void HostCpuPool::stop_workers() noexcept {
     stop_.store(true, std::memory_order_seq_cst);
     generation_.fetch_add(1, std::memory_order_seq_cst);
     generation_.notify_all();
     for (auto& t : threads_) t.join();
 }
 
-void HostCpuPool::worker(std::int32_t member, int cpu) {
-    pin_current_thread(cpu);
+void HostCpuPool::worker(std::int32_t member) {
     using clock = std::chrono::steady_clock;
     // Generation 0 is the constructor's: a run() may bump it before this thread gets here.
     std::uint32_t seen  = 0;
