@@ -928,6 +928,12 @@ HostMoeCostFit fit_host_costs(std::span<const HostMoeCostSample> samples, float 
         const double mad = std::max(sorted[sorted.size() / 2], 0.5);
         for (std::size_t i = 0; i < samples.size(); ++i) keep[i] = r[i] <= 4.0 * mad ? 1 : 0;
     }
+    // Score the clamped FP32 coefficients returned to the caller. Outlier rejection
+    // above still uses the unconstrained fit.
+    fit.fixed_us      = static_cast<float>(std::max(k[0], 0.0));
+    fit.expert_us     = static_cast<float>(std::max(k[1], 0.0));
+    fit.column_us     = static_cast<float>(std::max(k[2], 0.0));
+    k                 = {fit.fixed_us, fit.expert_us, fit.column_us};
     double ss         = 0.0;
     std::int32_t kept = 0;
     for (std::size_t i = 0; i < samples.size(); ++i) {
@@ -935,11 +941,8 @@ HostMoeCostFit fit_host_costs(std::span<const HostMoeCostSample> samples, float 
         const double e = residual(samples[i]);
         ss += e * e, ++kept;
     }
-    fit.samples   = kept;
-    fit.fixed_us  = static_cast<float>(std::max(k[0], 0.0));
-    fit.expert_us = static_cast<float>(std::max(k[1], 0.0));
-    fit.column_us = static_cast<float>(std::max(k[2], 0.0));
-    fit.rms_us    = static_cast<float>(std::sqrt(ss / std::max(kept, 1)));
+    fit.samples = kept;
+    fit.rms_us  = static_cast<float>(std::sqrt(ss / std::max(kept, 1)));
     return fit;
 }
 

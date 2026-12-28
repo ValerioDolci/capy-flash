@@ -722,6 +722,17 @@ void cost_fit() {
     const HostMoeCostFit g = fit_host_costs(one, 1.9F);
     expect(g.samples > 450 && std::fabs(g.expert_us - 40.0F) < 0.5F && g.column_us == 1.9F,
            "cost fit with one column per expert keeps the given column cost");
+    // The exact line is 50 us per expert minus 10 us. Clamping the intercept to zero
+    // makes every prediction 10 us too high, even though the unconstrained fit is exact.
+    std::vector<HostMoeCostSample> negative_intercept;
+    for (int i = 0; i < 64; ++i) {
+        const int e = 1 + i % 8;
+        negative_intercept.push_back({e, e, 50.0F * e - 10.0F});
+    }
+    const auto clamped = fit_host_costs(negative_intercept, 1.9F);
+    expect(clamped.samples == 64 && clamped.fixed_us == 0.0F && clamped.expert_us == 50.0F &&
+               clamped.rms_us == 10.0F,
+           "cost fit reports the RMS of the returned coefficients");
     expect(fit_host_costs(std::span(s).first(8), 1.9F).samples == 0, "cost fit needs samples");
 }
 
