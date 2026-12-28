@@ -255,9 +255,10 @@ ExpertCache::ExpertCache(const PolicyConfig& policy, ExpertLayout layout,
         throw std::invalid_argument("NINFER_QWEN4_FILL_PUBLISH_LAG: the exclusive expert tier "
                                     "(--expert-exclusive-layers) needs a lag of 1..3");
     }
-    if (const char* v = std::getenv("NINFER_QWEN4_FILL_SM"); v != nullptr && *v != 0) {
-        sm_fill_ctas_ = std::clamp(std::atoi(v), 0, 1024);
-    }
+    sm_fill_ctas_              = std::max(layout_.fill_blocks, 0);
+    const char* const blocks   = std::getenv("NINFER_QWEN4_FILL_SM");
+    const bool blocks_from_env = blocks != nullptr && *blocks != 0;
+    if (blocks_from_env) { sm_fill_ctas_ = std::clamp(std::atoi(blocks), 0, 1024); }
     if (sm_fill_ctas_ > 0) {
         // Every bank must be readable in place by a kernel on every GPU; otherwise the copy
         // engine stays (a bank that is pinned but not mapped).
@@ -272,10 +273,12 @@ ExpertCache::ExpertCache(const PolicyConfig& policy, ExpertLayout layout,
             }
         }
         if (!in_place) {
-            std::fprintf(stderr, "expert cache: NINFER_QWEN4_FILL_SM ignored, the host banks are "
-                                 "not mapped; fills use the copy engine\n");
+            if (blocks_from_env) {
+                std::fprintf(stderr, "expert cache: NINFER_QWEN4_FILL_SM ignored, the host banks "
+                                     "are not mapped; fills use the copy engine\n");
+            }
             sm_fill_ctas_ = 0;
-        } else {
+        } else if (blocks_from_env) {
             std::fprintf(stderr,
                          "expert cache: fills copied by a %d-block kernel (NINFER_QWEN4_FILL_SM)\n",
                          sm_fill_ctas_);

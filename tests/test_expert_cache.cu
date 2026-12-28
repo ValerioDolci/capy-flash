@@ -175,9 +175,13 @@ struct Banks {
     }
 };
 
+// ExpertLayout::fill_blocks of the scenarios' caches (0 = the copy engine).
+std::int32_t fill_blocks = 0;
+
 ExpertLayout make_layout(const Banks& banks, bool contiguous_slots) {
     ExpertLayout layout;
-    layout.planes = kPlanes;
+    layout.fill_blocks = fill_blocks;
+    layout.planes      = kPlanes;
     for (int q = 0; q < kPlanes; ++q) {
         layout.plane_bytes[q] = kPlaneBytes[q];
         layout.bank_stride[q] = kPlaneBytes[q] + kBankPad;
@@ -339,6 +343,9 @@ ScenarioResult run_windows(const std::vector<int>& devices, const PolicyConfig& 
         bindings.push_back(owned.back()->binding);
     }
     ExpertCache cache(pc, make_layout(banks, contiguous), bindings, depth_bytes);
+    if (fill_blocks > 0) {
+        check(cache.fill_blocks() == fill_blocks, "the fills are copied by the kernel");
+    }
 
     std::mt19937 rng(seed);
     std::vector<std::vector<std::int32_t>> order(static_cast<std::size_t>(pc.layers));
@@ -1301,6 +1308,19 @@ int main(int argc, char** argv) {
                 (void)run_windows({0, 1}, ela2, false, banks, 90, 4, 6, 100'000, 16,
                                   ExpertCache::kDefaultInFlightBytes);
             }
+            // Fills copied by a kernel of two blocks.
+            fill_blocks = 2;
+            std::printf(" 1 GPU, kernel fills, admission + cap 3, contiguous slots:\n");
+            (void)run_windows({0}, adm, true, banks, 60, 4, 6, 200'000, 20,
+                              ExpertCache::kDefaultInFlightBytes);
+            if (count >= 2) {
+                PolicyConfig two = lru;
+                two.partitions   = 2;
+                std::printf(" 2 GPUs, kernel fills, LRU partitioned by id, depth 8:\n");
+                (void)run_windows({0, 1}, two, false, banks, 60, 4, 6, 200'000, 21, shallow);
+            }
+            fence_scenario(0, banks);
+            fill_blocks = 0;
             // Pinned fallback: layer 1 pageable, a 2-slot staging ring (backpressure).
             setenv("NINFER_HOST_STAGING_MIB", "6", 1);
             {

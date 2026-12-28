@@ -645,6 +645,10 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
         layout.bank_stride = layout.plane_bytes;
         const auto strides = pool_strides();
         std::copy(strides.begin(), strides.end(), layout.pool_stride.begin());
+        // At tp 2 a copy engine's fill delays the exchanges and the host partials of its GPU,
+        // some 27 us of a decode round per expert (RTX 5080 + 5070 Ti, x8 links); two blocks
+        // leave 8 us and still keep up with the insertions, also after a long prompt.
+        if (partitions_ == 2) { layout.fill_blocks = 2; }
         layout.bank_base.reserve(static_cast<std::size_t>(layers_) * 4);
         for (const M5ExpertBank& bank : banks) {
             for (const ops::MoeSlotPlane* plane : {&bank.bank.up_codes, &bank.bank.up_scales,
