@@ -82,6 +82,11 @@ foreach(op IN LISTS ninfer_op_tests)
     LIBRARIES ninfer_ops)
 endforeach()
 
+ninfer_add_op_test(ninfer_peer_mailbox_startup_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_mailbox_startup.cpp"
+  LIBRARIES ninfer_ops
+  WRAP cudaMalloc cudaFree cudaHostAlloc cudaFreeHost cudaMemsetAsync cudaStreamSynchronize)
+
 # Host only; compares the NVFP4 route inventory with tests/ops/nvfp4_routes.txt.
 ninfer_add_op_test(ninfer_decode_policy_routes_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decode_policy_routes.cpp"

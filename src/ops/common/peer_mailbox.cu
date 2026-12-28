@@ -32,6 +32,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace ninfer::ops {
 
@@ -56,8 +57,6 @@ public:
 
     ScopedDevice(const ScopedDevice&)            = delete;
     ScopedDevice& operator=(const ScopedDevice&) = delete;
-
-    static void set(int device) { CUDA_CHECK(cudaSetDevice(device)); }
 
 private:
     int previous_ = 0;
@@ -88,16 +87,32 @@ void allocate_slab(std::optional<PinnedHostBuffer>& slab, std::size_t bytes) {
     std::memset(slab->data(), 0, bytes);
 }
 
-// `count` zeroed words on the current device.
-std::uint32_t* allocate_words(std::size_t count) {
-    void* words             = nullptr;
+void release_words(std::uint32_t* (&words)[2], const int (&devices)[2]) noexcept {
+    for (int rank = 0; rank < 2; ++rank) {
+        if (words[rank] == nullptr) { continue; }
+        (void)cudaSetDevice(devices[rank]);
+        (void)cudaFree(words[rank]);
+        words[rank] = nullptr;
+    }
+}
+
+// Both ranks or neither. Record each allocation before zeroing can throw.
+void allocate_words(std::uint32_t* (&words)[2], const int (&devices)[2], std::size_t count) {
     const std::size_t bytes = count * sizeof(std::uint32_t);
-    throw_on_error(cudaMalloc(&words, bytes), "cudaMalloc");
-    // The legacy default stream does not order the Program's non-blocking streams, so the zeroing
-    // is retired here rather than left for the first captured exchange to race.
-    throw_on_error(cudaMemsetAsync(words, 0, bytes, nullptr), "cudaMemsetAsync");
-    throw_on_error(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize");
-    return static_cast<std::uint32_t*>(words);
+    try {
+        for (int rank = 0; rank < 2; ++rank) {
+            throw_on_error(cudaSetDevice(devices[rank]), "cudaSetDevice");
+            void* allocation = nullptr;
+            throw_on_error(cudaMalloc(&allocation, bytes), "cudaMalloc");
+            words[rank] = static_cast<std::uint32_t*>(allocation);
+            // Non-blocking streams do not wait for the default stream's zeroing.
+            throw_on_error(cudaMemsetAsync(words[rank], 0, bytes, nullptr), "cudaMemsetAsync");
+            throw_on_error(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize");
+        }
+    } catch (...) {
+        release_words(words, devices);
+        throw;
+    }
 }
 
 } // namespace
@@ -109,9 +124,8 @@ PeerMailbox::PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int
     if (slots < 2) { throw std::invalid_argument("PeerMailbox: requires at least two slots"); }
     if (slot_bytes == 0) { throw std::invalid_argument("PeerMailbox: slot bytes must be nonzero"); }
 
-    const int pair[2] = {ec.dev[0]->device, ec.dev[1]->device};
-    devices_[0]       = pair[0];
-    devices_[1]       = pair[1];
+    devices_[0] = ec.dev[0]->device;
+    devices_[1] = ec.dev[1]->device;
 
     const std::size_t set_bytes[2] = {
         aligned(slot_bytes),
@@ -142,14 +156,11 @@ PeerMailbox::PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int
             set.flags[0]   = flags;
             set.flags[1]   = flags + flag_words;
             if (index == 0) { hang_ = flags + 2 * flag_words; }
-            for (int rank = 0; rank < 2; ++rank) {
-                ScopedDevice::set(pair[rank]);
-                set.device_words[rank] = allocate_words(static_cast<std::size_t>(slots_) *
-                                                        static_cast<std::size_t>(set.lanes));
-            }
+            allocate_words(set.device_words, devices_,
+                           static_cast<std::size_t>(slots_) * static_cast<std::size_t>(set.lanes));
         }
         for (int rank = 0; rank < 2; ++rank) {
-            ScopedDevice::set(pair[rank]);
+            throw_on_error(cudaSetDevice(devices_[rank]), "cudaSetDevice");
             // Loads the exchange kernels on this device now: a module cannot be loaded inside the
             // capture that first launches it.
             cudaFuncAttributes attributes{};
@@ -195,20 +206,10 @@ PeerMailbox::PeerMailbox(const ExecutionContext& ec, std::size_t slot_bytes, int
 
 void PeerMailbox::release() noexcept {
     for (SlotSet& set : sets_) {
-        for (int rank = 0; rank < 2; ++rank) {
-            if (set.device_words[rank] == nullptr) { continue; }
-            (void)cudaSetDevice(devices_[rank]);
-            (void)cudaFree(set.device_words[rank]);
-            set.device_words[rank] = nullptr;
-        }
+        release_words(set.device_words, devices_);
         set.slab.reset();
     }
-    for (int rank = 0; rank < 2; ++rank) {
-        if (gather_.device_words[rank] == nullptr) { continue; }
-        (void)cudaSetDevice(devices_[rank]);
-        (void)cudaFree(gather_.device_words[rank]);
-        gather_.device_words[rank] = nullptr;
-    }
+    release_words(gather_.device_words, devices_);
     gather_.slab.reset();
 }
 
@@ -481,14 +482,13 @@ void PeerMailbox::reserve_gather(std::size_t bytes) {
         throw std::invalid_argument("PeerMailbox: gather too large");
     }
     const ScopedDevice scope;
-    allocate_slab(gather_.slab, payload + lanes * detail::kPeerFlagStride * sizeof(std::uint32_t));
-    gather_.payload = static_cast<std::uint8_t*>(gather_.slab->data());
-    gather_.flags   = reinterpret_cast<std::uint32_t*>(gather_.payload + payload);
-    for (int rank = 0; rank < 2; ++rank) {
-        ScopedDevice::set(devices_[rank]);
-        gather_.device_words[rank] = allocate_words(lanes);
-    }
-    gather_.bytes = payload;
+    GatherLanes pending;
+    allocate_slab(pending.slab, payload + lanes * detail::kPeerFlagStride * sizeof(std::uint32_t));
+    pending.payload = static_cast<std::uint8_t*>(pending.slab->data());
+    pending.flags   = reinterpret_cast<std::uint32_t*>(pending.payload + payload);
+    pending.bytes   = payload;
+    allocate_words(pending.device_words, devices_, lanes);
+    gather_ = std::move(pending);
 }
 
 namespace {
