@@ -36,6 +36,7 @@
 // exception) makes failed() true and from then on answers every doorbell at once with active = 0:
 // no window can block, and the owner must discard the outputs of windows that saw the failure.
 
+#include "core/arena.h"
 #include "ops/host_moe/host_moe_executor.h"
 
 #include <cuda_bf16.h>
@@ -48,6 +49,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -341,8 +343,8 @@ private:
     HostExpertService experts_;
     std::size_t ids_off_ = 0, alpha_off_ = 0, x_off_ = 0, out_off_ = 0;
     std::size_t log_off_ = 0, log_stride_ = 0, stamp_off_ = 0, clock_off_ = 0;
-    std::byte* host_   = nullptr; // mapped allocation (same address on the device: UVA)
-    std::byte* device_ = nullptr;
+    std::optional<PinnedHostBuffer> storage_;
+    std::byte* host_ = nullptr; // view of storage_ (same address on the device: UVA)
 
     std::thread service_;
     std::atomic<bool> stop_{false};
@@ -373,6 +375,7 @@ private:
     std::int64_t dump_serial_        = 0;
     std::int64_t dump_pending_       = -1; // byte offset of the last record's echo block, or -1
     std::int32_t dump_pending_layer_ = 0, dump_pending_tokens_ = 0;
+    std::optional<PinnedHostBuffer> echo_storage_;
     float* echo_ = nullptr; // mapped [layers][kHostMaxTokens * hidden]
 };
 

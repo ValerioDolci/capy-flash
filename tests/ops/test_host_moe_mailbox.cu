@@ -32,6 +32,7 @@
 #include <cstring>
 #include <map>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -53,6 +54,33 @@ void expect(bool ok, const std::string& what) {
     if (!ok) {
         ++g_failures;
         std::printf("FAIL %s\n", what.c_str());
+    }
+}
+
+void startup_failures(HostMoeMailboxConfig cfg) {
+    HostExpertService experts;
+    experts.layers = cfg.layers;
+    experts.start  = [](HostCpuPool&, const HostMoeMailboxConfig&) -> HostExpertService::Run {
+        throw std::runtime_error("injected service failure");
+    };
+
+    auto invalid   = cfg;
+    invalid.device = -1;
+    try {
+        HostMoeMailbox mailbox(invalid, experts);
+        expect(false, "invalid device accepted");
+    } catch (const std::runtime_error& e) {
+        expect(std::string(e.what()).find("cudaSetDevice") != std::string::npos,
+               "device error reaches the caller before service startup");
+    }
+    (void)cudaGetLastError(); // clear the deliberately invalid device
+
+    try {
+        HostMoeMailbox mailbox(cfg, experts);
+        expect(false, "service startup failure ignored");
+    } catch (const std::runtime_error& e) {
+        expect(std::string(e.what()).find("injected service failure") != std::string::npos,
+               "service startup error reaches the caller");
     }
 }
 
@@ -829,6 +857,7 @@ int main() {
     cfg.trace_capacity = 1024;
     // The shares are checked against the W4A8 reference (A4 is the default).
     cfg.executor.a4 = false;
+    startup_failures(cfg);
 
     // Host reference executor on its own pool (the mailbox's service thread owns the first cpus).
     const auto ref_cpus = std::vector<int>(cfg.cpus.begin() + 3, cfg.cpus.end());

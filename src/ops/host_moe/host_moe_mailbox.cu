@@ -17,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace ninfer::ops::host {
@@ -42,6 +43,13 @@ constexpr auto kResyncAfter   = std::chrono::milliseconds(1);
 constexpr auto kDeepIdleAfter = std::chrono::seconds(1);
 
 std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) / a * a; }
+
+void check_startup(cudaError_t status, const char* what) {
+    if (status != cudaSuccess) {
+        throw std::runtime_error(std::string("host MoE mailbox: ") + what + ": " +
+                                 cudaGetErrorString(status));
+    }
+}
 
 void cu_check(CUresult status, const char* what) {
     if (status != CUDA_SUCCESS) {
@@ -517,23 +525,24 @@ HostMoeMailbox::HostMoeMailbox(HostMoeMailboxConfig config, HostExpertService ex
     clock_off_              = end;
     const std::size_t bytes = align_up(clock_off_ + kLine, 4096);
 
-    CUDA_CHECK(cudaSetDevice(c.device));
-    void* host = nullptr;
-    CUDA_CHECK(cudaHostAlloc(&host, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
-    host_ = static_cast<std::byte*>(host);
+    check_startup(cudaSetDevice(c.device), "cudaSetDevice");
+    storage_.emplace(bytes, HostMapping::Yes);
+    host_ = static_cast<std::byte*>(storage_->data());
     std::memset(host_, 0, bytes);
-    void* dev = nullptr;
-    CUDA_CHECK(cudaHostGetDevicePointer(&dev, host, 0));
-    device_ = static_cast<std::byte*>(dev);
-    if (device_ != host_) {
-        cudaFreeHost(host_);
+    if (storage_->device_data() != host_) {
         throw std::runtime_error("host MoE mailbox: mapped memory without unified addressing");
     }
 
     // Functional probe of stream memory operations on this device and driver.
     {
         cudaStream_t s = nullptr;
-        CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+        check_startup(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "probe create");
+        // Stream destruction alone may return while a queued write still targets storage_.
+        auto drain = [](cudaStream_t stream) noexcept {
+            (void)cudaStreamSynchronize(stream);
+            (void)cudaStreamDestroy(stream);
+        };
+        std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(drain)> probe(s, drain);
         const SlotView v = slot(0);
         cu_check(cuStreamWriteValue32(reinterpret_cast<CUstream>(s), device_word(v.done), 7, 0),
                  "probe write");
@@ -542,8 +551,8 @@ HostMoeMailbox::HostMoeMailbox(HostMoeMailboxConfig config, HostExpertService ex
                  "probe wait");
         cu_check(cuStreamWriteValue32(reinterpret_cast<CUstream>(s), device_word(v.done), 0, 0),
                  "probe reset");
-        CUDA_CHECK(cudaStreamSynchronize(s));
-        CUDA_CHECK(cudaStreamDestroy(s));
+        check_startup(cudaStreamSynchronize(s), "probe synchronize");
+        check_startup(cudaStreamDestroy(probe.release()), "probe destroy");
     }
 
     trace_.resize(static_cast<std::size_t>(c.trace_capacity));
@@ -560,17 +569,15 @@ HostMoeMailbox::HostMoeMailbox(HostMoeMailboxConfig config, HostExpertService ex
             dump_max_ = std::atoll(v);
         const std::size_t echo_bytes = 2 * sizeof(float) * static_cast<std::size_t>(c.layers) *
                                        kHostMaxTokens * static_cast<std::size_t>(c.hidden);
-        void* e = nullptr;
-        CUDA_CHECK(cudaHostAlloc(&e, echo_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
-        std::memset(e, 0xFF, echo_bytes);
-        echo_ = static_cast<float*>(e);
+        echo_storage_.emplace(echo_bytes, HostMapping::Yes);
+        echo_ = static_cast<float*>(echo_storage_->data());
+        std::memset(echo_, 0xFF, echo_bytes);
         dump_.reserve(std::size_t{256} << 20);
     }
     service_ = std::thread([this] { service(); });
     while (started_.load(std::memory_order_acquire) == 0) std::this_thread::yield();
     if (started_.load() < 0) {
         service_.join();
-        cudaFreeHost(host_);
         throw std::runtime_error("host MoE mailbox: " + error());
     }
 }
@@ -589,8 +596,6 @@ HostMoeMailbox::~HostMoeMailbox() {
         std::fprintf(stderr, "host MoE dump: %lld records, %zu bytes -> %s\n",
                      static_cast<long long>(dump_records_), dump_.size(), dump_path_.c_str());
     }
-    if (echo_) cudaFreeHost(echo_);
-    if (host_) cudaFreeHost(host_);
     if (!call_log_path_.empty()) {
         if (std::FILE* f = std::fopen(call_log_path_.c_str(), "a")) {
             std::fprintf(f, "layer,tokens,experts,pairs,seen_ns,done_ns,dispatch_ns,gate_end_ns,"
