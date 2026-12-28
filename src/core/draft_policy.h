@@ -12,7 +12,8 @@
 //           the prior)
 //   MTP without stated chances: E = the mean tokens a window of that size has committed (EMA)
 //   lookup  E(k) = 1 + q + q^2 + ... + q^k for k <= the proposal, q = the acceptance rate of lookup
-//           drafts whose match was about as long (4 buckets of match length, decayed counts)
+//           drafts whose match was about as long (4 buckets of match length and one for series
+//           proposals, decayed counts)
 //
 // each at the measured cost of its window size, and takes the window with the most tokens per ms;
 // a lookup window only when it beats the drafter's best by `margin`. A round's cost is scale x
@@ -26,15 +27,19 @@
 // different verifier batch, so two runs whose measured round times differ can choose differently.
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <string>
 
 namespace ninfer::spec {
 
 class DraftPolicy {
 public:
-    static constexpr int kMaxT    = 16;
-    static constexpr int kBuckets = 4;
+    static constexpr int kMaxT    = 32;
+    static constexpr int kBuckets = 5;
+    // The `match` of a series proposal (SeriesDrafter): a bucket of its own.
+    static constexpr int kSeriesMatch = 1 << 20;
 
     // `timed` false: round times are not read, every round costs the prior shape of its size, so
     // the picks follow the drafts' outcomes alone (the same tokens give the same windows every
@@ -104,6 +109,15 @@ public:
     chance_rate(float chance) const;           // current q for a draft stated at `chance`
     [[nodiscard]] double cost_ms(int t) const; // measured or inferred round time of a window of t
 
+    // Copies (lookup proposals but series) widen step by step. A long match says where a text comes
+    // from, not how far it goes on: in new code a match of 24 tokens is followed by 2 to 10 more,
+    // in a file written out again by hundreds. The widest window of a copy starts at 8, doubles
+    // after a window of that size was kept whole and is 8 again after one that broke off in its
+    // first half, or when another text begins (begin_text). Off: a copy may take any size at once.
+    void set_stepwise_copies(bool on) { copy_cap_ = on ? kFirstCopy : 0; }
+
+    void begin_text() { copy_cap_ = std::min(copy_cap_, kFirstCopy); }
+
     // Kept for callers of the earlier port: the scale follows the context, so the position needs
     // no table of its own.
     void set_context(long long /*pos*/) {}
@@ -123,21 +137,22 @@ public:
     [[nodiscard]] std::string cost_table_text() const;
 
     // The window sizes the policy may choose, as a bit mask (bit t = size t; bit 1 always kept).
-    void set_sizes(unsigned mask);
+    void set_sizes(std::uint64_t mask);
     void disable(int t); // drops one size (its window graph did not fit)
 
     [[nodiscard]] bool allowed(int t) const {
-        return t >= 1 && t <= max_t_ && ((sizes_ >> t) & 1U) != 0;
+        return t >= 1 && t <= max_t_ && ((sizes_ >> t) & 1ULL) != 0;
     }
 
     [[nodiscard]] int fit(int t) const; // the largest allowed size <= t (1 if none)
 
     [[nodiscard]] int max_t() const { return max_t_; }
 
-    [[nodiscard]] unsigned sizes() const { return sizes_; }
+    [[nodiscard]] std::uint64_t sizes() const { return sizes_; }
 
 private:
     static constexpr int kChanceBins = 9;
+    static constexpr int kFirstCopy  = 8;
     static int bucket(int match);
     static int chance_bin(float chance);
     [[nodiscard]] bool unmeasured(int t) const; // measured too few times, or too long ago, to trust
@@ -158,14 +173,15 @@ private:
     bool robust_ = false;
     bool plain_  = false;
     std::array<double, kMaxT + 1> ms_{}, ms_n_{};     // plain costs: round ms by window size
-    unsigned sizes_ = ~0U;                            // allowed window sizes (bit t)
-    double scale_   = 0.0;                            // round ms = scale x base(size)
+    std::uint64_t sizes_ = ~std::uint64_t{0};         // allowed window sizes (bit t)
+    double scale_        = 0.0;                       // round ms = scale x base(size)
     std::array<double, kMaxT + 1> base_{}, base_n_{}; // by window size; rounds behind it
     std::array<long, kMaxT + 1> seen_{};              // the round each size was last measured
     long round_ = 0;
     std::array<double, kMaxT + 1> mtp_tok_{},
-        mtp_n_{};                                    // tokens committed by MTP windows of that size
-    std::array<double, kBuckets> ok_{}, bad_{};      // lookup drafts accepted / windows cut short
+        mtp_n_{};                               // tokens committed by MTP windows of that size
+    std::array<double, kBuckets> ok_{}, bad_{}; // lookup drafts accepted / windows cut short
+    int copy_cap_ = 0; // set_stepwise_copies: the widest window of a copy now; 0 = any
     std::array<double, kChanceBins> c_ok_{}, c_n_{}; // drafter drafts accepted / tested, by chance
     int base_t_       = 0;   // the base window (0: drafting more is not priced on its own)
     double extra_ms_  = 0.0; // EMA: the time drafting more adds to a round

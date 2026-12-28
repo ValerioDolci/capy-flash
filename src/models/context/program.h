@@ -5,6 +5,7 @@
 // family's ContextStore (context_store.h). Everything here is opaque to the Engine: sealed plans,
 // pressure-planning sessions, pending batches and transaction results.
 
+#include "core/series_drafter.h"
 #include "ninfer/types.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/program_handles.h"
@@ -811,6 +812,9 @@ public:
     // every request draws only allowed tokens; a structured-output mask is intersected with them.
     // The plan must have been made with masked scripts.
     void install_script_mask(std::span<const std::uint32_t> words);
+    // The vocabulary's digit tokens, once before the first request: with them prompt lookup also
+    // proposes the next rows of a table or list whose numbers count on (core/series_drafter.h).
+    void install_number_tokens(::ninfer::spec::NumberTokens numbers);
     // A captured tensor-parallel exchange timed out (the pinned-host mailbox's sticky hang word;
     // under WSL2 an exchange occasionally hangs while serving). The work in flight
     // diverged between the ranks, but the poller gave up after a bounded spin, so both devices

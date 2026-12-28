@@ -13,6 +13,7 @@
 #include "core/device.h"
 #include "core/disk_kv_cache.h"
 #include "core/host_kv_arena.h"
+#include "core/series_drafter.h"
 #include "models/context/grammar_masks.h"
 #include "models/context/planning/plan_types.h"
 #include "models/context/planning/resource_projection.h"
@@ -405,6 +406,7 @@ public:
     // The token masks of the constrained rows and of the script mask, which the family's sampling
     // reads (rank 0).
     GrammarMasks grammar_masks;
+    ::ninfer::spec::NumberTokens number_tokens; // Program::install_number_tokens; empty without
 
     std::vector<SequenceState> continuation_states;
     std::vector<ContinuationSlot> continuation_slots;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/series_drafter.h"
 #include "models/frontend/output_session.h"
 #include "models/mistral5/frontend/prepared_prompt.h"
 #include "models/mistral5/resources.h"
@@ -75,6 +76,8 @@ public:
     // (text/script_mask.h), one bit per token of the public domain. Control tokens stay allowed.
     [[nodiscard]] std::vector<std::uint32_t>
     script_token_mask(std::span<const MaskedScript> scripts) const;
+    // The tokens that spell one to three digits (core/series_drafter.h).
+    [[nodiscard]] ::ninfer::spec::NumberTokens number_tokens() const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     [[nodiscard]] OutputSession
     make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,

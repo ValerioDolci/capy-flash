@@ -35,8 +35,8 @@ constexpr std::int32_t kHidden  = ops::kMoeM5Nano.hidden;
 constexpr std::int32_t kInter   = ops::kMoeM5Nano.intermediate;
 // Routing-log room of a later (MTP) layer beyond one call of the widest kind: a prompt window logs
 // its chunk's call (<= prompt_tokens columns) and then one column per draft (<= 5); a decode window
-// its alignment call ((K+1) x B <= 8 columns) and the AR drafts ((K-1) x B <= 8).
-constexpr std::int32_t kExtraLayerLogTokens = 2 * ops::kMoeSlotsMaxTokens;
+// its alignment call ((K+1) x B columns, or a lookup window's) and the AR drafts ((K-1) x B <= 8).
+constexpr std::int32_t kExtraLayerLogTokens = kM5WindowMaxTokens + ops::kMoeSlotsMaxTokens;
 // Calls of a later (MTP) layer per window: one chunk or alignment call and up to 5 drafts (with
 // margin; the expert trace keeps one record per call).
 constexpr std::int64_t kExtraLayerCalls = 8;
@@ -518,7 +518,7 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
       text_layers_(options.text_layers > 0 ? options.text_layers
                                            : static_cast<std::int32_t>(banks.size())),
       log_tokens_(
-          std::max({options.prompt_tokens, ops::kMoeSlotsMaxTokens,
+          std::max({options.prompt_tokens, kM5WindowMaxTokens,
                     options.prompt_workspace_steps.empty() || options.prompt_pass_chunks <= 1
                         ? 0
                         : options.prompt_pass_columns}) +
@@ -719,8 +719,8 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
     ops::host::HostMoeMailboxConfig config;
     config.device = device;
     config.layers = layers_;
-    // Decode calls hand over <= 8 columns, prefill chunks their whole width in one call.
-    config.max_tokens   = std::max(options_.prompt_tokens, ops::kMoeSlotsMaxTokens);
+    // Decode calls hand over <= 32 columns, prefill chunks their whole width in one call.
+    config.max_tokens   = std::max(options_.prompt_tokens, kM5WindowMaxTokens);
     config.top_k        = kTopK;
     config.hidden       = kHidden;
     config.intermediate = kInter;
@@ -1110,9 +1110,18 @@ void M5OffloadExperts::routed(std::int32_t layer, const M5ExpertBank& bank, cons
     // A Text forward begins: the later layers' routing logs restart (the offsets are fixed when a
     // round is captured, so they must follow the forward, not the window).
     if (layer == 0) { std::fill(extra_offset_.begin(), extra_offset_.end(), 0); }
-    if (T > ops::kMoeSlotsMaxTokens) { return; } // run() publishes slice by slice
+    if (T > kM5WindowMaxTokens || streams_call(layer, T)) { return; } // run() publishes
     // At tp 2 the publish reads rank 0's residency mirror of both GPUs.
     const std::int32_t* row = residency_table(layer);
+    if (T > ops::kMoeSlotsMaxTokens) {
+        // A lookup window: no miss split.
+        mailbox_->publish_table(stream, layer, T, static_cast<const __nv_bfloat16*>(x.data),
+                                static_cast<const std::int32_t*>(ids.data),
+                                static_cast<const float*>(weights.data), row, kExperts,
+                                log_offset(layer, T));
+        published_layer_ = layer;
+        return;
+    }
     // The doorbell rings before the shared expert, so the host starts while the GPU works.
     mailbox_->publish_table(
         stream, layer, T, static_cast<const __nv_bfloat16*>(x.data),
@@ -1177,12 +1186,16 @@ void M5OffloadExperts::run(std::int32_t layer, const M5ExpertBank& bank, const T
         mailbox_->accumulate(stream, layer, T, static_cast<float*>(partial.data), side);
         return;
     }
-    // Wider calls (prefill chunks): one handshake for the whole call (the host reads each
-    // missing expert once for all its columns), the resident experts in calls of <= 8 columns.
-    mailbox_->publish_table(stream, layer, T, static_cast<const __nv_bfloat16*>(x.data),
-                            static_cast<const std::int32_t*>(ids.data),
-                            static_cast<const float*>(weights.data), residency_table(layer),
-                            kExperts, log_offset(layer, T));
+    // Wider calls (lookup windows, prefill chunks): one handshake for the whole call (the host
+    // reads each missing expert once for all its columns), the resident experts in calls of <= 8
+    // columns.
+    if (published_layer_ != layer) {
+        mailbox_->publish_table(stream, layer, T, static_cast<const __nv_bfloat16*>(x.data),
+                                static_cast<const std::int32_t*>(ids.data),
+                                static_cast<const float*>(weights.data), residency_table(layer),
+                                kExperts, log_offset(layer, T));
+    }
+    published_layer_ = -1;
     for (std::int32_t begin = 0; begin < T; begin += ops::kMoeSlotsMaxTokens) {
         const std::int32_t count = std::min(ops::kMoeSlotsMaxTokens, T - begin);
         Tensor out               = partial.slice(1, begin, count);
@@ -1196,9 +1209,9 @@ void M5OffloadExperts::run(std::int32_t layer, const M5ExpertBank& bank, const T
 // A wide prefill call of a Text layer: every routed expert on the GPU, the non-resident ones
 // streamed into the lent ring (M5ExpertStream); the routing goes to the policy's log only.
 bool M5OffloadExperts::streams_call(std::int32_t layer, std::int32_t columns) const noexcept {
-    return stream_ != nullptr && columns > ops::kMoeSlotsMaxTokens &&
-           columns >= options_.stream_min_tokens && layer < text_layers_ &&
-           pageable_[static_cast<std::size_t>(layer)] == 0;
+    return stream_ != nullptr && open_ && kind_ == M5Window::Prompt &&
+           columns > ops::kMoeSlotsMaxTokens && columns >= options_.stream_min_tokens &&
+           layer < text_layers_ && pageable_[static_cast<std::size_t>(layer)] == 0;
 }
 
 void M5OffloadExperts::open_stream() {

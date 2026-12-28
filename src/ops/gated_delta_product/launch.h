@@ -19,6 +19,7 @@ inline constexpr std::int32_t kConvRowsPerHead =
 inline constexpr std::int32_t kConvHistory        = 3;
 inline constexpr std::int32_t kHouseholderUpdates = 3;
 inline constexpr std::int32_t kMaxRows            = 8;
+inline constexpr std::int32_t kMaxRecordColumns   = 32; // of a verification window
 
 [[nodiscard]] constexpr bool is_supported_heads(std::int32_t heads) noexcept {
     return heads == 24 || heads == 12;

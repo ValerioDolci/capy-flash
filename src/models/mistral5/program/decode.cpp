@@ -343,10 +343,10 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
     // policy prefers for a one-row round: with --adaptive-draft, the MTP's own drafts cut where
     // their stated probabilities stop paying; with --prompt-lookup, a window copied from
     // an earlier repeat of the row's own text (Strata's suffix drafter). The MTP still drafts
-    // mtp_drafts for the next round.
+    // for the next round.
     const std::uint32_t mtp_width = mtp_base_width;
     std::uint32_t width           = mtp_width;
-    std::array<TokenId, kMtpDecodeMaximumDrafts> looked_up{};
+    std::array<TokenId, kVerifyMaximumDrafts> looked_up{};
     std::uint32_t looked_up_count = 0;
     int lookup_match              = 0;
     bool lookup_round             = false;
@@ -414,7 +414,12 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             if (!drafter) {
                 // Strata's settings: matches of 3 to 64 tokens, a table for the whole context.
                 drafter = std::make_unique<::ninfer::spec::SuffixDrafter>(3, 64, capacity + 4096U);
+                if (!number_tokens.empty() && draft_window > kMtpDecodeMaximumDrafts) {
+                    series_drafters[lane] =
+                        std::make_unique<::ninfer::spec::SeriesDrafter>(number_tokens);
+                }
             }
+            ::ninfer::spec::SeriesDrafter* const series = series_drafters[lane].get();
             // The drafter indexes the row's ledger (prompt + accepted tokens) incrementally; a new
             // request in the lane (another lane epoch), or a ledger that is not the history's
             // continuation, starts it again.
@@ -424,21 +429,39 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                 (!hist.empty() &&
                  (hist.front() != ledger.front() || hist.back() != ledger[hist.size() - 1]))) {
                 drafter->reset();
+                if (series != nullptr) { series->reset(); }
+                lookup_policy->begin_text();
                 lookup_epochs[lane] = lane_epochs[lane];
             }
             if (hist.size() < ledger.size()) {
+                if (series != nullptr) {
+                    // The end of a prompt is enough: a few rows of a table.
+                    constexpr std::size_t kSeriesPromptTokens = 4096;
+                    const std::size_t begin                   = std::max(
+                        hist.size(), ledger.size() - std::min(ledger.size(), kSeriesPromptTokens));
+                    series->append(ledger.data() + begin, ledger.size() - begin);
+                }
                 drafter->append(ledger.data() + hist.size(), ledger.size() - hist.size());
             }
             const std::uint32_t room = std::min({draft_window, drafts_within_budget(budgets[0]),
                                                  capacity - sequence.execution_frontier - 1U});
-            k = room > 0 ? drafter->propose(static_cast<int>(room), looked_up.data()) : 0;
-            // As Strata: a lookup proposal counts only when the MTP has no drafts or its first
-            // draft agrees with the lookup's first token.
-            if (k > 0 &&
-                !(sequence.mtp_draft_count == 0 || looked_up[0] == sequence.mtp_drafts[0])) {
-                k = 0;
+            // As Strata: a proposal counts only when the MTP has no drafts or its first draft
+            // agrees with the proposal's first token.
+            const auto counts = [&](int proposed) {
+                return proposed > 0 &&
+                       (sequence.mtp_draft_count == 0 || looked_up[0] == sequence.mtp_drafts[0]);
+            };
+            // Rows that count on come first: a repeat of the row before has the old numbers.
+            if (series != nullptr && room > kMtpDecodeMaximumDrafts) {
+                k = series->propose(static_cast<int>(room), looked_up.data());
             }
-            if (k > 0) { lookup_match = drafter->last_match(); }
+            if (counts(k)) {
+                lookup_match = ::ninfer::spec::DraftPolicy::kSeriesMatch;
+            } else {
+                k = room > 0 ? drafter->propose(static_cast<int>(room), looked_up.data()) : 0;
+                if (!counts(k)) { k = 0; }
+                if (k > 0) { lookup_match = drafter->last_match(); }
+            }
         }
         ::ninfer::spec::DraftPolicy::Pick pick;
         pick.t = static_cast<int>(mtp_width);
@@ -463,10 +486,10 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
     }
     // The drafts this round makes for the next one: the base drafts, or with the adaptive window
     // the more drafts after a round that kept all its drafts, or when this window is wider than
-    // the base one (a lookup window too).
+    // the base one (a lookup window too, up to the MTP's widest: wide_window_drafts).
     std::uint32_t round_drafts = mtp_low_drafts;
     if (policy_round && (lookup_round || adaptive_draft_more || width > mtp_width)) {
-        round_drafts = mtp_drafts;
+        round_drafts = wide_window_drafts(width, mtp_drafts, mtp_low_drafts);
     }
     if (!policy_round) { adaptive_draft_more = false; }
     // --round-columns: a round of several rows whose base windows pass the budget verifies the
@@ -480,7 +503,8 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
     DecodeGraphFamily* family = &mtp_low_graphs[width];
     if (width == mtp_width && round_drafts == mtp_low_drafts) {
         family = &mtp_graphs;
-    } else if (round_drafts == mtp_drafts && ((lookup_widths >> width) & 1U) != 0) {
+    } else if (round_drafts == wide_window_drafts(width, mtp_drafts, mtp_low_drafts) &&
+               ((lookup_widths >> width) & 1U) != 0) {
         family = &mtp_wide_graphs[width];
     }
     DecodeGraphFamily& graph_family = *family;
@@ -518,7 +542,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             const std::uint32_t proposed_extent =
                 lookup_round ? looked_up_count : sequence.mtp_draft_count;
             const std::uint32_t extent_limit =
-                std::min({drafts_in_window, max_by_budget, mistral5::kMtpDecodeMaximumDrafts,
+                std::min({drafts_in_window, max_by_budget, mistral5::kVerifyMaximumDrafts,
                           capacity - sequence.execution_frontier - 1});
             const std::uint32_t extent =
                 validation ? validation->cap_mtp_extent(proposed_extent, extent_limit)

@@ -110,7 +110,7 @@ void gated_delta_product_batch_update(const Tensor& q, const Tensor& k, const Te
  *   b BF16 [3,H,W,B]; A_log, dt_bias FP32 [H]; states FP32 [128,64,H,Slots];
  *   valid_columns empty (every row dense) or device I32 [B] with values in [1,W];
  *   initial_slots device I32 [B] in [0,Slots); out BF16 [64,H,W,B].
- *   W in [2,8], B in [1,8], H in {24, 12}.
+ *   W in [2,32], B in [1,8], H in {24, 12}.
  *
  * Records (the GdnReplayRecords layer planes with qk_heads = value_heads = 3H): for every valid
  * column, key_record BF16 [128,3H,W,B] and value_record BF16 [64,3H,W,B] receive bit copies of k
@@ -150,7 +150,7 @@ void gated_delta_product_replay_record(const Tensor& q, const Tensor& k, const T
  * tail_3(old_history || conv_record[0:commit_columns]), bit for bit.
  *
  * Geometry: records.spec has qk_heads = value_heads = 3H, key_dim 128, value_dim 64,
- * conv_channels 704H, width in [2,8]; states.spec has the same layer count, value_heads H,
+ * conv_channels 704H, width in [2,32]; states.spec has the same layer count, value_heads H,
  * key_head_dim 128, value_head_dim 64, conv_channels 704H, conv_width 3, BF16 convolution history.
  * H in {24, 12}, any positive layer count. Construction validates the immutable geometry, layout,
  * address ranges and disjointness once; execute() validates rows only. Bound addresses must stay
@@ -232,7 +232,7 @@ struct GdpLayerRecords {
  *                        source_slots, destination_slots, o)                    (W = 1)
  *     records != null: gated_delta_product_replay_record(q, k, v, a, b, A_log, dt_bias, states,
  *                        valid_columns, source_slots, records->key, records->value,
- *                        records->gate, o)                                        (W in [2,8])
+ *                        records->gate, o)                                        (W in [2,32])
  *     gdp_output_gate_norm(o, z, norm_weight, eps, y);
  *   q, k, v and o are not materialized.
  *

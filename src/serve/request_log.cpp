@@ -304,13 +304,13 @@ Json accepted_length_histogram_json(std::uint64_t rounds,
     return histogram;
 }
 
-// One character per decode step in execution order: the hexadecimal digit of the draft tokens
-// the round accepted (the draft window is at most 15), or '-' for a step without a draft. null
-// when the sequence was not recorded or holds a length beyond the draft window, which no backend
-// produces.
+// One character per decode step in execution order: the base-32 digit (0-9, a-v) of the draft
+// tokens the round accepted (the draft window is at most 31), or '-' for a step without a draft.
+// null when the sequence was not recorded or holds a length beyond the draft window, which no
+// backend produces.
 Json accepted_lengths_json(const GenerationMetrics& metrics) {
     if (!metrics.speculative_accepted_lengths) { return nullptr; }
-    constexpr std::string_view kDigits = "0123456789abcdef";
+    constexpr std::string_view kDigits = "0123456789abcdefghijklmnopqrstuv";
     std::string steps;
     steps.reserve(metrics.speculative_accepted_lengths->size());
     for (const std::uint8_t length : *metrics.speculative_accepted_lengths) {

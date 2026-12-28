@@ -18,7 +18,10 @@ struct DraftShortlistHead;
 namespace ninfer::models::mistral5 {
 
 using context::kMtpDecodeMaximumDrafts;
-inline constexpr std::uint32_t kMtpDecodeMaximumWidth = kMtpDecodeMaximumDrafts + 1;
+// The drafts of a verified window: the MTP's own, or a prompt-lookup window (one row). Past 16
+// columns only text that repeats almost exactly pays; past 32 the state layer kernels stop.
+inline constexpr std::uint32_t kVerifyMaximumDrafts   = 31;
+inline constexpr std::uint32_t kMtpDecodeMaximumWidth = kVerifyMaximumDrafts + 1;
 // The MTP layer's own drafts per round (--draft-tokens).
 inline constexpr std::uint32_t kMtpMaximumProposalDrafts = 5;
 // GDP replay records and their folds by verified width (index = columns) of an MTP round.
@@ -56,7 +59,7 @@ struct MtpDecodeIngress {
     std::array<std::int32_t, kMaximumConcurrency> remaining_budgets{};
     std::array<std::int32_t, kMaximumConcurrency> current_extents{};
     std::array<std::int32_t, kMaximumConcurrency> target_valid_columns{};
-    std::array<TokenId, kMaximumConcurrency * kMtpDecodeMaximumDrafts> current_drafts{};
+    std::array<TokenId, kMaximumConcurrency * kVerifyMaximumDrafts> current_drafts{};
     std::array<std::int32_t, kMaximumConcurrency> text_kv_table_rows{};
     std::array<std::int32_t, kMaximumConcurrency> mtp_kv_table_rows{};
     std::array<std::int32_t, kMaximumConcurrency> state_source_slots{};
@@ -73,11 +76,11 @@ struct MtpDecodeEgress {
     std::array<std::int32_t, kMaximumConcurrency> licensed_counts{};
     std::array<std::int32_t, kMaximumConcurrency> accepted_drafts{};
     // Step-major: all B rows for proposal step 0, followed by all B rows for step 1, etc.
-    std::array<TokenId, kMaximumConcurrency * kMtpDecodeMaximumDrafts> next_drafts{};
+    std::array<TokenId, kMaximumConcurrency * kVerifyMaximumDrafts> next_drafts{};
     std::array<std::int32_t, kMaximumConcurrency> next_extents{};
     // Natural-log softmax probability of every proposal (same layout as next_drafts); written
     // only by rounds captured with draft log-probabilities (validation.mtp_calibration_log).
-    std::array<float, kMaximumConcurrency * kMtpDecodeMaximumDrafts> next_draft_logprobs{};
+    std::array<float, kMaximumConcurrency * kVerifyMaximumDrafts> next_draft_logprobs{};
 };
 
 struct OrdinaryDecodeStateLayout {

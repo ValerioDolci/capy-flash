@@ -168,32 +168,22 @@ ProgramImpl::ProgramImpl(const execution::ProgramParameters& parameters_in,
         (plan.inputs.prompt_lookup || plan.inputs.adaptive_window)) {
         // The draft policy's windows, each a one-row graph family beside the MTP's own
         // (mtp_base_width, every batch size).
-        //  - Prompt lookup (--prompt-lookup), as Strata's default serve: windows of one and two
-        //    columns more than the MTP's and the widest window (Strata: --spec + 1, + 2 and
-        //    --lookup-max-t). A lookup shorter than the MTP's drafts runs in the MTP's own graph.
+        //  - Prompt lookup (--prompt-lookup): windows of one and two columns more than the MTP's
+        //    (as Strata's default serve), then 8, 16 and 32 up to the widest window (as Basalt's
+        //    lookup). A lookup shorter than the MTP's drafts runs in the MTP's own graph.
         //  - Adaptive window (--adaptive-draft N): every window of 2..N + 1 columns, from the
         //    drafts' stated probabilities, and a lookup window may be any of them too.
         lookup_enabled            = plan.inputs.prompt_lookup;
         adaptive_enabled          = plan.inputs.adaptive_window;
         const std::uint32_t t_mtp = mtp_base_width;
         const std::uint32_t t_max = draft_window + 1U;
-        if (adaptive_enabled) {
-            // The more drafts at the base window and every wider one (mtp_wide_graphs). The window
-            // never narrows below the base one: on Flash-Next a column less saves about 1 ms of a
-            // 12 ms round and the families for narrow windows cost expert slots.
-            for (std::uint32_t w = t_mtp; w <= std::min(mtp_drafts + 1U, t_max); ++w) {
-                lookup_widths |= 1U << w;
-            }
-        }
-        if (lookup_enabled) {
-            for (const std::uint32_t w : {t_mtp + 1U, t_mtp + 2U, t_max}) {
-                if (w > t_mtp && w <= t_max) { lookup_widths |= 1U << w; }
-            }
-        }
+        lookup_widths =
+            draft_policy_widths(adaptive_enabled, lookup_enabled, t_mtp, mtp_drafts + 1U, t_max);
         lookup_policy.emplace(static_cast<int>(t_max));
-        lookup_policy->set_sizes(lookup_widths | (1U << t_mtp));
+        lookup_policy->set_sizes(lookup_widths | (std::uint64_t{1} << t_mtp));
         // A size's first round captures its graph, and a slow round is not its cost.
         lookup_policy->set_robust(true);
+        lookup_policy->set_stepwise_copies(true);
         // Adaptive window: drafting more is priced on its own (DraftPolicy::set_base_window).
         if (adaptive_enabled && mtp_drafts + 1U > t_mtp) {
             lookup_policy->set_base_window(static_cast<int>(t_mtp));

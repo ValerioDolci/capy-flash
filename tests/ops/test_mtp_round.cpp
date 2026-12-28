@@ -140,6 +140,8 @@ int main() {
     // Prompt-lookup rounds: a wider verified window, the MTP's own drafts after it.
     failures += run_case(7, {0, 4, 7}, 3);
     failures += run_case(5, {2}, 1);
+    failures += run_case(31, {31}, 1);
+    failures += run_case(31, {0, 17}, 1);
     // Adaptive-window rounds: a narrower verified window than the MTP's drafts after it.
     failures += run_case(1, {0, 1}, 7);
     failures += run_case(3, {0, 2, 3}, 5);

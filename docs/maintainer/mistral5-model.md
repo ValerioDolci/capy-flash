@@ -516,7 +516,11 @@ which proposes the first round's drafts. Acceptance per draft position is report
   ([`execution/draft_shortlist.h`](../../src/models/mistral5/execution/draft_shortlist.h)).
   Verification keeps the full head. A shortlist without MTP is refused.
 - **`--prompt-lookup`**: a one-row round may verify a suffix-drafter window from the request's
-  own tokens, up to 7 drafts.
+  own tokens, or the next rows of a table whose numbers count on
+  ([`series_drafter.h`](../../src/core/series_drafter.h)): up to 31 drafts with
+  `--max-concurrency 1`, else up to 7. Windows are one or two
+  columns wider than the base one, or 8, 16 or 32; those of 16 and 32 draft only `--draft-tokens`
+  MTP tokens for the next round.
 - **`--adaptive-draft N`**: the MTP drafts N tokens and a one-row round verifies the window their
   log-probabilities favour.
 

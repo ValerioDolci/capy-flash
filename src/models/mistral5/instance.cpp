@@ -156,6 +156,9 @@ ConstructedModel construct_model(const EngineOptions& options, ExecutionContext&
                              execution, options.startup_observer)
             : create_program(instance->parameters, std::move(sequence), device,
                              options.startup_observer);
+    if (options.speculative.prompt_lookup) {
+        instance->program->install_number_tokens(instance->frontend.number_tokens());
+    }
     runtime::synchronize_ranks(execution);
     program.complete();
     const auto after = runtime::rank_free_bytes(execution);

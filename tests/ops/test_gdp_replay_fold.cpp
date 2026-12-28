@@ -292,6 +292,7 @@ int main() {
         failures += run_case({12, 2, 3, 4, 2}, stream);
         failures += run_case({24, 1, 2, 8, 3}, stream);
         failures += run_case({12, 3, 8, 2, 4}, stream);
+        failures += run_case({12, 1, 3, 32, 5}, stream);
         cuda_check(cudaStreamDestroy(stream), "stream destroy");
     } catch (const std::exception& error) {
         std::cerr << "gdp_replay_fold: " << error.what() << '\n';

@@ -1,4 +1,5 @@
 #include "models/mistral5/program/planning/graph_profiles.h"
+#include "models/mistral5/program/internal.h"
 
 #include <algorithm>
 #include <array>
@@ -52,6 +53,31 @@ std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity, st
     // The final AR call can see E + (width - 1) + drafts (2K for an MTP round of K drafts). Target
     // verify and MTP attention are update-compatible across the resource tiers.
     return causal_resource_profiles(capacity, (width - 1U) + drafts);
+}
+
+std::uint64_t draft_policy_widths(bool adaptive, bool lookup, std::uint32_t base,
+                                  std::uint32_t more, std::uint32_t widest) {
+    std::uint64_t widths = 0;
+    const auto add       = [&](std::uint32_t w) {
+        if (w <= widest) { widths |= std::uint64_t{1} << w; }
+    };
+    if (adaptive) {
+        // The more drafts at the base window and every wider one. The window never narrows below
+        // the base one: a column less saves little of a round, and the families for narrow
+        // windows cost expert slots.
+        for (std::uint32_t w = base; w <= more; ++w) { add(w); }
+    }
+    if (lookup) {
+        for (const std::uint32_t w : {base + 1U, base + 2U, 8U, 16U, 32U, widest}) {
+            if (w > base) { add(w); }
+        }
+    }
+    return widths;
+}
+
+std::uint32_t wide_window_drafts(std::uint32_t width, std::uint32_t more_drafts,
+                                 std::uint32_t base_drafts) {
+    return width > kMaximumMtpDraftTokens + 1U ? base_drafts : more_drafts;
 }
 
 std::uint32_t mtp_budget_width(std::uint32_t base_width, std::uint32_t round_columns,

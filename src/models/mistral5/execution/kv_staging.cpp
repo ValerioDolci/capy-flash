@@ -28,6 +28,24 @@ void staged_dsa_attention(const Tensor& q, const Tensor& selected, const Tensor&
     const std::int32_t B     = selected.ne[2];
     // Lane b reads its rewritten selection through identity row entry b.
     const Tensor identity = region.table_row.slice(0, 0, B);
+    if (!prefill && B == 1 && W > kStagingWindowColumns) {
+        for (std::int32_t w0 = 0; w0 < W; w0 += kStagingWindowColumns) {
+            const std::int32_t n = std::min(kStagingWindowColumns, W - w0);
+            auto scope           = work.scope();
+            Tensor rewritten     = work.alloc(DType::I32, {top_k, n, 1});
+            const Tensor count   = counts.slice(0, w0, n);
+            Tensor range_out     = out.slice(2, w0, n);
+            // Every range names the window's first position: only blocks before it are committed
+            // (the cache may keep them), and a start that went back would empty the cache.
+            ops::dsa_stage_selected_blocks(selected.slice(1, w0, n), count,
+                                           positions.slice(0, 0, n), table_rows, kv, region, layer,
+                                           false, rewritten, stream);
+            // Split the keys as the whole window would: bit-identical columns.
+            ops::dsa_attention(q.slice(2, w0, n), rewritten, count, identity, region.pages, scale,
+                               work, range_out, stream, W);
+        }
+        return;
+    }
     if (!prefill) {
         auto scope       = work.scope();
         Tensor rewritten = work.alloc(DType::I32, {top_k, W, B});

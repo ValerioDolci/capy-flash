@@ -245,10 +245,15 @@ private:
 };
 
 // Calls of at least this many columns run grouped by expert (moe_grouped_relu2): prompt chunks
-// only, since a decode or verification window has at most 8 lanes x 6 columns. Narrower calls run
-// moe_slots_relu2 in slices of kMoeSlotsMaxTokens columns. A column's bits do not depend on the
-// route nor on the other columns of the call (moe_relu2.h).
+// only, since a decode or verification window has at most 8 lanes x 6 columns or one of 32.
+// Narrower calls run moe_slots_relu2 in slices of kMoeSlotsMaxTokens columns. A column's bits do
+// not depend on the route nor on the other columns of the call (moe_relu2.h).
 inline constexpr std::int32_t kM5ResidentGroupedColumns = 64;
+
+// The widest decode call: a one-row round that verifies a window copied from the text
+// (kMtpDecodeMaximumWidth). Its ids are published for the host experts right after the router, as
+// a narrow round's.
+inline constexpr std::int32_t kM5WindowMaxTokens = 32;
 
 // Copy groups of a streamed prefill call (M5OffloadOptions::stream_copy_groups). Two: the first
 // group's expert kernel overlaps the second group's copy (8k prompt at tp 2, PERF=1: 5 900 tok/s

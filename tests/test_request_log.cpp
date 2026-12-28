@@ -682,6 +682,13 @@ int main() {
                       .at("speculative")
                       .at("accepted_lengths") == "fa9",
               "accepted lengths above 9 are not hexadecimal digits");
+    wide_window.metrics.speculative_draft_window     = 31;
+    wide_window.metrics.speculative_accepted_lengths = std::vector<std::uint8_t>{31, 16, 0};
+    failures +=
+        check(Json::parse(format_request_done_json("serve-test", 3008, context, wide_window))
+                      .at("speculative")
+                      .at("accepted_lengths") == "vg0",
+              "accepted lengths above 15 are not base-32 digits");
     GenerationOutcome beyond_window                    = outcome;
     beyond_window.metrics.speculative_accepted_lengths = std::vector<std::uint8_t>{3, 4};
     failures +=

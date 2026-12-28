@@ -76,7 +76,7 @@ std::int32_t validate_records(const GdnReplayRecords& records) {
         spec.qk_heads != spec.value_heads || spec.key_dim != kKey || spec.value_dim != kValue ||
         spec.conv_channels != gdp::kConvRowsPerHead * heads || spec.layers <= 0 ||
         spec.record_capacity <= 0 || spec.record_capacity > gdp::kMaxRows || spec.width < 2 ||
-        spec.width > 8) {
+        spec.width > gdp::kMaxRecordColumns) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported record geometry");
     }
     if (spec.layers > std::numeric_limits<std::int32_t>::max() / spec.record_capacity) {

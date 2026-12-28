@@ -42,6 +42,7 @@ struct Case {
     bool in_place;
     bool partial;
     std::uint32_t seed;
+    std::int32_t valid_step = 1; // partial: row r has 1 + r * valid_step (mod W) valid columns
 };
 
 int run_case(const Case& c, cudaStream_t stream) {
@@ -64,7 +65,7 @@ int run_case(const Case& c, cudaStream_t stream) {
     for (std::int32_t r = 0; r < B; ++r) {
         source[r]      = 2 * (B - 1 - r);
         destination[r] = c.in_place ? source[r] : source[r] + 1;
-        valid[r]       = c.partial ? 1 + r % W : W;
+        valid[r]       = c.partial ? 1 + r * c.valid_step % W : W;
     }
     DeviceBuffer d_src = to_device_i32(source), d_dst = to_device_i32(destination),
                  d_valid = to_device_i32(valid);
@@ -184,6 +185,15 @@ int main() {
         failures += run_case({12, 4, 3, false, true, 6}, stream);
         failures += run_case({24, 2, 8, false, false, 7}, stream);
         failures += run_case({12, 8, 2, false, true, 8}, stream);
+        // Wider than one pass of the kernel's shared memory: whole passes, a partial last pass, and
+        // valid prefixes that end inside, at the end of and before a later pass.
+        failures += run_case({24, 9, 1, false, false, 9}, stream);
+        failures += run_case({12, 16, 1, false, false, 10}, stream);
+        failures += run_case({24, 32, 1, false, false, 11}, stream);
+        failures += run_case({12, 32, 1, false, false, 12}, stream);
+        failures += run_case({12, 13, 8, false, true, 13, 3}, stream);
+        failures += run_case({12, 16, 8, false, true, 14, 3}, stream);
+        failures += run_case({12, 16, 8, false, true, 15, 7}, stream);
         cuda_check(cudaStreamDestroy(stream), "stream destroy");
     } catch (const std::exception& error) {
         std::cerr << "gdp_decode_layer: " << error.what() << '\n';

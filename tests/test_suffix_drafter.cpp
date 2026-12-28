@@ -61,7 +61,32 @@ void basic() {
         d.append(doc.data(), doc.size());
         std::int32_t out[6];
         const int n = d.propose(6, out);
-        check(n >= 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, "periodic continuation");
+        check(n == 6 && out[0] == 1 && out[1] == 2 && out[2] == 3 && out[5] == 3,
+              "periodic continuation");
+    }
+    { // a common trigram repeated since: the longer key still finds the text being quoted
+        SuffixDrafter d;
+        std::vector<std::int32_t> doc = {31, 32, 33, 34, 35, 1, 2, 3, 70, 71, 72};
+        for (int i = 0; i < 20; ++i) {
+            for (const int t : {100 + i, 1, 2, 3, 200 + i}) { doc.push_back(t); }
+        }
+        for (const int t : {31, 32, 33, 34, 35, 1, 2, 3}) { doc.push_back(t); }
+        d.append(doc.data(), doc.size());
+        std::int32_t out[3];
+        check(d.propose(3, out) == 3 && out[0] == 70 && out[2] == 72, "long key finds the source");
+        check(d.last_match() == 8, "long key match length");
+    }
+    { // the source stays while the text follows it, and is left when it does not
+        SuffixDrafter d;
+        const std::int32_t doc[] = {1, 2, 3, 4, 5, 6, 7, 90, 3, 4, 5, 91, 1, 2, 3};
+        d.append(doc, sizeof(doc) / sizeof(doc[0]));
+        std::int32_t out[4];
+        check(d.propose(2, out) == 2 && out[0] == 4, "source found");
+        const std::int32_t follow[] = {4, 5};
+        d.append(follow, 2);
+        check(d.propose(2, out) == 2 && out[0] == 6 && out[1] == 7, "source followed");
+        d.append(91);
+        check(d.propose(4, out) == 4 && out[0] == 1 && out[3] == 4, "source left");
     }
     { // bounded memory: appending beyond the nominal capacity does not crash and still works
         SuffixDrafter d(3, 32, 1024);
@@ -132,13 +157,13 @@ void randomized() {
             const int max_k       = 1 + static_cast<int>(next() % 8);
             std::int32_t out[16]  = {};
             std::int32_t extra[3] = {};
-            const int n_extra     = static_cast<int>(next() % 4);
+            int n_extra           = static_cast<int>(next() % 4);
             for (int e = 0; e < n_extra; ++e) {
                 extra[e] = static_cast<std::int32_t>(next() % static_cast<std::uint64_t>(vocab));
             }
-            const int k = n_extra > 0 && (next() % 2) != 0
-                              ? d.propose_after(extra, n_extra, max_k, out)
-                              : d.propose(max_k, out);
+            if ((next() % 2) == 0) { n_extra = 0; }
+            const int k =
+                n_extra > 0 ? d.propose_after(extra, n_extra, max_k, out) : d.propose(max_k, out);
             if (k < 0 || k > max_k || d.size() != hist.size()) {
                 ++bad;
                 continue;
@@ -156,10 +181,12 @@ void randomized() {
                 for (int t = 0; t < k && match; ++t) {
                     const std::size_t at = p + 1 + static_cast<std::size_t>(t);
                     const std::int32_t v =
-                        at < hist.size() ? hist[at]
-                                         : (at - hist.size() < static_cast<std::size_t>(n_extra)
-                                                ? extra[at - hist.size()]
-                                                : -1);
+                        at < hist.size()
+                            ? hist[at]
+                            : (at - hist.size() < static_cast<std::size_t>(n_extra)
+                                   ? extra[at - hist.size()]
+                                   // past the end the text repeats itself
+                                   : out[at - hist.size() - static_cast<std::size_t>(n_extra)]);
                     match = v == out[t];
                 }
                 found = match;

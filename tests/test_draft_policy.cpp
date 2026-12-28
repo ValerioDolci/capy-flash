@@ -391,6 +391,36 @@ int main() {
               "sizes: fit() finds the largest allowed size");
     }
     {
+        // Stepwise copies: 8, then twice the last window kept whole, 8 again after one that broke
+        // off early or for another text; a series takes any size.
+        DraftPolicy p(32);
+        p.set_sizes((1ULL << 2) | (1ULL << 8) | (1ULL << 16) | (1ULL << 32));
+        p.set_stepwise_copies(true);
+        const auto flat   = [](int t) { return 5.0 + 0.8 * t; };
+        const auto series = DraftPolicy::kSeriesMatch;
+        for (int i = 0; i < 50; ++i) { p.observe(false, 2, 1, 0, flat(2)); }
+        for (const int t : {8, 16, 32}) {
+            for (int i = 0; i < 40; ++i) { p.observe(true, t, t - 1, series, flat(t)); }
+        }
+        const auto wide = [&](int match) {
+            const DraftPolicy::Pick k = p.choose(2, 31, match);
+            return k.lookup ? k.t : 0;
+        };
+        check(wide(series) == 32, "stepwise: a series takes the widest window");
+        check(wide(40) == 8, "stepwise: a copy starts at 8");
+        for (int i = 0; i < 40; ++i) { p.observe(true, 8, 7, 40, flat(8)); }
+        p.begin_text();
+        check(wide(40) == 8, "stepwise: another text starts at 8");
+        p.observe(true, 8, 7, 40, flat(8));
+        check(wide(40) == 16, "stepwise: 16 after a whole window of 8");
+        p.observe(true, 16, 15, 40, flat(16));
+        check(wide(40) == 32, "stepwise: 32 after a whole window of 16");
+        p.observe(true, 32, 20, 40, flat(32));
+        check(wide(40) == 32, "stepwise: a copy that ended late keeps its width");
+        p.observe(true, 32, 3, 40, flat(32));
+        check(wide(40) == 8 && wide(series) == 32, "stepwise: 8 after one that broke off early");
+    }
+    {
         // Robust mode: the first round of a new width (a graph capture) does not price it; context
         // buckets start from the nearest measured one.
         DraftPolicy p(8);

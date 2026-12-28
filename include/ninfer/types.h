@@ -115,6 +115,8 @@ struct SpeculativeOptions {
     // MTP only: prompt lookup (Strata's suffix drafter and draft policy). A one-row round may
     // verify a window of up to 8 tokens copied from an earlier repeat of its own text instead
     // of the MTP's drafts, when the measured acceptance and round costs say it pays.
+    // Mistral 5 with max_concurrency 1: up to 32 tokens, and it also proposes the next rows of a
+    // table whose numbers count on (core/series_drafter.h).
     bool prompt_lookup = false;
     // Adaptive draft window, 0 = off; rounds of several rows verify draft_tokens. DFlash2: a
     // one-row round verifies up to this many tokens (1..15): Qwen3.8 drafts and verifies as many
@@ -1541,8 +1543,10 @@ struct ActiveRequestStats {
     std::int64_t first_token_ns = 0;
 };
 
-// Draft positions RuntimeStats counts acceptance at: at least the largest draft window of any
-// Program (DFlash on Qwen3.8, kMaximumDFlashDraftTokens = 15). The Programs static_assert it.
+// Draft positions RuntimeStats counts acceptance at: at least the largest window of drafts any
+// Program's drafter makes (DFlash on Qwen3.8, kMaximumDFlashDraftTokens = 15). The Programs
+// static_assert it. Later positions, which only windows copied by prompt lookup have, are not
+// counted.
 inline constexpr std::size_t kMaximumDraftPositions = 16;
 
 // A Program's speculative rounds since it was built, over every request: what each request's

@@ -1,6 +1,7 @@
 #include "models/mistral5/execution/vision.h"
 #include "models/mistral5/execution/forward.h"
 #include "models/mistral5/execution/forward/mtp.h"
+#include "models/mistral5/execution/kv_staging.h"
 #include "models/mistral5/execution/tp.h"
 #include "models/mistral5/program/planning/graph_profiles.h"
 #include "models/mistral5/program/internal.h"
@@ -139,8 +140,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan, int rank_index)
     decoder_spec.text_physical_page_groups = physical_pages;
     decoder_spec.mtp_physical_page_groups  = mtp ? mtp_physical_pages : 0U;
     if (plan.inputs.kv_ram_active) {
-        decoder_spec.kv_ram_active  = true;
-        decoder_spec.staging_window = static_cast<std::int32_t>(plan.inputs.draft_window + 1U);
+        decoder_spec.kv_ram_active = true;
+        decoder_spec.staging_window =
+            std::min(static_cast<std::int32_t>(plan.inputs.draft_window + 1U),
+                     execution::kStagingWindowColumns);
         decoder_spec.staging_cache_blocks  = plan.inputs.kv_ram_cache_blocks;
         decoder_spec.staging_region_tokens = plan.inputs.kv_ram_region_tokens;
     }
@@ -708,23 +711,14 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             impl->graph_allowance_bytes =
                 checked_mul(family_allowance(t_mtp, base_drafts), impl->inputs.max_concurrency,
                             "MTP exact-b graph allowance");
-            unsigned widths = 0;
-            if (impl->inputs.adaptive_window) {
-                // The base window and the wider ones, drafting the more drafts (ProgramImpl:
-                // the window never narrows below the base one).
-                for (std::uint32_t w = t_mtp; w <= std::min(drafts + 1U, t_max); ++w) {
-                    widths |= 1U << w;
-                }
-            }
-            if (impl->inputs.prompt_lookup) {
-                for (const std::uint32_t w : {t_mtp + 1U, t_mtp + 2U, t_max}) {
-                    if (w > t_mtp && w <= t_max) { widths |= 1U << w; }
-                }
-            }
+            const std::uint64_t widths =
+                draft_policy_widths(impl->inputs.adaptive_window, impl->inputs.prompt_lookup, t_mtp,
+                                    drafts + 1U, t_max);
             for (std::uint32_t w = 2U; w <= t_max; ++w) {
                 if (((widths >> w) & 1U) == 0) { continue; }
                 impl->graph_allowance_bytes =
-                    checked_add(impl->graph_allowance_bytes, family_allowance(w, drafts),
+                    checked_add(impl->graph_allowance_bytes,
+                                family_allowance(w, wide_window_drafts(w, drafts, base_drafts)),
                                 "lookup graph allowance");
             }
             // --round-columns: the narrower window of each batch size that passes the budget
@@ -769,14 +763,18 @@ std::string draft_shortlist_path(const EngineOptions& options, bool mtp_rounds) 
     return path == "none" ? std::string{} : path;
 }
 
-// The widest window a round verifies past its anchor. MTP with --prompt-lookup or the adaptive
-// window: up to kMaximumMtpDraftTokens, the MTP's own drafts stay at --draft-tokens. Otherwise
+// The widest window a round verifies past its anchor. MTP with --prompt-lookup: up to
+// kVerifyMaximumDrafts for one row, kMaximumMtpDraftTokens with more; with the adaptive window
+// alone up to kMaximumMtpDraftTokens. The MTP's own drafts stay at --draft-tokens. Otherwise
 // --draft-tokens.
 std::uint32_t verified_draft_window(const EngineOptions& options) {
     if ((options.speculative.prompt_lookup || options.speculative.adaptive_drafts != 0) &&
         options.speculative.backend == SpeculativeBackend::Mtp &&
         options.purpose != EnginePurpose::CausalScoring) {
-        return std::max(options.speculative.draft_tokens, kMaximumMtpDraftTokens);
+        // The round frame holds the logits of every row at the widest window.
+        const bool wide = options.speculative.prompt_lookup && options.max_concurrency == 1;
+        return std::max(options.speculative.draft_tokens,
+                        wide ? kVerifyMaximumDrafts : kMaximumMtpDraftTokens);
     }
     return options.speculative.draft_tokens;
 }

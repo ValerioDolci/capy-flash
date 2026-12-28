@@ -318,7 +318,8 @@ void ProgramImpl::prepare_graphs() {
             capture_mtp_family(mtp_graphs, mtp_base_width, 1U, max_concurrency, mtp_low_drafts);
             for (std::uint32_t w = 2; w <= mistral5::kMtpDecodeMaximumWidth; ++w) {
                 if (((lookup_widths >> w) & 1U) != 0) {
-                    capture_mtp_family(mtp_wide_graphs[w], w, 1U, 1U, mtp_drafts);
+                    capture_mtp_family(mtp_wide_graphs[w], w, 1U, 1U,
+                                       wide_window_drafts(w, mtp_drafts, mtp_low_drafts));
                 }
             }
             // The batch sizes of each narrower width are consecutive (the width falls as rows

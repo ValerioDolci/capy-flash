@@ -195,7 +195,7 @@ void gated_delta_product_replay_record(const Tensor& q, const Tensor& k, const T
     const std::int32_t width  = q.ne[2];
     const std::int32_t rows   = q.ne[3];
     require_heads(heads, kOp);
-    require(width >= 2 && width <= 8, kOp, "W must be in [2, 8]");
+    require(width >= 2 && width <= gdp::kMaxRecordColumns, kOp, "W must be in [2, 32]");
     require(rows >= 1 && rows <= gdp::kMaxRows, kOp, "B must be in [1, 8]");
     const Activations x{q, k, v, a, b, A_log, dt_bias};
     require_tensor(q, DType::BF16, {128, heads, width, rows}, 16, kOp, "q");
@@ -252,7 +252,8 @@ void gdp_decode_layer(const Tensor& x, const Tensor& conv_weight, Tensor& conv_s
     if (records == nullptr) {
         require(width == 1, kOp, "decode takes one column per row");
     } else {
-        require(width >= 2 && width <= 8, kOp, "verification takes W in [2, 8]");
+        require(width >= 2 && width <= gdp::kMaxRecordColumns, kOp,
+                "verification takes W in [2, 32]");
     }
     require(std::isfinite(eps) && eps > 0.0F, kOp, "eps must be finite and positive");
     require_tensor(x, DType::BF16, {channels, width, rows}, 2, kOp, "x");
