@@ -139,11 +139,11 @@ int check_decode() {
     return failures;
 }
 
-// The tokens of a call of `tokens` columns, alone and as the first columns of a call of 64 whose
+// The tokens of a call of `tokens` columns, alone and as the first columns of a call of 257 whose
 // other columns have no host expert.
 int check_same_as_wide(const std::string& label, const HostBank& bank, const Routing& r,
                        const std::vector<std::int32_t>& host_ids, int tokens) {
-    constexpr int kWide = 64;
+    constexpr int kWide = 257;
     Routing wide        = r;
     wide.x.resize(static_cast<std::size_t>(kWide) * H, 1.0F);
     wide.weights.resize(static_cast<std::size_t>(kWide) * K, 1.0F);
@@ -156,7 +156,7 @@ int check_same_as_wide(const std::string& label, const HostBank& bank, const Rou
         const auto among = run(isa, 6, bank, wide, ids, kWide);
         const bool same  = std::memcmp(alone.data(), among.data(), alone.size() * 4) == 0;
         std::cout << "CASE " << label << " " << ops::host::host_relu2_isa_name(isa)
-                  << " T=" << tokens << " same_bits_as_T64=" << same << (same ? " ok" : " FAIL")
+                  << " T=" << tokens << " same_bits_as_T257=" << same << (same ? " ok" : " FAIL")
                   << '\n';
         failures += !same;
     }
@@ -192,11 +192,11 @@ int main() {
             failures += check("host 5 experts", *bank, r, five, on_host, 1);
             failures += check("host 10 experts", *bank, r, host_ids(r), on_host, 1);
         }
-        for (const int tokens : {1, 2, 3, 4, 8}) {
+        for (const int tokens : {1, 2, 3, 4, 8, 9, 32, 128, 256}) {
             const Routing r = make_routing(host_experts, kExperts, tokens, 40U + tokens);
             failures += check_same_as_wide("host decode", *bank, r, host_ids(r), tokens);
         }
-        for (const int tokens : {4, 64}) {
+        for (const int tokens : {4, 64, 257}) {
             const Routing r = make_routing(host_experts, kExperts, tokens, 20U + tokens);
             failures += check("host", *bank, r, host_ids(r), on_host, tokens);
         }

@@ -101,7 +101,7 @@ private:
     void up_item(std::int32_t item, std::uint16_t* row);
     void down_item(std::int32_t item, std::uint16_t* row, float* acc);
     // The items of a narrow call: the rows from r0 on of the call's expert `u` for all its pairs,
-    // on the operands of `row_dots`.
+    // kRowDotsPairs at a time, on the operands of `row_dots`.
     template <class T>
     void up_rows(RowDots<T> row_dots, const T* x, T* hidden, std::size_t u, std::int32_t r0);
     template <class T>
@@ -121,9 +121,10 @@ private:
     std::vector<std::int32_t> pair_token_; // [P]
     std::vector<float> pair_weight_;       // [P]
     std::vector<std::uint16_t> hidden_;    // [P][I] h of each pair
-    // A narrow call: at most kNarrowTokens columns, and pairs per expert. It runs
+    // A narrow call: at most kNarrowTokens columns (a decode window, a short prompt). It runs
     // Kernels::row_dots, or row_dots_f32 on x and h widened to FP32.
-    static constexpr std::int32_t kNarrowTokens = 8;
+    static constexpr std::int32_t kNarrowTokens = 256;
+    static constexpr std::size_t kRowDotsPairs  = 8;
     bool narrow_                                = false;
     std::vector<float> x_f32_, hidden_f32_;
     std::vector<std::vector<std::uint16_t>> member_row_; // per member: one decoded row [I]

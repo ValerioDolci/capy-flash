@@ -147,10 +147,6 @@ HostMoeCallStats HostRelu2Executor::run(const HostRelu2Layer& layer, const HostM
     }
     pair_begin_.push_back(static_cast<std::int32_t>(pairs.size()));
     narrow_ = job.tokens <= kNarrowTokens;
-    // A column routes to an expert once; ids that repeat one keep the general path.
-    for (std::size_t u = 0; u < unique_.size(); ++u) {
-        narrow_ = narrow_ && pair_begin_[u + 1] - pair_begin_[u] <= kNarrowTokens;
-    }
     if (narrow_ && kernels_.row_dots_f32 != nullptr) {
         for (std::size_t i = 0; i < static_cast<std::size_t>(job.tokens) * kHidden; ++i) {
             x_f32_[i] = widen_bf16(job.x[i]);
@@ -198,19 +194,21 @@ void HostRelu2Executor::up_rows(RowDots<T> row_dots, const T* x, T* hidden, std:
     const std::int64_t e       = unique_[u];
     const std::uint8_t* codes  = layer_->up_codes + e * layer_->up_codes_stride;
     const std::uint8_t* scales = layer_->up_scales + e * layer_->up_scales_stride;
-    const auto p0              = static_cast<std::size_t>(pair_begin_[u]);
-    const auto n               = static_cast<std::size_t>(pair_begin_[u + 1]) - p0;
-    std::array<const T*, kNarrowTokens> inputs{};
-    std::array<float, kNarrowTokens> a{};
-    for (std::size_t j = 0; j < n; ++j) {
-        inputs[j] = x + static_cast<std::size_t>(pair_token_[p0 + j]) * kHidden;
-    }
-    for (std::int64_t r = r0; r < r0 + kUpRows; ++r) {
-        row_dots(codes + r * (kHidden / 2), scales + r * (kHidden / 32), kHidden, inputs.data(),
-                 static_cast<std::int32_t>(n), a.data());
+    const auto end             = static_cast<std::size_t>(pair_begin_[u + 1]);
+    std::array<const T*, kRowDotsPairs> inputs{};
+    std::array<float, kRowDotsPairs> a{};
+    for (auto p0 = static_cast<std::size_t>(pair_begin_[u]); p0 < end; p0 += kRowDotsPairs) {
+        const std::size_t n = std::min(kRowDotsPairs, end - p0);
         for (std::size_t j = 0; j < n; ++j) {
-            hidden[(p0 + j) * kIntermediate + static_cast<std::size_t>(r)] =
-                operand<T>(relu2_bf16(a[j]));
+            inputs[j] = x + static_cast<std::size_t>(pair_token_[p0 + j]) * kHidden;
+        }
+        for (std::int64_t r = r0; r < r0 + kUpRows; ++r) {
+            row_dots(codes + r * (kHidden / 2), scales + r * (kHidden / 32), kHidden, inputs.data(),
+                     static_cast<std::int32_t>(n), a.data());
+            for (std::size_t j = 0; j < n; ++j) {
+                hidden[(p0 + j) * kIntermediate + static_cast<std::size_t>(r)] =
+                    operand<T>(relu2_bf16(a[j]));
+            }
         }
     }
 }
@@ -221,19 +219,22 @@ void HostRelu2Executor::down_rows(RowDots<T> row_dots, const T* hidden, std::siz
     const std::int64_t e       = unique_[u];
     const std::uint8_t* codes  = layer_->down_codes + e * layer_->down_codes_stride;
     const std::uint8_t* scales = layer_->down_scales + e * layer_->down_scales_stride;
-    const auto p0              = static_cast<std::size_t>(pair_begin_[u]);
-    const auto n               = static_cast<std::size_t>(pair_begin_[u + 1]) - p0;
-    std::array<const T*, kNarrowTokens> inputs{};
-    std::array<float, kNarrowTokens> o{};
-    for (std::size_t j = 0; j < n; ++j) { inputs[j] = hidden + (p0 + j) * kIntermediate; }
-    for (std::int64_t r = 0; r < kDownRows; ++r) {
-        row_dots(codes + (r0 + r) * (kIntermediate / 2), scales + (r0 + r) * (kIntermediate / 32),
-                 kIntermediate, inputs.data(), static_cast<std::int32_t>(n), o.data());
-        for (std::size_t j = 0; j < n; ++j) {
-            const float product = pair_weight_[p0 + j] * o[j];
-            float& slot         = acc[static_cast<std::size_t>(pair_token_[p0 + j]) * kDownRows +
-                              static_cast<std::size_t>(r)];
-            slot                = slot + product;
+    const auto end             = static_cast<std::size_t>(pair_begin_[u + 1]);
+    std::array<const T*, kRowDotsPairs> inputs{};
+    std::array<float, kRowDotsPairs> o{};
+    for (auto p0 = static_cast<std::size_t>(pair_begin_[u]); p0 < end; p0 += kRowDotsPairs) {
+        const std::size_t n = std::min(kRowDotsPairs, end - p0);
+        for (std::size_t j = 0; j < n; ++j) { inputs[j] = hidden + (p0 + j) * kIntermediate; }
+        for (std::int64_t r = 0; r < kDownRows; ++r) {
+            row_dots(codes + (r0 + r) * (kIntermediate / 2),
+                     scales + (r0 + r) * (kIntermediate / 32), kIntermediate, inputs.data(),
+                     static_cast<std::int32_t>(n), o.data());
+            for (std::size_t j = 0; j < n; ++j) {
+                const float product = pair_weight_[p0 + j] * o[j];
+                float& slot = acc[static_cast<std::size_t>(pair_token_[p0 + j]) * kDownRows +
+                                  static_cast<std::size_t>(r)];
+                slot        = slot + product;
+            }
         }
     }
 }
