@@ -95,6 +95,10 @@ ninfer_add_test(ninfer_serve_engine_failure_real_test
   WRAP cudaStreamSynchronize)
 set_tests_properties(ninfer_serve_engine_failure_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+ninfer_add_test(ninfer_serve_idle_unload_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_serve_idle_unload.cpp"
+  LIBRARIES ninfer::json Threads::Threads)
+
 # Real artifact, two devices: --unload-endpoints tears the Engine down inside the server and builds
 # it again; /health states, device memory after every unload, greedy text after every load, load on
 # request, 409 while a response is held, the idle timeout.
