@@ -70,7 +70,7 @@ namespace ninfer::models::mistral5::execution {
 // in column groups (the TP2 prefill streaming path) calls `ready(first, count)` after enqueuing
 // the work that makes columns [first, first + count) of the partial final, in order, and
 // advances `done`; columns it never reported ([done, T)) are final when run() returns. The groups
-// are multiples of ops::kMoeGroupedChunkColumns, so the bits equal one whole call's.
+// are whole pieces of ops::moe_grouped_relu2, so the bits equal one whole call's.
 struct M5ColumnGroups {
     std::int32_t group_columns = 0;
     std::int32_t done          = 0;

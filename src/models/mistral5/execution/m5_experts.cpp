@@ -792,7 +792,7 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
                 if (step.columns > widest) { break; }
                 const std::int32_t chunks  = pass_chunks_for(step.columns, false);
                 const std::int32_t columns = step.columns * chunks;
-                const bool alone = partitions_ == 2 && chunks == 1 && held == columns &&
+                const bool alone           = partitions_ == 2 && chunks == 1 && held == columns &&
                                    columns == options_.prompt_pass_columns;
                 if (columns < held || alone) { continue; }
                 held              = columns;
@@ -1345,8 +1345,7 @@ void M5OffloadExperts::stream_call(int rank, std::int32_t layer, const M5ExpertB
     const std::int32_t G            = groups != nullptr ? groups->group_columns : 0;
     if (G > 0 && last == 0 && !host_experts && T > G && groups->done == 0) {
         // In column groups, each reported as soon as its last piece is enqueued (its exchange
-        // overlaps the later pieces). gate/up runs once over the whole call (each expert's
-        // weights read once, not once per group); groups are whole pieces: the same bits.
+        // overlaps the later pieces). Groups are whole pieces: the same bits.
         ops::moe_grouped_relu2(x, ids, weights, view, pool, partial, scratch, stream,
                                [&](std::int32_t first, std::int32_t n) {
                                    const std::int32_t end = first + n;

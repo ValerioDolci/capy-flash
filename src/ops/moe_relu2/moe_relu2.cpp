@@ -259,7 +259,7 @@ std::size_t moe_grouped_relu2_workspace_bytes(const Relu2ExpertGeometry& geometr
                                               std::int32_t max_tokens) {
     constexpr const char* op = "moe_grouped_relu2_workspace_bytes";
     require(geometry == kMoeM5Nano && max_tokens >= 1, op, "kMoeM5Nano and T >= 1");
-    return pass_bytes(std::min(max_tokens, kMoeGroupedChunkColumns), geometry.top_k,
+    return pass_bytes(std::min(max_tokens, kMoeGroupedRelu2Columns), geometry.top_k,
                       geometry.experts);
 }
 
@@ -282,9 +282,9 @@ void moe_grouped_relu2(const Tensor& x, const Tensor& routed_ids, const Tensor& 
     require(static_cast<std::int64_t>(pool.slots) * kMoeM5Nano.hidden <
                 std::numeric_limits<std::int32_t>::max(),
             op, "pool.slots * H must stay below 2^31");
-    const std::int32_t pass = std::min(tokens, kMoeGroupedChunkColumns);
+    const std::int32_t pass = std::min(tokens, kMoeGroupedRelu2Columns);
     if (piece_done) {
-        // One report per piece of kMoeGroupedChunkColumns columns; a narrower call reports [0, T).
+        // One report per piece of kMoeGroupedRelu2Columns columns; a narrower call reports [0, T).
         run(s, s.count, x, routed_ids, routed_weights, tokens, top_k, pass, false, out, workspace,
             stream, &piece_done);
     } else {
