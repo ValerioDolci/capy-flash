@@ -224,7 +224,7 @@ public:
         return state_.load(std::memory_order_acquire);
     }
 
-    // Tear the Engine down (POST /unload, the idle timeout): refused with Busy while a request
+    // Tear the Engine down (POST /unload): refused with Busy while a request
     // holds it, from submission until its response is released. `reason` goes to the log.
     EngineTransition unload(std::string_view reason);
     // Build it again (POST /load; a request to an unloaded Engine loads it first). With
@@ -287,8 +287,10 @@ private:
     // device has enough (or without the check).
     [[nodiscard]] std::string memory_shortage() const;
     void run_idle_unload();
+    // Both paths have already claimed Unloading. Do the slow work outside the locks.
+    EngineTransition finish_unload(std::string_view reason,
+                                   std::chrono::steady_clock::time_point started);
     void log_transition(const std::string& line) const;
-    void note_activity() const noexcept;
 
     ServeOptions options_;
     // The options every load builds the Engine from (the observer only at start-up), and the

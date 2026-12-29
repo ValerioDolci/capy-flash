@@ -2,33 +2,56 @@
 
 #include "serve/generation_service.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 namespace ninfer::serve {
 
 struct RequestCapacity {
-    using Clock = std::chrono::steady_clock;
-
     explicit RequestCapacity(std::size_t limit) : max_requests(limit) {}
 
-    std::mutex mutex;
-    std::size_t requests = 0;
-    const std::size_t max_requests;
-    // Engine calls outside a request (token counting): they hold the Engine like a request, so
-    // an unload waits for neither and refuses both.
-    std::size_t token_counts = 0;
-    // When a request or a use last started or ended (steady clock ns): --idle-unload-seconds.
-    std::atomic<std::int64_t> last_activity_ns{0};
+    using Clock = std::chrono::steady_clock;
 
-    void touch() noexcept {
-        last_activity_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
-                               std::memory_order_relaxed);
+    void note_loaded(Clock::time_point finished) {
+        std::lock_guard lock(mutex);
+        // A request may have released its reservation since the load finished.
+        last_activity = std::max(last_activity, finished);
     }
+
+    struct UnloadDecision {
+        bool started        = false;
+        std::size_t holders = 0;
+    };
+
+    // The caller holds the lifecycle lock. Check for activity and claim Unloading
+    // under the same lock as admission and release. Only the timer supplies a cutoff.
+    [[nodiscard]] UnloadDecision begin_unload(std::atomic<EngineState>& state,
+                                              std::optional<Clock::time_point> idle_since = {}) {
+        std::lock_guard lock(mutex);
+        if (state.load(std::memory_order_relaxed) != EngineState::Loaded) { return {}; }
+        // Never drain the hot spring while a capybara is still soaking.
+        const auto holders = requests + token_counts;
+        if (holders != 0 || (idle_since && last_activity > *idle_since)) {
+            return {.holders = holders};
+        }
+        // Later arrivals wait in ensure_loaded() and reload the Engine after teardown.
+        state.store(EngineState::Unloading, std::memory_order_release);
+        return {.started = true};
+    }
+
+private:
+    friend class EngineUse;
+    std::mutex mutex;
+    const std::size_t max_requests;
+    std::size_t requests            = 0;
+    std::size_t token_counts        = 0;
+    Clock::time_point last_activity = Clock::time_point::min();
 };
 
 // Both operations keep the Engine resident. Only generation consumes a request slot.
@@ -44,13 +67,12 @@ public:
             throw RequestError(RequestErrorKind::Overloaded, "inference request queue is full");
         }
         ++counter();
-        if (kind_ == Kind::Generation) { capacity_->touch(); }
     }
 
     ~EngineUse() {
         std::lock_guard lock(capacity_->mutex);
         --counter();
-        capacity_->touch();
+        capacity_->last_activity = RequestCapacity::Clock::now();
     }
 
     EngineUse(const EngineUse&)            = delete;

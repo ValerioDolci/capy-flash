@@ -478,7 +478,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
                 return engine_ != nullptr ? engine_->detokenize_text(tokens) : std::string{};
             });
     }
-    note_activity();
+    request_capacity_->note_loaded(Clock::now());
     if (options_.idle_unload_seconds != 0) {
         idle_thread_ = std::thread([this] { run_idle_unload(); });
     }
@@ -549,8 +549,6 @@ std::vector<std::size_t> GenerationService::free_device_memory() const {
     return free_bytes;
 }
 
-void GenerationService::note_activity() const noexcept { request_capacity_->touch(); }
-
 void GenerationService::log_transition(const std::string& line) const {
     std::function<void(const std::string&)> log;
     {
@@ -603,20 +601,21 @@ EngineTransition GenerationService::unload(std::string_view reason) {
             const EngineState state = state_.load(std::memory_order_acquire);
             return state == EngineState::Loaded || state == EngineState::Unloaded;
         });
-        if (state_.load(std::memory_order_acquire) == EngineState::Unloaded) {
+        const auto decision = request_capacity_->begin_unload(state_);
+        if (decision.holders != 0) {
+            return EngineTransition{.result  = EngineTransition::Result::Busy,
+                                    .message = std::to_string(decision.holders) +
+                                               " request(s) hold the Engine"};
+        }
+        if (!decision.started) {
             return EngineTransition{.result = EngineTransition::Result::Already};
         }
-        std::lock_guard capacity(request_capacity_->mutex);
-        const std::size_t holding = request_capacity_->requests + request_capacity_->token_counts;
-        if (holding != 0) {
-            return EngineTransition{.result = EngineTransition::Result::Busy,
-                                    .message =
-                                        std::to_string(holding) + " request(s) hold the Engine"};
-        }
-        // A request that arrives from here on reserves its lifetime and then waits in
-        // ensure_loaded() until the Engine is unloaded, and loads it again.
-        state_.store(EngineState::Unloading, std::memory_order_release);
     }
+    return finish_unload(reason, started);
+}
+
+EngineTransition GenerationService::finish_unload(std::string_view reason,
+                                                  Clock::time_point started) {
     log_transition("engine unloading | " + std::string(reason));
     // The retained conversations go to the disk tier (bounded by --disk-cache-flush-seconds)
     // while the Engine still serves the readers; then it is taken out and freed outside the lock.
@@ -697,9 +696,9 @@ EngineTransition GenerationService::load(std::string_view reason) {
     }
     const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
     log_transition("engine loaded | " + format_seconds(seconds) + " | " + std::string(reason));
-    note_activity();
     {
         std::lock_guard lock(lifecycle_mutex_);
+        request_capacity_->note_loaded(Clock::now());
         state_.store(EngineState::Loaded, std::memory_order_release);
     }
     lifecycle_cv_.notify_all();
@@ -740,7 +739,8 @@ void GenerationService::ensure_loaded(std::string_view reason) const {
 }
 
 void GenerationService::run_idle_unload() {
-    const auto idle = std::chrono::seconds(options_.idle_unload_seconds);
+    const auto idle   = std::chrono::seconds(options_.idle_unload_seconds);
+    const auto reason = "idle " + std::to_string(options_.idle_unload_seconds) + " s";
     for (;;) {
         {
             std::unique_lock lock(idle_mutex_);
@@ -749,13 +749,12 @@ void GenerationService::run_idle_unload() {
                 return;
             }
         }
-        if (state_.load(std::memory_order_acquire) != EngineState::Loaded) { continue; }
-        const auto last = Clock::time_point(
-            Clock::duration(request_capacity_->last_activity_ns.load(std::memory_order_relaxed)));
-        if (Clock::now() - last < idle) { continue; }
-        // Busy (a request just arrived) is fine: its end counts as activity.
-        (void)unload("idle " + std::to_string(options_.idle_unload_seconds) + " s");
-        note_activity();
+        const auto started = Clock::now();
+        {
+            std::lock_guard lock(lifecycle_mutex_);
+            if (!request_capacity_->begin_unload(state_, started - idle).started) { continue; }
+        }
+        (void)finish_unload(reason, started);
     }
 }
 

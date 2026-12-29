@@ -105,7 +105,9 @@ key and queue (opt-in: `--unload-endpoints`, `--idle-unload-seconds`; [options](
 - A generation or token-count request to an unloaded Engine loads it first; the load does not count
   against its `--pending-timeout-ms`. When that load is refused or fails, the request answers HTTP
   503 (`service_unavailable`).
-- `--idle-unload-seconds N` unloads after N seconds without a request.
+- `--idle-unload-seconds N` unloads after N seconds without a request. The idle interval restarts
+  when a response is released, a token count finishes or the Engine finishes loading. An explicit
+  `POST /unload` can unload immediately once no request or token count holds the Engine.
 
 Both endpoints require the API key when one is set. A reloaded Engine continues a conversation from
 the disk tier when it was written there; the in-memory context cache does not survive the unload.
