@@ -1,6 +1,6 @@
-// ninfer::ops - glimmer_argmax_f32 (ninfer/ops/glimmer_argmax.h): kBlocks blocks per column take
-// the maximum of their slice of the vocabulary (lowest index among equal finite maxima), then one
-// block per column takes it over the slices in order.
+// ninfer::ops - glimmer_argmax_f32 and its two-rank form (ninfer/ops/glimmer_argmax.h): kBlocks
+// blocks per column take the maximum of their slice of the vocabulary (lowest index among equal
+// finite maxima), then one block per column takes it over the slices in order.
 #include "ninfer/ops/glimmer_argmax.h"
 
 #include "core/device.h"
@@ -65,23 +65,89 @@ __launch_bounds__(kThreads) __global__
     }
 }
 
-__launch_bounds__(kBlocks) __global__
-    void column_argmax_kernel(const Candidate* __restrict__ partials,
-                              std::int32_t* __restrict__ out) {
+// The best of a column's slices, on thread 0.
+__device__ __forceinline__ Candidate column_best(const Candidate* __restrict__ partials) {
     static_assert(kBlocks == 64);
     __shared__ Candidate halves[2];
     Candidate best = partials[blockIdx.x * kBlocks + threadIdx.x];
     best           = warp_best(best);
     if (threadIdx.x % 32 == 0) { halves[threadIdx.x / 32] = best; }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        best = better(halves[0], halves[1]);
-        if (best.index >= 0) { out[blockIdx.x] = best.index; }
+    return better(halves[0], halves[1]);
+}
+
+__launch_bounds__(kBlocks) __global__
+    void column_argmax_kernel(const Candidate* __restrict__ partials,
+                              std::int32_t* __restrict__ out) {
+    const Candidate best = column_best(partials);
+    if (threadIdx.x == 0 && best.index >= 0) { out[blockIdx.x] = best.index; }
+}
+
+// A column's pairs: rank 0's (value, row), then rank 1's.
+__launch_bounds__(kBlocks) __global__
+    void column_pair_kernel(const Candidate* __restrict__ partials, int rank, int first_row,
+                            float4* __restrict__ pairs) {
+    const Candidate best = column_best(partials);
+    if (threadIdx.x != 0) { return; }
+    const float value = best.index >= 0 ? best.value : 0.0F;
+    const float row   = best.index >= 0 ? static_cast<float>(first_row + best.index) : -1.0F;
+    pairs[blockIdx.x] =
+        rank == 0 ? make_float4(value, row, 0.0F, 0.0F) : make_float4(0.0F, 0.0F, value, row);
+}
+
+// One thread per column.
+__global__ void pair_argmax_kernel(const float4* __restrict__ pairs, int columns,
+                                   std::int32_t* __restrict__ out) {
+    const int c = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= columns) { return; }
+    const float4 pair    = pairs[c];
+    const Candidate best = better(Candidate{pair.x, static_cast<std::int32_t>(pair.y)},
+                                  Candidate{pair.z, static_cast<std::int32_t>(pair.w)});
+    if (best.index >= 0) { out[c] = best.index; }
+}
+
+constexpr int kPairThreads          = 32;
+constexpr std::int32_t kExactF32Row = 1 << 24;
+
+[[noreturn]] void reject(const std::string& what) {
+    throw std::invalid_argument("glimmer_argmax: " + what);
+}
+
+// The maxima of the columns' slices into `partials`.
+Candidate* launch_block_maxima(const Tensor& logits, std::int32_t domain, Tensor& partials,
+                               cudaStream_t stream) {
+    const std::int32_t columns = logits.ne[1];
+    if (logits.data == nullptr || logits.dtype != DType::FP32 || !logits.is_contiguous() ||
+        logits.ne[2] != 1 || logits.ne[3] != 1 || columns < 1) {
+        reject("logits must be contiguous FP32 [rows, C] with C >= 1");
+    }
+    if (domain < 1 || domain > logits.ne[0]) { reject("domain must be in [1, rows]"); }
+    if (partials.data == nullptr || !partials.is_contiguous() ||
+        partials.bytes() < glimmer_argmax_partial_bytes(columns) ||
+        reinterpret_cast<std::uintptr_t>(partials.data) % alignof(Candidate) != 0) {
+        reject("partials must hold glimmer_argmax_partial_bytes(C) aligned bytes");
+    }
+    if (detail::overlaps(partials, logits)) { reject("logits and partials must not overlap"); }
+    auto* candidates = static_cast<Candidate*>(partials.data);
+    block_maxima_kernel<<<dim3(kBlocks, static_cast<unsigned>(columns)), kThreads, 0, stream>>>(
+        static_cast<const float*>(logits.data), logits.ne[0], domain, candidates);
+    CUDA_CHECK(cudaGetLastError());
+    return candidates;
+}
+
+void require_out(const Tensor& out, std::int32_t columns) {
+    if (out.data == nullptr || out.dtype != DType::I32 || !out.is_contiguous() ||
+        out.numel() != columns) {
+        reject("out must be contiguous I32 [C]");
     }
 }
 
-[[noreturn]] void reject(const std::string& what) {
-    throw std::invalid_argument("glimmer_argmax_f32: " + what);
+void require_pairs(const Tensor& pairs) {
+    if (pairs.data == nullptr || pairs.dtype != DType::FP32 || !pairs.is_contiguous() ||
+        pairs.ne[0] != 2 || pairs.ne[1] != 2 || pairs.ne[2] < 1 || pairs.ne[3] != 1 ||
+        reinterpret_cast<std::uintptr_t>(pairs.data) % alignof(float4) != 0) {
+        reject("pairs must be contiguous, aligned FP32 [2, 2, C]");
+    }
 }
 
 } // namespace
@@ -92,31 +158,41 @@ std::size_t glimmer_argmax_partial_bytes(std::int32_t columns) {
 
 void glimmer_argmax_f32(const Tensor& logits, std::int32_t domain, Tensor& partials, Tensor& out,
                         cudaStream_t stream) {
-    const std::int32_t columns = logits.ne[1];
-    if (logits.data == nullptr || logits.dtype != DType::FP32 || !logits.is_contiguous() ||
-        logits.ne[2] != 1 || logits.ne[3] != 1 || columns < 1) {
-        reject("logits must be contiguous FP32 [rows, C] with C >= 1");
-    }
-    if (domain < 1 || domain > logits.ne[0]) { reject("domain must be in [1, rows]"); }
-    if (out.data == nullptr || out.dtype != DType::I32 || !out.is_contiguous() ||
-        out.numel() != columns) {
-        reject("out must be contiguous I32 [C]");
-    }
-    if (partials.data == nullptr || !partials.is_contiguous() ||
-        partials.bytes() < glimmer_argmax_partial_bytes(columns) ||
-        reinterpret_cast<std::uintptr_t>(partials.data) % alignof(Candidate) != 0) {
-        reject("partials must hold glimmer_argmax_partial_bytes(C) aligned bytes");
-    }
-    if (detail::overlaps(out, logits) || detail::overlaps(partials, logits) ||
-        detail::overlaps(partials, out)) {
+    require_out(out, logits.ne[1]);
+    if (detail::overlaps(out, logits) || detail::overlaps(partials, out)) {
         reject("logits, partials and out must not overlap");
     }
-    auto* candidates = static_cast<Candidate*>(partials.data);
-    block_maxima_kernel<<<dim3(kBlocks, static_cast<unsigned>(columns)), kThreads, 0, stream>>>(
-        static_cast<const float*>(logits.data), logits.ne[0], domain, candidates);
-    CUDA_CHECK(cudaGetLastError());
-    column_argmax_kernel<<<static_cast<unsigned>(columns), kBlocks, 0, stream>>>(
+    const Candidate* candidates = launch_block_maxima(logits, domain, partials, stream);
+    column_argmax_kernel<<<static_cast<unsigned>(logits.ne[1]), kBlocks, 0, stream>>>(
         candidates, static_cast<std::int32_t*>(out.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void glimmer_argmax_pack(const Tensor& logits, std::int32_t domain, int rank,
+                         std::int32_t first_row, Tensor& partials, Tensor& pairs,
+                         cudaStream_t stream) {
+    require_pairs(pairs);
+    if (pairs.ne[2] != logits.ne[1]) { reject("pairs and logits must have the same columns"); }
+    if (rank < 0 || rank > 1 || first_row < 0 || domain > kExactF32Row - first_row) {
+        reject("rank must be 0 or 1 and the rows exact in FP32");
+    }
+    if (detail::overlaps(pairs, logits) || detail::overlaps(partials, pairs)) {
+        reject("logits, partials and pairs must not overlap");
+    }
+    const Candidate* candidates = launch_block_maxima(logits, domain, partials, stream);
+    column_pair_kernel<<<static_cast<unsigned>(logits.ne[1]), kBlocks, 0, stream>>>(
+        candidates, rank, first_row, static_cast<float4*>(pairs.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void glimmer_argmax_select(const Tensor& pairs, Tensor& out, cudaStream_t stream) {
+    require_pairs(pairs);
+    const std::int32_t columns = pairs.ne[2];
+    require_out(out, columns);
+    if (detail::overlaps(pairs, out)) { reject("pairs and out must not overlap"); }
+    pair_argmax_kernel<<<static_cast<unsigned>((columns + kPairThreads - 1) / kPairThreads),
+                         kPairThreads, 0, stream>>>(static_cast<const float4*>(pairs.data), columns,
+                                                    static_cast<std::int32_t*>(out.data));
     CUDA_CHECK(cudaGetLastError());
 }
 

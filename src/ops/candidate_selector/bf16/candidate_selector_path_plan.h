@@ -26,11 +26,9 @@ SelectorWorkspace allocate_selector_workspace(Allocator& allocator, SelectorRout
     return out;
 }
 
-void candidate_selector_path_dispatch(const Tensor& candidate_ids, const Tensor& unary_scores,
-                                      const Tensor& projected_hidden, const Tensor& anchors,
-                                      const Tensor& predecessor_codebook,
-                                      const Tensor& successor_codebook,
-                                      const Tensor& base_positions, const SamplingConfig* configs,
-                                      CandidateDraw draw, Tensor& drafts, Tensor& proposal_q,
-                                      float* leads, WorkspaceArena& workspace, cudaStream_t stream);
+void candidate_selector_path_dispatch(
+    const Tensor& candidate_ids, const Tensor& unary_scores, const Tensor& projected_hidden,
+    const Tensor& anchors, const Tensor& predecessor_codebook, const Tensor& successor_codebook,
+    const Tensor& base_positions, const SamplingConfig* configs, CandidateDraw draw, Tensor& drafts,
+    Tensor& proposal_q, float* confidence, WorkspaceArena& workspace, cudaStream_t stream);
 } // namespace ninfer::ops::detail

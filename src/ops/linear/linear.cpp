@@ -10,6 +10,7 @@
 #include "ops/linear/q8/q8_a8.h"
 #include "ops/linear/q8/q8_dispatch.h"
 #include "ops/linear/rowsplit/rowsplit_dispatch.h"
+#include "ops/linear/split_bf16/split_linear.h"
 #include "ninfer/ops/tp2/linear.h"
 #include "ops/common/split_launch.h"
 #include "ops/linear/linear_dispatch.h"
@@ -87,6 +88,8 @@ const char* qtype_name(QType qtype) {
         return "GGUF_Q2_0";
     case QType::Q3_G128_FP16:
         return "Q3_G128_FP16";
+    case QType::BF16_SPLIT12:
+        return "BF16_SPLIT12";
     }
     return "an unknown format";
 }
@@ -151,6 +154,9 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
     case QType::BF16:
         detail::bf16_dispatch(x, w, out, policy, stream);
         return;
+    case QType::BF16_SPLIT12:
+        detail::split_linear_dispatch(x, w, out, workspace, stream);
+        return;
     case QType::NVFP4:
         detail::nvfp4_dispatch(x, w, out, policy, workspace, stream);
         return;
@@ -208,6 +214,8 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
         (void)detail::select_bf16_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_bf16_launch(output_rows, input_rows, max_tokens, policy);
         return 0;
+    case QType::BF16_SPLIT12:
+        return detail::split_linear_workspace_bytes(output_rows, input_rows, max_tokens);
     case QType::NVFP4:
         return detail::nvfp4_linear_workspace_capacity_bytes(output_rows, input_rows, policy,
                                                              min_tokens, max_tokens);
@@ -227,6 +235,16 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
             WorkspaceArena& workspace, cudaStream_t stream) {
     detail::validate_linear_semantics(x, w, out, policy);
+    detail::dispatch_linear(x, w, out, policy, &workspace, stream);
+}
+
+void linear_beside(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
+                   WorkspaceArena& workspace, cudaStream_t stream) {
+    detail::validate_linear_semantics(x, w, out, policy);
+    if (w.qtype == QType::BF16_SPLIT12) {
+        detail::split_linear_dispatch(x, w, out, &workspace, stream, true);
+        return;
+    }
     detail::dispatch_linear(x, w, out, policy, &workspace, stream);
 }
 

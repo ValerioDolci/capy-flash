@@ -9,8 +9,9 @@
 //   key_bound = 2 * H * 2^-24 * max_e sum_i |router[e,i] x[i]| / 4 + 8 * 2^-24 * (1 + max |key|);
 // weights within scale * (key_bound / S + s_j k key_bound / S^2) + (k + 4) FP32 roundings of the
 // FP64 weights over the Op's ids. The oracle runs on every column up to T = 512 and on every 16th
-// column beyond. NINFER_ROUTE_BENCH=1 adds the time of a T = 8192 call (median of 20) and of the
-// same columns through calls of 127 columns.
+// column beyond. BF16 router: over the router rounded to BF16, both kinds of call give the bits of
+// the wide call over its FP32 copy. NINFER_ROUTE_BENCH=1 adds the time of a T = 8192 call (median
+// of 20) and of the same columns through calls of 127 columns, with either router.
 #include "core/device.h"
 #include "ninfer/ops/moe_sigmoid_route.h"
 #include "ops/op_tester.h"
@@ -73,17 +74,27 @@ struct Outputs {
 
 struct Device {
     GuardedDeviceBuffer x, router, bias, ids, weights, valid;
+    DType router_type;
     cudaStream_t stream = nullptr;
 
-    Device(const Inputs& in, int tokens, const std::vector<std::int32_t>& lanes)
-        : x(static_cast<std::size_t>(kHidden) * tokens * 2), router(in.router.size() * 4),
-          bias(in.bias.size() * 4), ids(static_cast<std::size_t>(kTopK) * tokens * 4),
+    // `router_type`: the type the router is stored in; BF16 rounds it.
+    Device(const Inputs& in, int tokens, const std::vector<std::int32_t>& lanes,
+           DType router_type = DType::FP32)
+        : x(static_cast<std::size_t>(kHidden) * tokens * 2),
+          router(in.router.size() * (router_type == DType::BF16 ? 2 : 4)), bias(in.bias.size() * 4),
+          ids(static_cast<std::size_t>(kTopK) * tokens * 4),
           weights(static_cast<std::size_t>(kTopK) * tokens * 4),
-          valid(std::max<std::size_t>(lanes.size(), 1) * 4) {
+          valid(std::max<std::size_t>(lanes.size(), 1) * 4), router_type(router_type) {
         std::vector<std::uint16_t> bits(in.x.size());
         for (std::size_t i = 0; i < bits.size(); ++i) { bits[i] = f32_to_bf16(in.x[i]); }
         x.copy_from_host(bits.data(), x.bytes());
-        router.copy_from_host(in.router.data(), router.bytes());
+        if (router_type == DType::BF16) {
+            bits.resize(in.router.size());
+            std::transform(in.router.begin(), in.router.end(), bits.begin(), f32_to_bf16);
+            router.copy_from_host(bits.data(), router.bytes());
+        } else {
+            router.copy_from_host(in.router.data(), router.bytes());
+        }
         bias.copy_from_host(in.bias.data(), bias.bytes());
         if (!lanes.empty()) { valid.copy_from_host(lanes.data(), lanes.size() * 4); }
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -95,7 +106,7 @@ struct Device {
     void route(int first, int count, const std::vector<std::int32_t>& lanes) {
         Tensor tx(static_cast<std::uint16_t*>(x.data()) + static_cast<std::size_t>(first) * kHidden,
                   DType::BF16, {kHidden, count});
-        Tensor trouter(router.data(), DType::FP32, {kHidden, kExperts});
+        Tensor trouter(router.data(), router_type, {kHidden, kExperts});
         Tensor tbias(bias.data(), DType::FP32, {kExperts});
         Tensor tids(static_cast<std::int32_t*>(ids.data()) +
                         static_cast<std::size_t>(first) * kTopK,
@@ -301,6 +312,24 @@ int check_case(const Case& c, int devices, std::uint32_t seed) {
     std::cout << "CASE " << label << ": wide = narrow (calls of <= 100 columns) "
               << (bits ? "FAIL" : "ok") << '\n';
     failures += check_oracle(in, wide, c.tokens, c.lanes, label);
+    {
+        Inputs rounded = in;
+        round_to_bf16(rounded.router);
+        Outputs copy, bf16_wide, bf16_narrow;
+        {
+            Device d(rounded, c.tokens, c.lanes);
+            copy = run_wide(d, c.tokens, c.lanes, c.graph, label + " rounded router");
+        }
+        {
+            Device d(rounded, c.tokens, c.lanes, DType::BF16);
+            bf16_wide   = run_wide(d, c.tokens, c.lanes, c.graph, label + " BF16 router");
+            bf16_narrow = run_narrow(d, c.tokens, c.lanes, 100, label + " BF16 router narrow");
+        }
+        const int differ = compare(copy, bf16_wide, c.tokens, label + " BF16 router, wide") +
+                           compare(copy, bf16_narrow, c.tokens, label + " BF16 router, narrow");
+        failures += differ;
+        std::cout << "  BF16 router = its FP32 copy " << (differ ? "FAIL" : "ok") << '\n';
+    }
     if (devices >= 2) {
         CUDA_CHECK(cudaSetDevice(1));
         Outputs other;
@@ -316,10 +345,10 @@ int check_case(const Case& c, int devices, std::uint32_t seed) {
     return failures;
 }
 
-void bench() {
+void bench(DType router_type) {
     constexpr int kTokens = 8192, kReps = 20;
     const Inputs in = make_inputs(kTokens, 900U);
-    Device d(in, kTokens, {});
+    Device d(in, kTokens, {}, router_type);
     cudaEvent_t a, b;
     CUDA_CHECK(cudaEventCreate(&a));
     CUDA_CHECK(cudaEventCreate(&b));
@@ -337,8 +366,10 @@ void bench() {
             if (r >= 2) { ms.push_back(v); }
         }
         std::sort(ms.begin(), ms.end());
-        std::cout << "BENCH T=8192 H=3072 E=512 k=10 " << name << ": median " << ms[ms.size() / 2]
-                  << " ms (min " << ms.front() << ", max " << ms.back() << ")\n";
+        std::cout << "BENCH T=8192 H=3072 E=512 k=10 "
+                  << (router_type == DType::BF16 ? "BF16 " : "FP32 ") << name << ": median "
+                  << ms[ms.size() / 2] << " ms (min " << ms.front() << ", max " << ms.back()
+                  << ")\n";
     };
     time("one call", kTokens);
     time("calls of 127 columns", 127);
@@ -370,7 +401,8 @@ int main() {
         std::uint32_t seed = 700U;
         for (const Case& c : cases) { failures += check_case(c, devices, seed += 11U); }
         if (const char* b = std::getenv("NINFER_ROUTE_BENCH"); b != nullptr && b[0] == '1') {
-            bench();
+            bench(DType::FP32);
+            bench(DType::BF16);
         }
     } catch (const std::exception& error) {
         std::cerr << "m5 wide route test error: " << error.what() << '\n';

@@ -40,7 +40,8 @@ speculative::WidthPrice DrafterChoice::price(std::uint32_t frontier,
                                              const StepCosts& costs) const noexcept {
     return {.token_ms  = std::min(costs.ms(StepKind::Round, frontier) / (1.0 + mean_),
                                   costs.ms(StepKind::Ordinary, frontier)),
-            .column_ms = costs.column_ms(frontier)};
+            .column_ms = costs.column_ms(frontier),
+            .accepted  = mean_};
 }
 
 void DrafterChoice::take(bool round, double step_ms) {

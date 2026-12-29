@@ -42,5 +42,7 @@ using Bf16BiasLaunch = void (*)(const Tensor& x, const Weight& w, const Tensor& 
 // Muse Glimmer's image tower (shapes/glimmer.cu): the generic bias route's bits, on tensor cores at
 // the widths of an image's patches. Rows are multiples of 128 and K of 64.
 [[nodiscard]] Bf16BiasLaunch select_bf16_glimmer_vision_bias(std::int32_t tokens);
+// The convolutions of its drafter (shapes/glimmer.cu), on tensor cores at the width of a block.
+[[nodiscard]] Bf16Launch select_bf16_glimmer_draft_conv(std::int32_t tokens);
 
 } // namespace ninfer::ops::detail

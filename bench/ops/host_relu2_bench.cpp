@@ -1,18 +1,19 @@
 // Microbenchmark: HostRelu2Executor (the relu² routed experts on the CPU) at the decode's shapes,
-// against its CPU budget (t <= the bytes of the experts read / 57 GB/s).
+// against its CPU budget (t <= the bytes it reads / 50 GB/s).
 //
-//   ninfer_host_relu2_bench [--threads 6,12] [--missing 1,2,5,10] [--tokens 1,4] [--layers 2]
-//                           [--calls 400] [--isa avx512|avx2]
+//   ninfer_host_relu2_bench [--threads 6,12] [--missing 1,2,3,5,10] [--tokens 2] [--columns 1]
+//                           [--layers 2] [--calls 400] [--isa avx512|avx2]
 //
-// Banks: `layers` layers of 512 experts (1.71 GB each) of random mxfp4 codes with scales in the
-// model's range (64..126), in anonymous memory with transparent huge pages. A point runs `calls`
-// calls; every call takes `missing` experts not read since the last pass over all the banks
-// (shuffled order), so their weights come from DRAM, not from the L3. One call is
-// HostRelu2Executor::run on a HostCpuPool of N members spread over the CCDs (the engine's
-// placement): T tokens, each routing min(10, missing) of the call's experts (T = 1: all of
-// them, the rest of the top-10 computed elsewhere). Reports per point the median, p10 and p90 of
-// the call time, the effective rate over the experts' bytes (missing x 3 342 336 B / median),
-// the budget (bytes / 57 GB/s) and, per thread count, the least-squares line t = c + a * missing.
+// Banks: `layers` layers of 512 experts (1.71 GB each) of random mxfp4 codes, in anonymous memory
+// with transparent huge pages; W1 and the inputs share an offset that leaves 15 % of the neurons
+// active, the released model's share in decode. A point runs `calls` calls; every call takes
+// `missing` experts not read since the last pass over all the banks (shuffled order), so their
+// weights come from DRAM, not from the L3. One call is HostRelu2Executor::run on a HostCpuPool of N
+// members spread over the CCDs (the engine's placement): T tokens, each expert routed by `columns`
+// of them (a prompt chunk: --missing 40 --tokens 64 --columns 3). Reports per point the median, p10
+// and p90 of the call time, the rate over the bytes one column's experts read (W1, W2's scale words
+// and the codes of the active neurons: 2.0 MB per expert), the budget and, per thread count, the
+// least-squares line t = c + a * missing.
 
 #include "ops/host_moe/host_moe_executor.h"
 #include "ops/host_relu2/host_relu2_executor.h"
@@ -46,7 +47,15 @@ constexpr std::int64_t kUpCodes = std::int64_t{kI} * kH / 2, kUpScales = std::in
 constexpr std::int64_t kDownCodes   = std::int64_t{kH} * kI / 2;
 constexpr std::int64_t kDownScales  = std::int64_t{kH} * kI / 32;
 constexpr std::int64_t kExpertBytes = kUpCodes + kUpScales + kDownCodes + kDownScales;
-constexpr double kBudgetGBs         = 57.0;
+constexpr double kActive            = 0.15;
+constexpr double kReadBytes         = kUpCodes + kUpScales + kActive * kDownCodes + kDownScales;
+constexpr double kBudgetGBs         = 50.0;
+
+// The offset: every row of W1 has the code of -1 in its first kOffset columns, where every input
+// is 1.5; the other columns add a sum of deviation 0.96 times that much.
+constexpr std::int32_t kOffset    = 32;
+constexpr std::uint8_t kMinusOnes = 0xAA;
+constexpr std::uint8_t kUpScale   = 120;
 
 std::vector<std::int32_t> parse_list(const std::string& s) {
     std::vector<std::int32_t> v;
@@ -56,7 +65,7 @@ std::vector<std::int32_t> parse_list(const std::string& s) {
     return v;
 }
 
-// One layer's four planes, experts in id order.
+// One layer's four planes, experts in id order. Random down codes are random in any layout.
 struct Layer {
     std::uint8_t* base = nullptr;
     std::size_t bytes  = 0;
@@ -85,15 +94,15 @@ struct Layer {
                 std::memcpy(q + i, &v, 8);
             }
         };
-        const auto fill_scales = [&](std::uint8_t* q, std::int64_t n) {
-            for (std::int64_t i = 0; i < n; ++i) {
-                q[i] = static_cast<std::uint8_t>(64 + next() % 63);
-            }
-        };
         fill_codes(up_c, kUpCodes * kExperts);
-        fill_scales(up_s, kUpScales * kExperts);
+        for (std::int64_t row = 0; row < std::int64_t{kI} * kExperts; ++row) {
+            std::memset(up_c + row * (kH / 2), kMinusOnes, kOffset / 2);
+        }
+        std::memset(up_s, kUpScale, static_cast<std::size_t>(kUpScales) * kExperts);
         fill_codes(dn_c, kDownCodes * kExperts);
-        fill_scales(dn_s, kDownScales * kExperts);
+        for (std::int64_t i = 0; i < kDownScales * kExperts; ++i) {
+            dn_s[i] = static_cast<std::uint8_t>(110 + next() % 17);
+        }
         view = {up_c, up_s, dn_c, dn_s, kUpCodes, kUpScales, kDownCodes, kDownScales, kExperts};
     }
 
@@ -112,8 +121,8 @@ struct Point {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::vector<std::int32_t> threads = {6, 12}, missing = {1, 2, 5, 10}, tokens = {1, 4};
-    std::int32_t layers = 2, calls = 400;
+    std::vector<std::int32_t> threads = {6, 12}, missing = {1, 2, 3, 5, 10}, tokens = {2};
+    std::int32_t layers = 2, calls = 400, columns = 1;
     std::optional<h::HostRelu2Isa> isa;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -127,6 +136,8 @@ int main(int argc, char** argv) {
             missing = parse_list(next());
         } else if (a == "--tokens") {
             tokens = parse_list(next());
+        } else if (a == "--columns") {
+            columns = std::stoi(next());
         } else if (a == "--layers") {
             layers = std::stoi(next());
         } else if (a == "--calls") {
@@ -155,17 +166,27 @@ int main(int argc, char** argv) {
     }
     std::mt19937_64 rng(5150);
     std::size_t cursor = order.size();
-    std::printf("HostRelu2Executor, %s, %d layer(s) of 512 experts (%.2f GB), %lld B per expert, "
-                "budget %.0f GB/s\n",
+    std::printf("HostRelu2Executor, %s, %d layer(s) of 512 experts (%.2f GB), %.0f of %lld B read "
+                "per expert, budget %.0f GB/s\n",
                 h::host_relu2_isa_name(run_isa), layers,
-                static_cast<double>(kExpertBytes) * kExperts * layers / 1e9,
+                static_cast<double>(kExpertBytes) * kExperts * layers / 1e9, kReadBytes,
                 static_cast<long long>(kExpertBytes), kBudgetGBs);
-    const std::int32_t max_tokens = *std::max_element(tokens.begin(), tokens.end());
+    const std::int32_t max_tokens  = *std::max_element(tokens.begin(), tokens.end());
+    const std::int32_t min_tokens  = *std::min_element(tokens.begin(), tokens.end());
+    const std::int32_t max_missing = *std::max_element(missing.begin(), missing.end());
+    if (columns < 1 || columns > min_tokens || max_missing * columns > min_tokens * kTopK) {
+        std::fprintf(stderr,
+                     "--columns: at most --tokens, and --missing x --columns pairs must fit "
+                     "in 10 positions per token\n");
+        return 2;
+    }
     std::vector<std::uint16_t> x(static_cast<std::size_t>(max_tokens) * kH);
     for (std::size_t i = 0; i < x.size(); ++i) {
-        // BF16 values of moderate size (|x| <= 1).
+        // BF16 values: the offset's, then |x| <= 1.
         const float f =
-            static_cast<float>(static_cast<std::int32_t>(rng() % 2001) - 1000) / 1000.0F;
+            i % kH < kOffset
+                ? 1.5F
+                : static_cast<float>(static_cast<std::int32_t>(rng() % 2001) - 1000) / 1000.0F;
         std::uint32_t u;
         std::memcpy(&u, &f, 4);
         x[i] = static_cast<std::uint16_t>(u >> 16);
@@ -196,14 +217,10 @@ int main(int argc, char** argv) {
                         if (layer < 0) { layer = l; }
                         if (l == layer) { picked.push_back(e); }
                     }
-                    std::sort(picked.begin(), picked.end());
-                    for (std::int32_t t = 0; t < T; ++t) {
-                        for (std::int32_t j = 0; j < kTopK; ++j) {
-                            ids[static_cast<std::size_t>(t) * kTopK + j] =
-                                j < std::min(m, kTopK)
-                                    ? picked[static_cast<std::size_t>((j + t * 3) % m)]
-                                    : -1;
-                        }
+                    // Pair p is position p / T of token p % T, the pairs of an expert in a row.
+                    for (std::int32_t p = 0; p < m * columns; ++p) {
+                        ids[static_cast<std::size_t>(p % T) * kTopK + p / T] =
+                            picked[static_cast<std::size_t>(p / columns)];
                     }
                     const h::HostMoeJob job{T, kTopK, x.data(), ids.data(), w.data(), out.data()};
                     const auto t0 = std::chrono::steady_clock::now();
@@ -218,7 +235,7 @@ int main(int argc, char** argv) {
                     return us[static_cast<std::size_t>(q * static_cast<double>(us.size() - 1))];
                 };
                 const Point p{at(0.5), at(0.1), at(0.9)};
-                const double bytes  = static_cast<double>(kExpertBytes) * m;
+                const double bytes  = kReadBytes * m;
                 const double rate   = bytes / (p.median * 1e3);
                 const double budget = bytes / (kBudgetGBs * 1e3);
                 std::printf("threads %2d T %d missing %2d: median %7.1f us (p10 %7.1f, p90 %7.1f), "
@@ -241,7 +258,7 @@ int main(int argc, char** argv) {
                 const double c = (st - a * sm) / k;
                 std::printf(
                     "threads %2d T %d: t = %.1f + %.1f us x missing (%.1f GB/s per expert)\n", n, T,
-                    c, a, static_cast<double>(kExpertBytes) / (a * 1e3));
+                    c, a, kReadBytes / (a * 1e3));
             }
         }
     }

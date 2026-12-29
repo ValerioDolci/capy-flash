@@ -29,6 +29,10 @@ struct LoadOptions {
     // RoutedExpertBackend::Resident: the routed-expert banks are read into pageable host memory,
     // copied to the GPUs once and freed (MaterializationPlan::host_pageable_ranked).
     bool resident_experts = false;
+    // RoutedExpertBackend::Offload: the GPUs hold the routed experts in slots and the CPU computes
+    // the ones they miss. Mistral 5 then keeps the experts' down banks in the order its CPU
+    // executor reads (models/mistral5/model.h).
+    bool offload_experts = false;
     // EngineOptions::loop_contrast (Inkling 2 only).
     LoopContrastOptions loop_contrast;
 
@@ -84,6 +88,7 @@ struct LoadOptions {
             .host_pinned_max_bytes = options.host_pinned_max_bytes,
             .exclusive_layers      = options.routed_experts.exclusive_layers,
             .resident_experts = options.routed_experts.backend == RoutedExpertBackend::Resident,
+            .offload_experts  = options.routed_experts.backend == RoutedExpertBackend::Offload,
             .loop_contrast    = options.loop_contrast};
 }
 

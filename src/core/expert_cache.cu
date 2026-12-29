@@ -255,27 +255,45 @@ ExpertCache::ExpertCache(const PolicyConfig& policy, ExpertLayout layout,
         throw std::invalid_argument("NINFER_QWEN4_FILL_PUBLISH_LAG: the exclusive expert tier "
                                     "(--expert-exclusive-layers) needs a lag of 1..3");
     }
-    if (const char* v = std::getenv("NINFER_QWEN4_FILL_SM"); v != nullptr && *v != 0) {
-        sm_fill_ctas_ = std::clamp(std::atoi(v), 0, 1024);
+    sm_fill_ctas_              = std::max(layout_.fill_blocks, 0);
+    const char* const blocks   = std::getenv("NINFER_QWEN4_FILL_SM");
+    const bool blocks_from_env = blocks != nullptr && *blocks != 0;
+    if (blocks_from_env) { sm_fill_ctas_ = std::clamp(std::atoi(blocks), 0, 1024); }
+    const bool own_copy = layout_.fill_copy != nullptr;
+    if (own_copy && (sm_fill_ctas_ == 0 || layout_.host_pool != nullptr)) {
+        throw std::invalid_argument(
+            "expert cache: only a kernel copies these expert banks into their slots: it needs at "
+            "least one block (NINFER_QWEN4_FILL_SM) and no exclusive tier");
     }
     if (sm_fill_ctas_ > 0) {
         // Every bank must be readable in place by a kernel on every GPU; otherwise the copy
-        // engine stays (a bank that is pinned but not mapped).
+        // engine stays (a bank that is pinned but not mapped). The model's own kernel has no such
+        // fallback; it reads a pageable bank's experts in the staging ring.
         bool in_place = true;
         for (std::int32_t p = 0; p < gpus_ && in_place; ++p) {
             ScopedCurrentDevice scope(gpu_[static_cast<std::size_t>(p)].binding.device);
-            for (const std::byte* base : layout_.bank_base) {
-                if (!device_reads_in_place(base)) {
+            for (std::size_t i = 0; i < layout_.bank_base.size(); ++i) {
+                if (own_copy && pageable_[i / static_cast<std::size_t>(layout_.planes)] != 0) {
+                    continue;
+                }
+                if (!device_reads_in_place(layout_.bank_base[i])) {
                     in_place = false;
                     break;
                 }
             }
         }
+        if (!in_place && own_copy) {
+            throw std::invalid_argument(
+                "expert cache: page-locked expert banks must be mapped for every GPU: only a "
+                "kernel copies them into their slots");
+        }
         if (!in_place) {
-            std::fprintf(stderr, "expert cache: NINFER_QWEN4_FILL_SM ignored, the host banks are "
-                                 "not mapped; fills use the copy engine\n");
+            if (blocks_from_env) {
+                std::fprintf(stderr, "expert cache: NINFER_QWEN4_FILL_SM ignored, the host banks "
+                                     "are not mapped; fills use the copy engine\n");
+            }
             sm_fill_ctas_ = 0;
-        } else {
+        } else if (blocks_from_env) {
             std::fprintf(stderr,
                          "expert cache: fills copied by a %d-block kernel (NINFER_QWEN4_FILL_SM)\n",
                          sm_fill_ctas_);
@@ -1225,8 +1243,13 @@ void ExpertCache::issue(Gpu& g, std::span<const PendingFill> fills) {
             }
             batch.fills.push_back(f);
         }
-        bool by_kernel =
-            sm_fill_ctas_ > 0 && copy_dst_.size() <= static_cast<std::size_t>(kMaxSmFillCopies);
+        const bool own_copy = layout_.fill_copy != nullptr;
+        if (own_copy) {
+            layout_.fill_copy(copy_dst_.data(), copy_src_.data(), static_cast<std::int32_t>(n),
+                              sm_fill_ctas_, g.fill_stream);
+        }
+        bool by_kernel = !own_copy && sm_fill_ctas_ > 0 &&
+                         copy_dst_.size() <= static_cast<std::size_t>(kMaxSmFillCopies);
         if (by_kernel) {
             SmFillCopies c;
             c.count = static_cast<std::int32_t>(copy_dst_.size());
@@ -1244,7 +1267,7 @@ void ExpertCache::issue(Gpu& g, std::span<const PendingFill> fills) {
                 CUDA_CHECK(cudaGetLastError());
             }
         }
-        if (!by_kernel) {
+        if (!by_kernel && !own_copy) {
             CUDA_CHECK(cudaMemcpyBatchAsync(copy_dst_.data(), copy_src_.data(), copy_bytes_.data(),
                                             copy_dst_.size(), &attr, &attr_index, 1,
                                             g.fill_stream));

@@ -1,4 +1,5 @@
-// glimmer_embedding_nvfp4 and glimmer_head against independent FP64 oracles.
+// glimmer_embedding_nvfp4 and glimmer_head against independent FP64 oracles, and
+// glimmer_head_screen_top16 against glimmer_head.
 //
 // Embedding: rows of a [202048, 3744 B] row-interleaved NVFP4 table, in device memory and in mapped
 // page-locked host memory, normalized (within one BF16 ulp of the FP64 value) and not (bit for bit
@@ -8,9 +9,13 @@
 // FP64 contraction and epilogue at C = 1, 2, 8, 15, 16, 17, 64, 65, 300; rows from valid_rows on
 // are -inf at every column; every column of a call with C <= 16 has the bits of the same column
 // computed alone; graph replay gives the eager bits.
+// Screen: the 16 best rows of states aligned with a few rows of the head, padded ones among them,
+// are glimmer_head's (RawBf16) with its logits; a column has the same bits at every width, replayed
+// too; the other rank's slot is zero; states of zeros and of NaN give rows of the head.
 //
-// Usage: ninfer_glimmer_head_test [embedding|head|columns]   (all three without an argument)
+// Usage: ninfer_glimmer_head_test [embedding|head|columns|screen]   (all without an argument)
 #include "ninfer/ops/glimmer_head.h"
+#include "ninfer/ops/glimmer_head_screen.h"
 
 #include "core/arena.h"
 #include "core/decode_graph.h"
@@ -28,6 +33,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -704,6 +710,206 @@ int test_columns() {
     return failures;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Screen
+
+constexpr std::int32_t kTop = 16;
+
+// Column c leans on kTop + 8 real rows, the first kTop clearly the most, and most of all on a
+// padded one, over noise.
+std::vector<std::uint16_t> screen_states(const HeadWeight& weight, std::int32_t valid,
+                                         std::int32_t columns) {
+    std::vector<std::uint16_t> x(static_cast<std::size_t>(kHidden) * columns);
+    for (std::int32_t col = 0; col < columns; ++col) {
+        std::vector<double> state(kHidden);
+        const auto seed = static_cast<std::uint32_t>(col) * 97U;
+        for (std::int32_t k = 0; k < kHidden; ++k)
+            state[k] =
+                1e-3 *
+                (static_cast<double>(mix(static_cast<std::uint32_t>(k) + seed) % 2001) - 1000);
+        const auto lean = [&](std::int32_t row, double weight_of_row) {
+            std::vector<double> w(kHidden);
+            double norm = 0.0;
+            for (std::int32_t k = 0; k < kHidden; ++k) {
+                w[k] = weight.value(row, k);
+                norm += w[k] * w[k];
+            }
+            for (std::int32_t k = 0; k < kHidden; ++k)
+                state[k] += 400.0 * weight_of_row * w[k] / std::sqrt(norm);
+        };
+        for (std::int32_t j = 0; j < kTop + 8; ++j)
+            lean(static_cast<std::int32_t>(mix(static_cast<std::uint32_t>(j) + seed + 7U) % valid),
+                 j < kTop ? 1.0 - 0.02 * j : 0.3);
+        lean(valid + 1 + col, 1.5);
+        for (std::int32_t k = 0; k < kHidden; ++k)
+            x[static_cast<std::size_t>(col) * kHidden + k] =
+                f32_to_bf16(static_cast<float>(state[k]));
+    }
+    return x;
+}
+
+// A rank's screen; run() returns the pairs, (value, id) of the 16 best rows by column and slot.
+class ScreenRunner {
+public:
+    ScreenRunner(const HeadWeight& weight, std::int32_t valid, std::int32_t slot,
+                 std::int32_t slots)
+        : slot_(slot), slots_(slots), first_(slot * weight.rows()),
+          storage_(ops::glimmer_head_screen_bytes(weight.rows())),
+          screen_(ops::glimmer_head_screen_build(weight.weight(), valid, storage_.data())),
+          x_(static_cast<std::size_t>(kHidden) * 16 * 2),
+          pairs_(static_cast<std::size_t>(2 * kTop * 16 * slots) * 4),
+          workspace_(ops::glimmer_head_screen_workspace_bytes(weight.rows(), 16) + 256) {}
+
+    std::vector<float> run(const std::vector<std::uint16_t>& x, std::int32_t columns,
+                           bool replay = false) {
+        x_.copy_from_host(x.data(), static_cast<std::size_t>(kHidden) * columns * 2);
+        pairs_.fill(0x7d);
+        const Tensor states(x_.data(), DType::BF16, {kHidden, columns});
+        Tensor pairs(pairs_.data(), DType::FP32, {2, kTop, columns, slots_});
+        const auto launch = [&] {
+            const auto scope = workspace_.scope();
+            ops::glimmer_head_screen_top16(screen_, states, first_, slot_, pairs, workspace_,
+                                           device_.stream);
+        };
+        if (replay) {
+            DecodeGraphDefinition definition;
+            DecodeGraphExecutable graph;
+            definition.capture(device_.stream, launch);
+            graph.instantiate(definition);
+            graph.launch(device_.stream);
+        } else {
+            launch();
+        }
+        cuda_synchronize(device_.stream);
+        std::vector<float> out(static_cast<std::size_t>(2 * kTop * columns * slots_));
+        pairs_.copy_to_host(out.data(), out.size() * 4);
+        guards_ += storage_.verify_guards("screen storage") + x_.verify_guards("screen input") +
+                   pairs_.verify_guards("screen pairs");
+        return out;
+    }
+
+    // The pairs of one column in this rank's slot.
+    std::vector<float> column(const std::vector<float>& pairs, std::int32_t columns,
+                              std::int32_t col) const {
+        const auto at =
+            pairs.begin() + static_cast<std::ptrdiff_t>(slot_ * columns + col) * 2 * kTop;
+        return {at, at + 2 * kTop};
+    }
+
+    std::int32_t first() const { return first_; }
+
+    int guard_failures() const { return guards_; }
+
+private:
+    std::int32_t slot_, slots_, first_;
+    DeviceContext device_{0};
+    GuardedDeviceBuffer storage_;
+    ops::GlimmerHeadScreen screen_;
+    GuardedDeviceBuffer x_;
+    GuardedDeviceBuffer pairs_;
+    WorkspaceArena workspace_;
+    int guards_ = 0;
+};
+
+// The 16 best rows of one column of the whole head, best first, ties to the lower row.
+std::vector<std::pair<std::uint16_t, std::int32_t>>
+best_rows(const std::vector<std::uint32_t>& logits, std::int32_t rows, std::int32_t col) {
+    std::vector<std::pair<std::uint16_t, std::int32_t>> all;
+    for (std::int32_t row = 0; row < rows; ++row)
+        all.emplace_back(
+            static_cast<std::uint16_t>(logits[static_cast<std::size_t>(col) * rows + row]), row);
+    std::partial_sort(all.begin(), all.begin() + kTop, all.end(), [](const auto& a, const auto& b) {
+        const float x = bf16_to_f32(a.first), y = bf16_to_f32(b.first);
+        return x > y || (x == y && a.second < b.second);
+    });
+    all.resize(kTop);
+    return all;
+}
+
+// The same rows with the same logits, up to one BF16 ulp (another summation order), in order.
+bool same_rows(const std::vector<float>& got, std::int32_t first,
+               const std::vector<std::pair<std::uint16_t, std::int32_t>>& want) {
+    for (std::int32_t i = 0; i < kTop; ++i) {
+        const float value = got[2 * i];
+        const auto row    = static_cast<std::int32_t>(got[2 * i + 1]) - first;
+        const auto found  = std::find_if(want.begin(), want.end(),
+                                         [&](const auto& entry) { return entry.second == row; });
+        if (found == want.end() || std::abs(int(f32_to_bf16(value)) - int(found->first)) > 1) {
+            return false;
+        }
+        if (i > 0 && (value > got[2 * i - 2] ||
+                      (value == got[2 * i - 2] && got[2 * i + 1] <= got[2 * i - 1]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int test_screen() {
+    int failures      = 0;
+    const auto expect = [&](bool good, std::int32_t rows, const std::string& what) {
+        if (!good) {
+            std::cerr << "screen [" << rows << ",6656]: " << what << '\n';
+            ++failures;
+        }
+    };
+    for (const std::int32_t rows : {101120, 202240}) {
+        const HeadWeight weight(rows);
+        const std::int32_t valid = rows == 101120 ? 100928 : 202048;
+        const std::int32_t slots = rows == 101120 ? 2 : 1; // rank 1 of two, or the only one
+        HeadRunner head(weight, 16);
+        ScreenRunner screen(weight, valid, slots - 1, slots);
+
+        const auto x      = screen_states(weight, valid, 16);
+        const auto logits = head.run(raw(valid), x, 16);
+        const auto pairs  = screen.run(x, 16);
+        for (std::int32_t col = 0; col < 16; ++col) {
+            expect(same_rows(screen.column(pairs, 16, col), screen.first(),
+                             best_rows(logits, rows, col)),
+                   rows, "column " + std::to_string(col) + " has not the head's 16 best rows");
+        }
+        if (slots == 2) {
+            expect(std::all_of(pairs.begin(), pairs.begin() + 2 * kTop * 16,
+                               [](float v) { return bits_of(v) == 0; }),
+                   rows, "the other rank's slot is not zero");
+        }
+        expect(screen.run(x, 16, true) == pairs, rows, "graph replay bits differ");
+        for (const std::int32_t columns : {1, 7, 8, 9, 15}) {
+            const auto narrow = screen.run(x, columns);
+            for (std::int32_t col = 0; col < columns; ++col) {
+                expect(screen.column(narrow, columns, col) == screen.column(pairs, 16, col), rows,
+                       "column " + std::to_string(col) + " of " + std::to_string(columns) +
+                           " differs from the same column of 16");
+            }
+        }
+
+        // Every logit equal: the first rows. No finite logit: rows of the head all the same.
+        const std::vector<std::uint16_t> zeros(static_cast<std::size_t>(kHidden), 0);
+        const auto first_rows = screen.column(screen.run(zeros, 1), 1, 0);
+        for (std::int32_t i = 0; i < kTop; ++i) {
+            expect(first_rows[2 * i] == 0.0F &&
+                       first_rows[2 * i + 1] == static_cast<float>(screen.first() + i),
+                   rows, "a state of zeros does not give the first rows");
+        }
+        for (const std::uint16_t word : {std::uint16_t(0x7fc0), std::uint16_t(0x7f80)}) {
+            const std::vector<std::uint16_t> broken(static_cast<std::size_t>(kHidden), word);
+            const auto any = screen.column(screen.run(broken, 1), 1, 0);
+            for (std::int32_t i = 0; i < kTop; ++i) {
+                expect(any[2 * i + 1] >= static_cast<float>(screen.first()) &&
+                           any[2 * i + 1] < static_cast<float>(screen.first() + valid),
+                       rows, "a state without finite logits gives no row of the head");
+            }
+        }
+        failures += head.guard_failures() + screen.guard_failures();
+    }
+
+    failures +=
+        expect_invalid_argument("screen rows", [&] { (void)ops::glimmer_head_screen_bytes(128); });
+    failures += expect_invalid_argument(
+        "screen columns", [&] { (void)ops::glimmer_head_screen_workspace_bytes(101120, 17); });
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -712,8 +918,9 @@ int main(int argc, char** argv) {
         return 77;
     }
     const std::string only = argc > 1 ? argv[1] : "";
-    if (!only.empty() && only != "embedding" && only != "head" && only != "columns") {
-        std::cerr << "usage: ninfer_glimmer_head_test [embedding|head|columns]\n";
+    if (!only.empty() && only != "embedding" && only != "head" && only != "columns" &&
+        only != "screen") {
+        std::cerr << "usage: ninfer_glimmer_head_test [embedding|head|columns|screen]\n";
         return 2;
     }
     int failures = 0;
@@ -721,6 +928,7 @@ int main(int argc, char** argv) {
         if (only.empty() || only == "embedding") failures += test_embedding();
         if (only.empty() || only == "head") failures += test_head();
         if (only.empty() || only == "columns") failures += test_columns();
+        if (only.empty() || only == "screen") failures += test_screen();
     } catch (const std::exception& error) {
         std::cerr << "glimmer head test exception: " << error.what() << '\n';
         return 1;

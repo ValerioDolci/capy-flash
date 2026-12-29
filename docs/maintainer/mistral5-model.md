@@ -204,16 +204,16 @@ contract. Under `text/` (`<b>` block, `<e>` expert):
 | `token_embedding`; `output_head` (Uses `text/final_hidden`, `mtp/final_hidden`); `final_norm` | [V, H]; [V, H]; [H] | BF16 |
 | `readout`; `layers/<b>/{attn,ffn}_conn/{read,write,retain}` | [3] | FP32 |
 | `layers/<b>/attn_norm`, `ffn_norm` | [H] | BF16 |
-| `gdp/{query,key,value,gate,decay,beta}` (Use `gdp/input`) | [Hg·128 \| Hg·384 \| Hg·192 \| Hg·64 \| Hg \| Hg·3, H] | BF16, one parent |
+| `gdp/{query,key,value,gate,decay,beta}` (Use `gdp/input`) | [Hg·128 \| Hg·384 \| Hg·192 \| Hg·64 \| Hg \| Hg·3, H] | BF16, one parent ([in VRAM](#bf16-matrices-in-12-bits) 12 bits a weight) |
 | `gdp/conv`; `gdp/{A_log,dt_bias}`; `gdp/output_norm` | [4, Hg·704]; [Hg]; [Hg·64] | BF16 (row 3 = current token); FP32; BF16 |
-| `gdp/output` (Use `gdp/gated_output`) | [H, Hg·64] | BF16 |
+| `gdp/output` (Use `gdp/gated_output`) | [H, Hg·64] | BF16 ([in VRAM](#bf16-matrices-in-12-bits) 12 bits a weight) |
 | `attention/query`; `attention/{key,value}` (Use `attention/input`) | [16·256, H]; [256, H] | MXFP8; key\|value one parent |
 | `attention/output` (Use `attention/attended`) | [H, 16·256] | MXFP8 |
 | `indexer/query_norm/{weight,bias}`; `indexer/query` (Use `indexer/query_input`) | [H]; [512, H] | BF16; MXFP8 |
 | `indexer/{key,head_weights}` (Use `indexer/key_input`); `indexer/key_norm/{weight,bias}` | [128 \| 4, H]; [128] | BF16, one parent; BF16 |
 | `moe/shortcut_read`; `moe/shortcut_norm` | [3]; [H] | FP32; BF16 |
-| `moe/router` (Use `moe/shortcut`); `moe/router_bias` | [E, H]; [E] | FP32 |
-| `moe/down` (Use `moe/shortcut`), `moe/latent_norm`, `moe/up` (Use `moe/latent`) | [L, H], [L], [H, L] | BF16 |
+| `moe/router` (Use `moe/shortcut`); `moe/router_bias` | [E, H]; [E] | FP32 ([in VRAM](#the-router-in-bf16) BF16); FP32 |
+| `moe/down` (Use `moe/shortcut`), `moe/latent_norm`, `moe/up` (Use `moe/latent`) | [L, H], [L], [H, L] | BF16 (`down` and `up` [in VRAM](#bf16-matrices-in-12-bits) 12 bits a weight) |
 | `moe/shared/up`, `moe/shared/down` | [4096, H], [H, 4096] | MXFP8 |
 | `moe/experts/<e>/up` (Use `moe/expert_input`), `down` | [I, L], [L, I] | MXFP4, one bank per matrix and layer |
 | `ffn/up`, `ffn/down` | [12288, H], [H, 12288] | MXFP8 |
@@ -274,7 +274,7 @@ parameter; the MTP layer's block parameters follow the Text block rules.
 | Rows / columns, halves | `moe/shared/up`, `ffn/up` / `moe/shared/down`, `ffn/down` |
 | Rows by vocabulary (131,072 per rank) | `text/output_head` |
 | Replicated | `token_embedding`, `final_norm`, `readout`, connections and norms, `attention/{key,value}`, `indexer/*`, `moe/{shortcut_read,shortcut_norm,router,router_bias,down,latent_norm,up}`, `mtp/{embedding,hidden,final}_norm`, `mtp/stem` |
-| HostMapped, at every tp | `moe/experts/*` (Text and MTP): one mapped host copy both ranks read (planned pageable with the resident backend, which copies from it at startup); `text/token_embedding` with `--embedding-host` |
+| HostMapped, at every tp | `moe/experts/*` (Text and MTP): one mapped host copy both ranks read, its down banks by neurons with the offload backend ([Routed experts](#routed-experts)), planned pageable with the resident backend, which copies from it at startup; `text/token_embedding` with `--embedding-host` |
 
 `shard_text_config` ([`execution/tp.cpp`](../../src/models/mistral5/execution/tp.cpp)) halves
 the GDP heads, query heads, dense and shared widths, and checks that the vocabulary and the expert
@@ -292,21 +292,45 @@ times:
 In captured decode the X1 and X2 of a Text MoE block travel in one mailbox exchange
 (`ops::allreduce_sum_pair`, the bits of the two calls): two round trips a block instead of three.
 
-The head computes each rank's vocabulary half in FP32 and gathers it on rank 0, which samples.
+The head computes each rank's vocabulary half in FP32 ([below](#the-output-head)); rank 0 gathers the
+logits and samples.
 K, V and indexer keys come from replicated Linears and deterministic Ops, so both ranks write
 identical KV bytes. Routed experts are partitioned by ID parity (rank r computes `e % 2 == r`,
 [Routed experts](#routed-experts)).
+
+### BF16 matrices in 12 bits
+
+Decode is bound by the bytes it reads, and the BF16 matrices of the GDP and MoE blocks are most of
+them: per rank and layer at tp 2, 57 MB of `gdp/input` and 4.7 MB each of `gdp/output`, `moe/down`
+and `moe/up`. The devices keep these in the split planes of
+[`split_bf16.h`](../../include/ninfer/ops/split_bf16.h) (`QType::BF16_SPLIT12`), which lose nothing:
+12 bits a weight (sign, 7 bits of mantissa, a 4-bit exponent counted down from the row's largest),
+one record a row and a list of the few words outside that window. `bind_gdp` and `bind_moe` mark the
+parameters (`Bindings::split`), whose BF16 parents are uploaded to a staging arena of their own.
+[`load/split_parents.cpp`](../../src/models/mistral5/load/split_parents.cpp) packs them on their GPU
+into one allocation of exactly the planes' bytes and the staging arena is freed, all before the
+weights are resolved: every reader sees the planes, no BF16 copy stays in VRAM, and the expert slots
+get the difference. The planes hold any words; a matrix with so many listed ones that it would not
+shrink stays BF16 on the BF16 routes.
+
+### The router in BF16
+
+The checkpoint holds the router in BF16 and the converter widens it to FP32, so the lower half of
+every value is zero. `bind_moe` marks it (`Bindings::narrow`) for the same loading step, which keeps
+the upper halves: 3.1 MB a layer to hold and to read for every token instead of 6.3, replicated on
+both ranks. [`moe_sigmoid_route`](../../include/ninfer/ops/moe_sigmoid_route.h) takes either type and
+widens as it loads, with the same bits. A router with a value that BF16 does not hold stays FP32.
 
 Weight bytes, computed from the shapes of Mistral 5 Nano:
 
 | Class | Per rank at tp 2 | tp 1 |
 |---|---:|---:|
-| GDP, 32 layers (BF16) | 1.97 GB | 3.95 GB |
+| GDP, 32 layers (input parent and output in 12 bits, the rest BF16) | 1.48 GB | 2.97 GB |
 | Token embedding (replicated; host with `--embedding-host`) | 1.61 GB | 1.61 GB |
-| Output head | 0.81 GB | 1.61 GB |
-| MoE without routed experts, 28 layers (router FP32, latent BF16, shared MXFP8) | 0.80 GB | 1.17 GB |
+| Output head ([split planes](#the-output-head), 12 bits a weight) and its screen | 0.61 GB | 1.23 GB |
+| MoE without routed experts, 28 layers (router BF16, latent in 12 bits, shared MXFP8) | 0.65 GB | 1.01 GB |
 | Dense FFN, 4 layers; attention and indexer, 8 layers | 0.16 GB; 0.14 GB | 0.31 GB; 0.24 GB |
-| MTP layer without experts (`--spec mtp`) | 0.07 GB | 0.09 GB |
+| MTP layer without experts (`--spec mtp`) | 0.06 GB | 0.09 GB |
 | Routed expert banks (host, one copy): 28 Text layers + MTP | 47.9 + 1.7 GB | same |
 
 ## Per-sequence state
@@ -380,6 +404,15 @@ stream has its own arena. The serial order on M (`ForwardRank::routed` empty) is
 on the same operands and gives the same bits (`ninfer_mistral5_two_stream_tp{1,2}_test`). The MTP
 layer runs in the serial order.
 
+R overlaps M only where its kernels find room in the SMs that M's occupy: the registers of a whole
+block, and shared memory within the share of the L1 that every ordered launch asks for
+([Op development](op-development.md) §4.3). The longest kernel of a GDP block, the GEMV of
+`gdp/input`, is bound by DRAM, which a single block an SM keeps busy: at decode widths it loops over
+the rows on a quarter of the registers. The router's blocks are one warp of at most 128 registers and
+use no shared memory. The route and `moe/down` thus end while that GEMV runs, and the CPU gets its
+experts earlier. `moe/down` reads what the router read, not what the selection writes: in the blocks
+it computes beside the selection (`ops::linear_beside`).
+
 ### Routed experts
 
 [`execution/m5_experts.h`](../../src/models/mistral5/execution/m5_experts.h) defines the
@@ -392,17 +425,34 @@ from `RoutedExpertOptions` (`--experts offload|resident`; the mapped backend thr
 - **Offload** (default). A device slot cache per expert layer (`moe_slots_relu2` on the slot
   table) and the CPU for the experts no GPU holds (`HostRelu2Executor` as the service of
   `HostMoeMailbox`, [`src/ops/host_relu2/`](../../src/ops/host_relu2/)), inside the round's CUDA Graph; the CPU's
-  FP32 partial is added to the GPU's. At tp 2 rank 0's backend owns both GPUs' caches (each
-  holding experts of its parity), the mailbox and the executor, and the CPU's partial joins rank
-  0's before X1. The cache policy runs on the host between windows (LRU, decayed-frequency
+  FP32 partial is added to the GPU's. In a call of up to 8 tokens the kernel of that sum waits for
+  the CPU itself (`HostMoeMailboxConfig::kernel_wait`): it starts beside the GPU's experts and reads
+  the partial while they run, where a wait of the stream goes on at least 5 us after them. When the
+  one GPU of tp 1 computes some of the missing experts on a second stream, the sum starts after both.
+  At tp 2 rank 0's backend owns both GPUs' caches (each holding experts of its parity), the mailbox and the
+  executor, and the CPU's partial joins rank 0's before X1. The cache policy runs on the host
+  between windows (LRU, decayed-frequency
   admission and eviction, an insertion cap per layer and window). Slots per layer come from the
   device memory the Program leaves on the tighter rank, minus the graph allowance and
   `slot_headroom_bytes`, at most ⌈E / tp⌉; fewer than 10 fails at startup.
+  The host banks of this backend hold W1 by rows, as the artifact does, and W2 by neurons
+  ([`neuron_major.h`](../../src/ops/moe_relu2/neuron_major.h): the same bytes per plane, a
+  neuron's codes together), so the CPU reads the weights of the active neurons only. The loader
+  rearranges each expert as it reads it (`HostRearrangement` of the load plan), without a second
+  copy; `Model::expert_down_layout` is the one condition, and every other backend and the forward
+  driver keep the artifact's rows. The slots hold rows in every case: one kernel
+  ([`bank_copy.cu`](../../src/ops/moe_relu2/bank_copy.cu)) reads the bank over PCIe in contiguous
+  bands of 12 KiB, transposes those of W2 and writes the slot. It copies the fills in 5 blocks,
+  which bounds the reads in flight to 30 KiB (small reads of the exchange and of the CPU's partials
+  do not wait behind a fill), and the prompt's copies below in 16. No fill of this cache goes
+  through the copy engine (`ExpertLayout::fill_copy`).
 - **Prefill streaming** (offload, chunks of at least `--stream-min-tokens`, 256 by default): per
   layer `moe_relu2_stream_plan` leaves out the experts no token routes to and runs the rest on the
   GPU, from their slot or copied from the pinned bank into a ring of lent slots, in two copy
   groups. Chunks wider than the Program's arenas run on workspace the cache lends for the prompt
-  (`RoutedExpertOptions::prompt_chunk`: the widest of 32768, 16384, ... that fits).
+  (`RoutedExpertOptions::prompt_chunk`: of 32768, 16384, ... the ones that fit, and of those the one
+  whose pass, below, holds the most columns; the widest of equals, but at tp 2 two chunks of 16384
+  rather than one of 32768, since only the chunks of a pass overlap their exchanges).
 - **Prompt passes** (prefill streaming, chunks of at least 4,096 columns on the lent workspace):
   consecutive chunks run as one pass, block by block, every chunk of a block before the next block
   (`Forward::run_pass`), so a layer's experts are copied once for all of them. The chunks are
@@ -423,19 +473,31 @@ from `RoutedExpertOptions` (`--experts offload|resident`; the mapped backend thr
 
 The CPU threads are `--expert-cpu-threads`, or one per CPU of `--expert-cpus`, or by default one
 per allowed physical core (at most 64, one core left to the main thread when no SMT sibling is
-free; `auto_relu2_expert_cpu_threads`), logged at startup. Without a backend (the forward driver)
+free; `auto_relu2_expert_cpu_threads`), logged at startup. They claim the work of a call piece by
+piece, and one whose core runs another process when the call starts is not waited for
+(`HostCpuPool::run_claimed`). Without a backend (the forward driver)
 rank r computes the contiguous IDs `[r·E/2, (r+1)·E/2)` with `moe_bank_relu2` over the banks.
 
+Host memory bandwidth bounds the CPU's part, so the executor reads as little as the math allows:
+all of W1, and of W2 the scale words and the codes of the neurons that relu² leaves active (10–20 %
+in decode), about 2.0 MB of an expert's 3.34 MB. A slice of 256 neurons is the unit of work of a
+thread, both matrices at once: the activations of 32 neurons name the weights to prefetch, whose
+outputs run 32 neurons later. AVX-512 BF16 and AVX2 kernels read the same bank; their sums run in
+different orders ([`host_relu2_executor.h`](../../src/ops/host_relu2/host_relu2_executor.h)).
+`ninfer_host_relu2_bench` times the calls on cold experts against a budget per byte read.
+
 An expert gives the same value wherever it runs up to the order of the FP32 sums: GPU Ops and
-CPU executor share the MXFP4 decode and the one BF16 rounding of h. With the offload backend the
-residency depends on the history and timing of earlier windows, so two runs of the same request
-can differ in the last bits of P and, at near ties, in tokens.
+CPU executor share the MXFP4 decode and the one BF16 rounding of h. A column's bits from the CPU
+depend neither on the number of threads nor on the other columns of its call. With the offload
+backend the residency depends on the history and timing of earlier windows, so two runs of the same
+request can differ in the last bits of P and, at near ties, in tokens.
 
 ### Routes and bits
 
 | Op | Narrow route | Wide route |
 |---|---|---|
 | BF16 Linear, family shapes ([`shapes/mistral5.cu`](../../src/ops/linear/bf16/shapes/mistral5.cu)) | T ≤ 16: GEMV | T > 16: TMA tensor-core tiles, the generic tiled kernel's bits |
+| Linear over split planes ([`split_linear.cu`](../../src/ops/linear/split_bf16/split_linear.cu)) | T ≤ 16: GEMV, one row a warp; T ≤ 4 on the tall input parent: two blocks an SM, whose warps take the rows from a counter beside the planes | T ≤ 384: tensor-core tiles, the planes streaming into registers; beyond, the BF16 tiles over slices of rows unpacked to the workspace; the bits of the BF16 Linear at every T |
 | GDP | decode and verification: `gdp_decode_layer` (conv, step or records, gate-norm in one launch) | prefill: `gdp_conv_silu`, `gated_delta_product` (recurrent below 4 columns, chunked from 4), `gdp_output_gate_norm` |
 | `dsa_select` | visible keys ≤ 2048: all of them, no scores | scores and top-k; from 16 columns, rows past 20,480 keys pass a filter before the exact top-k, same selection |
 | `dsa_attention` | the call's width decides how each column's keys split over CTAs | |
@@ -451,6 +513,35 @@ committed columns, bit for bit. Consequences:
   a teacher-forcing comparison must fix the block structure it compares.
 - A decode row's bits may depend on the other rows of its round (the attention's split follows
   the call width).
+
+### The output head
+
+A round reads the head for few of its logits: the sampler keeps at most 20 candidates of a column, a
+draft one. The devices hold it in the split planes of
+[`split_bf16.h`](../../include/ninfer/ops/split_bf16.h) (`QType::BF16_SPLIT12`,
+`Bindings::split`): the artifact's BF16 words in 12 bits a weight, 8 in a high plane and 4 in a low
+one, with no BF16 copy beside them. [`head_f32_screened`](../../include/ninfer/ops/m5_head_screen.h)
+finds the rows that can be read and computes those alone:
+
+1. **Bound.** The high plane gives an estimate of every logit; 64 norms a row, built at startup
+   (72 bytes a row), give the most that the low plane and the rounding of the sums can add to it
+   (Cauchy-Schwarz over 64 groups of positions). No logit exceeds its bound.
+2. **Cut.** The exact logits of the best row in each of the 64 tiles of 16 rows with the largest
+   bounds: their 20th (for a draft their first) is no larger than the head's.
+3. **Rows.** Those whose bound reaches the cut in some column are computed from both planes, with
+   `head_f32`'s bits; the others read -inf.
+
+The bound is certain, not statistical: tokens and probabilities are those of the whole head. Over the
+hidden states of three texts, a round of two columns computes a median of 457 of rank 0's 131,072
+rows and 2,089 of rank 1's, whose rarer tokens have logits closer together. At tp 2 the planes and
+the norms take 0.19 GB per rank less than the BF16 words, which the expert slots get, and rank 1
+hands its rows over as a list in pinned memory instead of its half of the logits
+(`TextContext::leading_logits`, [`execution/head_screen.h`](../../src/models/mistral5/execution/head_screen.h)).
+
+Decode rounds of up to 32 columns and the drafts take this route. Every row is computed (`head_f32`
+over both planes) for a prompt's last column, for the drafts' log-probabilities (`--adaptive-draft`),
+and in rounds with penalties, token masks or validation, whose choice can lie past the first 20.
+CausalScoring keeps the BF16 head and its tensor-core Linear.
 
 ### Decode graphs
 
@@ -516,7 +607,11 @@ which proposes the first round's drafts. Acceptance per draft position is report
   ([`execution/draft_shortlist.h`](../../src/models/mistral5/execution/draft_shortlist.h)).
   Verification keeps the full head. A shortlist without MTP is refused.
 - **`--prompt-lookup`**: a one-row round may verify a suffix-drafter window from the request's
-  own tokens, up to 7 drafts.
+  own tokens, or the next rows of a table whose numbers count on
+  ([`series_drafter.h`](../../src/core/series_drafter.h)): up to 31 drafts with
+  `--max-concurrency 1`, else up to 7. Windows are one or two
+  columns wider than the base one, or 8, 16 or 32; those of 16 and 32 draft only `--draft-tokens`
+  MTP tokens for the next round.
 - **`--adaptive-draft N`**: the MTP drafts N tokens and a one-row round verifies the window their
   log-probabilities favour.
 
@@ -641,15 +736,18 @@ once (`rmsnorm_f32`); the head's logits are FP32 (`head_f32`). Each Op's header 
 
 1. **Ops** ([Op development §6](op-development.md#6-qualification)): `ninfer_<op>_test` for
    `wide_residual`, `gdp_conv_silu`, `gdp_output_gate_norm`, `gated_delta_product{,_chunked}`,
-   `gdp_replay_fold`, `gdp_decode_layer`, `dsa`, `dsa_staging`, `linear_relu2`,
-   `m5_linear_shapes`, `linear_bf16_mistral5`, `m5_route_wide`, `moe_relu2{,_stream}`, `host_relu2`.
+   `gdp_replay_fold`, `gdp_decode_layer`, `dsa`, `dsa_staging`, `linear_relu2`, `m5_head_screen`,
+   `m5_linear_shapes`, `linear_bf16_mistral5`, `split_bf16`, `linear_split_bf16`, `m5_route_wide`,
+   `moe_relu2{,_stream}`, `host_relu2`.
 2. **CPU** (no artifact): `ninfer_mistral5_config_test` (the released `params.json`, the block
    table, rejections), `ninfer_mistral5_shard_map_test` (every parameter at tp 1 and 2),
    `ninfer_mistral5_decoder_state_test` (pool bytes per token, plane order, GDP pool and records),
    `ninfer_mistral5_frontend_test` (with `NINFER_TEST_MISTRAL5_TOKENIZER_DIR`: tokenizer, chat
    format and parser against `mistral_common` and vLLM's parser, `tokenizer_fixture.json`).
 3. **Loading and forward** (`NINFER_TEST_MISTRAL5_ARTIFACT`, synthetic or released):
-   `ninfer_mistral5_loading_tp{1,2}_test` (every device parent against its host-applied slice);
+   `ninfer_mistral5_loading_tp{1,2}_test` (every device parent against its host-applied slice, the
+   split planes unpacked, the routers widened; `ninfer_mistral5_split_parents_test` encodes matrices
+   and `ninfer_mistral5_draft_shortlist_test` gathers the drafts' head rows without an artifact);
    with `NINFER_TEST_MISTRAL5_IDS`, `ninfer_mistral5_two_stream_tp{1,2}_test` (two streams
    against the serial order, every tap byte-identical) and `ninfer_mistral5_prompt_pass_tp{1,2}_test`
    (passes of four chunks, two at tp 2, against the chunks one by one, S after every block and the
@@ -704,17 +802,18 @@ of those copies decides which experts the CPU still computes.
 | `src/models/mistral5/config.{h,cpp}` | Text config, block table, `is_mistral5` |
 | `weights.h`, `model.{h,cpp}`, `load.{h,cpp}`, `load/bindings.{h,cpp}` | logical parameter names, load plan, bindings, expert bank spans |
 | `load/sharding.{h,cpp}`, `execution/tp.{h,cpp}` | tp 2 placement rules; `shard_text_config` |
+| `load/split_parents.{h,cpp}` | BF16 parents kept as split planes, FP32 parents of BF16 values as BF16 |
 | `execution/parameters.{h,cpp}`, `execution/program_parameters.h` | native operands per rank, stacked parents |
 | `execution/forward.{h,cpp}`, `execution/forward/*.h`, `execution/m5_tfdump.{h,cpp}` | the Text forward, two streams, the MTP layer, workspace planning; teacher-forcing dumps |
-| `execution/text_context.{h,cpp}`, `execution/draft_shortlist.{h,cpp}` | head, sampling, MTP calls; the draft shortlist head |
+| `execution/text_context.{h,cpp}`, `execution/draft_shortlist.{h,cpp}`, `execution/head_screen.{h,cpp}` | head, sampling, MTP calls; the draft shortlist head; the output head's screen |
 | `execution/m5_experts.{h,cpp}`, `execution/m5_expert_stream.{h,cpp}`, `m5_layer_profile.h`, `m5_slot_curves.h` | routed-expert backends, prefill streaming, slot profiles |
 | `execution/kv_staging.{h,cpp}`, `state/` | KV in RAM staging; decoder state, StateImage, shared host arena |
 | `program/` | the Program over the common context store (`planning/`, `speculative/`, `tp2/`, validation hooks, expert runtime) |
 | `instance.{h,cpp}`, `chat_format.h` | model instance, startup checks, KV capacity, Engine start; the chat format and reasoning efforts serving reads |
 | `frontend/` | tokenizer, chat format, output parser and session, prepared prompt, image processor (`processor.{h,cpp}`) |
 | `vision_config.h`, `execution/vision.{h,cpp}` | the vision component's geometry; the streaming Pixtral encoder |
-| `include/ninfer/ops/{wide_residual,gated_delta_product,dsa,dsa_staging,linear_relu2,moe_relu2,moe_relu2_stream,m5_head}.h`, `rope_pixtral_2d` in `include/ninfer/ops/rope.h` | the Op contracts this family added; implementations in `src/ops/<family>/`, the CPU executor in `src/ops/host_relu2/` |
-| `src/ops/linear/bf16/shapes/mistral5.cu`, `src/ops/linear/mxfp8/mxfp8_dispatch.cpp` | the family's BF16 shapes and MXFP8 problems |
+| `include/ninfer/ops/{wide_residual,gated_delta_product,dsa,dsa_staging,linear_relu2,moe_relu2,moe_relu2_stream,m5_head,m5_head_screen}.h`, `rope_pixtral_2d` in `include/ninfer/ops/rope.h` | the Op contracts this family added; implementations in `src/ops/<family>/`, the CPU executor in `src/ops/host_relu2/` |
+| `src/ops/linear/bf16/shapes/mistral5.cu`, `src/ops/linear/split_bf16/`, `src/ops/linear/mxfp8/mxfp8_dispatch.cpp` | the family's BF16 shapes, those kept in split planes, the MXFP8 problems |
 | `tools/convert/mistral5.py`, `mistral5_recipes.py`, `mistral5_vision.py`; `tools/capy_flash/mistral5_vision.py`; `tools/ref_m5/`; `tools/m5_draft_shortlist.py`, `tools/m5_slot_curves.py` | checkpoint adapter and recipe, the vision component; `add_vision.py`'s Mistral 5 path; conversion check, tokenizer fixtures, the Pixtral reference; draft shortlist; per-layer slot curves |
 | `tests/models/mistral5/` | config, shard map, decoder state, loading, frontend, experts, forward and Engine drivers, MTP and prefix-reuse tests |
 

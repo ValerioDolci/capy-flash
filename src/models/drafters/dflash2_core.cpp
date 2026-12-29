@@ -124,7 +124,7 @@ DFlash2Core::DFlash2Core(const DFlash2Geometry& geometry, PerRank<DFlash2CoreRan
         own.anchor          = buffer(DType::I32, {B});
         own.base            = buffer(DType::I32, {B});
         own.drafts          = buffer(DType::I32, {G});
-        own.leads           = buffer(DType::FP32, {G});
+        own.confidence      = buffer(DType::FP32, {2, G});
         ranks_.reserve_workspace(r, workspace_for(geometry, *d.geometry, extents));
     });
 }
@@ -390,19 +390,19 @@ Tensor DFlash2Core::proposal_states(int r, const DFlash2Blocks& blocks, std::int
     return out;
 }
 
+Tensor DFlash2Core::candidate_slots(int r, std::int32_t columns) const {
+    return {state_[at(r)].pairs.data, DType::FP32, {2, kCandidates, columns, ranks_.width()}};
+}
+
 void DFlash2Core::offer_candidates(int r, const Tensor& logits, std::int32_t first) {
-    Tensor pairs(state_[at(r)].pairs.data, DType::FP32,
-                 {2, kCandidates, logits.ne[1], ranks_.width()});
+    Tensor pairs = candidate_slots(r, logits.ne[1]);
     ops::vocab_top16_slots(logits, first, r, pairs, ranks_.work(r), ranks_.stream(r));
 }
 
 void DFlash2Core::select(const DFlash2Walk& walk, const PerRank<Tensor>& states) {
     const std::int32_t B = walk.rows, K = walk.proposals, G = B * K;
     PerRank<Tensor> pairs;
-    for (int r = 0; r < ranks_.width(); ++r) {
-        pairs[at(r)] =
-            Tensor(state_[at(r)].pairs.data, DType::FP32, {2, kCandidates, G, ranks_.width()});
-    }
+    for (int r = 0; r < ranks_.width(); ++r) { pairs[at(r)] = candidate_slots(r, G); }
     ranks_.sum(pairs);
     ranks_.each([&](int r) {
         const DFlash2Operands& p = operands(r);
@@ -423,13 +423,14 @@ void DFlash2Core::select(const DFlash2Walk& walk, const PerRank<Tensor>& states)
         copy(bases, walk.frontier[at(r)], bases.bytes(), s);
         Tensor drafts(own.drafts.data, DType::I32, {K, B});
         Tensor q(own.proposal_q.data, DType::FP32, {kCandidates, K, B});
-        Tensor leads(own.leads.data, DType::FP32, {K, B});
-        const bool led = r == 0 && walk.leads.data != nullptr;
-        ops::candidate_selector_path(
-            ids.view({kCandidates, K, B}), values.view({kCandidates, K, B}),
-            projected.view({rank, K, B}), anchors, p.predecessor_codebook, p.successor_codebook,
-            bases, walk.configs[at(r)], drafts, q, work, s, walk.draw, led ? &leads : nullptr);
-        if (led) { copy(walk.leads, leads, leads.bytes(), s); }
+        Tensor confidence(own.confidence.data, DType::FP32, {2, K, B});
+        const bool asked = r == 0 && walk.confidence.data != nullptr;
+        ops::candidate_selector_path(ids.view({kCandidates, K, B}),
+                                     values.view({kCandidates, K, B}), projected.view({rank, K, B}),
+                                     anchors, p.predecessor_codebook, p.successor_codebook, bases,
+                                     walk.configs[at(r)], drafts, q, work, s, walk.draw,
+                                     asked ? &confidence : nullptr);
+        if (asked) { copy(walk.confidence, confidence, confidence.bytes(), s); }
         copy(walk.drafts[at(r)], drafts, drafts.bytes(), s);
     });
 }

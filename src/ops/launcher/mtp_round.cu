@@ -1,5 +1,5 @@
 // Implements: include/ninfer/ops/mtp_round.h
-// Match: validated request-major MTP round transition (T=2..8 verified columns, D drafts).
+// Match: validated request-major MTP round transition (T=2..32 verified columns, D drafts).
 #include "ops/launcher/mtp_round.h"
 
 #include "core/device.h"

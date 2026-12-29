@@ -33,6 +33,16 @@ void layer_norm_launch(const Tensor& x, const Tensor& weight, const Tensor& bias
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    constexpr int kShortSteps = 12;
+    if (x.ne[0] <= block * kShortSteps) {
+        launch_maybe_dependent(rows <= kDependentLaunchMaxTokens, dim3(static_cast<unsigned>(rows)),
+                               dim3(block), 0, stream, layer_norm_short_kernel<kShortSteps>,
+                               static_cast<const __nv_bfloat16*>(x.data),
+                               static_cast<const __nv_bfloat16*>(weight.data),
+                               static_cast<const __nv_bfloat16*>(bias.data),
+                               static_cast<__nv_bfloat16*>(out.data), x.ne[0], eps);
+        return;
+    }
     layer_norm_kernel<block><<<static_cast<unsigned>(rows), block, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
         static_cast<const __nv_bfloat16*>(bias.data), static_cast<__nv_bfloat16*>(out.data),

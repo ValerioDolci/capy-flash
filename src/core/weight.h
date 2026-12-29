@@ -31,6 +31,9 @@ enum class QType : std::uint16_t {
     // Mistral 5 routed experts (layout BlockScaleK32): E2M1 codes two per byte, element 2j in the
     // low nibble of byte j, and one UE8M0 exponent per 32 columns.
     MXFP4_E2M1_G32_UE8M0 = 18,
+    // BF16 words in 12 bits each, without loss (layout SplitPlanes, ninfer/ops/split_bf16.h): made
+    // from BF16 parents while a model loads; no artifact stores it.
+    BF16_SPLIT12 = 19,
 };
 
 enum class QuantLayout : std::uint16_t {
@@ -41,6 +44,7 @@ enum class QuantLayout : std::uint16_t {
     BlockScaleK32       = 4,
     RowInterleaved      = 5,
     GgufBlocks          = 6,
+    SplitPlanes         = 7,
 };
 
 struct Weight {
@@ -65,6 +69,9 @@ struct Weight {
     std::int64_t scale_nb[4]   = {0, 0, 0, 0};
     float weight_scale_divisor = 0.0F;
     float input_scale_divisor  = 0.0F;
+    // SplitPlanes: qdata the high plane, qhigh the low one, scales the row records and this the
+    // list of the words outside them.
+    const void* exceptions = nullptr;
 };
 
 } // namespace ninfer

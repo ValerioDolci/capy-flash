@@ -34,7 +34,7 @@ void validate_spec(const RoundStateSpec& spec) {
     if (spec.backend == SpeculativeBackend::Mtp && spec.draft_window == 0) {
         throw std::invalid_argument("RoundState cannot enable MTP with an empty draft window");
     }
-    if (spec.backend == SpeculativeBackend::Mtp && spec.draft_window > kMtpDecodeMaximumDrafts) {
+    if (spec.backend == SpeculativeBackend::Mtp && spec.draft_window > kVerifyMaximumDrafts) {
         throw std::invalid_argument("RoundState MTP draft window exceeds the decode frame domain");
     }
     if (spec.backend != SpeculativeBackend::None && spec.backend != SpeculativeBackend::Mtp) {
@@ -138,8 +138,7 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
 
         layout.mtp_decode.emplace();
         MtpDecodeStateLayout& decode = *layout.mtp_decode;
-        decode.ingress = builder.add(sizeof(MtpDecodeIngress), kArenaAlign, "MTP decode ingress");
-        decode.egress  = builder.add(sizeof(MtpDecodeEgress), kArenaAlign, "MTP decode egress");
+        decode.record = builder.add(sizeof(MtpDecodeRecord), kArenaAlign, "MTP decode record");
         const auto batch =
             checked_i32(layout.spec.batch_capacity, "RoundState MTP batch capacity exceeds int32");
         decode.verify_ids =
@@ -184,17 +183,25 @@ MtpPrefillState::MtpPrefillState(DeviceSpan backing, const MtpPrefillStateLayout
 MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& layout,
                                std::uint32_t batch_capacity, std::uint32_t draft_window) {
     if (batch_capacity == 0 || batch_capacity > kMaximumConcurrency || draft_window == 0 ||
-        draft_window > kMtpDecodeMaximumDrafts) {
+        draft_window > kVerifyMaximumDrafts) {
         throw std::invalid_argument("MTP decode state dimensions are outside the supported domain");
     }
-    static_assert(std::is_standard_layout_v<MtpDecodeIngress>);
-    static_assert(std::is_standard_layout_v<MtpDecodeEgress>);
+    static_assert(std::is_standard_layout_v<MtpDecodeRecord>);
+    constexpr std::size_t kLanes  = kMaximumConcurrency * sizeof(std::int32_t);
+    constexpr std::size_t kEgress = offsetof(MtpDecodeRecord, egress);
+    static_assert(offsetof(MtpDecodeIngress, base_frontiers) ==
+                      offsetof(MtpDecodeIngress, anchors) + kLanes &&
+                  offsetof(MtpDecodeIngress, base_frontiers) + kLanes == kEgress &&
+                  offsetof(MtpDecodeEgress, licensed_counts) == 0 &&
+                  offsetof(MtpDecodeEgress, accepted_drafts) == kLanes);
     const auto batch          = static_cast<std::int32_t>(batch_capacity);
     const auto drafts         = static_cast<std::int32_t>(draft_window);
     const auto width          = drafts + 1;
     const auto steps          = std::max(drafts - 1, 1);
-    ingress                   = layout.ingress.bind(backing);
-    egress                    = layout.egress.bind(backing);
+    auto* const record        = static_cast<unsigned char*>(layout.record.bind(backing).data);
+    ingress                   = {record, sizeof(MtpDecodeIngress)};
+    egress                    = {record + kEgress, sizeof(MtpDecodeEgress)};
+    acceptance                = {record + offsetof(MtpDecodeIngress, anchors), 4 * kLanes};
     const auto ingress_tensor = [&](std::size_t offset, DType dtype,
                                     std::initializer_list<std::int32_t> shape) {
         return Tensor(static_cast<unsigned char*>(ingress.data) + offset, dtype, shape);

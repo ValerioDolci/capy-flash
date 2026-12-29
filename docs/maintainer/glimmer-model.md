@@ -3,9 +3,9 @@
 This reference defines the mathematics of `MuseGlimmerForCausalLM` (`glimmer`), the text model of Meta's Muse Glimmer
 1.5 (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`), and of its image tower, and how the family `src/models/glimmer/`
 implements them. The family reuses the Engine cores, the Ops and the artifact layer; its own Ops are declared in
-`include/ninfer/ops/glimmer_attention.h`, `glimmer_attention_k8v4.h`, `glimmer_head.h` and `glimmer_draft.h`. Its
-DFlash2 drafter follows Inkling 2's ([Inkling 2 model](inkling2-model.md)) with a 16-column block and five target
-states, and its frontend renders the checkpoint's own Jinja template.
+`include/ninfer/ops/glimmer_attention.h`, `glimmer_attention_k8v4.h`, `glimmer_head.h`, `glimmer_head_screen.h` and
+`glimmer_draft.h`. Its DFlash2 drafter follows Inkling 2's ([Inkling 2 model](inkling2-model.md)) with a 16-column
+block and five target states, and its frontend renders the checkpoint's own Jinja template.
 
 [Engine architecture](engine-architecture.md) defines ownership and execution;
 [artifact container](artifact-container.md) the stored objects and bindings;
@@ -206,9 +206,10 @@ Each rank owns a `KvState` ([`state/kv_state.h`](../../src/models/glimmer/state/
   share it with the kept conversations ([Context cache](#context-cache)); without it several lanes give a request all
   its pages at admission (prompt, output limit, a round's drafts and one position more).
 - On two 16 GB boards with `--profile muse-glimmer` (the token embedding in host memory, the drafter loaded) the
-  startup line reports, with one state image of the context cache, 5.48 GiB of runtime and 1.89 GiB free per rank at
-  the profile's 786,432 tokens; at the checkpoint's 1,048,576, 7.11 GiB of runtime and about 0.25 GiB free (the
-  difference is the global pages, 262,144 × 6,656 bytes). The further images come out of the free memory.
+  startup line reports 6.09 GiB of runtime and 1.31 GiB free per rank at the profile's 786,432 tokens, with eight state
+  images of the context cache and the drafter's screen of the output head. At the checkpoint's 1,048,576 the global
+  pages take 1.63 GiB more (262,144 × 6,656 bytes): one image fits and the screen does not, 7.21 GiB of runtime and
+  196 MiB free.
 - `--kv-dtype k8v4` against BF16 K/V on the same engine, teacher-forced: at 128k tokens of context NLL +0.10 % (95 %
   interval +0.03 to +0.17) over 30,410 positions of books, encyclopedia, code and the assistant's turns of agent
   sessions, and on 13,174 of them mean KL 0.0020 and the same top token at 98.5 %; the retrieval of look-alike details
@@ -236,7 +237,7 @@ Each rank owns a `KvState` ([`state/kv_state.h`](../../src/models/glimmer/state/
 | 7-8 | `rmsnorm(x, pre_ffn_norm, 1e-5, unit_offset)`, `linear(h, ffn input parent, decode_policy(AllowA4))` | gate, up |
 | 9-10 | `silu_mul`, `linear_row_parallel(u, ffn/down, AllowA4)` and the exchange | z |
 | 11 | `rmsnorm(z, post_ffn_norm, 1e-8, unit_offset)`, `residual_add` | x, the block's output |
-| head | `rmsnorm(x, final_norm, 1e-5)`, `glimmer_head` (CappedF32) per rank, rows gathered on rank 0 | FP32 logits [202,240, n] |
+| head | `rmsnorm(x, final_norm, 1e-5)`, `glimmer_head` (CappedF32) per rank, rows gathered on rank 0 (a round of drafts leaves them on their rank) | FP32 logits [202,240, n] |
 
 - The feed-forward parents run A4 only above 16 columns (prompt chunks); decode and verification stay A16.
 - Prompt chunks (`--prefill-chunk`) run eagerly on one lane. A single-token decode replays one captured graph, and a
@@ -420,13 +421,23 @@ The leading block of a chat prompt is its system block: identity, tools, effort 
   only the 2,048 before the leading block's end and before the prompt's, all that a round or an image there reads); the drafter
   consumes them at the start of the lane's next round: `c = rmsnorm(fc · features, context_norm)` per position, and each drafter layer
   stores the K/V of `c` (with its key norm and RoPE) in its context ring.
-- A round of K drafts runs the drafter on the 16-column block, takes the candidates from the target's head (raw,
-  `glimmer_head` RawBf16), merges the two ranks' top 16 (`vocab_top16_slots`, `allreduce_sum_f32`,
-  `vocab_top16_merge`) and runs the candidate selector; the target then verifies K + 1 columns in one forward, from
-  one captured graph per number of rows.
+- A round of K drafts runs the drafter on the 16-column block, takes the 16 best raw logits per draft of each rank's
+  rows of the target's head, merges the two ranks' (`allreduce_sum_f32`, `vocab_top16_merge`) and runs the candidate
+  selector; the target then verifies K + 1 columns in one forward, from one captured graph per number of rows.
+- The 16 best come through a screen of the head (`glimmer_head_screen_top16`): one bit per weight, 87 MB per rank at
+  `--tp 2`, built at load. It gives every row an approximate logit, and the head, 379 MB per rank, only the logits of
+  the rows that can lead: those above a cut that at least 128 of a rank's 101,120 reach for every draft. A row of the 16
+  best can be missed: that costs a draft, never a token of the text, which the verification writes from the whole head.
+- The startup takes the screen when it fits beside the KV pool and the state images with 192 MiB left free per rank
+  (`resolve_context_memory`, [`lanes/state_images.h`](../../src/models/lanes/state_images.h)); it takes nothing away
+  from an explicit pool or from the images. Without it the drafter reads the whole head (`glimmer_head` RawBf16,
+  `vocab_top16_slots`). The startup's line on the drafter says which of the two serves.
 - A greedy row keeps the drafts up to the first one that differs from the target's argmax
   (`speculative_accept_greedy_drafts`). A sampled row draws each verified column on the host from its FP32 logits and
-  keeps the drafts while they equal the draws; only that many columns then stay pending for the drafter.
+  keeps the drafts while they equal the draws; only that many columns then stay pending for the drafter. At `--tp 2`
+  the verified columns' logits stay on the rank that computed them: the ranks exchange the best row each found
+  (`glimmer_argmax_pack`, `glimmer_argmax_select`), and the host sampler takes the candidates of both
+  ([`lanes/logit_columns.h`](../../src/models/lanes/logit_columns.h)).
 - For a sampled row the drafter draws too: at each position the selector takes the largest of
   `score / T + noise`, over its 16 candidates, with the noise the host sampler adds to those tokens there
   (`CandidateDraw::SharedGumbel`). Two distributions drawn with the same noise agree more often than the drafter's most
@@ -521,16 +532,16 @@ the global K/V once per column:
 
 | Context | Round | Ordinary step | Round / step | A round pays from | Round, v0.19.0 |
 |---|---|---|---|---|---|
-| 2k | 15.9 ms | 10.5 ms | 1.52 | 0.52 drafts | 15.6 ms |
-| 16k | 16.3 ms | 10.6 ms | 1.54 | 0.54 drafts | 16.2 ms |
-| 65k | 17.0 ms | 11.0 ms | 1.55 | 0.55 drafts | 18.0 ms |
-| 262k | 19.8 ms | 12.6 ms | 1.57 | 0.57 drafts | 31.9 ms |
-| 524k | 23.5 ms | 14.7 ms | 1.60 | 0.60 drafts | 49.2 ms |
-| 786k | 27.2 ms | 16.8 ms | 1.62 | 0.62 drafts | 66.1 ms |
+| 4k | 13.9 ms | 10.5 ms | 1.32 | 0.32 drafts | 15.6 ms (at 2k) |
+| 16k | 14.2 ms | 10.6 ms | 1.34 | 0.34 drafts | 16.2 ms |
+| 65k | 14.8 ms | 11.0 ms | 1.34 | 0.34 drafts | 18.0 ms |
+| 262k | 17.1 ms | 12.6 ms | 1.35 | 0.35 drafts | 31.9 ms |
+| 524k | 20.2 ms | 14.8 ms | 1.36 | 0.36 drafts | 49.2 ms |
+| 786k | 23.1 ms | 16.9 ms | 1.37 | 0.37 drafts | 66.1 ms |
 
-Each 100k tokens of context add about 0.8 ms to the step and 1.4 ms to the round (6.7 ms with one read per column).
+Each 100k tokens of context add about 0.8 ms to the step and 1.2 ms to the round (6.7 ms with one read per column).
 Texts accept 1.8 to 4.0 drafts per round at K = 7 (prose, code, reasoning, tool calls), so rounds pay for all of them at
-every context; `--spec auto` still turns to ordinary steps on a text that accepts fewer than about 0.6. Decode with
+every context; `--spec auto` still turns to ordinary steps on a text that accepts fewer than about 0.4. Decode with
 the launcher's flags (`--spec auto`; five questions about one text of C++ code, 256 tokens each, from the context
 cache, three at T 0 and two at T 1; two sessions each), in tokens per second, the same texts on both:
 
@@ -549,27 +560,32 @@ rounds pay (253.9 and 254.6 tokens per second at 0.2k, against 94.6 without draf
 
 ### Choosing the width: `--adaptive-draft N`
 
-A round of one request can verify fewer or more drafts than K, since a column has the same bits in every round of at
-most 16 columns: the width moves the time of a round and never the text, at T 0 and when sampling. With
+A round of one request can verify fewer or more drafts than K. At `--tp 2` a column has the same bits in every round of
+at most 16 columns, so the width moves the time of a round and never the text, at T 0 and when sampling; at `--tp 1` a
+near tie can resolve otherwise. With
 `--draft-tokens K --adaptive-draft N` (K = 7 and N = 15) such a round runs in two halves with a graph each:
 
 1. `DraftRound` materializes the pending features and proposes a block of K tokens, or of N while the lane's rounds
    accept many (`DrafterChoice::deep`: a mean of the accepted drafts that follows the text within a few rounds is at
-   least `kDeepMean`). A block of 15 costs about 1 ms more than one of 7 and gives the same first 7 drafts on average,
-   so it pays only where a text runs beyond them. The candidate selector also returns the lead of each draft: how far
-   the draw's score (the score plus the text's noise when sampling) lies above its best rival's.
-2. The host turns the leads into the chance that each draft is the text's token when the ones before it are
-   ([`width.h`](../../src/models/glimmer/program/speculative/width.h)): a logistic function of the lead, of the least
-   lead so far and of the place in the block, with one set of constants for draws and one for greedy choices. It takes
-   the count k, one of `kVerifyDrafts` (3, 5, 7, 11, 15), with the largest value `token_ms` × (sum of the products of
-   the chances) - `column_ms` × k: `token_ms` is the lane's present time per token (`DrafterChoice::price`), `column_ms`
-   the table's price of one more column at the context (`StepCosts::column_ms`).
+   least `kDeepMean`). A block of 15 costs about 0.4 ms more than one of 7 and gives the same first 7 drafts on average,
+   so it pays only where a text runs beyond them. The candidate selector also returns how sure the drafter was of each
+   draft: ln of its probability and the entropy of the 16 candidates, from the softmax at the request's temperature (at
+   1 for a greedy one).
+2. The host turns them into the chance that each draft is the text's token when the ones before it are
+   ([`width.h`](../../src/models/glimmer/program/speculative/width.h)): a logistic function of ln of the product of the
+   drafts' probabilities up to it, of ln of its entropy and of ln of 1 + the lane's mean of accepted drafts, with one set
+   of constants for sampled and greedy requests. It takes the count k, one of `kVerifyDrafts` (3, 5, 7, 11, 15), with the
+   largest value `token_ms` × (sum of the products of the chances) - `column_ms` × k: `token_ms` is the lane's present
+   time per token (`DrafterChoice::price`), `column_ms` the table's price of one more column at the context
+   (`StepCosts::column_ms`).
 3. A `VerifyRound` of that width (`Drafts::Given`) verifies them.
 
 Rounds of several requests keep K. The costs learn only from rounds that verify all K drafts of a block of K, whose
 time the table holds. The chances are fitted on the drafts that the drafter proposes at every position of recorded
-texts (agentic turns at T 1 and T 0, prose), and a policy is judged by replaying it over those positions with measured
-round times: the text is fixed, so the replay is exact.
+texts, and a policy is judged by replaying it over those positions with measured round times: the text is fixed, so the
+replay is exact. A form is judged on texts it was not fitted on: there are two sets (agentic turns and prose; other
+agentic turns, code, Italian and English prose, each at T 1 and T 0), each the test of the constants fitted on the other
+(`drafter_tuning.json`, `keep`).
 
 Decode with `--spec auto --draft-tokens 7`, without and with `--adaptive-draft 15`, on two RTX 5070 Ti (tp 2, perf-max
 clocks, one request at a time, three launches each, median and range in tokens per second), the same texts on both:
@@ -587,8 +603,9 @@ clocks, one request at a time, three launches each, median and range in tokens p
 | JSON, T 0 | 232.2 (232.2-232.5) | 234.0 (233.8-234.2) | +0.7 % |
 | JSON, T 1 | 162.6 (162.6-162.9) | 167.7 (167.7-168.0) | +3.1 % |
 
-The graphs of the two halves take 12 to 14 MiB per GPU in all. These rates were measured with other tiles in the
-linears at 16 columns (16 rows, two stages), whose verification of 15 drafts takes 1.3 ms more than the present ones
+The graphs of the two halves take 12 to 14 MiB per GPU in all. These rates were measured with the candidates taken from
+the whole head, with chances fitted on how far each draft led its best rival, and with other tiles in the linears at 16
+columns (16 rows, two stages), whose verification of 15 drafts takes 1.3 ms more than the present ones
 ([`nvfp4_column_stable.cuh`](../../src/ops/linear/nvfp4/nvfp4_column_stable.cuh)).
 
 ## Program and Engine integration
@@ -775,7 +792,7 @@ First token: through the server with the profile and `--vision --vision-device 1
 | Frontend (tokenizer, template, parser, image processor) | `src/models/glimmer/frontend/` |
 | Image tower | `src/models/glimmer/vision_config.h`, `vision_layout.{h,cpp}`, `load/vision.cpp`, `execution/vision.{h,cpp}`; common: `src/models/vision/` |
 | Instance and Engine start; chat format and efforts | `src/models/glimmer/instance.{h,cpp}`, `chat_format.h` |
-| Ops | `include/ninfer/ops/glimmer_{attention,head,draft}.h`, `src/ops/glimmer/` |
+| Ops | `include/ninfer/ops/glimmer_{attention,head,head_screen,draft}.h`, `src/ops/glimmer/` |
 | Conversion | `tools/convert/glimmer.py`, recipe `muse_glimmer_nvfp4` in `tools/convert/official_recipes.py`, `tools/ref_gl/check_conversion.py`; the tower: `tools/convert/glimmer_vision.py`, `tools/capy_flash/glimmer_vision.py` |
 | Serving profile and launcher | `--profile muse-glimmer` (`src/serve/serve_profiles.cpp`), `tools/release/serve-muse-glimmer.sh` |
 | Tests | `tests/models/glimmer/`, `tests/ops/test_glimmer_*.cpp` |

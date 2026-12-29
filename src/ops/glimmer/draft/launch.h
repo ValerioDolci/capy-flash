@@ -10,11 +10,10 @@ namespace ninfer::ops::detail::glimmer_draft {
 
 // Query heads per KV head of the registered geometry.
 inline constexpr int kGroup = 4;
-// Block columns per CTA (the queries of a column group) and the widest block.
-inline constexpr int kGroupColumns = 8;
-inline constexpr int kMaxBlock     = 16;
-inline constexpr int kMaxRows      = 8;
-// Key chunks per KV head: at most kChunks, each at least kMinKeys keys (a 32-key tile per warp).
+// The widest block and the most rows of a call.
+inline constexpr int kMaxBlock = 16;
+inline constexpr int kMaxRows  = 8;
+// Key chunks per KV head: at most kChunks, each at least kMinKeys keys (two tiles).
 inline constexpr int kChunks  = 64;
 inline constexpr int kMinKeys = 128;
 

@@ -151,6 +151,8 @@ detail::Relu2Source pool_source(const Relu2SlotsLayer& layer, const Relu2SlotPoo
                                 const char* op) {
     require(layer.geometry == kMoeM5Nano, op, "geometry must be kMoeM5Nano");
     require(pool.slots >= 1, op, "the pool needs at least one slot");
+    require(pool.down_layout == Relu2DownLayout::RowMajor, op,
+            "the down planes must be by rows (a neuron-major bank is copied into slots)");
     const auto& g = layer.geometry;
     require(layer.slot_table.dtype == DType::I32 && layer.slot_table.data != nullptr &&
                 layer.slot_table.is_contiguous() && layer.slot_table.numel() >= 1 &&
@@ -197,6 +199,8 @@ void moe_bank_relu2(const Tensor& x, const Tensor& ids, const Tensor& weights,
     const std::uint64_t hidden       = kMoeM5Nano.hidden;
     const std::uint64_t intermediate = kMoeM5Nano.intermediate;
     require(bank.first_expert >= 0, op, "first_expert must be non-negative");
+    require(bank.down_layout == Relu2DownLayout::RowMajor, op,
+            "the down bank must be by rows (the CPU executor alone reads a neuron-major one)");
     const BankPlane up   = resolve_plane(bank.up, hidden, op, "up");
     const BankPlane down = resolve_plane(bank.down, intermediate, op, "down");
     require(down.rows % hidden == 0, op, "down rows must be E' * H");

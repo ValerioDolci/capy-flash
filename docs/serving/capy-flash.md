@@ -206,8 +206,7 @@ affinity mask, so `taskset` and cgroup cpusets count; SMT siblings count once):
 
 - GGUF/ggml block expert banks (the 64 GB GSQ-RCO edition): one thread per allowed physical core;
 - NVFP4 expert banks: max(6, cores / 2, 2 per L3 domain);
-- MXFP4 relu² expert banks (NemoChonk Nano), which the CPU decodes to BF16 before its products: one thread per allowed
-  physical core;
+- MXFP4 relu² expert banks (NemoChonk Nano): one thread per allowed physical core;
 - all capped at the core count and at 64;
 - v0.7.3: when the allowed CPUs have no free SMT sibling (allowed logical CPUs ≤ allowed physical cores, e.g.
   `taskset -c 0-15` on a 16-core / 32-thread CPU, or SMT off) and the count would take every core, one core is
@@ -427,7 +426,8 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   times, so K is 1 to 3). On two GPUs the launcher passes `--draft-tokens 1 --adaptive-draft 3`: a round verifies one
   to three drafts, as many as their stated probabilities and the measured round times favour. Two RTX 5070 Ti, against
   one draft per round: agent turns 150.6 -> 155.9 tok/s, prose the same; two drafts in every round lost 5 % on prose.
-  On one GPU more drafts do not pay (77.2 and 77.1 tok/s) and the launcher keeps one. With
+  On one GPU more drafts did not pay up to v0.21.0 (77.2 and 77.1 tok/s) and the launcher keeps one; with v0.22.0
+  `--adaptive-draft 3` after the artifact gave 127.4 tok/s against 124.0, one run each. With
   `<stem>.draft_shortlist.txt` beside the artifact (the published repository ships it) the MTP layer proposes only
   tokens of that list; every draft is still verified over the whole vocabulary, so the list changes which tokens can
   be drafted, not which are accepted (greedy texts with and without it part only at near-ties). A greedy text with
@@ -436,7 +436,8 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   `--spec off` (or no `--spec`) decodes without drafts.
 - Several requests: `--max-concurrency` up to 8 (`NINFER_MAX_CONCURRENCY` in the launcher) decodes them together; the
   requests share a K/V pool of `--kv-capacity` tokens (default `--max-context`). With several requests `--spec off`
-  serves more than MTP, which verifies more columns per round.
+  serves more than MTP, which verifies more columns per round: three requests on two RTX 5070 Ti with v0.22.0, 333
+  tok/s in all against 315 with the launcher's drafts.
 - K/V in RAM: `--kv-ram-active` keeps the K/V of the attention and MTP layers in one page-locked host buffer both GPUs
   read, growing with the conversation, and stages the blocks each step selects into a per-layer region on the GPU;
   the indexer keys stay in VRAM. The model's whole context fits:
@@ -516,10 +517,10 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   the whole context without RoPE. The windowed layers keep a fixed ring of K/V per layer, so only the 13 global layers
   grow with the context: K/V pages of 6,656 bytes per token on each GPU in BF16, the default, or of 2,652 with
   `--kv-dtype k8v4` (the windowed layers stay BF16; what it costs is below). Other formats stop the start.
-- Context: `--max-context` up to the model's 1,048,576 positions. The profile's 786,432 leave about 1.5 GiB free on
+- Context: `--max-context` up to the model's 1,048,576 positions. The profile's 786,432 leave about 1.3 GiB free on
   each 16 GB GPU after startup (the startup line `capacity | KV … | free …`), with 430 MiB in the further state images
-  of the context cache (below). The whole 1,048,576 fits two GPUs that run nothing else, with about 0.2 GiB free on
-  each (1.62 GiB more of K/V pages per GPU):
+  of the context cache (below) and 83 MiB in the copy of the output head that the drafter reads first. The whole
+  1,048,576 fits two GPUs that run nothing else, with about 0.2 GiB free on each (1.62 GiB more of K/V pages per GPU):
 
   ```bash
   NINFER_MAX_CONTEXT=1048576 ./serve-muse-glimmer.sh /path/to/muse-glimmer-1.5-nvfp4.ninfer
@@ -529,9 +530,9 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   values, both rotated). Their K/V take 2.5 times less memory and are read faster. Measured on two RTX 5070 Ti against
   BF16 K/V on the same engine:
 
-  - Memory: 1,048,576 tokens take 2.59 GiB of K/V pages per GPU instead of 6.50. With the profile they leave 3.7 GiB
+  - Memory: 1,048,576 tokens take 2.59 GiB of K/V pages per GPU instead of 6.50. With the profile they leave 3.6 GiB
     free on each GPU, with the eight further state images of the context cache, where BF16 leaves 0.2 GiB with one;
-    with `--max-concurrency 4` they leave 3.5 GiB, where BF16 does not start.
+    `--max-concurrency 4` takes 0.2 GiB more, and with BF16 it does not start.
   - Speed: from 64k tokens of context on, the attention of a global layer takes about half the time or less: for one
     token 31 µs instead of 57 at 64k and 169 instead of 403 at 512k, for the eight tokens of a round 106 instead of 231
     at 128k, for a prompt chunk of 4,096 tokens 22 ms instead of 41 at 64k. At 2k tokens they cost about the same.
@@ -562,8 +563,8 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   --draft-tokens 7 --adaptive-draft 15` when the artifact has the drafter; `--spec dflash2` drafts at every step,
   `--spec off` decodes without drafts. `--adaptive-draft 15` lets a round of one request draft up to 15 tokens where the
   answer gets many accepted, and verify only the drafts that are likely enough; the text stays the same. A round of 7
-  drafts costs 1.5 to 1.6 ordinary steps at every context up to 786k tokens on two RTX 5070 Ti, so it pays from about
-  0.6 accepted drafts; our texts got 1.5 to 4 accepted. About 2.7 times `--spec off` on short prompts (one request, 256
+  drafts costs 1.3 to 1.4 ordinary steps at every context up to 786k tokens on two RTX 5070 Ti, so it pays from about
+  0.4 accepted drafts; our texts got 1.5 to 4 accepted. About 2.7 times `--spec off` on short prompts (one request, 256
   tokens, T 0).
 - Several requests: `--max-concurrency` up to 16 (the profile runs one at a time); the requests share a pool of K/V
   pages of `--kv-capacity` tokens (default `--max-context`) and decode together in one forward per step. Up to four

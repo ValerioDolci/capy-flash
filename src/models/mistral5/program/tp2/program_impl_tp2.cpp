@@ -163,7 +163,9 @@ void ProgramImpl::construct_tensor_parallel(
                         }
                         [[fallthrough]];
                     case execution::HostExchangeBound::Round:
-                        cause = "--max-concurrency x (--draft-tokens + 1) (" +
+                        cause = (draft_window > kMaximumMtpDraftTokens
+                                     ? "the widest lookup window of --prompt-lookup ("
+                                     : "--max-concurrency x (--draft-tokens + 1) (") +
                                 std::to_string(round) + " columns here); fewer lower it";
                         break;
                     }

@@ -23,9 +23,12 @@
 // every round what it accepts alone in rounds of as many drafts. Last, four sequences that start
 // and end at different times, so that the rows and the drafts of the rounds go up and down.
 //
+// The drafter finds its candidates through its screen of the output head; with --whole-head from
+// every row of it, as where the startup's memory has no room for the screen.
+//
 // Usage: --artifact PATH [--tp 1|2] [--prompt FILE]... [--max-new N] [--draft-tokens K,K,...]
-//        [--adaptive] [--rows B,B,...] [--seeds S,S,...] [--no-greedy] [--eager] [--json OUT]
-//        [--lora FILE] (with that adapter on the text layers; the drafter has none)
+//        [--adaptive] [--rows B,B,...] [--seeds S,S,...] [--no-greedy] [--eager] [--whole-head]
+//        [--json OUT] [--lora FILE] (with that adapter on the text layers; the drafter has none)
 // A prompt file is a JSON object with "ids" (the token ids, e.g. tools/ref_gl prompts) or a list
 // of ids; without one, a fixed synthetic prompt (with --rows, one per row). Without an artifact, or
 // with an artifact without the dflash2 component, it skips (77).
@@ -91,6 +94,7 @@ struct Options {
     bool greedy   = true;
     bool graph    = true;
     bool adaptive = false;
+    bool screen   = true;
     std::filesystem::path json;
     LoraOptions lora;
 };
@@ -158,7 +162,8 @@ public:
             engine.speculative.draft_tokens    = K;
             engine.speculative.adaptive_drafts = options_.adaptive ? kAdaptiveDrafts : 0U;
         }
-        const auto layout = gl::detail::plan_sequence_layout(parameters_, peer_, engine);
+        auto layout = gl::detail::plan_sequence_layout(parameters_, peer_, engine);
+        if (K > 0 && options_.screen) { layout.take_head_screen(); }
         auto run = gl::detail::make_program_execution(parameters_, peer_, layout, execution_);
         if (run->draft_tokens() != K) {
             throw std::runtime_error("the execution has " + std::to_string(run->draft_tokens()) +
@@ -267,6 +272,7 @@ public:
             engine.speculative.draft_tokens = K;
         }
         auto layout = gl::detail::plan_sequence_layout(parameters, peer, engine);
+        if (K > 0 && options.screen) { layout.take_head_screen(); }
         if (lanes > 1) { layout.pool_pages = lanes * ((context + 63U) / 64U); }
         run_     = gl::detail::make_program_execution(parameters, peer, layout, execution);
         lanes_   = lanes;
@@ -620,6 +626,8 @@ int main(int argc, char** argv) {
                 options.adaptive = true;
             } else if (arg == "--eager") {
                 options.graph = false;
+            } else if (arg == "--whole-head") {
+                options.screen = false;
             } else if (arg == "--json") {
                 options.json = value();
             } else if (arg == "--lora") {
@@ -627,7 +635,7 @@ int main(int argc, char** argv) {
             } else {
                 std::cerr << "usage: --artifact PATH [--tp 1|2] [--prompt FILE]... [--max-new N] "
                              "[--draft-tokens K,...] [--adaptive] [--rows B,...] [--seeds S,...] "
-                             "[--no-greedy] [--eager] [--json OUT] [--lora FILE]\n";
+                             "[--no-greedy] [--eager] [--whole-head] [--json OUT] [--lora FILE]\n";
                 return 2;
             }
         }

@@ -62,7 +62,8 @@ std::vector<execution::M5ExpertBank> expert_banks(const Model& model, bool mtp, 
             throw std::logic_error("Mistral 5 expert layers are not contiguous");
         }
         out.push_back(execution::m5_expert_bank(whole_bank(model, *moe, true, device),
-                                                whole_bank(model, *moe, false, device)));
+                                                whole_bank(model, *moe, false, device),
+                                                model.expert_down_layout()));
     }
     return out;
 }

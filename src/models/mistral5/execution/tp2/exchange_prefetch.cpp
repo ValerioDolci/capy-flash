@@ -1,6 +1,7 @@
 #include "models/mistral5/execution/tp2/exchange_prefetch.h"
 
 #include "core/device_scope.h"
+#include "ninfer/ops/split_bf16.h"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,11 @@ namespace {
 struct RowGeometry {
     std::size_t code_stride  = 0; // bytes per row at qdata
     std::size_t scale_stride = 0; // bytes per row at scales (0: none prefetched)
+    std::size_t high_stride  = 0; // bytes per row at qhigh
+
+    [[nodiscard]] std::size_t bytes() const noexcept {
+        return code_stride + scale_stride + high_stride;
+    }
 };
 
 RowGeometry row_geometry(const Weight& w) noexcept {
@@ -23,6 +29,7 @@ RowGeometry row_geometry(const Weight& w) noexcept {
         return {k, w.scales != nullptr ? k / 32 : 0};
     }
     if (w.qtype == QType::BF16) { return {2 * k, 0}; }
+    if (w.qtype == QType::BF16_SPLIT12) { return {k, sizeof(ops::SplitBf16Row), k / 2}; }
     return {};
 }
 
@@ -41,21 +48,26 @@ void append_clipped(const Weight& w, const void* data, std::size_t bytes, Exchan
 
 } // namespace
 
-std::size_t prefetch_row_bytes(const Weight& w) noexcept {
-    const RowGeometry g = row_geometry(w);
-    return g.code_stride + g.scale_stride;
-}
+std::size_t prefetch_row_bytes(const Weight& w) noexcept { return row_geometry(w).bytes(); }
 
 std::size_t append_prefetch_prefix(const Weight& w, std::size_t bytes, ExchangePrefetch& out) {
     const RowGeometry g = row_geometry(w);
     if (g.code_stride == 0) { return 0; }
-    const auto rows = std::min<std::int64_t>(
-        w.n, static_cast<std::int64_t>(bytes / (g.code_stride + g.scale_stride)));
+    const auto rows = std::min<std::int64_t>(w.n, static_cast<std::int64_t>(bytes / g.bytes()));
     if (rows <= 0) { return 0; }
     const auto n = static_cast<std::size_t>(rows);
     append_clipped(w, w.qdata, n * g.code_stride, out);
+    if (g.high_stride != 0) { append_clipped(w, w.qhigh, n * g.high_stride, out); }
     if (g.scale_stride != 0) { append_clipped(w, w.scales, n * g.scale_stride, out); }
-    return n * (g.code_stride + g.scale_stride);
+    return n * g.bytes();
+}
+
+std::size_t append_prefetch_codes(const Weight& w, std::size_t bytes, ExchangePrefetch& out) {
+    if (w.qtype != QType::BF16_SPLIT12 || w.n <= 0 || w.k <= 0) { return 0; }
+    const auto k    = static_cast<std::size_t>(w.k);
+    const auto rows = std::min(static_cast<std::size_t>(w.n), bytes / k);
+    if (rows != 0) { append_clipped(w, w.qdata, rows * k, out); }
+    return rows * k;
 }
 
 std::size_t half_l2_bytes(int device) {

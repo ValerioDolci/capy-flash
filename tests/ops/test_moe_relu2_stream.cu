@@ -1,5 +1,4 @@
-// moe_relu2_stream_plan and moe_relu2_stream_copy (include/ninfer/ops/moe_relu2_stream.h)
-// against a host reference of their contracts.
+// The Ops of include/ninfer/ops/moe_relu2_stream.h against a host reference of their contracts.
 //
 // Plan: routings of 512 experts, top-10, at 1, 300, 4096 and 8192 tokens, uniform and skewed (a
 // power law over a shuffled order, a fifth of the experts never routed), one and two partitions,
@@ -8,15 +7,20 @@
 // the slot tables of one and of three copy groups, the host table, the plan header (group ends)
 // and the copy list; at two partitions both GPUs' plans give the same host share, and every routed
 // expert is in exactly one group of one GPU or on the host.
-// Copy: 48 experts of kMoeM5Nano's planes in mapped page-locked host memory (random bytes), copied
-// by a plan into a slot-major device pool with a guard before and after the ring, in one group and
-// in three; every copied plane equals its expert's and the guards are untouched. Reports the
-// copy's rate (no criterion). Merge: fl32(a + b) bit for bit.
+// Copies (moe_relu2_stream_copy, moe_relu2_pick_copy, moe_relu2_expert_copy): 48 experts of
+// kMoeM5Nano's planes in mapped page-locked host memory, W1 random bytes and W2 neuron-major from
+// random rows by the definition of ops/moe_relu2/neuron_major.h, copied into a slot-major device
+// pool by a plan in one group and in three, by picks and by lists of 1 to 16 experts. Every slot
+// copied holds its expert by rows and every other one is untouched. Reports the copy's rate (no
+// criterion). The loader's rearrangement (neuron_major_rows.h) gives the same planes as the
+// definition. Merge: fl32(a + b) bit for bit.
 #include "core/settled_copy.h"
 #include "core/device.h"
 #include "core/tensor.h"
 #include "ninfer/ops/moe_relu2.h"
 #include "ninfer/ops/moe_relu2_stream.h"
+#include "ops/moe_relu2/neuron_major.h"
+#include "ops/moe_relu2/neuron_major_rows.h"
 
 #include <cuda_runtime.h>
 
@@ -336,40 +340,160 @@ void test_plans_ahead() {
     check(refused, "every expert with a host share is refused");
 }
 
+// One expert's W2 planes in the neuron-major layout from its rows, element by element.
+void neurons_from_rows(const std::byte* rows, std::byte* neurons) {
+    using namespace ops::neuron_major;
+    for (int r = 0; r < kOutputs; ++r) {
+        const std::byte* const row = rows + std::int64_t{r} * (kNeurons / 2);
+        for (int n = 0; n < kNeurons; ++n) {
+            const std::byte code = row[n / 2] >> (n % 2 * 4) & std::byte{0x0F};
+            std::byte& pair      = neurons[n * kNeuronBytes + r / 2];
+            pair =
+                r % 2 == 0 ? (pair & std::byte{0xF0}) | code : (pair & std::byte{0x0F}) | code << 4;
+        }
+    }
+}
+
+void groups_from_rows(const std::byte* rows, std::byte* groups) {
+    using namespace ops::neuron_major;
+    constexpr int kRow = kNeurons / kGroup;
+    for (int r = 0; r < kOutputs; ++r) {
+        for (int g = 0; g < kRow; ++g) {
+            groups[g * kGroupWords + scale_word(r)] = rows[r * kRow + g];
+        }
+    }
+}
+
+std::vector<std::byte> random_bytes(std::size_t n, std::uint64_t seed) {
+    std::vector<std::byte> v(n);
+    std::mt19937_64 rng(seed);
+    for (std::size_t i = 0; i + 8 <= n; i += 8) {
+        const std::uint64_t w = rng();
+        std::memcpy(v.data() + i, &w, 8);
+    }
+    return v;
+}
+
+// The loader's rearrangement equals the definition from and to any alignment, and writes nothing
+// else.
+void test_rows() {
+    using namespace ops::neuron_major;
+
+    struct Plane {
+        const char* name;
+        std::int64_t bytes;
+        void (*production)(const std::byte*, std::byte*);
+        void (*definition)(const std::byte*, std::byte*);
+    };
+
+    const std::array<Plane, 2> planes = {
+        {{"codes", kCodeBytes, codes_from_rows, neurons_from_rows},
+         {"scale words", kScaleBytes, scales_from_rows, groups_from_rows}}};
+    for (const Plane& p : planes) {
+        const auto bytes = static_cast<std::size_t>(p.bytes);
+        const auto rows  = random_bytes(bytes + 64, 7);
+        for (const std::size_t from : {0, 5}) {
+            std::vector<std::byte> want(bytes);
+            p.definition(rows.data() + from, want.data());
+            for (const std::size_t to : {0, 24}) {
+                std::vector<std::byte> room(bytes + 256, std::byte{0xA5});
+                const auto base      = reinterpret_cast<std::uintptr_t>(room.data());
+                const std::size_t at = (64 - base % 64) % 64 + 64 + to;
+                p.production(rows.data() + from, room.data() + at);
+                const bool same = std::memcmp(room.data() + at, want.data(), bytes) == 0;
+                bool around     = true;
+                for (std::size_t i = 0; i < room.size(); ++i) {
+                    around = around && (i - at < bytes || room[i] == std::byte{0xA5});
+                }
+                check(same && around, std::string("rows to neurons: ") + p.name + ", from +" +
+                                          std::to_string(from) + " to +" + std::to_string(to));
+            }
+        }
+    }
+}
+
+template <class Body>
+bool refused(Body&& body) {
+    try {
+        body();
+    } catch (const std::invalid_argument&) { return true; }
+    return false;
+}
+
 void test_copy() {
     constexpr int kBankExperts              = 48;
     const std::array<std::int64_t, 4> bytes = {
         ops::kMoeM5Nano.up_code_bytes(), ops::kMoeM5Nano.up_scale_bytes(),
         ops::kMoeM5Nano.down_code_bytes(), ops::kMoeM5Nano.down_scale_bytes()};
     const std::int64_t slot_bytes = ops::kMoeM5Nano.expert_bytes();
-    // Host bank: four planar arrays of kBankExperts experts, random bytes.
+    // The experts as a slot holds them, and the host bank: four planar arrays of kBankExperts.
+    std::array<std::vector<std::byte>, 4> stored;
     std::array<std::byte*, 4> bank{};
-    std::mt19937_64 rng(99);
-    for (int q = 0; q < 4; ++q) {
-        void* h = nullptr;
-        CUDA_CHECK(cudaHostAlloc(&h, static_cast<std::size_t>(bytes[q]) * kBankExperts,
-                                 cudaHostAllocMapped | cudaHostAllocPortable));
-        bank[static_cast<std::size_t>(q)] = static_cast<std::byte*>(h);
-        auto* w                           = static_cast<std::uint64_t*>(h);
-        for (std::int64_t i = 0; i < bytes[q] * kBankExperts / 8; ++i) { w[i] = rng(); }
+    for (std::size_t q = 0; q < 4; ++q) {
+        const auto plane = static_cast<std::size_t>(bytes[q]) * kBankExperts;
+        stored[q]        = random_bytes(plane, 99 + q);
+        void* h          = nullptr;
+        CUDA_CHECK(cudaHostAlloc(&h, plane, cudaHostAllocMapped | cudaHostAllocPortable));
+        bank[q] = static_cast<std::byte*>(h);
+        for (int e = 0; e < kBankExperts; ++e) {
+            const std::byte* const from = stored[q].data() + e * bytes[q];
+            std::byte* const to         = bank[q] + e * bytes[q];
+            if (q == 2) {
+                neurons_from_rows(from, to);
+            } else if (q == 3) {
+                groups_from_rows(from, to);
+            } else {
+                std::memcpy(to, from, static_cast<std::size_t>(bytes[q]));
+            }
+        }
     }
-    // Slot-major device pool: guard slot, ring of kBankExperts slots from slot 2, guard after.
+    // Slot-major device pool: guard slots, a ring of kBankExperts slots from slot 2, guard after.
     constexpr int kRingFirst = 2, kSlots = kRingFirst + kBankExperts + 1;
     std::byte* pool = nullptr;
     CUDA_CHECK(cudaMalloc(&pool, static_cast<std::size_t>(slot_bytes) * kSlots));
-    CUDA_CHECK(cudaMemset(pool, 0xA5, static_cast<std::size_t>(slot_bytes) * kSlots));
     const std::array<std::int64_t, 4> offset = {0, bytes[0], bytes[0] + bytes[1],
                                                 bytes[0] + bytes[1] + bytes[2]};
     const ops::Relu2SlotPool host_bank{.up_codes    = {bank[0], bytes[0]},
                                        .up_scales   = {bank[1], bytes[1]},
                                        .down_codes  = {bank[2], bytes[2]},
                                        .down_scales = {bank[3], bytes[3]},
-                                       .slots       = kBankExperts};
+                                       .slots       = kBankExperts,
+                                       .down_layout = ops::Relu2DownLayout::NeuronMajor};
     const ops::Relu2SlotPool device_pool{.up_codes    = {pool + offset[0], slot_bytes},
                                          .up_scales   = {pool + offset[1], slot_bytes},
                                          .down_codes  = {pool + offset[2], slot_bytes},
                                          .down_scales = {pool + offset[3], slot_bytes},
                                          .slots       = kSlots};
+    const auto clear = [&] {
+        CUDA_CHECK(cudaMemset(pool, 0xA5, static_cast<std::size_t>(slot_bytes) * kSlots));
+        CUDA_CHECK(cudaDeviceSynchronize());
+    };
+    // held[s]: the expert slot s must hold, -1: none, untouched.
+    std::vector<std::byte> got(static_cast<std::size_t>(slot_bytes) * kSlots);
+    const auto verify = [&](const std::string& what, const std::vector<int>& held) {
+        CUDA_CHECK(cudaMemcpy(got.data(), pool, got.size(), cudaMemcpyDeviceToHost));
+        std::array<int, 4> wrong{};
+        int written = 0;
+        for (int s = 0; s < kSlots; ++s) {
+            const int e           = held[static_cast<std::size_t>(s)];
+            const std::byte* slot = got.data() + s * slot_bytes;
+            if (e < 0) {
+                written += !std::all_of(slot, slot + slot_bytes,
+                                        [](std::byte v) { return v == std::byte{0xA5}; });
+                continue;
+            }
+            for (std::size_t q = 0; q < 4; ++q) {
+                wrong[q] += std::memcmp(slot + offset[q], stored[q].data() + e * bytes[q],
+                                        static_cast<std::size_t>(bytes[q])) != 0;
+            }
+        }
+        check(wrong == std::array<int, 4>{},
+              what + ": every slot copied holds its expert by rows (wrong W1 codes " +
+                  std::to_string(wrong[0]) + ", scales " + std::to_string(wrong[1]) +
+                  ", W2 codes " + std::to_string(wrong[2]) + ", scales " +
+                  std::to_string(wrong[3]) + ")");
+        check(written == 0, what + ": the other slots are untouched");
+    };
     // A plan copying experts 47, 46, ..., 2 into ring slots 0.. (descending, so slot != id), in
     // one group; then the same in three groups (ends 16, 31, 46), copied group by group.
     std::vector<std::int32_t> plan(ops::kRelu2StreamPlanWords, 0);
@@ -378,15 +502,18 @@ void test_copy() {
     for (int g = 0; g < ops::kRelu2StreamMaxGroups; ++g) {
         plan[static_cast<std::size_t>(ops::kRelu2StreamGroupEnds + g)] = n;
     }
+    std::vector<int> ring(kSlots, -1);
     for (int i = 0; i < n; ++i) {
         plan[static_cast<std::size_t>(ops::kRelu2StreamHeader + i)] = kBankExperts - 1 - i;
+        ring[static_cast<std::size_t>(kRingFirst + i)]              = kBankExperts - 1 - i;
     }
     DeviceInts d_plan(plan.size());
     CUDA_CHECK(ninfer::try_copy_to_device(d_plan.p, plan.data(), plan.size() * 4));
     cudaEvent_t a = nullptr, b = nullptr;
     CUDA_CHECK(cudaEventCreate(&a));
     CUDA_CHECK(cudaEventCreate(&b));
-    for (const int blocks : {4, 8, 16, 32}) {
+    for (const int blocks : {1, 3, 5, 8, 16, 32}) {
+        clear();
         CUDA_CHECK(cudaEventRecord(a));
         ops::moe_relu2_stream_copy(d_plan.p, host_bank, device_pool, kRingFirst, 0, blocks,
                                    nullptr);
@@ -396,32 +523,10 @@ void test_copy() {
         CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
         std::cout << "copy " << n << " experts, " << blocks << " CTAs: " << ms << " ms, "
                   << static_cast<double>(n) * slot_bytes / (ms * 1e6) << " GB/s\n";
+        verify("copy, one group, " + std::to_string(blocks) + " blocks", ring);
     }
-    std::vector<std::byte> got(static_cast<std::size_t>(slot_bytes) * kSlots);
-    const auto verify = [&](const std::string& what) {
-        CUDA_CHECK(cudaMemcpy(got.data(), pool, got.size(), cudaMemcpyDeviceToHost));
-        bool planes = true, guards = true;
-        for (int i = 0; i < n; ++i) {
-            const int e = kBankExperts - 1 - i;
-            for (int q = 0; q < 4; ++q) {
-                const auto qi        = static_cast<std::size_t>(q);
-                const std::byte* dst = got.data() + (kRingFirst + i) * slot_bytes + offset[qi];
-                const std::byte* src = bank[qi] + e * bytes[qi];
-                planes = planes && std::memcmp(dst, src, static_cast<std::size_t>(bytes[qi])) == 0;
-            }
-        }
-        for (const int slot : {0, 1, kRingFirst + n, kSlots - 1}) {
-            const std::byte* p = got.data() + static_cast<std::int64_t>(slot) * slot_bytes;
-            for (std::int64_t i = 0; i < slot_bytes; ++i) {
-                guards = guards && p[i] == std::byte{0xA5};
-            }
-        }
-        check(planes, what + ": every copied plane equals its expert's");
-        check(guards, what + ": the slots outside the copies are untouched");
-    };
-    verify("copy, one group");
     // Three groups: ends 16, 31, 46.
-    CUDA_CHECK(cudaMemset(pool, 0xA5, static_cast<std::size_t>(slot_bytes) * kSlots));
+    clear();
     for (int g = 0; g < 3; ++g) {
         plan[static_cast<std::size_t>(ops::kRelu2StreamGroupEnds + g)] = ((g + 1) * n + 2) / 3;
     }
@@ -429,18 +534,80 @@ void test_copy() {
     for (int g = 0; g < 3; ++g) {
         ops::moe_relu2_stream_copy(d_plan.p, host_bank, device_pool, kRingFirst, g, 16, nullptr);
     }
-    verify("copy, three groups");
+    verify("copy, three groups", ring);
     // An empty plan copies nothing.
     for (int g = 0; g < ops::kRelu2StreamMaxGroups; ++g) {
         plan[static_cast<std::size_t>(ops::kRelu2StreamGroupEnds + g)] = 0;
     }
     plan[ops::kRelu2StreamCopies] = 0;
-    CUDA_CHECK(cudaMemset(pool, 0xA5, static_cast<std::size_t>(slot_bytes) * kSlots));
+    clear();
     CUDA_CHECK(ninfer::try_copy_to_device(d_plan.p, plan.data(), plan.size() * 4));
     ops::moe_relu2_stream_copy(d_plan.p, host_bank, device_pool, kRingFirst, 0, 16, nullptr);
-    CUDA_CHECK(cudaMemcpy(got.data(), pool, got.size(), cudaMemcpyDeviceToHost));
-    check(std::all_of(got.begin(), got.end(), [](std::byte v) { return v == std::byte{0xA5}; }),
-          "copy: an empty plan writes nothing");
+    const std::vector<int> none(kSlots, -1);
+    verify("copy, an empty plan", none);
+
+    // Picks: expert picks[i] to slot i, their count on the device.
+    for (const int count : {0, 1, 11}) {
+        std::vector<std::int32_t> picks(33, -1);
+        std::vector<int> held(kSlots, -1);
+        for (int i = 0; i < count; ++i) {
+            picks[static_cast<std::size_t>(i)] = (7 * i + 5) % kBankExperts;
+            held[static_cast<std::size_t>(i)]  = picks[static_cast<std::size_t>(i)];
+        }
+        picks[32] = count;
+        DeviceInts d_picks(picks.size());
+        CUDA_CHECK(ninfer::try_copy_to_device(d_picks.p, picks.data(), picks.size() * 4));
+        clear();
+        ops::moe_relu2_pick_copy(d_picks.p, d_picks.p + 32, host_bank, device_pool, 16, nullptr);
+        verify("picks, " + std::to_string(count) + " experts", held);
+    }
+
+    // Host lists: any expert to any slot.
+    const auto listed = [&](int e, int s) {
+        ops::Relu2ExpertCopy c;
+        for (std::size_t q = 0; q < 4; ++q) {
+            c.bank[q] = bank[q] + e * bytes[q];
+            c.slot[q] = pool + s * slot_bytes + offset[q];
+        }
+        return c;
+    };
+    for (const int count : {0, 1, 5, ops::kRelu2CopyMaxExperts}) {
+        for (const int blocks : {1, 5}) {
+            std::vector<ops::Relu2ExpertCopy> list;
+            std::vector<int> held(kSlots, -1);
+            for (int i = 0; i < count; ++i) {
+                const int e = (11 * i + 3) % kBankExperts, s = (5 * i + 4) % kSlots;
+                list.push_back(listed(e, s));
+                held[static_cast<std::size_t>(s)] = e;
+            }
+            clear();
+            ops::moe_relu2_expert_copy(list, blocks, nullptr);
+            verify("list, " + std::to_string(count) + " experts, " + std::to_string(blocks) +
+                       " blocks",
+                   held);
+        }
+    }
+
+    // A bank by rows, slots by neurons, more experts than a list holds, no block: refused.
+    ops::Relu2SlotPool by_rows = host_bank, by_neurons = device_pool;
+    by_rows.down_layout    = ops::Relu2DownLayout::RowMajor;
+    by_neurons.down_layout = ops::Relu2DownLayout::NeuronMajor;
+    check(refused([&] {
+              ops::moe_relu2_stream_copy(d_plan.p, by_rows, device_pool, kRingFirst, 0, 16,
+                                         nullptr);
+          }) &&
+              refused([&] {
+                  ops::moe_relu2_stream_copy(d_plan.p, host_bank, by_neurons, kRingFirst, 0, 16,
+                                             nullptr);
+              }) &&
+              refused([&] {
+                  ops::moe_relu2_pick_copy(d_plan.p, d_plan.p, by_rows, device_pool, 16, nullptr);
+              }),
+          "a bank by rows or slots by neurons are refused");
+    const std::vector<ops::Relu2ExpertCopy> many(ops::kRelu2CopyMaxExperts + 1, listed(0, 0));
+    check(refused([&] { ops::moe_relu2_expert_copy(many, 3, nullptr); }) &&
+              refused([&] { ops::moe_relu2_expert_copy({many.data(), 1}, 0, nullptr); }),
+          "a list too long and a copy without blocks are refused");
     (void)cudaEventDestroy(a);
     (void)cudaEventDestroy(b);
     (void)cudaFree(pool);
@@ -487,6 +654,7 @@ int main() {
     try {
         test_plans();
         test_plans_ahead();
+        test_rows();
         test_copy();
         test_merge();
     } catch (const std::exception& e) {

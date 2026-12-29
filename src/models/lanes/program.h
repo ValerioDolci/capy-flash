@@ -78,6 +78,8 @@ template <class Family>
 //   kContextPool     the context cache is a pool beside the lanes: finished conversations and
 //                    shared leading blocks, on pages of the KV pool and state images. Otherwise it
 //                    is what the lane ran last (root_pressure.h, no_shared_prefixes.h).
+//   kHeadScreen      its drafter reads the output head through a screen of it where the startup's
+//                    memory has room for one (state_images.h)
 //   PreparedPrompt, Parameters (one rank's weights), Layout (the per-rank layout)
 //   RequestBasePlanImpl, AdmissionCandidateImpl, CapturePressureCandidateImpl,
 //   CaptureAssessmentImpl, PressurePlanningSessionImpl, ProgramImpl
@@ -167,11 +169,13 @@ struct ProgramContract {
         [[nodiscard]] const runtime::SequenceCapacityCurve& capacity_curve() const noexcept;
         // One rank's global-attention KV pool device bytes at `main_page_groups` pages.
         [[nodiscard]] std::size_t kv_pool_bytes(std::uint32_t main_page_groups) const noexcept;
-        // One rank's device bytes of one state image of the context pool (0 without one). The
-        // curve's reservation holds none; finalize adds `state_images` to it.
+        // One rank's device bytes of one state image of the context pool (0 without one), and of
+        // the drafter's screen of the output head (0 without one). The curve's reservation holds
+        // neither; finalize adds `state_images` of the first and, with `head_screen`, the second.
         [[nodiscard]] std::size_t state_image_bytes() const noexcept;
+        [[nodiscard]] std::size_t head_screen_bytes() const noexcept;
         [[nodiscard]] SequencePlan finalize(std::uint32_t main_page_groups,
-                                            std::uint32_t state_images = 0) &&;
+                                            std::uint32_t state_images, bool head_screen) &&;
 
     private:
         explicit SequencePlanner(std::unique_ptr<SequencePlannerState<Layout>> impl) noexcept;

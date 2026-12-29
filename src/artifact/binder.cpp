@@ -95,6 +95,11 @@ void Binder::require_device(ObjectHandle object, std::uint64_t alignment) {
     demand.alignment = std::max({demand.alignment, alignment, geometry.alignment});
 }
 
+void Binder::stage_device(ObjectHandle object) {
+    require_device(object);
+    demands_.at(object.index).staged = true;
+}
+
 std::span<const std::byte> Binder::host_object(ObjectHandle object) {
     reader_.validate_object(object);
     auto& demand = demands_.at(object.index);
@@ -165,7 +170,8 @@ HostValues Binder::values(const Binding& binding, std::optional<QType> format) {
 }
 
 void Binder::place_device(MaterializationPlan& plan, ObjectHandle object,
-                          std::uint64_t alignment) const {
+                          const Demand& demand) const {
+    const auto alignment  = demand.alignment;
     const auto& geometry  = reader_.geometry(object);
     const auto placement  = shard_resolver_ ? shard_resolver_(object, geometry) : ShardPlacement{};
     const auto& id        = reader_.directory().tensor(object).id;
@@ -189,6 +195,7 @@ void Binder::place_device(MaterializationPlan& plan, ObjectHandle object,
         throw ArtifactError(id + ": single-device placement names a device outside the plan");
     }
     if (placement.axis == ShardAxis::HostMapped) {
+        if (demand.staged) { throw ArtifactError(id + ": a host-mapped parent cannot be staged"); }
         // One copy for every device, outside every device capacity.
         HostMappedPlacement out{.object = object, .bytes = geometry.bytes, .alignment = alignment};
         out.offset             = align_up(plan.host_mapped_bytes, alignment, "host-mapped offset");
@@ -205,6 +212,7 @@ void Binder::place_device(MaterializationPlan& plan, ObjectHandle object,
                             .bytes     = geometry.bytes,
                             .alignment = alignment,
                             .device    = device,
+                            .staged    = demand.staged,
                             .axis      = placement.axis};
         if (sharded) {
             out.ranges = placement.device_ranges[static_cast<std::size_t>(device)];
@@ -218,9 +226,11 @@ void Binder::place_device(MaterializationPlan& plan, ObjectHandle object,
             out.bytes  = slice.geometry.bytes;
             out.copies = std::move(slice.copies);
         }
-        auto& capacity = plan.per_device_capacity_bytes[static_cast<std::size_t>(device)];
-        out.offset     = align_up(capacity, alignment, "device offset");
-        capacity       = checked_add(out.offset, out.bytes, "device capacity");
+        auto& capacity =
+            (demand.staged ? plan.per_device_staged_bytes
+                           : plan.per_device_capacity_bytes)[static_cast<std::size_t>(device)];
+        out.offset = align_up(capacity, alignment, "device offset");
+        capacity   = checked_add(out.offset, out.bytes, "device capacity");
         plan.device_objects.push_back(std::move(out));
     }
 }
@@ -234,7 +244,7 @@ MaterializationPlan Binder::finish() && {
     plan.owned_value_bytes = owned_value_bytes_;
     for (std::size_t i = 0; i < demands_.size(); ++i) {
         auto& demand = demands_[i];
-        if (demand.device) { place_device(plan, ObjectHandle{i}, demand.alignment); }
+        if (demand.device) { place_device(plan, ObjectHandle{i}, demand); }
         if (demand.host) {
             plan.host_objects.push_back({ObjectHandle{i}, std::move(demand.host_data)});
         }

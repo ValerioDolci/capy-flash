@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/tensor.h"
-#include "core/weight.h"
 #include "ninfer/ops/sampling.h"
+#include "ninfer/ops/split_bf16.h"
 
 #include <cstdint>
 
@@ -20,16 +20,17 @@ namespace ninfer::ops {
  *   weight [V,K] (row v contiguous over k), x [K,T], out [V,T].
  *
  * Supported domain:
- *   weight a contiguous BF16 payload of V rows of K (QType::BF16); K a multiple of 256 and at most
- *   3072; x contiguous BF16; out contiguous FP32; T >= 1.
+ *   weight split BF16 planes (ops/split_bf16.h) of V rows, K = 3072; x contiguous BF16, 16-byte
+ *   aligned; out contiguous FP32; T >= 1.
  *
  * Numeric:
- *   The oracle evaluates the sum in FP64 from the represented BF16 inputs; out is the FP32
- *   accumulation (FMA in a private order), error of a few FP32 ulp of the sum of |terms|.
+ *   The oracle evaluates the sum in FP64 from the BF16 words of weight and x; out is the FP32
+ *   accumulation (FMA in a private order, the same for every row, column and T), error of a few
+ *   FP32 ulp of the sum of |terms|.
  *
  * Effects:
- *   Writes all of out; out overlaps no input. Up to 8 columns read the weight once (as fast
- *   as the BF16 Linear head); wider calls read it once per 8 columns, FMA-bound past 8.
+ *   Writes all of out; out overlaps no input. Up to 8 columns read the weight once; wider calls
+ *   read it once per 8 columns, FMA-bound past 8.
  *
  * Workspace:
  *   None.
@@ -37,7 +38,7 @@ namespace ninfer::ops {
  * Execution:
  *   Stream ordered on `stream`, CUDA Graph capturable.
  */
-void head_f32(const Weight& weight, const Tensor& x, Tensor& out, cudaStream_t stream);
+void head_f32(const SplitBf16& weight, const Tensor& x, Tensor& out, cudaStream_t stream);
 
 /**
  * Op: greedy token of FP32 logits, as sample() selects it for a greedy row

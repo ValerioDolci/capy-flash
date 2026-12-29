@@ -3,7 +3,8 @@
 // the misses to, and the resident backend, over synthetic expert banks of the real geometry (512
 // experts of 768/4096 mxfp4 per layer, pinned and mapped host memory). Two cache layers: layer 0
 // stands for the Text layers, layer 1 for the MTP layer (text_layers = 1: called several times per
-// window, observed at end_window). Adapted from
+// window, observed at end_window). Each bank exists in the two orders of its down planes: by
+// neurons for the offload backend, by rows for the oracle and the resident backend. Adapted from
 // tests/models/qwen3_5/test_qwen4_offload_experts.cpp.
 //
 // Oracle: M5MappedExperts over the same banks (the reference route: the relu2 Ops reading every
@@ -15,6 +16,7 @@
 //
 // Checks:
 //   - lifecycle: begin twice / end or observe without a window are refused, abandon closes;
+//   - bank order: every backend refuses the banks in the other order;
 //   - prompt window: every route missing, the CPU computes it, decide_prompt inserts the routed
 //     experts, the fills land (freeze_after_prompt waits for them) and publish at the next window;
 //   - decode window: resident experts are device hits (bit-exact against the oracle), a column of
@@ -40,6 +42,7 @@
 #include "models/mistral5/state/decoder_state.h"
 #include "ninfer/ops/moe_relu2.h"
 #include "ops/host_relu2/host_relu2_executor.h"
+#include "ops/moe_relu2/neuron_major_rows.h"
 
 #include <cuda_runtime.h>
 
@@ -116,8 +119,9 @@ T* host_mapped(std::size_t count) {
 // One layer's stacked bank in pinned mapped memory. Only the experts the test routes hold data:
 // random E2M1 codes and UE8M0 scales 119..123 (finite, deterministic weights).
 struct Bank {
-    std::array<std::byte*, 4> plane{};
-    M5ExpertBank view;
+    std::array<std::byte*, 4> plane{};   // by rows
+    std::array<std::byte*, 2> neurons{}; // the down planes by neurons
+    M5ExpertBank by_rows, by_neurons;
 
     explicit Bank(std::uint64_t seed) {
         const auto& g               = ops::kMoeM5Nano;
@@ -127,6 +131,12 @@ struct Bank {
             plane[q] = host_mapped<std::byte>(static_cast<std::size_t>(bytes[q]) * kExperts);
             std::memset(plane[q], q % 2 == 1 ? 127 : 0,
                         static_cast<std::size_t>(bytes[q]) * kExperts);
+            if (q >= 2) {
+                neurons[q - 2] =
+                    host_mapped<std::byte>(static_cast<std::size_t>(bytes[q]) * kExperts);
+                std::memcpy(neurons[q - 2], plane[q],
+                            static_cast<std::size_t>(bytes[q]) * kExperts);
+            }
         }
         std::uint64_t s = seed;
         const auto fill = [&](std::int32_t e) {
@@ -144,20 +154,27 @@ struct Bank {
                     std::memcpy(p + i, &w, 8);
                 }
             }
+            ops::neuron_major::codes_from_rows(plane[2] + bytes[2] * e, neurons[0] + bytes[2] * e);
+            ops::neuron_major::scales_from_rows(plane[3] + bytes[3] * e, neurons[1] + bytes[3] * e);
         };
         for (std::int32_t e = 0; e < kResidentSet; ++e) { fill(e); }
         for (std::int32_t e = kMissFirst; e < kMissFirst + kMissCount; ++e) { fill(e); }
-        view.bank = ops::Relu2SlotPool{
+        by_rows.bank = ops::Relu2SlotPool{
             .up_codes    = {plane[0], g.up_code_bytes()},
             .up_scales   = {plane[1], g.up_scale_bytes()},
             .down_codes  = {plane[2], g.down_code_bytes()},
             .down_scales = {plane[3], g.down_scale_bytes()},
             .slots       = kExperts,
         };
+        by_neurons                       = by_rows;
+        by_neurons.bank.down_codes.base  = neurons[0];
+        by_neurons.bank.down_scales.base = neurons[1];
+        by_neurons.bank.down_layout      = ops::Relu2DownLayout::NeuronMajor;
     }
 
     ~Bank() {
         for (std::byte* p : plane) { (void)cudaFreeHost(p); }
+        for (std::byte* p : neurons) { (void)cudaFreeHost(p); }
     }
 
     Bank(const Bank&)            = delete;
@@ -259,7 +276,8 @@ Call make_call(std::int32_t layer, std::int32_t columns, std::int32_t first, std
 struct Fixture {
     cudaStream_t stream = nullptr;
     std::vector<std::unique_ptr<Bank>> banks;
-    std::vector<M5ExpertBank> views;
+    std::vector<M5ExpertBank> by_rows;    // the oracle's and the resident backend's
+    std::vector<M5ExpertBank> by_neurons; // the offload backend's
     Memory memory;
     WorkspaceArena work{std::size_t(256) << 20};
 
@@ -267,7 +285,8 @@ struct Fixture {
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         for (std::int32_t l = 0; l < kLayers; ++l) {
             banks.push_back(std::make_unique<Bank>(0x5eed0000ULL + static_cast<std::uint64_t>(l)));
-            views.push_back(banks.back()->view);
+            by_rows.push_back(banks.back()->by_rows);
+            by_neurons.push_back(banks.back()->by_neurons);
         }
     }
 
@@ -286,12 +305,13 @@ struct Fixture {
     }
 
     std::unique_ptr<M5OffloadExperts> make(const M5OffloadOptions& o) {
-        return std::make_unique<M5OffloadExperts>(views, o, memory.view, 0, stream);
+        return std::make_unique<M5OffloadExperts>(by_neurons, o, memory.view, 0, stream);
     }
 
-    // One forward call of a layer (routed() then run(), as TextForward::moe); returns the FP32
-    // partial on the host.
-    std::vector<float> call(M5RoutedExperts& backend, const Call& c, std::uint64_t seed) {
+    // One forward call of a layer (routed() then run(), as TextForward::moe) with the backend's
+    // banks; returns the FP32 partial on the host.
+    std::vector<float> call(M5RoutedExperts& backend, const std::vector<M5ExpertBank>& views,
+                            const Call& c, std::uint64_t seed) {
         auto scope       = work.scope();
         const Operands o = upload(work, c, seed, stream);
         const auto T     = static_cast<std::int32_t>(c.columns.size());
@@ -308,7 +328,7 @@ struct Fixture {
     // The oracle partial of the same call.
     std::vector<float> mapped(const Call& c, std::uint64_t seed) {
         M5MappedExperts reference(memory.identity);
-        auto out = call(reference, c, seed);
+        auto out = call(reference, by_rows, c, seed);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         return out;
     }
@@ -320,7 +340,7 @@ struct Fixture {
         std::vector<std::vector<float>> out;
         try {
             for (std::size_t i = 0; i < calls.size(); ++i) {
-                out.push_back(call(backend, calls[i], seed + i));
+                out.push_back(call(backend, by_neurons, calls[i], seed + i));
             }
             backend.observe_window(stream);
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -375,6 +395,35 @@ void lifecycle(Fixture& f) {
     b.begin_window(f.stream, M5Window::Prompt);
     b.end_window(f.stream);
     check(b.counters().windows == 2, "lifecycle: two windows fenced (abandon closes its window)");
+}
+
+// Each backend takes the banks in its own order only: the offload backend by neurons, the kernels
+// that read a bank in place or copy it as it is by rows.
+void bank_order(Fixture& f) {
+    const auto refuses = [](const std::string& order, const auto& body) {
+        try {
+            body();
+        } catch (const std::invalid_argument& e) {
+            return std::string(e.what()).find(order) != std::string::npos;
+        }
+        return false;
+    };
+    check(refuses("neuron-major",
+                  [&] { M5OffloadExperts(f.by_rows, f.options(), f.memory.view, 0, f.stream); }),
+          "bank order: the offload backend refuses banks by rows");
+    check(refuses("by rows",
+                  [&] {
+                      const M5ResidentExperts::DeviceMemory m{f.memory.view.pool,
+                                                              f.memory.identity};
+                      M5ResidentExperts(ops::kMoeM5Nano, f.by_neurons, m, 0, 1, f.stream);
+                  }),
+          "bank order: the resident backend refuses banks by neurons");
+    M5MappedExperts mapped(f.memory.identity);
+    check(refuses(
+              "by rows",
+              [&] { (void)f.call(mapped, f.by_neurons, make_call(0, 1, 0, kResidentSet, 5), 5); }),
+          "bank order: the mapped backend refuses banks by neurons");
+    CUDA_CHECK(cudaStreamSynchronize(f.stream));
 }
 
 void fills_hits_misses(Fixture& f) {
@@ -888,7 +937,7 @@ struct ElasticRig {
         for (std::size_t q = 0; q < 4; ++q) {
             memory.pool[q] = static_cast<std::byte*>(ranks[0].slots->span().data) + offsets[q];
         }
-        experts = std::make_unique<M5OffloadExperts>(f.views, o, memory, 0, f.stream);
+        experts = std::make_unique<M5OffloadExperts>(f.by_neurons, o, memory, 0, f.stream);
         std::vector<models::mistral5::detail::ElasticIndexVram::Rank> owners;
         for (Rank& rank : ranks) {
             owners.push_back({rank.index.get(), rank.slots.get(), rank.state.get(), f.stream});
@@ -1218,10 +1267,10 @@ void resident(Fixture& f) {
                 m.pool[q] = static_cast<std::byte*>(alloc(static_cast<std::size_t>(bytes[q])));
             }
             m.table = Tensor(alloc(sizeof(std::int32_t) * kExperts), DType::I32, {kExperts});
-            M5ResidentExperts backend(g, f.views, m, rank, ranks, f.stream);
+            M5ResidentExperts backend(g, f.by_rows, m, rank, ranks, f.stream);
             std::vector<std::vector<float>> outs;
             for (std::size_t i = 0; i < calls.size(); ++i) {
-                outs.push_back(f.call(backend, calls[i], 900 + i));
+                outs.push_back(f.call(backend, f.by_rows, calls[i], 900 + i));
             }
             CUDA_CHECK(cudaStreamSynchronize(f.stream));
             for (void* p : owned) { CUDA_CHECK(cudaFree(p)); }
@@ -1277,6 +1326,7 @@ int main() {
         Fixture f;
         const std::vector<std::pair<const char*, std::function<void(Fixture&)>>> cases = {
             {"lifecycle", lifecycle},
+            {"bank order", bank_order},
             {"fills, hits, misses", fills_hits_misses},
             {"prompt keeps the residency", prompt_keeps_residency},
             {"prompt of a new conversation", prompt_new_conversation},

@@ -61,8 +61,9 @@ bool any_nonzero(const std::vector<std::byte>& bytes) {
 
 models::LoadOptions selected_load() {
     models::LoadOptions selected;
-    selected.speculative   = SpeculativeBackend::DFlash2;
-    selected.proposal_head = ProposalHead::Full;
+    selected.speculative     = SpeculativeBackend::DFlash2;
+    selected.proposal_head   = ProposalHead::Full;
+    selected.offload_experts = true; // the default RoutedExpertOptions
     return selected;
 }
 

@@ -14,8 +14,11 @@
 // With --dump the drafter's stages (draft/dflash2.h DraftTap) of the rounds at the listed anchors,
 // and the contexts of every append, go to one safetensors file (--dump-out).
 //
+// With --screen the candidates come through the screen of the output head, as the Engine's do where
+// its memory has room for it.
+//
 // Usage: ninfer_glimmer_drafter_replay --artifact PATH --reference DIR [--tp 1|2] [--json OUT]
-//        [--dump ANCHOR,... --dump-out FILE]
+//        [--screen] [--dump ANCHOR,... --dump-out FILE]
 // Without an artifact or reference it skips (77).
 
 #include "core/settled_copy.h"
@@ -163,8 +166,8 @@ public:
 };
 
 int run(const std::filesystem::path& artifact, const std::filesystem::path& reference, int tp,
-        const std::filesystem::path& json_out, const std::vector<std::int64_t>& dump_anchors,
-        const std::filesystem::path& dump_out) {
+        const std::filesystem::path& json_out, bool head_screen,
+        const std::vector<std::int64_t>& dump_anchors, const std::filesystem::path& dump_out) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < tp) {
         std::cout << "SKIP: needs " << tp << " CUDA devices\n";
@@ -230,7 +233,7 @@ int run(const std::filesystem::path& artifact, const std::filesystem::path& refe
     }
     const auto max_width = std::int32_t(std::max<std::int64_t>(widest, logical.block_size));
     gl::draft::DFlash2Drafter drafter(logical, ranks, tp, {&execution, events ? &*events : nullptr},
-                                      max_width);
+                                      max_width, 1, 0, head_screen);
     DumpTap dump;
     if (!dump_out.empty()) { drafter.set_tap(&dump); }
 
@@ -432,7 +435,8 @@ int main(int argc, char** argv) {
     try {
         std::filesystem::path artifact, reference, json, dump_out;
         std::vector<std::int64_t> dump_anchors;
-        int tp = 2;
+        int tp           = 2;
+        bool head_screen = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg(argv[i]);
             if (arg == "--artifact" && i + 1 < argc) {
@@ -443,6 +447,8 @@ int main(int argc, char** argv) {
                 tp = std::stoi(argv[++i]);
             } else if (arg == "--json" && i + 1 < argc) {
                 json = argv[++i];
+            } else if (arg == "--screen") {
+                head_screen = true;
             } else if (arg == "--dump" && i + 1 < argc) {
                 std::stringstream list(argv[++i]);
                 for (std::string item; std::getline(list, item, ',');) {
@@ -452,7 +458,7 @@ int main(int argc, char** argv) {
                 dump_out = argv[++i];
             } else {
                 std::cerr << "usage: --artifact PATH --reference DIR [--tp 1|2] [--json OUT] "
-                             "[--dump ANCHOR,... --dump-out FILE]\n";
+                             "[--screen] [--dump ANCHOR,... --dump-out FILE]\n";
                 return 2;
             }
         }
@@ -460,7 +466,7 @@ int main(int argc, char** argv) {
             std::cout << "SKIP: supply --artifact and --reference\n";
             return 77;
         }
-        return run(artifact, reference, tp, json, dump_anchors, dump_out);
+        return run(artifact, reference, tp, json, head_screen, dump_anchors, dump_out);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

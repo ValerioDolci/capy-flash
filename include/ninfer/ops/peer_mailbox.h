@@ -153,7 +153,8 @@ public:
 
     // GATHER (peer_exchange.cuh). Reserves a pinned slab for the captured gathers of rank 1's rows
     // on rank 0 (ops::concat_rows_rank0) of up to `bytes`; without it they stay driver copies.
-    // Once, before any capture.
+    // Once, before any capture. A failed reservation leaves no resources held by the gather
+    // and may be retried.
     void reserve_gather(std::size_t bytes);
 
     [[nodiscard]] std::size_t gather_bytes() const noexcept { return gather_.bytes; }

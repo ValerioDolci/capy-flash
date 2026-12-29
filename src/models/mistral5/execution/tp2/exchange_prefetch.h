@@ -23,13 +23,17 @@ namespace ninfer::models::mistral5::execution {
 // One rank's hint: at most PeerMailbox::kL2PrefetchRanges ranges.
 using ExchangePrefetch = std::vector<ops::PeerL2Range>;
 
-// Bytes of `w` one row occupies (codes plus scales) in the family's dense formats (BF16, MXFP8
-// G32 in BlockScaleK32); 0 otherwise.
+// Bytes of `w` one row occupies in the family's dense formats (BF16, its split planes with their
+// row records, MXFP8 G32 in BlockScaleK32 with its scales); 0 otherwise.
 [[nodiscard]] std::size_t prefetch_row_bytes(const Weight& w) noexcept;
 
-// Appends the ranges holding the leading whole rows of `w` that fit `bytes` (codes, then
-// scales); returns their bytes (0 for another format).
+// Appends the ranges holding the leading whole rows of `w` that fit `bytes`, one for each of its
+// planes; returns their bytes (0 for another format).
 std::size_t append_prefetch_prefix(const Weight& w, std::size_t bytes, ExchangePrefetch& out);
+
+// Appends the leading whole rows that fit `bytes` of the plane at `w.qdata` alone (the high plane
+// of split BF16 planes); returns their bytes.
+std::size_t append_prefetch_codes(const Weight& w, std::size_t bytes, ExchangePrefetch& out);
 
 // Half the L2 of `device` (0 for a device it cannot read).
 [[nodiscard]] std::size_t half_l2_bytes(int device);

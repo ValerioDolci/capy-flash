@@ -1,7 +1,6 @@
 // ninfer::ops - prefill streaming of the relu² routed experts (moe_relu2_stream.h): the plan of a
-// layer from its routing (one CTA: counts, the host share, the tables and the copy list), the copy
-// of a group of the planned experts from the host-mapped banks by the SMs, and the merge of a
-// group's partial.
+// layer from its routing (one CTA: counts, the host share, the tables and the copy list) and the
+// merge of a copy group's partial. The copies: bank_copy.cu.
 #include "ninfer/ops/moe_relu2_stream.h"
 
 #include "core/device.h" // CUDA_CHECK
@@ -15,8 +14,6 @@ namespace {
 
 constexpr int kExperts     = 512;
 constexpr int kPlanThreads = kExperts;
-constexpr int kCopyThreads = 512;
-constexpr int kCopyUnroll  = 8;
 
 static_assert(kMoeM5Nano.experts == kExperts);
 static_assert(kRelu2StreamPlanWords == kRelu2StreamHeader + kExperts);
@@ -160,50 +157,6 @@ __global__ void __launch_bounds__(kPlanThreads) stream_plan_kernel(PlanArgs a) {
     }
 }
 
-struct CopyArgs {
-    const std::int32_t* plan;
-    int group;
-    const uint4* src[4];
-    uint4* dst[4];
-    std::int64_t src_stride[4]; // in 16-byte units
-    std::int64_t dst_stride[4];
-    int units[4]; // 16-byte units of each plane
-    int ring_first;
-};
-
-__global__ void __launch_bounds__(kCopyThreads) stream_copy_kernel(CopyArgs a) {
-    const int first = a.group == 0 ? 0 : a.plan[kRelu2StreamGroupEnds + a.group - 1];
-    const int n     = a.plan[kRelu2StreamGroupEnds + a.group] - first;
-    const int u1 = a.units[0], u2 = u1 + a.units[1], u3 = u2 + a.units[2];
-    const int per_expert = u3 + a.units[3];
-    const int total      = n * per_expert;
-    const int stride     = static_cast<int>(gridDim.x * blockDim.x);
-    for (int base = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); base < total;
-         base += kCopyUnroll * stride) {
-        uint4 v[kCopyUnroll];
-        uint4* to[kCopyUnroll];
-#pragma unroll
-        for (int u = 0; u < kCopyUnroll; ++u) {
-            const int w = base + u * stride;
-            to[u]       = nullptr;
-            if (w < total) {
-                const int j      = w / per_expert; // within the group
-                const int r      = w - j * per_expert;
-                const int i      = first + j;
-                const int q      = (r >= u1) + (r >= u2) + (r >= u3);
-                const int off    = r - (q == 0 ? 0 : q == 1 ? u1 : q == 2 ? u2 : u3);
-                const int expert = a.plan[kRelu2StreamHeader + i];
-                v[u]             = a.src[q][expert * a.src_stride[q] + off];
-                to[u]            = a.dst[q] + (a.ring_first + i) * a.dst_stride[q] + off;
-            }
-        }
-#pragma unroll
-        for (int u = 0; u < kCopyUnroll; ++u) {
-            if (to[u] != nullptr) { *to[u] = v[u]; }
-        }
-    }
-}
-
 __global__ void stream_merge_kernel(float4* __restrict__ y, const float4* __restrict__ x, int n) {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= n) { return; }
@@ -273,40 +226,6 @@ void moe_relu2_stream_plan(const Tensor& ids, const std::int32_t* resident,
     a.host_table   = host_table;
     a.out          = plan_out;
     stream_plan_kernel<<<1, kPlanThreads, 0, stream>>>(a);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void moe_relu2_stream_copy(const std::int32_t* plan_out, const Relu2SlotPool& bank,
-                           const Relu2SlotPool& pool, std::int32_t ring_first, std::int32_t group,
-                           std::int32_t blocks, cudaStream_t stream) {
-    constexpr const char* kOp = "moe_relu2_stream_copy";
-    require(plan_out != nullptr && blocks >= 1 && blocks <= 1024 && ring_first >= 0 && group >= 0 &&
-                group < kRelu2StreamMaxGroups,
-            kOp, "plan_out, a group, 1 <= blocks <= 1024 and ring_first >= 0 are required");
-    const MoeSlotPlane* from[4] = {&bank.up_codes, &bank.up_scales, &bank.down_codes,
-                                   &bank.down_scales};
-    const MoeSlotPlane* to[4]   = {&pool.up_codes, &pool.up_scales, &pool.down_codes,
-                                   &pool.down_scales};
-    const std::int64_t bytes[4] = {kMoeM5Nano.up_code_bytes(), kMoeM5Nano.up_scale_bytes(),
-                                   kMoeM5Nano.down_code_bytes(), kMoeM5Nano.down_scale_bytes()};
-    CopyArgs a{};
-    a.plan       = plan_out;
-    a.group      = group;
-    a.ring_first = ring_first;
-    for (int q = 0; q < 4; ++q) {
-        require(from[q]->base != nullptr && to[q]->base != nullptr && aligned16(from[q]->base) &&
-                    aligned16(to[q]->base) && from[q]->stride % 16 == 0 &&
-                    to[q]->stride % 16 == 0 && from[q]->stride >= bytes[q] &&
-                    to[q]->stride >= bytes[q],
-                kOp, "plane bases and strides must be 16-byte aligned and hold an expert");
-        a.src[q]        = static_cast<const uint4*>(from[q]->base);
-        a.dst[q]        = static_cast<uint4*>(const_cast<void*>(to[q]->base));
-        a.src_stride[q] = from[q]->stride / 16;
-        a.dst_stride[q] = to[q]->stride / 16;
-        a.units[q]      = static_cast<int>(bytes[q] / 16);
-    }
-    require(pool.slots >= ring_first + 1, kOp, "the ring must start inside the pool");
-    stream_copy_kernel<<<blocks, kCopyThreads, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
 }
 

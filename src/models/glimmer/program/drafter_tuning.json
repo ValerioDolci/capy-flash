@@ -150,6 +150,32 @@
    "from": "linear beyond 786k"
   }
  ],
+ "keep": {
+  "what": "the chance that a draft of --adaptive-draft is kept when the ones before it are (kKeep, kEntropyFloor)",
+  "how": "the drafter's blocks of 7 and 15 drafts at every position of recorded texts; logistic regression over the drafts that a round reaches, on the rounds that the rule itself plays from eight starts of every text (three passes); a rule is judged by replaying it over the positions with measured round times, on the set it was not fitted on",
+  "sets": {
+   "A": "agentic turns at T 1 (45 requests) and T 0 (9), prose at T 0 (8)",
+   "B": "other agentic turns, code, Italian and English prose at T 1 (21 requests) and T 0 (16)"
+  },
+  "round_ms": "context 8192: draft 2.35 (7) and 2.99 (15); verification 11.27, 11.79, 12.13, 14.13, 15.97 at 4, 6, 8, 12, 16 columns",
+  "constants_order": "bias, log_product, log_entropy, log_accepted",
+  "constants": {
+   "fitted on A": [-0.603, 0.325, -0.894, 0.695],
+   "fitted on B": [-0.473, 0.316, -0.89, 0.648],
+   "fitted on both (kKeep)": [-0.558, 0.318, -0.893, 0.683]
+  },
+  "tokens_per_second_against_the_draws_leads": {
+   "A with the constants of B": {
+    "T 1": "+1.32 %",
+    "T 0": "+1.89 %"
+   },
+   "B with the constants of A": {
+    "T 1": "+0.73 %",
+    "T 0": "+0.97 %"
+   },
+   "knowing the accepted drafts beforehand": "+4.5 to +5.5 %"
+  }
+ },
  "choices": {
   "kPriorMean": "about the mean over all texts (2.65), rounded down: a request starts with rounds at every context of the table (they pay from 0.5 to 0.6 drafts)",
   "kProbeRounds": "measured with one K/V read per column: the first session restarted nothing and gave a probe the weight 0.5: at 523k prose (1.86 accepted, rounds pay from 2.27) lucky probes brought 28 rounds back among 175 ordinary steps, 0.955 times --spec off; a probe that restarts the running mean from the mean held as 3 rounds limits that to the few rounds the next acceptances take to pull the mean down",

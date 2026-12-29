@@ -5,9 +5,10 @@
 // loads when K % 8 == 0 and the operands are aligned, scalar otherwise), FP32 accumulation, one
 // BF16 rounding of the output. No workspace; safe under CUDA graph capture and at tp 2 (each rank
 // calls it on its own stream).
-//   T <= 16: GEMV, a warp (or 8 warps for short N) per output row, 8 tokens per grid row; at
-//            T <= 2 for 512 <= N < 4096 and K <= 4096 (e.g. Mistral 5 Nano's [3072,768] and
-//            [768,3072]) the register-staged variant with the same bits, launched dependent.
+//   T <= 16: GEMV, a warp (or 8 warps for short N) per output row, 8 tokens per grid row; for
+//            512 <= N < 4096 (e.g. Mistral 5 Nano's [3072,768] and [768,3072]) the register-staged
+//            variant with the same bits, launched dependent: every T up to K = 768, T <= 4 up to
+//            K = 2048, T <= 2 up to K = 4096.
 //   T  > 16: 64x64 tiled WMMA (bf16 16x16x16, FP32 accumulators), zero-filled edges.
 #include "core/device.h"
 #include "ops/common/pdl_launch.cuh"
@@ -24,6 +25,7 @@ namespace {
 
 constexpr int kGemvTokens = 8;  // tokens per GEMV grid row
 constexpr int kGemvMaxT   = 16; // larger T takes the tiled route
+constexpr int kRegRows    = 4;  // rows (warps) per block of the register-staged GEMV
 constexpr int kTileRows   = 64;
 constexpr int kTileTokens = 64;
 constexpr int kTileK      = 32;
@@ -119,33 +121,35 @@ __global__ void __launch_bounds__(256)
     }
 }
 
-// The arithmetic of bf16_generic_gemv_kernel<WarpsPerRow> on vectorized operands, with one real
-// warp per output row: per output, virtual warp s of the row sums its vectors
-// v = s * 32 + lane + 32 * WarpsPerRow * j in increasing j (8 products each, in order), then the
-// xor butterfly, lane 0's value; WarpsPerRow > 1 then adds the virtual warps' sums from 0.0F in
-// order s = 0..WarpsPerRow-1, an empty virtual warp contributing its +0.0F. The same bits as the
-// plain kernel, but every weight vector of the row is loaded at once, before the wait for the
-// previous kernel (launched dependent), instead of the plain kernel's 1..3 vectors per thread at
-// a time (K = 768 with 8 warps per row left 160 of 256 threads idle).
-template <int WarpsPerRow, int VecPerLane, int RowsPerBlock, int Tokens>
-__global__ void __launch_bounds__(RowsPerBlock * 32)
+// The arithmetic of bf16_generic_gemv_kernel<8> on vectorized operands, with one real warp per
+// output row: per output, virtual warp s of the row sums its vectors v = s * 32 + lane + 256 * j in
+// increasing j (8 products each, in order), then the xor butterfly, lane 0's value; the virtual
+// warps' sums are then added from 0.0F in order s = 0..7 (one without vectors would add +0.0F). The
+// same bits as the plain kernel, but every weight vector of the row is loaded at once, before the
+// wait for the previous kernel (launched dependent), instead of the plain kernel's 1..3 vectors per
+// thread at a time (K = 768 with 8 warps per row left 160 of 256 threads idle).
+// Spans: the 32-vector spans of a row (K / 256, rounded up). Tokens: columns per grid row, all of
+// them when Exact.
+template <int Spans, int Tokens, bool Exact>
+__global__ void __launch_bounds__(kRegRows * 32)
     bf16_generic_gemv_reg_kernel(const __nv_bfloat16* __restrict__ x,
                                  const __nv_bfloat16* __restrict__ w,
-                                 __nv_bfloat16* __restrict__ out, int n, int k) {
-    const int warp    = static_cast<int>(threadIdx.x) >> 5;
-    const int lane    = static_cast<int>(threadIdx.x) & 31;
-    const int row     = static_cast<int>(blockIdx.x) * RowsPerBlock + warp;
-    const int vectors = k / 8;
+                                 __nv_bfloat16* __restrict__ out, int n, int k, int tokens) {
+    constexpr int kVirtualWarps = 8;
+    constexpr int kFilledWarps  = Spans < kVirtualWarps ? Spans : kVirtualWarps;
+    const int warp              = static_cast<int>(threadIdx.x) >> 5;
+    const int lane              = static_cast<int>(threadIdx.x) & 31;
+    const int row               = static_cast<int>(blockIdx.x) * kRegRows + warp;
+    const int vectors           = k / 8;
+    const int t0                = Exact ? 0 : static_cast<int>(blockIdx.y) * Tokens;
+    const int count             = Exact ? Tokens : min(Tokens, tokens - t0);
     const auto* wr =
         reinterpret_cast<const uint4*>(w + static_cast<std::size_t>(min(row, n - 1)) * k);
-    uint4 wv[WarpsPerRow][VecPerLane];
+    uint4 wv[Spans];
 #pragma unroll
-    for (int s = 0; s < WarpsPerRow; ++s) {
-#pragma unroll
-        for (int j = 0; j < VecPerLane; ++j) {
-            const int v = s * 32 + lane + 32 * WarpsPerRow * j;
-            wv[s][j]    = row < n && v < vectors ? __ldg(wr + v) : make_uint4(0U, 0U, 0U, 0U);
-        }
+    for (int span = 0; span < Spans; ++span) {
+        const int v = span * 32 + lane;
+        wv[span]    = row < n && v < vectors ? __ldg(wr + v) : make_uint4(0U, 0U, 0U, 0U);
     }
     pdl_enter();
     if (row >= n) { return; }
@@ -154,24 +158,25 @@ __global__ void __launch_bounds__(RowsPerBlock * 32)
 #pragma unroll
     for (int t = 0; t < Tokens; ++t) total[t] = 0.0F;
 #pragma unroll
-    for (int s = 0; s < WarpsPerRow; ++s) {
+    for (int s = 0; s < kFilledWarps; ++s) {
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) acc[t] = 0.0F;
 #pragma unroll
-        for (int j = 0; j < VecPerLane; ++j) {
-            const int v = s * 32 + lane + 32 * WarpsPerRow * j;
+        for (int span = s; span < Spans; span += kVirtualWarps) {
+            const int v = span * 32 + lane;
             if (v < vectors) {
                 float wf[8];
-                unpack8(wv[s][j], wf);
+                unpack8(wv[span], wf);
 #pragma unroll
                 for (int t = 0; t < Tokens; ++t) {
-                    float xf[8];
-                    unpack8(
-                        __ldg(reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(t) * k) +
-                              v),
-                        xf);
+                    if (t < count) {
+                        const auto* xv = reinterpret_cast<const uint4*>(
+                            x + static_cast<std::size_t>(t0 + t) * k);
+                        float xf[8];
+                        unpack8(__ldg(xv + v), xf);
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) acc[t] = fmaf(wf[i], xf[i], acc[t]);
+                        for (int i = 0; i < 8; ++i) acc[t] = fmaf(wf[i], xf[i], acc[t]);
+                    }
                 }
             }
         }
@@ -180,14 +185,14 @@ __global__ void __launch_bounds__(RowsPerBlock * 32)
 #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1)
                 acc[t] += __shfl_xor_sync(0xFFFFFFFFU, acc[t], offset);
-            if constexpr (WarpsPerRow > 1) { total[t] += acc[t]; }
+            total[t] += acc[t];
         }
     }
     if (lane == 0) {
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
-            out[static_cast<std::size_t>(t) * n + row] =
-                __float2bfloat16(WarpsPerRow > 1 ? total[t] : acc[t]);
+            if (t < count)
+                out[static_cast<std::size_t>(t0 + t) * n + row] = __float2bfloat16(total[t]);
         }
     }
 }
@@ -273,6 +278,29 @@ __global__ void __launch_bounds__(128)
 
 bool aligned16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 0xFU) == 0; }
 
+// MaxTokens: the widest call of this row length, see launch_bf16_generic.
+template <int Spans, int MaxTokens>
+void launch_gemv_reg(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* out, int n,
+                     int k, int tokens, cudaStream_t stream) {
+    const auto launch = [&](auto kernel, int token_blocks = 1) {
+        launch_maybe_dependent(true,
+                               dim3(static_cast<unsigned>((n + kRegRows - 1) / kRegRows),
+                                    static_cast<unsigned>(token_blocks)),
+                               dim3(static_cast<unsigned>(kRegRows * 32)), 0, stream, kernel, x, w,
+                               out, n, k, tokens);
+    };
+    if (tokens == 1) { return launch(bf16_generic_gemv_reg_kernel<Spans, 1, true>); }
+    if (tokens == 2) { return launch(bf16_generic_gemv_reg_kernel<Spans, 2, true>); }
+    if constexpr (MaxTokens > 2) {
+        if (tokens == 3) { return launch(bf16_generic_gemv_reg_kernel<Spans, 3, true>); }
+        if (tokens == 4) { return launch(bf16_generic_gemv_reg_kernel<Spans, 4, true>); }
+    }
+    if constexpr (MaxTokens > 4) {
+        launch(bf16_generic_gemv_reg_kernel<Spans, kGemvTokens, false>,
+               (tokens + kGemvTokens - 1) / kGemvTokens);
+    }
+}
+
 } // namespace
 
 void launch_bf16_generic(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
@@ -288,28 +316,19 @@ void launch_bf16_generic(const Tensor& x, const Weight& w, Tensor& out, cudaStre
     if (tokens <= kGemvMaxT) {
         const unsigned token_blocks =
             static_cast<unsigned>((tokens + kGemvTokens - 1) / kGemvTokens);
-        const int vectors = k / 8;
-        const auto reg    = [&](auto kernel, int rows_per_block) {
-            launch_maybe_dependent(
-                true, dim3(static_cast<unsigned>((n + rows_per_block - 1) / rows_per_block)),
-                dim3(static_cast<unsigned>(rows_per_block * 32)), 0, stream, kernel, xp, wp, op, n,
-                k);
-        };
-        // Decode and one-draft verification widths of the short outputs where a row's vectors
-        // fit: the register-staged kernel (same bits as the plain one).
-        if (vectorized && n >= 512 && n < 4096 && tokens <= 2 && vectors <= 8 * 32 * 2) {
-            if (vectors <= 8 * 32) {
-                if (tokens == 1)
-                    reg(bf16_generic_gemv_reg_kernel<8, 1, 4, 1>, 4);
-                else
-                    reg(bf16_generic_gemv_reg_kernel<8, 1, 4, 2>, 4);
-            } else {
-                if (tokens == 1)
-                    reg(bf16_generic_gemv_reg_kernel<8, 2, 4, 1>, 4);
-                else
-                    reg(bf16_generic_gemv_reg_kernel<8, 2, 4, 2>, 4);
+        // The short outputs whose row fits in registers: same bits as the plain kernel, which reads
+        // the longer rows faster at the wider calls.
+        if (vectorized && n >= 512 && n < 4096) {
+            const int spans = (k / 8 + 31) / 32;
+            if (spans <= 3) {
+                return launch_gemv_reg<3, kGemvMaxT>(xp, wp, op, n, k, tokens, stream);
             }
-            return;
+            if (spans <= 8 && tokens <= 4) {
+                return launch_gemv_reg<8, 4>(xp, wp, op, n, k, tokens, stream);
+            }
+            if (spans <= 16 && tokens <= 2) {
+                return launch_gemv_reg<16, 2>(xp, wp, op, n, k, tokens, stream);
+            }
         }
         // Short outputs: 8 warps per row so that the grid still covers every SM.
         if (n < 4096) {

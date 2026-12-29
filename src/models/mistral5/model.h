@@ -5,6 +5,7 @@
 #include "models/mistral5/config.h"
 #include "models/mistral5/resources.h"
 #include "models/mistral5/weights.h"
+#include "ninfer/ops/moe_relu2.h"
 #include "ninfer/ops/weight_input.h"
 
 #include <array>
@@ -24,9 +25,19 @@ struct InstanceInfo {
 
 class LoadPlan;
 
+// NeuronMajor when the CPU computes the experts the device slots miss (LoadOptions::
+// offload_experts), RowMajor, the artifact's bytes, for every other reader of the banks: the
+// kernels that read them in place, the resident backend's copy to the GPUs, the forward drivers.
+[[nodiscard]] constexpr ops::Relu2DownLayout
+expert_down_layout(const LoadOptions& options) noexcept {
+    return options.offload_experts ? ops::Relu2DownLayout::NeuronMajor
+                                   : ops::Relu2DownLayout::RowMajor;
+}
+
 // Where one routed expert lives in its layer's MXFP4 banks: the parent, the expert's rows and the
 // byte ranges from the parent's first byte that hold its codes and its UE8M0 scales (2 spans per
-// bank). An expert slot is up codes, up scales, down codes, down scales copied in this order.
+// bank). An expert slot is up codes, up scales, down codes, down scales in this order, by rows
+// (the bytes of a bank's down spans follow Model::expert_down_layout).
 struct ExpertBankSpans {
     const WeightParent* parent = nullptr;
     std::uint64_t row_begin    = 0;
@@ -70,6 +81,11 @@ public:
     // Indexed by WeightId; entries not resident on `device` have an empty view.
     [[nodiscard]] std::span<const BoundWeight> weight_data(int device = 0) const {
         return bound_.at(checked_device(device));
+    }
+
+    // The order in which the host banks hold the experts' W2 planes: the one place that decides it.
+    [[nodiscard]] ops::Relu2DownLayout expert_down_layout() const noexcept {
+        return mistral5::expert_down_layout(options_);
     }
 
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }

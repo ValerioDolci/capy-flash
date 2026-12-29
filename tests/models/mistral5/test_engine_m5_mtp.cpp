@@ -21,6 +21,14 @@
 //   4. a chat template file is refused before the artifact loads.
 //   5. at tp 2 a prompt makes no direct copy between the GPUs with the K/V in RAM, whose elastic
 //      expert slots a peer cannot address, nor on a pair without peer access.
+//   6. prompt lookup: over a text that repeats, rounds of one row keep more drafts than a window of
+//      8 columns holds (the windows of 16 and 32), and the tokens are those of the MTP run. Without
+//      the validation hooks, which turn the lookup off; the repeated text leaves no near tie for
+//      the expert residency to decide. Only on a model that goes on with the text, as the released
+//      one does and a synthetic one does not.
+//   7. the output head's screen: a run at temperature 1 has the tokens of the same run with a round
+//      log, whose rounds compute every logit. At temperature 0 this is 1: its controls compute
+//      every logit, the MTP run those that can win.
 //
 // Usage: ninfer_mistral5_mtp_engine_test [--artifact ART] [--tp 1|2] [--kv-ram 0|1]
 // (--kv-ram 1: the K/V in RAM, EngineOptions::kv_ram_active).
@@ -30,7 +38,9 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -284,6 +294,77 @@ void chat_template_refused(const char* artifact) {
           "a chat template file is refused at startup");
 }
 
+void lookup_windows(const char* artifact) {
+    constexpr std::uint32_t kContext = 1024, kTokens = 200;
+    std::vector<ninfer::TokenId> ids = prompt(0, 1);
+    for (int copy = 0; copy < 6; ++copy) {
+        const std::vector<ninfer::TokenId> line = prompt(1, 40);
+        ids.insert(ids.end(), line.begin(), line.end());
+    }
+    const auto run = [&](bool lookup) {
+        ninfer::EngineOptions o     = options(artifact, 1, false);
+        o.max_context               = kContext;
+        o.kv_capacity               = ninfer::KvCapacityPolicy::explicit_capacity(kContext);
+        o.validation                = {};
+        o.speculative.prompt_lookup = lookup;
+        ninfer::Engine engine(o);
+        ninfer::GenerationObservationOptions observation;
+        observation.accepted_length_steps = kTokens;
+        return engine
+            .submit(engine.prepare_tokens(ids, false), greedy(kTokens),
+                    ninfer::OutputConsumerMode::Aggregate, observation)
+            .wait();
+    };
+    std::printf("prompt lookup, tp %d:\n", g_tp);
+    const ninfer::GenerationResult mtp = run(false);
+    print("MTP", mtp);
+    std::size_t repeated = 0;
+    while (repeated < mtp.generated_token_ids.size() &&
+           mtp.generated_token_ids[repeated] == kIds[1 + repeated % 40]) {
+        ++repeated;
+    }
+    if (repeated != kTokens) {
+        std::printf("  skipped: this model does not go on with the text (%zu tokens of it)\n",
+                    repeated);
+        return;
+    }
+    const ninfer::GenerationResult lookup = run(true);
+    print("lookup", lookup);
+    int kept = 0;
+    for (const std::uint8_t n : lookup.speculative.accepted_lengths) {
+        if (n != ninfer::kSpeculativeFallbackStep) { kept = std::max(kept, static_cast<int>(n)); }
+    }
+    check(kept > 15, "prompt lookup: a window of 32 columns keeps its drafts (" +
+                         std::to_string(kept) + " in one round)");
+    check(lookup.generated_token_ids == mtp.generated_token_ids,
+          "prompt lookup: the tokens equal the MTP run's");
+}
+
+void sampled_tokens(const char* artifact) {
+    const auto run = [&](bool every_logit) {
+        const std::string log    = scratch_path("ninfer_m5_rounds_") + ".txt";
+        ninfer::EngineOptions o  = options(artifact, 1, false);
+        ninfer::RequestOptions r = greedy(2 * kOutput);
+        if (every_logit) { o.validation.round_log = log; }
+        r.execution.sampling.temperature = 1.0F;
+        r.execution.sampling.seed        = 7;
+        ninfer::GenerationResult result;
+        {
+            ninfer::Engine engine(o);
+            result = engine.generate(engine.prepare_tokens(prompt(0, 33), false), r);
+        }
+        std::filesystem::remove(log);
+        return result;
+    };
+    const ninfer::GenerationResult screened = run(false), whole = run(true);
+    std::printf("sampling, tp %d:\n", g_tp);
+    print("screened head", screened);
+    print("whole head", whole);
+    check(screened.generated_token_ids.size() == 2 * kOutput, "sampling: full budget");
+    check(screened.generated_token_ids == whole.generated_token_ids,
+          "sampling: the screened head's tokens equal the whole head's");
+}
+
 void prompt_copies(const char* artifact) {
     if (g_tp != 2) { return; }
     int forward = 0, reverse = 0;
@@ -343,6 +424,8 @@ int main(int argc, char** argv) {
         exactness(artifact);
         cancelled_row(artifact);
         continuation(artifact);
+        lookup_windows(artifact);
+        sampled_tokens(artifact);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

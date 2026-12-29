@@ -26,11 +26,14 @@
 #include "ops/host_moe/host_moe_executor.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <immintrin.h>
 #include <map>
 #include <random>
+#include <sched.h>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -598,6 +601,70 @@ void test_hybrid_members() {
     expect(!hybrid_members(std::vector<int>{}, big), "hybrid: no members");
 }
 
+void test_pool_startup() {
+    const auto cpus = spread_cpus(3);
+    auto bad        = cpus;
+    bad.back()      = CPU_SETSIZE; // the first worker has already started
+    bool caught     = false;
+    try {
+        HostCpuPool pool(bad);
+    } catch (const std::runtime_error&) { caught = true; }
+    expect(caught, "worker affinity failure reaches the pool constructor's caller");
+
+    HostCpuPool pool(cpus);
+    std::vector<int> observed(cpus.size(), -1);
+    pool.run([](void* context,
+                std::int32_t member) { static_cast<int*>(context)[member] = sched_getcpu(); },
+             observed.data());
+    expect(observed == cpus, "a fresh pool runs each member on its assigned CPU after failure");
+}
+
+// run_claimed() with three workers on one cpu, so that two of them are always off it: a call runs
+// each of its items once, before it returns, and a worker that gets the cpu back between two calls
+// leaves the finished one alone. run() still waits for every member.
+void test_pool_run_claimed() {
+    struct Call {
+        std::atomic<int> next{0}, done{0}, late{0}, members{0};
+        std::atomic<bool> over{false};
+    };
+
+    constexpr int kCalls = 20000, kItems = 16;
+    const auto cpus = spread_cpus(2);
+    HostCpuPool pool(std::vector<int>{cpus[0], cpus[1], cpus[1], cpus[1]});
+    std::vector<Call> calls(kCalls); // each lives past its end, for a worker that comes late
+    int finished = 0, late = 0, shared = 0, full = 0;
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+        Call& call = calls[i];
+        pool.run_claimed(
+            [](void* context, std::int32_t) {
+                Call& c = *static_cast<Call*>(context);
+                c.late += c.over;
+                ++c.members;
+                while (c.next.fetch_add(1) < kItems) {
+                    for (int k = 0; k < 20; ++k) { _mm_pause(); }
+                    ++c.done;
+                }
+            },
+            &call);
+        finished += call.done == kItems;
+        call.over = true;
+        shared += call.members > 1;
+        for (int k = 0; k < 100; ++k) { _mm_pause(); }
+        if (i % 1000 == 0) {
+            std::atomic<int> members{0};
+            pool.run(
+                [](void* context, std::int32_t) { ++*static_cast<std::atomic<int>*>(context); },
+                &members);
+            full += members == pool.size();
+        }
+    }
+    for (const Call& call : calls) { late += call.late; }
+    expect(finished == kCalls, "run_claimed: every item is done when the call returns");
+    expect(late == 0, "run_claimed: no member starts a call that returned");
+    expect(shared > 0, "run_claimed: the workers share the calls they are in time for");
+    expect(full == kCalls / 1000, "run after run_claimed: every member runs the body");
+}
+
 // The pool's cpus once NINFER_HOST_MOE_CPUS is applied, which is the list the hybrid check of the
 // chunk-sized gate/up items must see: an explicit list of P-cores only is not a hybrid pool.
 void test_pool_cpus_env() {
@@ -653,6 +720,8 @@ int main() {
     test_big_core_members();
     test_hybrid_members();
     test_pool_cpus_env();
+    test_pool_startup();
+    test_pool_run_claimed();
     test_dots(rng);
     test_layer(rng, 16, 2560, 640, true); // Flash-Next expert shape
     test_layer(rng, 5, 256, 128, false);  // small shape: one row tile, odd expert count

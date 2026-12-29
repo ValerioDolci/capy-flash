@@ -31,14 +31,15 @@ inline constexpr std::int32_t kMoeSigmoidRouteMaxTopK    = 64;
  *   weights[:,t] = 0, which moe_bank_capped_swiglu skips. Without `valid_columns` every column
  *   routes.
  *
- * Logical shapes: x BF16 [H,T]; router FP32 [H,E] (ne order: E rows of H, row e = expert e, the
- *   nn.Linear [E,H] weight as stored); bias FP32 [E]; ids I32 [k,T] (global expert ids in
- *   [0,E)); weights FP32 [k,T]; valid_columns null or I32 [B] (device).
+ * Logical shapes: x BF16 [H,T]; router FP32 or BF16 [H,E] (ne order: E rows of H, row e =
+ *   expert e, the nn.Linear [E,H] weight as stored); bias FP32 [E]; ids I32 [k,T] (global expert
+ *   ids in [0,E)); weights FP32 [k,T]; valid_columns null or I32 [B] (device).
  * Supported domain: H >= 1, T >= 1, 1 <= E <= kMoeSigmoidRouteMaxExperts,
  *   1 <= k <= min(E, kMoeSigmoidRouteMaxTopK); finite route_scale; contiguous tensors; finite
  *   inputs.
- * Numeric: FP32 dot products over the represented BF16 input and FP32 router (no rounding of the
- *   logits to BF16); FP32 sigmoid, key, sum and weights. The k ids of a column are distinct. A
+ * Numeric: FP32 dot products over the represented BF16 input and router (no rounding of the
+ *   logits to BF16); a BF16 router gives the bits of its FP32 copy. FP32 sigmoid, key, sum and
+ *   weights. The k ids of a column are distinct. A
  *   column's outputs depend only on that column's input, the router and the bias (not on T, on
  *   the column's position or on the device instance): two calls with the same values on two
  *   devices of the same architecture give the same bits, which is what keeps a router

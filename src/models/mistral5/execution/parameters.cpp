@@ -148,6 +148,7 @@ public:
         out.bank.down         = bank(w.experts, false, first, share);
         out.bank.first_expert = dimension(first);
         out.bank.experts      = dimension(share);
+        out.bank.down_layout  = model_.expert_down_layout();
         return out;
     }
 

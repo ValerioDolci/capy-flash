@@ -13,6 +13,8 @@
 // order of the other routes (larger key first, lower id on an exact tie); the weights as there.
 #include "ops/moe_sigmoid_route/wide.h"
 
+#include "ops/moe_sigmoid_route/router_value.cuh"
+
 #include "core/device.h"
 #include "ninfer/ops/moe_sigmoid_route.h"
 #include "ops/common/memory.cuh"
@@ -38,7 +40,7 @@ constexpr int kLaneColumns = 16;
 constexpr int kLaneValues  = kLaneExperts * kLaneColumns;
 constexpr int kMaxExperts  = 512;
 constexpr int kMaxTopK     = 32;                    // one kept expert per lane
-constexpr int kStageW      = kPassExperts * kChunk; // floats: [expert][h]
+constexpr int kStageW      = kPassExperts * kChunk; // router values: [expert][h]
 constexpr int kRawRow      = kChunk * 2 + 32;       // bytes of a column's h in a raw input stage
 constexpr int kStageRaw    = kColumns * kRawRow;    // bytes: [column][h] as in x
 constexpr int kPairRow     = kChunk + 4;            // words of a column pair's h
@@ -46,18 +48,21 @@ constexpr int kStagePair   = (kColumns / 2) * kPairRow; // words: [column pair][
 constexpr int kPassRow     = kPassExperts + 1;          // floats of a column's logits in a pass
 
 static_assert(kPassExperts == 4 * kLaneExperts && kColumns == 2 * kLaneColumns);
-static_assert(kPassExperts * (kChunk / 4) == 2 * kThreads); // two router copies per thread
-static_assert(kColumns * (kChunk / 8) == kThreads);         // one input copy per thread
-static_assert((kColumns / 2) * (kChunk / 4) == kThreads);   // four interleaved h per thread
+static_assert(kPassExperts * (kChunk / 8) == kThreads);   // 8 router values per thread
+static_assert(kColumns * (kChunk / 8) == kThreads);       // one input copy per thread
+static_assert((kColumns / 2) * (kChunk / 4) == kThreads); // four interleaved h per thread
 static_assert(kRawRow % 16 == 0 && kPairRow % 4 == 0);
 
 // Dynamic shared memory: router stages, raw input stages, two interleaved input buffers, a pass's
 // logits [kColumns][kPassRow], and the kept experts' keys, ids and scores [kColumns][kMaxTopK].
-constexpr std::size_t kStagesBytes = static_cast<std::size_t>(kStages) * (kStageW * 4 + kStageRaw);
-constexpr std::size_t kPairsBytes  = 2 * static_cast<std::size_t>(kStagePair) * 4;
-constexpr std::size_t kPassBytes   = static_cast<std::size_t>(kColumns) * kPassRow * 4;
-constexpr std::size_t kKeptBytes   = 3 * static_cast<std::size_t>(kColumns) * kMaxTopK * 4;
-constexpr std::size_t kSharedBytes = kStagesBytes + kPairsBytes + kPassBytes + kKeptBytes;
+template <class Router>
+constexpr std::size_t kStagesBytes =
+    static_cast<std::size_t>(kStages) * (kStageW * sizeof(Router) + kStageRaw);
+constexpr std::size_t kPairsBytes = 2 * static_cast<std::size_t>(kStagePair) * 4;
+constexpr std::size_t kPassBytes  = static_cast<std::size_t>(kColumns) * kPassRow * 4;
+constexpr std::size_t kKeptBytes  = 3 * static_cast<std::size_t>(kColumns) * kMaxTopK * 4;
+template <class Router>
+constexpr std::size_t kSharedBytes = kStagesBytes<Router> + kPairsBytes + kPassBytes + kKeptBytes;
 
 // (key, id) order of the selection: larger key first, lower id on an exact tie. id < 0 = empty.
 __device__ __forceinline__ bool better(float key, int id, float best_key, int best_id) {
@@ -139,17 +144,22 @@ __device__ __forceinline__ void merge_pass(const Kept& kept_list, const float* p
     __syncwarp();
 }
 
-__global__ void __launch_bounds__(kThreads, 1) moe_sigmoid_route_wide_kernel(
-    const __nv_bfloat16* __restrict__ x, const float* __restrict__ router,
-    const float* __restrict__ bias, std::int32_t hidden, std::int32_t experts, std::int32_t top_k,
-    float route_scale, std::int32_t* __restrict__ ids, float* __restrict__ weights,
-    const std::int32_t* __restrict__ valid_columns, std::int32_t lane_width, std::int32_t columns) {
+template <class Router>
+__global__ void __launch_bounds__(kThreads, 1)
+    moe_sigmoid_route_wide_kernel(const __nv_bfloat16* __restrict__ x,
+                                  const Router* __restrict__ router, const float* __restrict__ bias,
+                                  std::int32_t hidden, std::int32_t experts, std::int32_t top_k,
+                                  float route_scale, std::int32_t* __restrict__ ids,
+                                  float* __restrict__ weights,
+                                  const std::int32_t* __restrict__ valid_columns,
+                                  std::int32_t lane_width, std::int32_t columns) {
     extern __shared__ __align__(16) unsigned char wide_shared[];
-    auto* stage_w     = reinterpret_cast<float*>(wide_shared); // [kStages][E'][h]
-    auto* stage_raw   = wide_shared + kStages * kStageW * 4;   // [kStages][t][h]
-    auto* pairs       = reinterpret_cast<std::uint32_t*>(wide_shared + kStagesBytes); // [2][t/2][h]
-    auto* pass_logits = reinterpret_cast<float*>(wide_shared + kStagesBytes + kPairsBytes);
-    auto* kept_base   = wide_shared + kStagesBytes + kPairsBytes + kPassBytes;
+    auto* stage_w     = reinterpret_cast<Router*>(wide_shared);           // [kStages][E'][h]
+    auto* stage_raw   = wide_shared + kStages * kStageW * sizeof(Router); // [kStages][t][h]
+    auto* after       = wide_shared + kStagesBytes<Router>;
+    auto* pairs       = reinterpret_cast<std::uint32_t*>(after); // [2][t/2][h]
+    auto* pass_logits = reinterpret_cast<float*>(after + kPairsBytes);
+    auto* kept_base   = after + kPairsBytes + kPassBytes;
     const Kept kept_list{reinterpret_cast<float*>(kept_base),
                          reinterpret_cast<int*>(kept_base + kColumns * kMaxTopK * 4),
                          reinterpret_cast<float*>(kept_base + 2 * kColumns * kMaxTopK * 4)};
@@ -169,9 +179,10 @@ __global__ void __launch_bounds__(kThreads, 1) moe_sigmoid_route_wide_kernel(
             routes |= 1U << i;
     }
 
-    // Router: every thread copies two 16-byte segments of one expert row per chunk.
+    // Router: every thread copies 8 values of one expert row per chunk, in 16-byte segments.
+    constexpr int kSegment = 16 / sizeof(Router);
     const int w_e = static_cast<int>(threadIdx.x) >> 3, w_seg = static_cast<int>(threadIdx.x) & 7;
-    const float* w_src = router + static_cast<std::int64_t>(w_e) * hidden + 4 * w_seg;
+    const Router* w_src = router + static_cast<std::int64_t>(w_e) * hidden + kSegment * w_seg;
     // Input: every thread copies 8 h of one column per chunk as in x (columns past the call read
     // as zero); one chunk ahead of the products, every thread interleaves 4 h of two columns, so
     // that word i of a column pair holds h i of the even column (low half) and of the odd one.
@@ -185,11 +196,13 @@ __global__ void __launch_bounds__(kThreads, 1) moe_sigmoid_route_wide_kernel(
     // The next chunk to copy, as (pass, h offset); advanced by every issue.
     int issue_pass = 0, issue_h = 0;
     const auto issue = [&](unsigned stage) {
-        const float* w =
+        const Router* w =
             w_src + static_cast<std::int64_t>(issue_pass) * kPassExperts * hidden + issue_h;
-        float* dst_w = stage_w + stage * kStageW + w_e * kChunk + 4 * w_seg;
-        cp_async<16, Cache::cg>(dst_w, w);
-        cp_async<16, Cache::cg>(dst_w + kChunk / 2, w + kChunk / 2);
+        Router* dst_w = stage_w + stage * kStageW + w_e * kChunk + kSegment * w_seg;
+#pragma unroll
+        for (int i = 0; i < kChunk; i += 8 * kSegment) {
+            cp_async<16, Cache::cg>(dst_w + i, w + i);
+        }
         cp_async_zfill<16, Cache::cg>(stage_raw + stage * kStageRaw + x_t * kRawRow + 16 * x_seg,
                                       x_src + issue_h, x_live ? 16 : 0);
         issue_h += kChunk;
@@ -247,13 +260,13 @@ __global__ void __launch_bounds__(kThreads, 1) moe_sigmoid_route_wide_kernel(
 
 #pragma unroll
         for (int step = 0; step < kChunk / 32; ++step) {
-            const float* ws =
+            const Router* ws =
                 stage_w + (q % kStages) * kStageW + kLaneExperts * we * kChunk + 32 * step + lane;
             const std::uint32_t* xs = pairs + (q & 1) * kStagePair +
                                       (kLaneColumns / 2) * wt * kPairRow + 32 * step + lane;
             float w[kLaneExperts];
 #pragma unroll
-            for (int j = 0; j < kLaneExperts; ++j) { w[j] = ws[j * kChunk]; }
+            for (int j = 0; j < kLaneExperts; ++j) { w[j] = router_value(ws[j * kChunk]); }
 #pragma unroll
             for (int c = 0; c < kLaneColumns / 2; ++c) {
                 const std::uint32_t u = xs[c * kPairRow];
@@ -321,6 +334,24 @@ __global__ void __launch_bounds__(kThreads, 1) moe_sigmoid_route_wide_kernel(
     }
 }
 
+template <class Router>
+void launch_wide(const Tensor& x, const Tensor& router, const Tensor& bias, std::int32_t top_k,
+                 float route_scale, Tensor& ids, Tensor& weights, const std::int32_t* valid_columns,
+                 std::int32_t lane_width, cudaStream_t stream) {
+    const std::int32_t hidden = x.ne[0], columns = x.ne[1], experts = router.ne[1];
+    static FuncAttrPerDevice attribute;
+    attribute.ensure(moe_sigmoid_route_wide_kernel<Router>,
+                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                     static_cast<int>(kSharedBytes<Router>));
+    const auto blocks = static_cast<unsigned>((columns + kColumns - 1) / kColumns);
+    moe_sigmoid_route_wide_kernel<Router><<<blocks, kThreads, kSharedBytes<Router>, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const Router*>(router.data),
+        static_cast<const float*>(bias.data), hidden, experts, top_k, route_scale,
+        static_cast<std::int32_t*>(ids.data), static_cast<float*>(weights.data), valid_columns,
+        lane_width, columns);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 bool aligned16(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16 == 0; }
 
 } // namespace
@@ -337,17 +368,9 @@ void moe_sigmoid_route_wide_launch(const Tensor& x, const Tensor& router, const 
                                    std::int32_t top_k, float route_scale, Tensor& ids,
                                    Tensor& weights, const std::int32_t* valid_columns,
                                    std::int32_t lane_width, cudaStream_t stream) {
-    const std::int32_t hidden = x.ne[0], columns = x.ne[1], experts = router.ne[1];
-    static FuncAttrPerDevice attribute;
-    attribute.ensure(moe_sigmoid_route_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                     static_cast<int>(kSharedBytes));
-    const auto blocks = static_cast<unsigned>((columns + kColumns - 1) / kColumns);
-    moe_sigmoid_route_wide_kernel<<<blocks, kThreads, kSharedBytes, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data), static_cast<const float*>(router.data),
-        static_cast<const float*>(bias.data), hidden, experts, top_k, route_scale,
-        static_cast<std::int32_t*>(ids.data), static_cast<float*>(weights.data), valid_columns,
-        lane_width, columns);
-    CUDA_CHECK(cudaGetLastError());
+    const auto launch =
+        router.dtype == DType::BF16 ? launch_wide<__nv_bfloat16> : launch_wide<float>;
+    launch(x, router, bias, top_k, route_scale, ids, weights, valid_columns, lane_width, stream);
 }
 
 } // namespace ninfer::ops::detail

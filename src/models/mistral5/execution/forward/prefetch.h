@@ -36,7 +36,8 @@ template <class Arena>
 std::size_t Forward<Arena>::append_mixer_input(int r, std::size_t b, std::size_t bytes,
                                                ExchangePrefetch& out) const {
     if (b >= config_.blocks.size()) {
-        return append_prefetch_prefix(parameters(r).text.output_head.weight, bytes, out);
+        // The head's screen reads the high plane first (ops::head_f32_screened).
+        return append_prefetch_codes(parameters(r).text.output_head.weight, bytes, out);
     }
     const BlockParameters& p = block(r, b);
     if (p.gdp) { return append_prefetch_prefix(p.gdp->input.weight, bytes, out); }

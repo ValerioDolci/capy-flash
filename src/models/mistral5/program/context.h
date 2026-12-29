@@ -117,6 +117,7 @@ struct TargetVerifyFrameView {
     Tensor licensed_tokens;
     Tensor licensed_counts;
     Tensor accepted_drafts;
+    DeviceSpan acceptance; // MtpDecodeState::acceptance
     Tensor selected_hidden;
     // Replay: when bound, copied over target_tokens before acceptance,
     // so the accepted count and the bonus token follow the reference continuation.
@@ -137,9 +138,9 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
                           ops::CausalAttentionExecutionEnvelope envelope);
 // Tensor-parallel width 2: both ranks verify their halves of the model, each with its own frame
 // view and ReplaySSM records. Acceptance (greedy, or sparse over `frame`'s proposal distribution)
-// runs on rank 0 alone over the gathered logits; its accepted-draft counts are copied to rank 1,
-// and both ranks select and publish their accepted hidden. `peer.replay_records` are rank 1's;
-// `peer` carries no proposal distribution.
+// runs on rank 0 alone over the gathered logits; rank 1 copies its results (the frames'
+// `acceptance`), and both ranks select and publish their accepted hidden. `peer.replay_records` are
+// rank 1's; `peer` carries no proposal distribution.
 void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
                           TextContext& card, TargetVerifyFrameView frame,
                           TargetVerifyFrameView peer, Tensor& peer_continuation_hidden_store,

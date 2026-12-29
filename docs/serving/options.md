@@ -57,7 +57,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--rope-yarn-factor F` | YaRN RoPE context extension, `[1,4]`: raises the accepted `max-context` ceiling to native × F (native stays 262,144) and rotates as Hugging Face's `rope_type: "yarn"` does (the same inverse frequencies, cos and sin multiplied by 0.1 ln F + 1). It covers every text RoPE on every GPU: attention at one and two GPUs, text after an image (MRoPE), the Flash-Next QSA indexer and the MTP layer; the Vision tower and the DFlash2 drafter keep their RoPE. `1` installs nothing and leaves greedy output byte-identical; above 1 it costs perplexity and is experimental: its quality past the native window is not measured. Opt-in, ported from @splickz's work ([#28](https://github.com/ValerioDolci/capy-flash/issues/28), [PR #29](https://github.com/ValerioDolci/capy-flash/pull/29)) | `1.0` |
 | `--rope-original-max-position N` | the native window YaRN scales from (Hugging Face `original_max_position_embeddings`), used only when `--rope-yarn-factor` > 1 | `262144` |
 | `--lm-head-draft` | optimized proposal head | off |
-| `--prompt-lookup` | with `--spec mtp`: prompt lookup ([below](#prompt-lookup)). A one-request round may verify up to 8 tokens copied from an earlier repeat of the request's own text instead of the MTP's drafts | off |
+| `--prompt-lookup` | with `--spec mtp`: prompt lookup ([below](#prompt-lookup)). A one-request round may verify up to 8 tokens (NemoChonk Nano with `--max-concurrency 1`: up to 32) copied from an earlier repeat of the request's own text instead of the MTP's drafts | off |
 | `--adaptive-draft N` | with `--spec mtp` or `--spec dflash2`, or `auto` on Muse Glimmer: adaptive draft window ([below](#adaptive-draft-window)). MTP: the MTP drafts up to N (1..7) tokens and a one-request round verifies the window its drafts' probabilities and the measured round costs favour. DFlash2: a one-request round drafts and verifies up to N (1..15) tokens, as many as the row's recent acceptance (on Muse Glimmer also the drafts' scores) and the measured round costs favour. `--draft-tokens` stays the window of the other rounds | off |
 | `--round-columns N` | with `--spec mtp`: column budget of a round of several requests (1..64). When `--draft-tokens` + 1 columns each would pass N, every request in the round verifies the widest window that fits (N / requests columns, never below one draft) and the MTP drafts only what that window verifies; one-request rounds are unchanged. Each narrower width has CUDA Graphs of its own for the batch sizes that use it (more startup time and graph memory). A narrower window is a different verifier batch, so greedy text can differ from a run without it. `--profile 35b-a3b` sets 8 | `0` (off) |
 | `--loopcd off\|hidden\|logits\|adaptive` | Inkling 2 only ([LoopCD](capy-flash.md#on-inkling-2-mini)): contrastive decoding against the state after an earlier pass of the looped core. `adaptive` (the recommended mode): a second coda (its own K/V) and head read the state after pass B, and the soft-capped logits become c + W (1 - (p1 - p2)) (c - c_B), with p1, p2 each step's two largest probabilities, for greedy, sampling and the drafter's verification; it costs 6 visits of 48, a second output head and the K/V of one more global layer. For experiments only, not validated: `logits` (the same with a fixed W) and `hidden` (before the coda, the last pass's output and core block states s become s + W (s - s_B)) | off |
@@ -465,7 +465,9 @@ Serve emits one warning with only the failure classification, never the generate
 tokens that followed the longest earlier occurrence of the request's current suffix (prompt and
 output so far, matches of 3 to 64 tokens). When the output quotes its input (edits, rewrites,
 code returned with changes), that continuation is usually exact and one wider verify window
-accepts more tokens than the MTP's own drafts.
+accepts more tokens than the MTP's own drafts. While the output follows one source the drafter reads
+on from there without a new search, and a source that ends where the text ends (a line repeated over
+and over) goes on periodically.
 
 A per-process policy decides each round whether to verify the MTP's window (`--draft-tokens` + 1
 columns) or a lookup window of one or two columns more, or of 8 columns. It compares expected
@@ -475,12 +477,21 @@ decayed), each at the measured round time of that width. A lookup window is take
 beats the MTP's by 3 %, and only when the lookup's first token agrees with the MTP's first draft.
 Rounds of two requests at once and constrained (structured output) rounds always verify the MTP's
 window. The suffix drafter and the policy are ported from
-[Strata](https://github.com/Niko1221/Strata) (MIT License).
+[Strata](https://github.com/Niko1221/Strata) (MIT License), with later parts after
+[Basalt](https://github.com/jesdga95/basalt) (MIT License).
 
 Verification keeps the method: every committed token is the target model's own. A wider window
 is a different verifier batch, so the rounding, and with it greedy text, can differ from a run
 without `--prompt-lookup`; the windows follow measured round times, so two runs can differ too.
 The lookup widths have their own one-request CUDA Graphs (more startup time and graph memory).
+
+On NemoChonk Nano with `--max-concurrency 1` the lookup windows go on to 16 and 32 columns:
+
+- A copy starts at 8 columns; the window doubles after a window that was kept whole and falls back to
+  8 after one that broke in its first half, so new text that only looks like a repeat stays cheap.
+- A second source of drafts continues tables, JSON and CSV whose rows repeat but for numbers that
+  count on (an index, an ID, a date): it writes the next row with each number moved by its last step.
+  The policy learns its acceptance apart from the copies'.
 
 ## Adaptive draft window
 

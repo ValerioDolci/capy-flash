@@ -731,6 +731,19 @@ Frontend::script_token_mask(std::span<const MaskedScript> scripts) const {
         });
 }
 
+::ninfer::spec::NumberTokens Frontend::number_tokens() const {
+    if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
+    const fi::Tokenizer& tokenizer = *impl_->tokenizer;
+    ::ninfer::spec::NumberTokens numbers(tokenizer.vocab_size());
+    for (std::size_t id = 0; id < tokenizer.vocab_size(); ++id) {
+        const auto token = static_cast<int>(id);
+        if (!tokenizer.is_valid_token(token)) { continue; }
+        const text::DecodedTokenView decoded = tokenizer.decoded_token(token);
+        if (!decoded.special) { numbers.add(token, decoded.bytes); }
+    }
+    return numbers;
+}
+
 MediaCacheSummary Frontend::media_cache_summary() const {
     return impl_->media_cache ? vision::media_cache_summary(impl_->media_cache->stats())
                               : MediaCacheSummary{};

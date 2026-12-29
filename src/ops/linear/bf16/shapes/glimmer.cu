@@ -1,5 +1,5 @@
+#include "ops/linear/bf16/bf16_launch.cuh"
 #include "ops/linear/bf16/bf16_shapes.h"
-#include "ops/linear/bf16/bf16_template_launch.cuh"
 
 namespace ninfer::ops::detail {
 // Muse Glimmer's image tower, projections with a fused bias at an image's patch widths (hundreds to
@@ -36,5 +36,20 @@ Bf16BiasLaunch select_bf16_glimmer_vision_bias(std::int32_t tokens) {
     if (tokens <= kGenericMaxTokens) return launch_bf16_generic_bias;
     if (tokens >= kWideTileMinTokens) return launch_tma_bias<TmaR128T128K64S2>;
     return launch_tma_bias<TmaR64T128K64S2>;
+}
+
+// The coefficients of the drafter's convolutions, [1664, 6656] at the width of its blocks: tensor
+// cores over slices of K, tiles of 16 rows and every column of the call, so that a weight is read
+// once (the generic route reads it once per 8 columns). A column has the same bits at every width
+// up to 16, which are not the generic route's.
+template <int Tokens>
+using DraftConv =
+    Bf16ScheduleInstance<Bf16A16SlicedKMmaSchedule<16, Tokens, 8, 64, 2, Cache::cg, Cache::cg, 2>,
+                         6656>;
+
+Bf16Launch select_bf16_glimmer_draft_conv(std::int32_t tokens) {
+    if (tokens <= 8) return launch_bf16_sliced_k_mma<DraftConv<8>>;
+    if (tokens <= 16) return launch_bf16_sliced_k_mma<DraftConv<16>>;
+    return launch_bf16_generic;
 }
 } // namespace ninfer::ops::detail

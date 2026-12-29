@@ -54,13 +54,13 @@ enum class CandidateDraw : std::uint8_t {
  * in FP32. The selected global id is written to drafts[i,b] and becomes the next predecessor. The
  * Op ignores all other SamplingConfig fields and never updates token_counts.
  *
- * drafts is contiguous I32 [K,B] and proposal_q is contiguous FP32 [16,K,B]. `leads`, with
- * CandidateDraw::SharedGumbel only, is contiguous FP32 [K,B]: by how much the selected candidate's
- * score exceeds the best of the other 15, the score being edge[c] at temperature<=0 and
- * edge[c]/temperature + gumbel_noise(..) otherwise (0 on a tie), up to FP32 rounding. All outputs
- * are completely overwritten. Inputs, outputs, codebooks, and the config array must be pairwise
- * non-overlapping. The Op has no persistent state or internal allocation. Caller workspace is
- * transient and must not overlap any input or output.
+ * drafts is contiguous I32 [K,B] and proposal_q is contiguous FP32 [16,K,B]. `confidence`, with
+ * CandidateDraw::SharedGumbel only, is contiguous FP32 [2,K,B]: with p the softmax of
+ * edge/temperature (of edge at temperature<=0), the natural logarithm of the selected candidate's p
+ * and the entropy -sum_c p[c] ln p[c], up to FP32 rounding. All outputs are completely overwritten.
+ * Inputs, outputs, codebooks, and the config array must be pairwise non-overlapping. The Op has no
+ * persistent state or internal allocation. Caller workspace is transient and must not overlap any
+ * input or output.
  */
 void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
                              const Tensor& projected_hidden, const Tensor& anchors,
@@ -68,6 +68,6 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
                              cudaStream_t stream, CandidateDraw draw = CandidateDraw::Categorical,
-                             Tensor* leads = nullptr);
+                             Tensor* confidence = nullptr);
 
 } // namespace ninfer::ops

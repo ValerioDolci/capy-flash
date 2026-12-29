@@ -3,7 +3,9 @@
 // Programmatic dependent launch (core/pdl.cuh) for kernels at decode and verification widths: the
 // kernel may start while the kernel before it on the stream finishes. A kernel launched so calls
 // pdl_enter() on every path before its first access to data an earlier kernel of the stream wrote
-// (or will read): only constant data (weights) may be read before it.
+// (or will read): only constant data (weights) may be read before it. ops::linear_beside is the
+// exception, it lets the next kernel launch before its own wait: the kernel after it may read
+// nothing before pdl_enter() that any kernel of the stream writes.
 
 #include "core/device.h"
 #include "core/pdl.cuh"

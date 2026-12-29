@@ -17,15 +17,16 @@ ninfer_add_test(ninfer_glimmer_dflash2_shard_test
 # and at K = 3 eagerly, on the synthetic artifact (its random drafter proposes and the rounds
 # verify, whatever it accepts) and on the real one, at tp 2: the two-device shapes give a round's
 # columns the bits of decode steps, the one-device NVFP4 shapes do not. The sampled test draws at
-# temperature 1 with the drafts drawn by the text's noise or by argmax. Without the artifacts they
-# skip (77).
+# temperature 1 with the drafts drawn by the text's noise or by argmax. The drafter reads the output
+# head through its screen, and all of it in the eager test and in the decode graph tests below.
+# Without the artifacts they skip (77).
 ninfer_add_test(ninfer_glimmer_spec_round_tp2_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_spec_round.cpp"
   LIBRARIES ninfer_engine ninfer_model_runtime
   ARGS ${glimmer_synth_args} --tp 2 --max-new 48 --draft-tokens 1,3,7,15)
 add_test(NAME ninfer_glimmer_spec_round_eager_tp2_test
   COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_synth_args} --tp 2 --max-new 48
-  --draft-tokens 3 --eager)
+  --draft-tokens 3 --eager --whole-head)
 add_test(NAME ninfer_glimmer_spec_round_tp2_real_test
   COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_real_args} --tp 2 --max-new 64
   --draft-tokens 3,7,15)

@@ -168,32 +168,22 @@ ProgramImpl::ProgramImpl(const execution::ProgramParameters& parameters_in,
         (plan.inputs.prompt_lookup || plan.inputs.adaptive_window)) {
         // The draft policy's windows, each a one-row graph family beside the MTP's own
         // (mtp_base_width, every batch size).
-        //  - Prompt lookup (--prompt-lookup), as Strata's default serve: windows of one and two
-        //    columns more than the MTP's and the widest window (Strata: --spec + 1, + 2 and
-        //    --lookup-max-t). A lookup shorter than the MTP's drafts runs in the MTP's own graph.
+        //  - Prompt lookup (--prompt-lookup): windows of one and two columns more than the MTP's
+        //    (as Strata's default serve), then 8, 16 and 32 up to the widest window (as Basalt's
+        //    lookup). A lookup shorter than the MTP's drafts runs in the MTP's own graph.
         //  - Adaptive window (--adaptive-draft N): every window of 2..N + 1 columns, from the
         //    drafts' stated probabilities, and a lookup window may be any of them too.
         lookup_enabled            = plan.inputs.prompt_lookup;
         adaptive_enabled          = plan.inputs.adaptive_window;
         const std::uint32_t t_mtp = mtp_base_width;
         const std::uint32_t t_max = draft_window + 1U;
-        if (adaptive_enabled) {
-            // The more drafts at the base window and every wider one (mtp_wide_graphs). The window
-            // never narrows below the base one: on Flash-Next a column less saves about 1 ms of a
-            // 12 ms round and the families for narrow windows cost expert slots.
-            for (std::uint32_t w = t_mtp; w <= std::min(mtp_drafts + 1U, t_max); ++w) {
-                lookup_widths |= 1U << w;
-            }
-        }
-        if (lookup_enabled) {
-            for (const std::uint32_t w : {t_mtp + 1U, t_mtp + 2U, t_max}) {
-                if (w > t_mtp && w <= t_max) { lookup_widths |= 1U << w; }
-            }
-        }
+        lookup_widths =
+            draft_policy_widths(adaptive_enabled, lookup_enabled, t_mtp, mtp_drafts + 1U, t_max);
         lookup_policy.emplace(static_cast<int>(t_max));
-        lookup_policy->set_sizes(lookup_widths | (1U << t_mtp));
+        lookup_policy->set_sizes(lookup_widths | (std::uint64_t{1} << t_mtp));
         // A size's first round captures its graph, and a slow round is not its cost.
         lookup_policy->set_robust(true);
+        lookup_policy->set_stepwise_copies(true);
         // Adaptive window: drafting more is priced on its own (DraftPolicy::set_base_window).
         if (adaptive_enabled && mtp_drafts + 1U > t_mtp) {
             lookup_policy->set_base_window(static_cast<int>(t_mtp));
@@ -230,16 +220,24 @@ ProgramImpl::ProgramImpl(const execution::ProgramParameters& parameters_in,
 
     set_device_i32(io.text_kv_table_row, 0);
     if (!causal_scoring) { set_device_i32(io.backend_kv_table_row, 0); }
-    if (!plan.inputs.draft_shortlist.empty()) {
-        // The MTP proposals over the draft shortlist, built before the routed experts take the
-        // free device memory: the prefix a view of rank 0's output head, the other rows gathered
-        // on rank 1 at tp 2 (on rank 0 at tp 1).
-        draft_shortlist = std::make_unique<execution::DraftShortlist>(
-            plan.inputs.draft_shortlist.c_str(), plan.inputs.draft_shortlist_rows,
-            static_cast<std::int32_t>(parameters.model.config().text.vocab_size),
-            parameters.text.output_head.weight, device,
+    if (!causal_scoring) {
+        // The output head's screen, and the MTP proposals' head over the draft shortlist (the
+        // prefix a view of rank 0's output head, the other rows gathered on rank 1 at tp 2, on
+        // rank 0 at tp 1): built before the routed experts take the free device memory.
+        const auto columns = static_cast<std::int32_t>((plan.inputs.draft_window + 1U) *
+                                                       plan.inputs.max_concurrency);
+        head_screen        = std::make_unique<execution::HeadScreen>(
+            columns, parameters.text.output_head.weight, device,
             peer ? &peer_parameters->text.output_head.weight : nullptr,
             peer ? &peer->device : nullptr);
+        io.head_screen = &head_screen->view();
+    }
+    if (!plan.inputs.draft_shortlist.empty()) {
+        const auto& rank = head_screen->view().rank;
+        draft_shortlist  = std::make_unique<execution::DraftShortlist>(
+            plan.inputs.draft_shortlist.c_str(), plan.inputs.draft_shortlist_rows,
+            static_cast<std::int32_t>(parameters.model.config().text.vocab_size), rank[0], device,
+            peer ? &rank[1] : nullptr, peer ? &peer->device : nullptr);
         io.draft_shortlist = &draft_shortlist->head();
     }
     if (peer) { bind_tensor_parallel_execution(); }

@@ -72,10 +72,10 @@ instead of rounded stderr strings.
 
 `request_done.speculative.accepted_lengths` is the order behind that histogram, recorded only with
 `--log-speculation-detail` (otherwise it and `accepted_lengths_truncated` are `null`). It is a
-string with one character per decode step in execution order: the hexadecimal digit of the draft
-tokens that round accepted (`0` to the draft window, at most `f` = 15), or `-` for a step without a
-draft (a `fallback_steps` step). Decode it with
-`[None if c == "-" else int(c, 16) for c in s]`. Each round commits its accepted drafts plus one
+string with one character per decode step in execution order: the base-32 digit (`0`-`9`, `a`-`v`) of
+the draft tokens that round accepted (`0` to the draft window, at most `v` = 31), or `-` for a step
+without a draft (a `fallback_steps` step). Decode it with
+`[None if c == "-" else int(c, 32) for c in s]`. Each round commits its accepted drafts plus one
 token, and the first output token comes from prefill, so the step at index `t` starts at output
 token `1 + sum(L + 1 for earlier rounds) + (earlier "-" steps)`, plus any thinking-control tokens
 inserted before it; this places a collapse of acceptance in the response (opening, code, after

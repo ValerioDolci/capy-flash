@@ -61,6 +61,16 @@ struct Relu2ExpertGeometry {
 inline constexpr Relu2ExpertGeometry kMoeM5Nano{768, 4096, 512, 10};
 static_assert(kMoeM5Nano.expert_bytes() == 3'342'336);
 
+// Order of the bytes in the W2 planes of an expert, the same bytes per plane in both.
+enum class Relu2DownLayout : std::uint8_t {
+    // By rows (outputs), as the artifact stores the bank: the one layout the Ops below read.
+    RowMajor,
+    // By neurons (src/ops/moe_relu2/neuron_major.h), for a host bank whose missing experts the CPU
+    // computes: it reads the weights of the active neurons only. The copies of
+    // moe_relu2_stream.h write its experts into slots by rows.
+    NeuronMajor,
+};
+
 // The stacked weights of one bank: E' experts with contiguous global ids
 // [first_expert, first_expert + E'). Both views are rank-2 matrices covering one contiguous range
 // of whole rows of one mxfp4 (block_scale_k32_v1) parent:
@@ -71,7 +81,8 @@ static_assert(kMoeM5Nano.expert_bytes() == 3'342'336);
 struct MoeBankRelu2 {
     const WeightView& up;
     const WeightView& down;
-    std::int32_t first_expert = 0;
+    std::int32_t first_expert   = 0;
+    Relu2DownLayout down_layout = Relu2DownLayout::RowMajor;
 };
 
 /**
@@ -101,9 +112,9 @@ struct MoeBankRelu2 {
  * Logical shapes: x BF16 [H,T]; ids I32 [k,T] (global expert ids, -1 = none, as written by
  *   moe_sigmoid_route); weights FP32 [k,T]; partial FP32 [H,T]; bank as MoeBankRelu2.
  * Supported domain: (H, I) = (kMoeM5Nano.hidden, kMoeM5Nano.intermediate); T >= 1;
- *   1 <= k <= 64; E' >= 1; first_expert >= 0; contiguous tensors, x 16-byte aligned; scale
- *   words in [2, 252]; both parents resident on the stream's device or in mapped page-locked host
- *   memory it reads in place.
+ *   1 <= k <= 64; E' >= 1; first_expert >= 0; bank.down_layout RowMajor; contiguous tensors, x
+ *   16-byte aligned; scale words in [2, 252]; both parents resident on the stream's device or in
+ *   mapped page-locked host memory it reads in place.
  * Numeric (A16): h is the one semantic rounding (BF16, round to nearest even), the input of W2;
  *   a and o are FP32 accumulations over the exact weights and the represented BF16 activations,
  *   not rounded; the activation is evaluated in FP32 from a; S is the FP32 sum of the FP32
@@ -126,10 +137,12 @@ void moe_bank_relu2(const Tensor& x, const Tensor& ids, const Tensor& weights,
 //   up_codes    [I, H/2] bytes of W1 codes      up_scales   [I, H/32] UE8M0 words
 //   down_codes  [H, I/2] bytes of W2 codes      down_scales [H, I/32] UE8M0 words
 // Plane q of slot s begins at q.base + s * q.stride. Code planes need 16-byte aligned bases and
-// strides, scale planes 4-byte.
+// strides, scale planes 4-byte, and 16-byte too for moe_relu2_expert_copy. A stored bank seen as a
+// pool (slot = expert id) may hold its W2 planes NeuronMajor.
 struct Relu2SlotPool {
     MoeSlotPlane up_codes, up_scales, down_codes, down_scales;
-    std::int32_t slots = 0;
+    std::int32_t slots          = 0;
+    Relu2DownLayout down_layout = Relu2DownLayout::RowMajor;
 };
 
 // One layer's view: its geometry and, in slot_table I32 [N], the slot of routed expert e < N in
@@ -161,8 +174,8 @@ struct Relu2SlotsLayer {
  *
  * Logical shapes, with (H, I, E, K) = layer.geometry: x BF16 [H,T]; routed_ids I32 [K,T];
  *   routed_weights FP32 [K,T]; out FP32 [H,T]; slot_table [N], 1 <= N <= 2^30.
- * Supported domain: layer.geometry == kMoeM5Nano; 1 <= T <= kMoeSlotsMaxTokens; pool.slots >= 1;
- *   plane alignment as Relu2SlotPool; slot scale words in [2, 252].
+ * Supported domain: layer.geometry == kMoeM5Nano; 1 <= T <= kMoeSlotsMaxTokens; pool.slots >= 1
+ *   and pool.down_layout RowMajor; plane alignment as Relu2SlotPool; slot scale words in [2, 252].
  * Numeric (A16, as moe_bank_relu2): the BF16 rounding of h is the one semantic rounding; FP32
  *   accumulation of both products over the exact weights; the partial is the FP32 sum over k in
  *   top-k order (deterministic, bit-reproducible, and independent of which slot holds an
@@ -196,8 +209,8 @@ void moe_slots_relu2(const Tensor& x, const Tensor& routed_ids, const Tensor& ro
  * Logical shapes, with (H, I, E, K) = layer.geometry: x BF16 [H,T]; routed_ids I32 [K,T];
  *   routed_weights FP32 [K,T]; out FP32 [H,T]; slot_table [E].
  * Supported domain: layer.geometry == kMoeM5Nano; T >= 1; 1 <= pool.slots and
- *   pool.slots * H < 2^31; every plane's stride at least its per-expert bytes and a multiple of
- *   16; slot scale words in [2, 252].
+ *   pool.slots * H < 2^31; pool.down_layout RowMajor; every plane's stride at least its
+ *   per-expert bytes and a multiple of 16; slot scale words in [2, 252].
  * Numeric: as moe_slots_relu2 (the two differ only in FP32 accumulation order); deterministic and
  *   independent of the slot that holds an expert and of the grouping order.
  * Effects: writes `out` only; must not overlap any input or the workspace.

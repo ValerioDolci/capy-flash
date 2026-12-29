@@ -307,6 +307,17 @@ A family may share private launch or computation bodies across related Ops. Each
 defines its output mapping, observable fusion boundary, validation, and dispatch; sharing does not
 create a model-callable private backend.
 
+Kernels of a decode round share the SMs: those of two streams, and a programmatic dependent with the
+kernel before it. An SM takes a block of a second kernel only if its registers, threads and shared
+memory fit beside the first and the SM's split between shared memory and L1 suits both. The split is
+the one of the kernel that found the SM empty: by default the shared memory of a block times the
+blocks that fit an SM, rounded up to 0, 8, 16, 32, 64 or 100 KiB on the RTX 50 series. Launch such a
+kernel through `core/pdl.cuh`, which asks for one split, keep a block to a quarter of an SM's
+registers (`__launch_bounds__(threads, blocks)`), and bound the blocks of a kernel that would fill
+every SM. A kernel that is to fill them, with blocks sized for all the shared memory an SM can have,
+keeps its own split (`LaunchConfig::own_split`). The `sharedMemoryExecuted` column of an Nsight
+Systems trace is the split a kernel ran with.
+
 ## 5. State, workspace, naming, and dependencies
 
 ### 5.1 State and execution views

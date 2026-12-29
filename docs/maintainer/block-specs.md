@@ -97,7 +97,7 @@ family's `draft/dflash2.cpp` composes a round from the core's steps and does its
 | embedding | the token's | the token's, normed |
 | blocks | up to 4 rows of K + 1 columns (`ByLanes`) | one of 8 columns (`Single`) |
 | attention input | query and key\|value are two parents | one parent |
-| unary scores | `glimmer_head`, raw logits | the output head's logits |
+| unary scores | the head's raw logits, of the rows that a screen of it keeps or of all | the output head's logits |
 | walk | the target sampler's noise | greedy |
 
 `DFlash2Extents` states the attention Op, the largest round and materialization, the lanes and the

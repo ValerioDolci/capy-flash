@@ -248,10 +248,13 @@ float read_divisor(const Reader& reader, ObjectHandle handle, const WeightGeomet
 // everything else. The objects are not 4 KiB-aligned in the files, so each 64 MiB piece is read
 // (O_DIRECT) into its stream's aligned bounce buffer covering the piece and copied out; two
 // streams keep an NVMe busy (more streams measured slower).
+// Blocks held in another order (HostRearrangement) are written from the bounce buffer in place of
+// the copy; one that a file boundary cuts is read as stored first.
 // `progress(bytes read so far)` runs on the calling thread about every 250 ms.
 struct HostRead {
     std::uint64_t offset; // logical payload offset
     std::span<std::byte> destination;
+    std::span<const HostRearrangement> rearranged = {}; // offsets from `destination`
 };
 
 void parallel_read(const Reader& reader, std::span<const HostRead> reads,
@@ -264,21 +267,69 @@ void parallel_read(const Reader& reader, std::span<const HostRead> reads,
         std::size_t file;
         std::uint64_t file_offset;
         std::span<std::byte> destination;
+        const HostRearrangement* rearranged; // whole blocks of it, or null: as stored
+    };
+
+    struct CutBlock {
+        const HostRearrangement* rearranged;
+        std::byte* data;
     };
 
     std::vector<Piece> pieces;
-    for (const auto& [offset, destination] : reads) {
+    std::vector<CutBlock> cut;
+    // Bytes [begin, end) of a segment's part of the destination, in pieces of at most kChunk.
+    const auto add = [&](const ReadSegment& segment, std::span<std::byte> part, std::uint64_t begin,
+                         std::uint64_t end, const HostRearrangement* rearranged) {
+        const std::uint64_t unit  = rearranged != nullptr ? rearranged->unit_bytes : 1;
+        const std::uint64_t chunk = std::max(kChunk / unit, std::uint64_t{1}) * unit;
+        if (chunk > kChunk) { throw ArtifactError("host-mapped rearrangement: block too large"); }
+        for (std::uint64_t at = begin; at < end; at += chunk) {
+            pieces.push_back({segment.file_index, segment.file_offset + at,
+                              part.subspan(static_cast<std::size_t>(at),
+                                           static_cast<std::size_t>(std::min(chunk, end - at))),
+                              rearranged});
+        }
+    };
+    const auto add_range = [&](std::uint64_t offset, std::span<std::byte> destination,
+                               const HostRearrangement* rearranged) {
+        if (destination.empty()) { return; }
         for (const auto& segment : reader.segments(offset, destination.size())) {
-            const auto to =
+            const auto part =
                 destination.subspan(static_cast<std::size_t>(segment.destination_offset),
                                     static_cast<std::size_t>(segment.bytes));
-            for (std::uint64_t at = 0; at < segment.bytes; at += kChunk) {
-                pieces.push_back(
-                    {segment.file_index, segment.file_offset + at,
-                     to.subspan(static_cast<std::size_t>(at),
-                                static_cast<std::size_t>(std::min(kChunk, segment.bytes - at)))});
+            if (rearranged == nullptr) {
+                add(segment, part, 0, segment.bytes, nullptr);
+                continue;
+            }
+            // The segment's whole blocks, and the pieces of the blocks its ends cut.
+            const std::uint64_t unit  = rearranged->unit_bytes;
+            const std::uint64_t phase = segment.destination_offset % unit;
+            const std::uint64_t head  = std::min((unit - phase) % unit, segment.bytes);
+            const std::uint64_t whole = head + (segment.bytes - head) / unit * unit;
+            add(segment, part, 0, head, nullptr);
+            add(segment, part, head, whole, rearranged);
+            add(segment, part, whole, segment.bytes, nullptr);
+            if (phase != 0) {
+                std::byte* const block = part.data() - phase;
+                if (cut.empty() || cut.back().data != block) { cut.push_back({rearranged, block}); }
             }
         }
+    };
+    for (const auto& [offset, destination, rearranged] : reads) {
+        std::uint64_t at = 0;
+        for (const HostRearrangement& r : rearranged) {
+            const std::uint64_t bytes = r.unit_bytes * r.units;
+            add_range(offset + at,
+                      destination.subspan(static_cast<std::size_t>(at),
+                                          static_cast<std::size_t>(r.offset - at)),
+                      nullptr);
+            add_range(offset + r.offset,
+                      destination.subspan(static_cast<std::size_t>(r.offset),
+                                          static_cast<std::size_t>(bytes)),
+                      &r);
+            at = r.offset + bytes;
+        }
+        add_range(offset + at, destination.subspan(static_cast<std::size_t>(at)), nullptr);
     }
     std::atomic<std::uint64_t> read_bytes{0};
 
@@ -306,7 +357,16 @@ void parallel_read(const Reader& reader, std::span<const HostRead> reads,
             if (received == 0) { throw ArtifactError("direct read ended before the object"); }
             got += received;
         }
-        std::memcpy(piece.destination.data(), bounce.data.get() + head, piece.destination.size());
+        const std::byte* const stored = bounce.data.get() + head;
+        std::byte* const held         = piece.destination.data();
+        if (piece.rearranged != nullptr) {
+            const auto unit = static_cast<std::size_t>(piece.rearranged->unit_bytes);
+            for (std::size_t at = 0; at < piece.destination.size(); at += unit) {
+                piece.rearranged->apply(stored + at, held + at);
+            }
+        } else {
+            std::memcpy(held, stored, piece.destination.size());
+        }
         read_bytes.fetch_add(piece.destination.size(), std::memory_order_relaxed);
     };
     // The first read of each file opens its direct descriptor; do it before the streams share it.
@@ -343,6 +403,10 @@ void parallel_read(const Reader& reader, std::span<const HostRead> reads,
         }
     }
     if (failure) { std::rethrow_exception(failure); }
+    for (const CutBlock& block : cut) {
+        const std::vector<std::byte> stored(block.data, block.data + block.rearranged->unit_bytes);
+        block.rearranged->apply(stored.data(), block.data);
+    }
 }
 
 } // namespace
@@ -389,7 +453,10 @@ namespace {
 std::optional<ReadSegment> pageable_file_range(const Reader& reader,
                                                const HostMappedPlacement& placement) {
     const auto& descriptor = reader.directory().tensor(placement.object);
-    if (placement.tail_bytes != 0 || descriptor.bytes != placement.bytes) { return std::nullopt; }
+    if (placement.tail_bytes != 0 || descriptor.bytes != placement.bytes ||
+        !placement.rearranged.empty()) {
+        return std::nullopt;
+    }
     const auto segments = reader.segments(descriptor.offset, descriptor.bytes);
     const auto page     = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
     if (segments.size() != 1 || placement.alignment > page ||
@@ -500,7 +567,8 @@ bool RetainedHostWeights::matches(const MaterializationPlan& plan,
         const HostMappedPlacement& b = plan.host_mapped_objects[i];
         if (a.object.index != b.object.index || a.offset != b.offset || a.bytes != b.bytes ||
             a.alignment != b.alignment || a.pageable_rank != b.pageable_rank ||
-            a.tail_bytes != b.tail_bytes || a.spare_bytes != b.spare_bytes || b.tail_bytes != 0) {
+            a.tail_bytes != b.tail_bytes || a.spare_bytes != b.spare_bytes || b.tail_bytes != 0 ||
+            a.rearranged != b.rearranged) {
             return false;
         }
     }
@@ -576,6 +644,44 @@ bool MaterializedArtifact::has_device(ObjectHandle handle, int device) const noe
            objects_[handle.index].device[static_cast<std::size_t>(device)].parent.has_value();
 }
 
+std::uint64_t& MaterializedArtifact::placed_bytes(ShardAxis axis, std::size_t device) {
+    if (is_sharded(axis)) { return stats_.sharded_bytes[device]; }
+    return axis == ShardAxis::Replicated ? stats_.replicated_bytes[device]
+                                         : stats_.local_bytes[device];
+}
+
+std::span<const ObjectHandle> MaterializedArtifact::staged_parents(int device) const {
+    return staged_parents_.at(static_cast<std::size_t>(device));
+}
+
+void MaterializedArtifact::replace_staged_parents(int device, std::unique_ptr<DeviceArena> storage,
+                                                  std::span<const WeightParent> parents) {
+    const auto slot = static_cast<std::size_t>(device);
+    auto& staged    = staged_parents_.at(slot);
+    if (parents.size() != staged.size() || (!staged.empty() && storage == nullptr)) {
+        throw ArtifactError("every staged parent needs its replacement");
+    }
+    for (std::size_t i = 0; i < staged.size(); ++i) {
+        const auto& parent = device_parent(staged[i], device);
+        if (parents[i].data == nullptr || parents[i].geometry.shape != parent.geometry.shape) {
+            throw ArtifactError("a staged parent's replacement differs in shape");
+        }
+    }
+    for (std::size_t i = 0; i < staged.size(); ++i) {
+        auto& backing   = objects_[staged[i].index].device[slot];
+        auto& placed    = placed_bytes(backing.shard.axis, slot);
+        placed          = placed - backing.parent->geometry.bytes + parents[i].geometry.bytes;
+        *backing.parent = parents[i];
+    }
+    if (storage != nullptr) {
+        stats_.device_capacity_bytes += storage->capacity();
+        stats_.per_device_capacity_bytes[slot] += storage->capacity();
+    }
+    staged.clear();
+    staging_[slot].reset();
+    replaced_[slot] = std::move(storage);
+}
+
 MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& plan,
                                  std::span<DeviceContext* const> devices,
                                  const StartupObserver* startup_observer) {
@@ -620,33 +726,37 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     // padding of a stored parent. A device holding a shard therefore gets a ZeroFill::Yes arena,
     // zeroed before the constructor returns and so before any shard upload starts. Arenas without
     // shards (every arena at tp 1) are not zeroed.
-    std::array<bool, kMaximumDevices> holds_shard{};
+    std::array<bool, kMaximumDevices> holds_shard{}, stages_shard{};
     for (const auto& placement : plan.device_objects) {
         if (is_sharded(placement.axis) && placement.device >= 0 &&
             placement.device < plan.device_count) {
-            holds_shard[static_cast<std::size_t>(placement.device)] = true;
+            auto& holds = placement.staged ? stages_shard : holds_shard;
+            holds[static_cast<std::size_t>(placement.device)] = true;
         }
     }
+    const auto device_arena = [&](std::size_t device, std::uint64_t bytes, bool shard) {
+        if (bytes > std::numeric_limits<std::size_t>::max()) {
+            throw ArtifactError("device backing exceeds size_t");
+        }
+        if (bytes == 0) { return std::unique_ptr<DeviceArena>(); }
+        selection.select(device);
+        try {
+            return std::make_unique<DeviceArena>(static_cast<std::size_t>(bytes),
+                                                 shard ? ZeroFill::Yes : ZeroFill::No);
+        } catch (const std::exception& error) {
+            throw ArtifactError("device " + std::to_string(devices[device]->device) +
+                                " weight arena of " + std::to_string(bytes) +
+                                " bytes: " + error.what());
+        }
+    };
     std::uint64_t capacity = 0;
     for (std::size_t device = 0; device < devices.size(); ++device) {
         const auto bytes = plan.per_device_capacity_bytes[device];
         capacity         = checked_add(capacity, bytes, "device capacity");
-        if (bytes > std::numeric_limits<std::size_t>::max()) {
-            throw ArtifactError("device backing exceeds size_t");
-        }
         out.stats_.per_device_capacity_bytes[device] = bytes;
-        if (bytes) {
-            selection.select(device);
-            try {
-                out.arenas_[device] = std::make_unique<DeviceArena>(
-                    static_cast<std::size_t>(bytes),
-                    holds_shard[device] ? ZeroFill::Yes : ZeroFill::No);
-            } catch (const std::exception& error) {
-                throw ArtifactError("device " + std::to_string(devices[device]->device) +
-                                    " weight arena of " + std::to_string(bytes) +
-                                    " bytes: " + error.what());
-            }
-        }
+        out.arenas_[device] = device_arena(device, bytes, holds_shard[device]);
+        out.staging_[device] =
+            device_arena(device, plan.per_device_staged_bytes[device], stages_shard[device]);
     }
     if (capacity != plan.device_capacity_bytes) {
         throw ArtifactError("device capacity differs from its per-device sum");
@@ -940,6 +1050,19 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                 out.pageable_file_mappings_.push_back(std::move(mapping));
                 continue;
             }
+            std::uint64_t rearranged_end = 0;
+            for (const HostRearrangement& r : placement.rearranged) {
+                if (r.apply == nullptr || r.unit_bytes == 0 || r.offset < rearranged_end ||
+                    placement.tail_bytes != 0) {
+                    throw ArtifactError("invalid host-mapped rearrangement");
+                }
+                rearranged_end =
+                    checked_add(r.offset, checked_mul(r.unit_bytes, r.units, "rearranged bytes"),
+                                "rearranged end");
+                if (rearranged_end > descriptor.bytes) {
+                    throw ArtifactError("host-mapped rearrangement beyond the stored parent");
+                }
+            }
             const auto bytes = bytes_of(i);
             auto payload     = static_cast<std::size_t>(descriptor.bytes);
             if (placement.tail_bytes != 0) {
@@ -957,7 +1080,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                 tail_used += placement.tail_bytes;
             }
             if (adopt) { continue; } // the bytes are in place already
-            reads.push_back({descriptor.offset, bytes.first(payload)});
+            reads.push_back({descriptor.offset, bytes.first(payload), placement.rearranged});
             // Padding after the stored payload reads as zero, as in a device arena.
             std::fill(bytes.begin() + static_cast<std::ptrdiff_t>(payload), bytes.end(),
                       std::byte{0});
@@ -1048,7 +1171,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         const auto& geometry = reader.geometry(placement.object);
         auto& object         = out.objects_.at(placement.object.index);
         auto& backing        = object.device[device];
-        auto& arena          = out.arenas_[device];
+        auto& arena          = placement.staged ? out.staging_[device] : out.arenas_[device];
         const bool sharded   = is_sharded(placement.axis);
         std::optional<TensorSlice> slice;
         if (sharded) { slice = tensor_slice(geometry, placement.axis, placement.ranges); }
@@ -1076,7 +1199,9 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         }
         backing.parent =
             WeightParent{resident, static_cast<const std::byte*>(storage.data), *divisor};
-        backing.shard          = {placement.axis, placement.ranges, geometry.shape};
+        backing.shard = {placement.axis, placement.ranges, geometry.shape};
+        if (placement.staged) { out.staged_parents_[device].push_back(placement.object); }
+        out.placed_bytes(placement.axis, device) += placement.bytes;
         auto* destination      = static_cast<std::byte*>(storage.data);
         const auto& descriptor = reader.directory().tensor(placement.object);
         if (sharded) {
@@ -1084,12 +1209,8 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                 add_ranges(descriptor, copy.source_offset, copy.bytes,
                            destination + copy.dest_offset, device);
             }
-            out.stats_.sharded_bytes[device] += placement.bytes;
         } else {
             add_ranges(descriptor, 0, descriptor.bytes, destination, device);
-            auto& kind = placement.axis == ShardAxis::Replicated ? out.stats_.replicated_bytes
-                                                                 : out.stats_.local_bytes;
-            kind[device] += placement.bytes;
         }
     }
     for (const auto& object : out.objects_) {

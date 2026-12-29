@@ -36,15 +36,16 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
                              frame.target_logits, frame.target_tokens);
     accept_verified_drafts(execution, continuation_hidden_store, frame);
 
-    // Rank 1 reads the accepted counts across devices once rank 0's acceptance is complete. The
-    // copy is a pull on rank 1's stream over unified addressing, as the collectives' transfers.
+    // Rank 1 reads the results across devices once rank 0's acceptance is complete, all in one
+    // copy: each costs a round of the drivers' staging, whatever its size. The copy is a pull on
+    // rank 1's stream over unified addressing, as the collectives' transfers.
     const DeviceContext& rank1    = *execution.tp->execution->dev[1];
     const ops::PeerEvents& events = *execution.tp->events;
     CUDA_CHECK(cudaEventRecord(events.inputs_ready(0), execution.device.stream));
     const ScopedCurrentDevice scope(rank1.device);
     CUDA_CHECK(cudaStreamWaitEvent(rank1.stream, events.inputs_ready(0), 0));
-    CUDA_CHECK(::ninfer::memcpy_device_async(peer.accepted_drafts.data, frame.accepted_drafts.data,
-                                             frame.accepted_drafts.bytes(), rank1.stream));
+    CUDA_CHECK(::ninfer::memcpy_device_async(peer.acceptance.data, frame.acceptance.data,
+                                             frame.acceptance.bytes, rank1.stream));
     ops::speculative_select_accepted_hidden(peer.target_hidden, peer.accepted_drafts,
                                             peer.selected_hidden, rank1.stream);
     ops::scatter(peer.selected_hidden, peer.state_destination_slots, peer_continuation_hidden_store,

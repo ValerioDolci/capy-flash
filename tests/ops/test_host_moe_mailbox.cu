@@ -7,15 +7,19 @@
 // (device_slot < 0) and the same weights. Also checked: a layer whose experts are all on the
 // device leaves y untouched (no partial read), graph replays with new routing between launches,
 // one trace record per served layer, and the failure path (an executor exception) releases every
-// wait so the graph completes, with failed() set and y untouched.
+// wait so the graph completes, with failed() set and y untouched. All of it runs with either wait
+// (HostMoeMailboxConfig::kernel_wait).
 // Miss split (split_shares): for every split case the device's share equals an
 // independent host implementation of the rule (reads, pick list, scratch table, split counters:
 // exact), the host computes exactly the complement (y = y0 + device partial + host partial bit for
 // bit), the staged share (streaming copy into scratch slots, then moe_slots) is bit-identical to
 // the zero-copy one, and against the FP64 oracle (fixture decode, unquantized activations) the
 // device share stays within moe_slots' W4A4 bound (relative L2 0.18, test_moe_slots kW4A4), the
-// host share within 0.05 (W4A8 measured 0.011-0.013; 4x margin) and their sum within 0.18.
+// host share within 0.05 (W4A8 measured 0.011-0.013; 4x margin) and their sum within 0.18. The
+// share comes from a second stream, joined with an event and later than the host's answer, in
+// plain launches and in a graph: an accumulate that does not wait for that stream adds an old one.
 #include <thread>
+#include "core/pdl.cuh"
 #include "core/settled_copy.h"
 #include "host_moe_fixture.h"
 #include "core/arena.h"
@@ -32,6 +36,7 @@
 #include <cstring>
 #include <map>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -56,6 +61,33 @@ void expect(bool ok, const std::string& what) {
     }
 }
 
+void startup_failures(HostMoeMailboxConfig cfg) {
+    HostExpertService experts;
+    experts.layers = cfg.layers;
+    experts.start  = [](HostCpuPool&, const HostMoeMailboxConfig&) -> HostExpertService::Run {
+        throw std::runtime_error("injected service failure");
+    };
+
+    auto invalid   = cfg;
+    invalid.device = -1;
+    try {
+        HostMoeMailbox mailbox(invalid, experts);
+        expect(false, "invalid device accepted");
+    } catch (const std::runtime_error& e) {
+        expect(std::string(e.what()).find("cudaSetDevice") != std::string::npos,
+               "device error reaches the caller before service startup");
+    }
+    (void)cudaGetLastError(); // clear the deliberately invalid device
+
+    try {
+        HostMoeMailbox mailbox(cfg, experts);
+        expect(false, "service startup failure ignored");
+    } catch (const std::runtime_error& e) {
+        expect(std::string(e.what()).find("injected service failure") != std::string::npos,
+               "service startup error reaches the caller");
+    }
+}
+
 #define CK(x)                                                                                      \
     do {                                                                                           \
         cudaError_t e_ = (x);                                                                      \
@@ -69,6 +101,17 @@ __global__ void busy_kernel(long long ns) {
     long long t0;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
     for (long long t = t0; t - t0 < ns;) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+}
+
+// y = 1 - y, `ns` after it has let a dependent launch.
+__global__ void late_kernel(float* y, int n, long long ns) {
+    ninfer::pdl::trigger_dependents();
+    long long t0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    for (long long t = t0; t - t0 < ns;) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        y[i] = 1.0F - y[i];
+    }
 }
 
 struct Routing {
@@ -419,8 +462,12 @@ void split_shares(HostMoeMailboxConfig cfg, const LayerData& data, const std::ve
     for (int e = 0; e < E; ++e) ident[e] = e;
     CK(ninfer::try_copy_to_device(dident, ident.data(), 4 * E));
     ninfer::WorkspaceArena work(nops::moe_slots_nvfp4_workspace_bytes(nops::kMoeFlashNext, T));
-    cudaStream_t s;
+    cudaStream_t s, side;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+    cudaEvent_t fork, join;
+    CK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
     HostCpuPool pool(ref_cpus);
     HostMoeExecutor ex(pool, H, I, 8, K, w4a8_options());
     Oracle oracle(data);
@@ -512,11 +559,14 @@ void split_shares(HostMoeMailboxConfig cfg, const LayerData& data, const std::ve
             // Pageable uploads may still be in flight; s does not wait for the default stream.
             CK(cudaDeviceSynchronize());
             mailbox.clear_route_flags();
-            mailbox.publish_table(s, 0, T, dx, dids, dalpha, dtable, E, 0, c.split,
-                                  HostMoeDeviceShare{dreads, dpicks, dstage});
             ninfer::Tensor tx(dx, ninfer::DType::BF16, {H, T}),
                 tr(dreads, ninfer::DType::I32, {K, T}), tw(dalpha, ninfer::DType::FP32, {K, T}),
                 tz(dz, ninfer::DType::FP32, {H, T}), ts(ds, ninfer::DType::FP32, {H, T});
+            cudaGraph_t graph    = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            if (replay == 1) { CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal)); }
+            mailbox.publish_table(s, 0, T, dx, dids, dalpha, dtable, E, 0, c.split,
+                                  HostMoeDeviceShare{dreads, dpicks, dstage});
             nops::moe_slots_nvfp4(tx, tr, tw, slots_layer(dident), bank,
                                   nops::MoeSlotsOutput::Store, tz, work, s);
             stage_device_share(s, dpicks,
@@ -526,10 +576,24 @@ void split_shares(HostMoeMailboxConfig cfg, const LayerData& data, const std::ve
                                 static_cast<const std::byte*>(bank.down_scales.base)},
                                staging, plane_bytes, 8);
             stage_device_share(s, dpicks, narrow_bank, staging_narrow, plane_bytes, 8);
+            CK(cudaEventRecord(fork, s));
+            CK(cudaStreamWaitEvent(side, fork, 0));
+            busy_kernel<<<1, 32, 0, side>>>(1000000);
             nops::moe_slots_nvfp4(tx, tr, tw, slots_layer(dstage), scratch_pool,
-                                  nops::MoeSlotsOutput::Store, ts, work, s);
+                                  nops::MoeSlotsOutput::Store, ts, work, side);
+            CK(cudaEventRecord(join, side));
+            CK(cudaStreamWaitEvent(s, join, 0));
             mailbox.accumulate(s, 0, T, dyf, ds);
+            if (replay == 1) {
+                CK(cudaStreamEndCapture(s, &graph));
+                CK(cudaGraphInstantiate(&exec, graph, 0));
+                CK(cudaGraphLaunch(exec, s));
+            }
             CK(cudaStreamSynchronize(s));
+            if (replay == 1) {
+                CK(cudaGraphExecDestroy(exec));
+                CK(cudaGraphDestroy(graph));
+            }
             expect(!mailbox.failed(), "split: mailbox failed: " + mailbox.error());
 
             // Reference selection: distinct misses with first route and columns, in split order.
@@ -682,6 +746,9 @@ void split_shares(HostMoeMailboxConfig cfg, const LayerData& data, const std::ve
                 "exact (16- and 4-byte copy paths); rel L2 vs FP64 worst device %.4f (<= 0.18), "
                 "host %.4f (<= 0.05), sum %.4f (<= 0.18)\n",
                 checked, device_experts, host_experts, worst_dev, worst_host, worst_sum);
+    CK(cudaEventDestroy(join));
+    CK(cudaEventDestroy(fork));
+    CK(cudaStreamDestroy(side));
     CK(cudaStreamDestroy(s));
     for (void* q : {static_cast<void*>(d13), static_cast<void*>(d2), static_cast<void*>(dyf),
                     static_cast<void*>(dz), static_cast<void*>(ds), static_cast<void*>(dalpha),
@@ -722,6 +789,17 @@ void cost_fit() {
     const HostMoeCostFit g = fit_host_costs(one, 1.9F);
     expect(g.samples > 450 && std::fabs(g.expert_us - 40.0F) < 0.5F && g.column_us == 1.9F,
            "cost fit with one column per expert keeps the given column cost");
+    // The exact line is 50 us per expert minus 10 us. Clamping the intercept to zero
+    // makes every prediction 10 us too high, even though the unconstrained fit is exact.
+    std::vector<HostMoeCostSample> negative_intercept;
+    for (int i = 0; i < 64; ++i) {
+        const int e = 1 + i % 8;
+        negative_intercept.push_back({e, e, 50.0F * e - 10.0F});
+    }
+    const auto clamped = fit_host_costs(negative_intercept, 1.9F);
+    expect(clamped.samples == 64 && clamped.fixed_us == 0.0F && clamped.expert_us == 50.0F &&
+               clamped.rms_us == 10.0F,
+           "cost fit reports the RMS of the returned coefficients");
     expect(fit_host_costs(std::span(s).first(8), 1.9F).samples == 0, "cost fit needs samples");
 }
 
@@ -829,6 +907,7 @@ int main() {
     cfg.trace_capacity = 1024;
     // The shares are checked against the W4A8 reference (A4 is the default).
     cfg.executor.a4 = false;
+    startup_failures(cfg);
 
     // Host reference executor on its own pool (the mailbox's service thread owns the first cpus).
     const auto ref_cpus = std::vector<int>(cfg.cpus.begin() + 3, cfg.cpus.end());
@@ -853,7 +932,8 @@ int main() {
     CK(cudaMalloc(&dslot, nr * 4));
     CK(ninfer::try_copy_to_device(dx, x.data(), nx * 2));
 
-    {
+    for (const bool kernel_wait : {false, true}) {
+        cfg.kernel_wait = kernel_wait;
         HostMoeMailbox mailbox(cfg, host_moe_service(layers));
         cudaStream_t s;
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
@@ -866,7 +946,10 @@ int main() {
             mailbox.publish(s, l, T, dx + ox, dids + orr, dalpha + orr, dslot + orr);
             busy_kernel<<<1, 32, 0, s>>>(20000);
             mailbox.accumulate(s, l, T, dy + ox);
-            // Same partial into an FP32 accumulator: a second wait on a completed layer passes.
+            // Same partial into an FP32 accumulator, which the kernel before writes at its end: a
+            // second wait on a completed layer passes.
+            CK(ninfer::pdl::launch_ordered({dim3(8), dim3(256), 0, s}, late_kernel, dyf + ox, T * H,
+                                           30000LL));
             mailbox.accumulate(s, l, T, dyf + ox);
         }
         CK(cudaStreamEndCapture(s, &graph));
@@ -914,7 +997,8 @@ int main() {
                 for (int i = 0; i < T * H; ++i) {
                     const std::uint16_t want =
                         any ? to_bf16(from_bf16(y0[ox + i]) + p[i]) : y0[ox + i];
-                    const float wantf = any ? y0f[ox + i] + p[i] : y0f[ox + i];
+                    const float late  = 1.0F - y0f[ox + i];
+                    const float wantf = any ? late + p[i] : late;
                     bad += y[ox + i] != want;
                     badf += yf[ox + i] != wantf;
                 }
@@ -927,8 +1011,9 @@ int main() {
                                       " fp32 mismatches");
             }
         }
-        std::printf("graph: %d layers x 4 replays, %d outputs compared bit-exact (bf16 and fp32)\n",
-                    L, compared);
+        std::printf(
+            "graph: %d layers x 4 replays, %d outputs compared bit-exact (bf16 and fp32%s)\n", L,
+            compared, kernel_wait ? ", whose kernel waits" : "");
 
         // Failure path: an out-of-range id makes the executor throw inside the service.
         Routing r = route(L, T, K, E, rng, false);
@@ -955,8 +1040,11 @@ int main() {
         CK(cudaStreamDestroy(s));
     }
     // After the first mailbox stopped (its service thread spins on the same cpus).
-    table_and_slices(cfg, layers, x, y0f, ref_cpus, rng);
-    split_shares(cfg, a, ref_cpus, rng);
+    for (const bool kernel_wait : {false, true}) {
+        cfg.kernel_wait = kernel_wait;
+        table_and_slices(cfg, layers, x, y0f, ref_cpus, rng);
+        split_shares(cfg, a, ref_cpus, rng);
+    }
     idle_wake(cfg, layers, x, rng);
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "PASSED", g_failures);
     return g_failures ? 1 : 0;

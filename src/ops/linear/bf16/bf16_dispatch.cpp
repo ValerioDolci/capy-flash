@@ -61,6 +61,8 @@ constexpr std::array kShapes{
     ShapeEntry{4096, 6144, select_bf16_mistral5_vision<3072, 3072>},
     ShapeEntry{4096, 4096, select_bf16_mistral5_vision<3072, 3072>},
     ShapeEntry{6656, 4096, select_bf16_mistral5_vision<3072, 3072>},
+    // The convolution coefficients of Muse Glimmer's drafter.
+    ShapeEntry{1664, 6656, select_bf16_glimmer_draft_conv},
 };
 
 struct BiasShapeEntry {

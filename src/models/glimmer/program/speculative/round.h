@@ -12,28 +12,32 @@
 //      the consecutive positions frontier .. frontier + K (columns past P carry drafts that
 //      acceptance never reads)
 //   4. one forward of B rows of T = K + 1 columns, over the lanes of KvState::rows(), with the
-//      capped FP32 logits of every column; its features become the rows' pending ones
-//   5. rank 0: the argmax of every column (greedy_argmax_f32 over the capped logits, the decode
-//      step's choice), then speculative_accept_greedy_drafts over each row's true extent P: the
-//      longest draft prefix equal to the argmax, then the correction (or the bonus)
+//      capped FP32 logits of every column, each rank's rows of them on that rank; its features
+//      become the rows' pending ones
+//   5. the argmax of every column (glimmer_argmax.h over the capped logits, the decode step's
+//      choice; at tp 2 the ranks exchange their best rows, not the logits), then on rank 0
+//      speculative_accept_greedy_drafts over each row's true extent P: the longest draft prefix
+//      equal to the argmax, then the correction (or the bonus)
 //   6. one device-to-host copy of the egress record (licensed tokens and counts) on rank 0
 //
 // The acceptance runs on greedy SamplingConfigs without penalties or mask, whose route decides
-// from the argmax tokens alone (speculative_round.h); its logits operand is the capped FP32
-// logits' words viewed as BF16 [2 Vp, K + 1, B], which that route does not read. So every choice
-// is the FP32 argmax of the decode step, without a BF16 rounding of the logits.
+// from the argmax tokens alone (speculative_round.h); its logits operand is the words of rank 0's
+// capped FP32 logits viewed as BF16 (at tp 2 its half of the rows: twice as many words, a whole
+// vocabulary), which that route does not read. So every choice is the FP32 argmax of the decode
+// step, without a BF16 rounding of the logits.
 //
 // After a round the state holds exactly the committed tokens: the local rings because they hold
 // window + kKvStateMaxDrafts positions (state/kv_state.h), the global K/V because positions past
 // the frontier are rewritten before they are read. The correction is the next round's anchor, not
-// yet executed, as after an ordinary decode step. Every column's logits are those of a decode step
-// at its position, bit for bit: the forward's Ops give each column the same bits up to 16 columns,
-// whatever the other columns are (kMaxWidth, B (K + 1) at most).
+// yet executed, as after an ordinary decode step. At tp 2 every column's logits are those of a
+// decode step at its position, bit for bit: the forward's Ops give each column the same bits up to
+// 16 columns, whatever the other columns are (kMaxWidth, B (K + 1) at most). At tp 1 the NVFP4
+// shapes do not: a near tie can resolve otherwise than in a decode step.
 //
 // A round of one row can also run in two halves with a graph each, so that the host chooses how
 // many drafts are verified once it knows how sure the drafter is of them: DraftRound is step 2 and
-// returns the drafts with their leads, then a VerifyRound of the chosen width that takes its drafts
-// from the ingress record is the rest.
+// returns the drafts with the drafter's confidence in each, then a VerifyRound of the chosen width
+// that takes its drafts from the ingress record is the rest.
 //
 // The round owns its device buffers, records and graph; the caller owns the forward's operands
 // (Parameters, state, workspace, streams), the logits, the transport (PeerEvents, the mailbox wide
@@ -46,6 +50,7 @@
 #include "models/glimmer/draft/dflash2.h"
 #include "models/glimmer/execution/forward.h"
 #include "models/glimmer/program/speculative/shape.h"
+#include "models/glimmer/program/speculative/width.h"
 #include "models/glimmer/state/kv_state.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/types.h"
@@ -120,8 +125,7 @@ private:
 // Device-to-host record of a DraftRound (rank 0).
 struct DraftEgress {
     std::array<TokenId, kMaxWidth> drafts{};
-    // How far the drafter's draw of each draft lies above its best rival (DFlash2Round::leads).
-    std::array<float, kMaxWidth> leads{};
+    std::array<DraftConfidence, kMaxWidth> confidence{}; // DFlash2Round::confidence
 };
 
 // The drafter's half of a round of one row: the ingress record (without drafts) to every rank, the
@@ -165,13 +169,14 @@ public:
     // A round of `rows` (1 .. kMaxRows) rows of `drafts` (1 .. kMaxDrafts) each, rows (drafts + 1)
     // at most kMaxWidth, over `width` ranks. `bounds` are the bounds the ranks' workspace was
     // planned for (forward_workspace_bytes): calls of at least that many columns and logit columns.
-    // `logits`: rank 0's FP32 memory of at least that many columns of the padded vocabulary. At tp
-    // 2 `bridge` orders the launches of the two-device graph. `drafter` (optional) takes the
-    // forward's features and, with Drafts::Proposed, proposes the drafts in the round.
+    // `logits`: every rank's FP32 memory of at least that many columns of its rows of the padded
+    // vocabulary. At tp 2 `bridge` orders the launches of the two-device graph. `drafter`
+    // (optional) takes the forward's features and, with Drafts::Proposed, proposes the drafts in
+    // the round.
     VerifyRound(const TextConfig& config, std::array<RoundRank, 2> ranks, int width,
                 execution::ForwardCollectives collectives, const DecodeGraphPeerBridge* bridge,
                 std::uint32_t rows, std::uint32_t drafts, execution::ForwardBounds bounds,
-                void* logits, draft::DFlash2Drafter* drafter = nullptr,
+                std::array<void*, 2> logits, draft::DFlash2Drafter* drafter = nullptr,
                 Drafts source = Drafts::Proposed);
     ~VerifyRound();
 
@@ -185,9 +190,10 @@ public:
     // The record the last round wrote, valid after launch() returns.
     [[nodiscard]] const VerifyEgress& egress() const noexcept;
 
-    // Rank 0's capped FP32 logits [Vp, B (K + 1)] of the last round (column b (K + 1) + j is row
-    // b's at position frontier + j): the values a decode step's Host sampler reads.
-    [[nodiscard]] const Tensor& logits() const noexcept { return logits_; }
+    // Every rank's rows of the capped FP32 logits [Vp, B (K + 1)] of the last round, rank 0's
+    // first (column b (K + 1) + j is row b's at position frontier + j): the values a decode step's
+    // Host sampler reads.
+    [[nodiscard]] const std::array<Tensor, 2>& logits() const noexcept { return logits_; }
 
     // Runs one round from ingress() over the rows' lanes in KvState::rows() and waits for it. Then
     // the K + 1 columns of every row are its lane's pending features, of which the caller keeps
@@ -203,6 +209,8 @@ private:
     struct Rank;
 
     void body();
+    // The argmax of every column over both ranks' rows of the logits, on rank 0.
+    void choose(Tensor& targets);
 
     [[nodiscard]] cudaStream_t stream(int r) const { return ranks_[std::size_t(r)].stream; }
 
@@ -218,7 +226,7 @@ private:
     std::array<std::unique_ptr<Rank>, 2> rank_;
     std::unique_ptr<PinnedHostBuffer> host_;
     std::unique_ptr<WorkspaceArena> accept_work_;
-    Tensor logits_;
+    std::array<Tensor, 2> logits_;
     RankGraph graph_;
 };
 

@@ -51,6 +51,10 @@ struct WeightGeometry {
     // source matrices of equal row counts, e.g. a layer's routed experts) keeps one per source:
     // row r uses word r / (rows / divisor_count). Each source covers whole 128-row scale tiles.
     std::uint64_t divisor_count = 1;
+    // SplitPlanes: the list of exceptions, after the row records (the scale plane here) and a word
+    // of the kernels. Its length depends on the words, so the loader that packs the planes
+    // describes them, not weight_geometry().
+    std::uint64_t exception_offset = 0;
 
     [[nodiscard]] std::uint64_t rows_per_divisor() const noexcept {
         return shape.empty() ? 0 : shape.front() / divisor_count;

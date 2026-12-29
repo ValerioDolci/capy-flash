@@ -26,6 +26,7 @@
 #include "models/mistral5/execution/m5_experts.h"
 #include "ninfer/ops/moe_relu2.h"
 #include "ops/host_relu2/host_relu2_executor.h"
+#include "ops/moe_relu2/neuron_major_rows.h"
 #include "../../ops/relu2_fixture.h"
 
 #include <nlohmann/json.hpp>
@@ -113,10 +114,12 @@ struct Safetensors {
     }
 };
 
-// One layer's bank in mapped page-locked memory (the four planes, experts in id order).
+// One layer's bank in mapped page-locked memory (the four planes, experts in id order), with the
+// down planes by rows as the checkpoint stores them and by neurons for the offload backend.
 struct Bank {
     std::array<std::byte*, 4> plane{};
-    M5ExpertBank view;
+    std::array<std::byte*, 2> neurons{}; // the down planes by neurons
+    M5ExpertBank by_rows, by_neurons;
 
     Bank(const Safetensors& ckpt, const std::string& prefix) {
         const auto& g                           = ops::kMoeM5Nano;
@@ -134,18 +137,32 @@ struct Bank {
                           plane[q] + static_cast<std::int64_t>(e) * bytes[q],
                           static_cast<std::uint64_t>(bytes[q]));
             }
+            if (q < 2) { continue; }
+            CUDA_CHECK(cudaHostAlloc(&p, static_cast<std::size_t>(bytes[q]) * kExperts,
+                                     cudaHostAllocMapped | cudaHostAllocPortable));
+            neurons[q - 2] = static_cast<std::byte*>(p);
+            const auto apply =
+                q == 2 ? ops::neuron_major::codes_from_rows : ops::neuron_major::scales_from_rows;
+            for (std::int32_t e = 0; e < kExperts; ++e) {
+                apply(plane[q] + e * bytes[q], neurons[q - 2] + e * bytes[q]);
+            }
         }
-        view.bank = ops::Relu2SlotPool{
+        by_rows.bank = ops::Relu2SlotPool{
             .up_codes    = {plane[0], bytes[0]},
             .up_scales   = {plane[1], bytes[1]},
             .down_codes  = {plane[2], bytes[2]},
             .down_scales = {plane[3], bytes[3]},
             .slots       = kExperts,
         };
+        by_neurons                       = by_rows;
+        by_neurons.bank.down_codes.base  = neurons[0];
+        by_neurons.bank.down_scales.base = neurons[1];
+        by_neurons.bank.down_layout      = ops::Relu2DownLayout::NeuronMajor;
     }
 
     ~Bank() {
         for (std::byte* p : plane) { (void)cudaFreeHost(p); }
+        for (std::byte* p : neurons) { (void)cudaFreeHost(p); }
     }
 
     Bank(const Bank&)            = delete;
@@ -343,7 +360,6 @@ void tp2_checks(const Bank& bank, const fx::Routing& routing, const std::vector<
         const auto pair                          = [&](M5RoutedExperts& r0, M5RoutedExperts& r1) {
             return std::array<Rank, 2>{Rank{0, s0, &work0, &r0}, Rank{1, s1, &*work1, &r1}};
         };
-        const std::vector<M5ExpertBank> banks = {bank.view};
 
         // Mapped at tp 2: the reference of the other tp 2 backends.
         std::array<std::unique_ptr<M5MappedExperts>, 2> mapped;
@@ -356,7 +372,7 @@ void tp2_checks(const Bank& bank, const fx::Routing& routing, const std::vector<
             mapped[static_cast<std::size_t>(r)] =
                 std::make_unique<M5MappedExperts>(Tensor(t, DType::I32, {kExperts}));
         }
-        const Tp2Out m2 = call_tp2(pair(*mapped[0], *mapped[1]), bank.view, x, ids, w, 0, T);
+        const Tp2Out m2 = call_tp2(pair(*mapped[0], *mapped[1]), bank.by_rows, x, ids, w, 0, T);
         const std::vector<int> spread = {0, 1, 2, 3, 64, 160, 255, T - 1};
         for (const int t : spread) {
             for (std::int32_t j = 0; j < K; ++j) {
@@ -383,8 +399,9 @@ void tp2_checks(const Bank& bank, const fx::Routing& routing, const std::vector<
 
         // Resident at tp 2.
         {
-            const auto& g    = ops::kMoeM5Nano;
-            const auto bytes = M5ResidentExperts::pool_plane_bytes(g, 1, 2);
+            const auto& g                         = ops::kMoeM5Nano;
+            const auto bytes                      = M5ResidentExperts::pool_plane_bytes(g, 1, 2);
+            const std::vector<M5ExpertBank> banks = {bank.by_rows};
             std::array<std::unique_ptr<M5ResidentExperts>, 2> resident;
             for (std::int32_t r = 0; r < 2; ++r) {
                 Device& d = *dev[static_cast<std::size_t>(r)];
@@ -398,7 +415,8 @@ void tp2_checks(const Bank& bank, const fx::Routing& routing, const std::vector<
                 resident[static_cast<std::size_t>(r)] = std::make_unique<M5ResidentExperts>(
                     g, banks, m, r, 2, stream[static_cast<std::size_t>(r)]);
             }
-            const Tp2Out p = call_tp2(pair(*resident[0], *resident[1]), bank.view, x, ids, w, 0, T);
+            const Tp2Out p =
+                call_tp2(pair(*resident[0], *resident[1]), bank.by_rows, x, ids, w, 0, T);
             const bool same = p.rank[0] == m2.rank[0] && p.rank[1] == m2.rank[1];
             std::printf("resident tp 2: %s mapped tp 2's bits on each rank\n",
                         same ? "equals" : "differs from");
@@ -429,6 +447,7 @@ void tp2_checks(const Bank& bank, const fx::Routing& routing, const std::vector<
         auto* pool1        = static_cast<std::byte*>(dev1.alloc(pool_bytes));
         for (std::size_t q = 0; q < 4; ++q) { peer_memory.pool[q] = pool1 + offsets[q]; }
         peer_memory.table = static_cast<std::int32_t*>(dev1.alloc(sizeof(std::int32_t) * kExperts));
+        const std::vector<M5ExpertBank> banks = {bank.by_neurons};
         M5OffloadExperts offload(banks, o, m, 0, s0, &peer_memory);
         M5OffloadPeerExperts peer(1, o.slots_per_layer, peer_memory, &offload, o.elastic_columns);
         const auto ranks = pair(offload, peer);
@@ -439,7 +458,7 @@ void tp2_checks(const Bank& bank, const fx::Routing& routing, const std::vector<
         };
 
         offload.begin_window(s0, M5Window::Prompt);
-        const Tp2Out prompt = call_tp2(ranks, bank.view, x, ids, w, 0, T);
+        const Tp2Out prompt = call_tp2(ranks, bank.by_neurons, x, ids, w, 0, T);
         offload.observe_window(s0);
         sync();
         offload.end_window(s0);
@@ -471,7 +490,7 @@ void tp2_checks(const Bank& bank, const fx::Routing& routing, const std::vector<
         }
         for (const auto& [first, count] : plan) {
             offload.begin_window(s0, M5Window::Decode);
-            const Tp2Out p = call_tp2(ranks, bank.view, x, ids, w, first, count);
+            const Tp2Out p = call_tp2(ranks, bank.by_neurons, x, ids, w, first, count);
             offload.observe_window(s0);
             sync();
             offload.end_window(s0);
@@ -584,7 +603,7 @@ int main(int argc, char** argv) {
             CUDA_CHECK(ninfer::try_copy_to_device(identity, e.data(), e.size() * 4));
         }
         M5MappedExperts mapped(Tensor(identity, DType::I32, {kExperts}));
-        const auto p_map = call(mapped, bank.view, work, x, ids, w, 0, T, s);
+        const auto p_map = call(mapped, bank.by_rows, work, x, ids, w, 0, T, s);
 
         // Mapped against FP64 on a spread of tokens, and against the reference's partial.
         fx::Routing routing;
@@ -635,10 +654,10 @@ int main(int argc, char** argv) {
             for (std::size_t q = 0; q < 4; ++q) { m.pool[q] = pool + offsets[q]; }
             m.table = static_cast<std::int32_t*>(device.alloc(sizeof(std::int32_t) * kExperts));
             m.reads = static_cast<std::int32_t*>(device.alloc(sizeof(std::int32_t) * K * 8));
-            const std::vector<M5ExpertBank> banks = {bank.view};
+            const std::vector<M5ExpertBank> banks = {bank.by_neurons};
             M5OffloadExperts offload(banks, o, m, 0, s);
             offload.begin_window(s, M5Window::Prompt);
-            const auto p_prompt = call(offload, bank.view, work, x, ids, w, 0, T, s);
+            const auto p_prompt = call(offload, bank.by_neurons, work, x, ids, w, 0, T, s);
             offload.observe_window(s);
             CUDA_CHECK(cudaStreamSynchronize(s));
             offload.end_window(s);
@@ -664,7 +683,7 @@ int main(int argc, char** argv) {
             double worst_decode = 0.0;
             for (std::int32_t t = 0; t < 32; ++t) {
                 offload.begin_window(s, M5Window::Decode);
-                const auto p = call(offload, bank.view, work, x, ids, w, t, 1, s);
+                const auto p = call(offload, bank.by_neurons, work, x, ids, w, t, 1, s);
                 offload.observe_window(s);
                 CUDA_CHECK(cudaStreamSynchronize(s));
                 offload.end_window(s);
@@ -702,9 +721,9 @@ int main(int argc, char** argv) {
                     static_cast<std::byte*>(local.alloc(static_cast<std::size_t>(bytes[q])));
             }
             m.table = Tensor(local.alloc(sizeof(std::int32_t) * kExperts), DType::I32, {kExperts});
-            const std::vector<M5ExpertBank> banks = {bank.view};
+            const std::vector<M5ExpertBank> banks = {bank.by_rows};
             M5ResidentExperts resident(g, banks, m, 0, 1, s);
-            const auto p_res = call(resident, bank.view, work, x, ids, w, 0, T, s);
+            const auto p_res = call(resident, bank.by_rows, work, x, ids, w, 0, T, s);
             const bool same  = p_res == p_map;
             std::printf("resident: %s mapped's bits\n", same ? "equals" : "differs from");
             check(same, "resident: mapped's bits");

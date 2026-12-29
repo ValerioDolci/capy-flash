@@ -30,9 +30,10 @@ int main() {
         }
         CUDA_CHECK(status);
         ninfer::models::LoadOptions selected;
-        selected.vision        = true;
-        selected.speculative   = ninfer::SpeculativeBackend::Mtp;
-        selected.proposal_head = ninfer::ProposalHead::Optimized;
+        selected.vision          = true;
+        selected.speculative     = ninfer::SpeculativeBackend::Mtp;
+        selected.proposal_head   = ninfer::ProposalHead::Optimized;
+        selected.offload_experts = true; // the default RoutedExpertOptions
         if (const auto shortfall = ninfer::test::single_device_shortfall(artifact, selected)) {
             std::cout << "skip: " << *shortfall << '\n';
             return 77;

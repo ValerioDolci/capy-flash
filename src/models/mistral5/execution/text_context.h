@@ -26,6 +26,7 @@
 #include "models/mistral5/state/decoder_state.h"
 #include "models/mistral5/state/kv_view.h"
 #include "ninfer/ops/allreduce.h"
+#include "ninfer/ops/m5_head_screen.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "runtime/contract/execution.h"
@@ -303,14 +304,14 @@ public:
                              ops::CausalAttentionExecutionEnvelope envelope,
                              const RankTensors& hidden, Tensor& logits, Tensor& target_tokens);
 
-    // The MTP layer over W columns per lane (ids I32 [W,B] on rank 0, copied to rank 1): h
-    // BF16 [H,W,B] per rank, out BF16 [H,W,B] per rank; appends the columns' MTP K/V.
+    // The MTP layer over W columns per lane: ids I32 [W,B] per rank (rank 1's empty: copied from
+    // rank 0), h BF16 [H,W,B] per rank, out BF16 [H,W,B] per rank; appends the columns' MTP K/V.
     void mtp_forward_decode_batch(const Tensor& ids, const Tensor& hidden,
                                   const Tensor& cache_positions, const Tensor& valid_columns,
                                   const Tensor& kv_table_rows,
                                   ops::CausalAttentionExecutionEnvelope envelope,
                                   Tensor& mtp_hidden);
-    void mtp_forward_decode_batch(const Tensor& ids, const RankTensors& hidden,
+    void mtp_forward_decode_batch(const RankTensors& ids, const RankTensors& hidden,
                                   const RankTensors& cache_positions,
                                   const RankTensors& valid_columns,
                                   const RankTensors& kv_table_rows,
@@ -383,11 +384,21 @@ private:
     // As head_logits over two row blocks of head weights: `first` over x[0] on rank 0 and `second`
     // (null: none) over x[1] on rank 1 at tp 2, over x[0] on rank 0 at tp 1. FP32 [rows, C], rows
     // = first's then second's; `logits` (contiguous, rows * C) receives the BF16 copy.
-    [[nodiscard]] Tensor block_logits(const RankTensors& x, Tensor& logits, const Weight& first,
-                                      const Weight* second);
+    [[nodiscard]] Tensor block_logits(const RankTensors& x, Tensor& logits,
+                                      const ops::SplitBf16& first, const ops::SplitBf16* second);
+    // As block_logits without the BF16 copy, scoring only the rows that `leading` can read in some
+    // column (ops::head_f32_screened, execution/head_screen.h); the others hold -inf. `every`, a
+    // device-readable word or null: nonzero, every row.
+    [[nodiscard]] Tensor leading_logits(const RankTensors& x, const ops::HeadScreen& first,
+                                        const ops::HeadScreen* second, ops::HeadLeading leading,
+                                        const std::int32_t* every);
+    // A decode round's logits, as head_logits: the rows that the sampler and the argmax can read,
+    // -inf elsewhere; every row in calls wider than HeadScreenView::columns.
+    [[nodiscard]] Tensor round_logits(const RankTensors& x, Tensor& logits);
     void sample_logits(const Tensor& logits, const Tensor& logits_f32, const SampleRequest& sample);
-    // logits -> argmax drafts (and their log-probabilities); with RoundState::draft_shortlist the
-    // shortlist rows only (execution/draft_shortlist.h).
+    // The argmax drafts of the head, or with RoundState::draft_shortlist of the shortlist rows
+    // (execution/draft_shortlist.h). Their log-probabilities need every row's logit, whose BF16
+    // copy then goes to `logits`; without them only the rows that can win are scored.
     void propose(const RankTensors& hidden, Tensor& logits, Tensor& draft_tokens,
                  Tensor* draft_logprobs);
 

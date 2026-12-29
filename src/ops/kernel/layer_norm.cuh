@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ops/common/pdl_launch.cuh"
+
 #include <cuda_bf16.h>
 
 #include <cstdint>
@@ -177,6 +179,71 @@ __global__ void layer_norm_kernel(const __nv_bfloat16* x, const __nv_bfloat16* w
         const float value = (__bfloat162float(x[base + i]) - mean) * inv;
         out[base + i] =
             __float2bfloat16_rn(value * __bfloat162float(weight[i]) + __bfloat162float(bias[i]));
+    }
+}
+
+// layer_norm_kernel<256> for d <= 256 * Steps: the same updates and merges in the same order, so
+// the same bits. A thread's elements are loaded together, those of the weight and of the bias
+// before the wait for the previous kernel, instead of one after the other; and warp 0 merges the
+// block's moments (lane l those of threads l + 32 w, then the warp's lanes) with one barrier.
+template <int Steps>
+__global__ void __launch_bounds__(256)
+    layer_norm_short_kernel(const __nv_bfloat16* __restrict__ x,
+                            const __nv_bfloat16* __restrict__ weight,
+                            const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ out,
+                            std::int32_t d, float eps) {
+    constexpr int kBlock = 256;
+    constexpr int kWarps = kBlock / 32;
+    const int tid        = static_cast<int>(threadIdx.x);
+    float scale[Steps], shift[Steps], value[Steps];
+#pragma unroll
+    for (int j = 0; j < Steps; ++j) {
+        const int i = tid + j * kBlock;
+        scale[j]    = i < d ? __bfloat162float(weight[i]) : 0.0F;
+        shift[j]    = i < d ? __bfloat162float(bias[i]) : 0.0F;
+    }
+    detail::pdl_enter();
+    const std::int64_t base = static_cast<std::int64_t>(blockIdx.x) * d;
+#pragma unroll
+    for (int j = 0; j < Steps; ++j) {
+        const int i = tid + j * kBlock;
+        value[j]    = i < d ? __bfloat162float(x[base + i]) : 0.0F;
+    }
+    LayerNormMoments local{0.0F, 0.0F, 0};
+#pragma unroll
+    for (int j = 0; j < Steps; ++j) {
+        if (tid + j * kBlock < d) { layer_norm_update(local, value[j]); }
+    }
+
+    __shared__ LayerNormMoments moments[kBlock];
+    __shared__ float mean, inv;
+    moments[tid] = local;
+    __syncthreads();
+    if (tid < 32) {
+        LayerNormMoments of_warp[kWarps];
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) { of_warp[w] = moments[tid + 32 * w]; }
+#pragma unroll
+        for (int half = kWarps / 2; half > 0; half >>= 1) {
+#pragma unroll
+            for (int w = 0; w < half; ++w) {
+                of_warp[w] = layer_norm_merge(of_warp[w], of_warp[w + half]);
+            }
+        }
+        const LayerNormMoments row = layer_norm_warp_reduce(of_warp[0]);
+        if (tid == 0) {
+            mean = row.mean;
+            inv  = rsqrtf(row.m2 / static_cast<float>(d) + eps);
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < Steps; ++j) {
+        const int i = tid + j * kBlock;
+        if (i < d) {
+            const float normalized = (value[j] - mean) * inv;
+            out[base + i]          = __float2bfloat16_rn(normalized * scale[j] + shift[j]);
+        }
     }
 }
 

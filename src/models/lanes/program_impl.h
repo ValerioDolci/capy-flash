@@ -98,21 +98,34 @@ std::size_t ProgramContract<Family>::SequencePlanner::state_image_bytes() const 
 }
 
 template <class Family>
-typename ProgramContract<Family>::SequencePlan
-ProgramContract<Family>::SequencePlanner::finalize(std::uint32_t main_page_groups,
-                                                   std::uint32_t state_images) && {
+std::size_t ProgramContract<Family>::SequencePlanner::head_screen_bytes() const noexcept {
+    if constexpr (Family::kHeadScreen) {
+        return impl_ != nullptr ? impl_->layout.head_screen_bytes : 0;
+    } else {
+        return 0;
+    }
+}
+
+template <class Family>
+typename ProgramContract<Family>::SequencePlan ProgramContract<Family>::SequencePlanner::finalize(
+    std::uint32_t main_page_groups, std::uint32_t state_images, bool head_screen) && {
     if (impl_ == nullptr) { throw std::logic_error("sequence planner is empty"); }
-    auto plan               = std::make_unique<PlannedSequence<Layout>>();
-    plan->layout            = impl_->layout;
-    std::size_t image_bytes = 0;
+    auto plan          = std::make_unique<PlannedSequence<Layout>>();
+    plan->layout       = impl_->layout;
+    std::size_t beside = 0;
     if constexpr (Family::kContextPool) {
-        image_bytes = plan->layout.take_state_images(state_images);
+        beside += plan->layout.take_state_images(state_images);
     } else if (state_images != 0) {
         refuse_call<Family>("a state image beside the lanes");
     }
+    if constexpr (Family::kHeadScreen) {
+        if (head_screen) { beside += plan->layout.take_head_screen(); }
+    } else if (head_screen) {
+        refuse_call<Family>("a screen of the output head");
+    }
     plan->main_page_groups         = main_page_groups;
     plan->kv_capacity              = impl_->curve.resolved_tokens(main_page_groups);
-    plan->device_reservation_bytes = impl_->curve.reservation_bytes(main_page_groups) + image_bytes;
+    plan->device_reservation_bytes = impl_->curve.reservation_bytes(main_page_groups) + beside;
     impl_.reset();
     return SequencePlan(std::move(plan));
 }

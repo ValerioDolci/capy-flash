@@ -66,6 +66,10 @@ ninfer_add_test(ninfer_suffix_drafter_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_suffix_drafter.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_series_drafter_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_series_drafter.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_draft_policy_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_draft_policy.cpp"
   LIBRARIES ninfer_core)

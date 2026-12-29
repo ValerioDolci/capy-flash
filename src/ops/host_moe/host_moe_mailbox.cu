@@ -4,6 +4,7 @@
 #include "core/pdl.cuh"
 
 #include <cuda.h>
+#include <cuda/atomic>
 #include <immintrin.h>
 #include <time.h>
 
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace ninfer::ops::host {
@@ -42,6 +44,13 @@ constexpr auto kResyncAfter   = std::chrono::milliseconds(1);
 constexpr auto kDeepIdleAfter = std::chrono::seconds(1);
 
 std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) / a * a; }
+
+void check_startup(cudaError_t status, const char* what) {
+    if (status != cudaSuccess) {
+        throw std::runtime_error(std::string("host MoE mailbox: ") + what + ": " +
+                                 cudaGetErrorString(status));
+    }
+}
 
 void cu_check(CUresult status, const char* what) {
     if (status != CUDA_SUCCESS) {
@@ -369,15 +378,33 @@ __global__ void accumulate_bf16_kernel(__nv_bfloat16* __restrict__ y, const floa
     reinterpret_cast<uint4*>(y)[i] = raw;
 }
 
+// As host_partial_present, once the host has answered.
+__device__ __forceinline__ bool await_host_partial(const volatile std::uint32_t* done,
+                                                   const std::uint32_t* active) {
+    if (threadIdx.x == 0) {
+        while (*done == 0U) {}
+        // The host writes active and the partial before done.
+        cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+    }
+    return host_partial_present(active);
+}
+
 // y += device_partial (when given), then y += the host partial (when the host had experts).
+// With `done` the kernel waits for the host itself, as a dependent of the kernel before it: it
+// reads the host partial while that one is still writing y.
 __global__ void accumulate_f32_kernel(float* __restrict__ y, const float* partial,
+                                      const volatile std::uint32_t* done,
                                       const std::uint32_t* active, int vectors,
                                       unsigned long long* stamp,
                                       const float* __restrict__ device_partial, float* echo,
                                       float* echo_y) {
-    if (stamp != nullptr && blockIdx.x == 0 && threadIdx.x == 0) *stamp = global_ns();
-    const int i     = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const bool host = host_partial_present(active);
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const bool host =
+        done != nullptr ? await_host_partial(done, active) : host_partial_present(active);
+    if (stamp != nullptr && i == 0) *stamp = global_ns();
+    float4 a{};
+    if (host && i < vectors) a = __ldcv(reinterpret_cast<const float4*>(partial) + i);
+    if (done != nullptr) pdl::wait_for_dependencies();
     if (!host && device_partial == nullptr && echo_y == nullptr) return;
     if (i >= vectors) return;
     float4 v = reinterpret_cast<float4*>(y)[i];
@@ -391,7 +418,6 @@ __global__ void accumulate_f32_kernel(float* __restrict__ y, const float* partia
         v.w += d.w;
     }
     if (host) {
-        const float4 a = __ldcv(reinterpret_cast<const float4*>(partial) + i);
         if (echo != nullptr) reinterpret_cast<float4*>(echo)[i] = a; // what the device read
         v.x += a.x;
         v.y += a.y;
@@ -517,23 +543,24 @@ HostMoeMailbox::HostMoeMailbox(HostMoeMailboxConfig config, HostExpertService ex
     clock_off_              = end;
     const std::size_t bytes = align_up(clock_off_ + kLine, 4096);
 
-    CUDA_CHECK(cudaSetDevice(c.device));
-    void* host = nullptr;
-    CUDA_CHECK(cudaHostAlloc(&host, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
-    host_ = static_cast<std::byte*>(host);
+    check_startup(cudaSetDevice(c.device), "cudaSetDevice");
+    storage_.emplace(bytes, HostMapping::Yes);
+    host_ = static_cast<std::byte*>(storage_->data());
     std::memset(host_, 0, bytes);
-    void* dev = nullptr;
-    CUDA_CHECK(cudaHostGetDevicePointer(&dev, host, 0));
-    device_ = static_cast<std::byte*>(dev);
-    if (device_ != host_) {
-        cudaFreeHost(host_);
+    if (storage_->device_data() != host_) {
         throw std::runtime_error("host MoE mailbox: mapped memory without unified addressing");
     }
 
     // Functional probe of stream memory operations on this device and driver.
     {
         cudaStream_t s = nullptr;
-        CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+        check_startup(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "probe create");
+        // Stream destruction alone may return while a queued write still targets storage_.
+        auto drain = [](cudaStream_t stream) noexcept {
+            (void)cudaStreamSynchronize(stream);
+            (void)cudaStreamDestroy(stream);
+        };
+        std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(drain)> probe(s, drain);
         const SlotView v = slot(0);
         cu_check(cuStreamWriteValue32(reinterpret_cast<CUstream>(s), device_word(v.done), 7, 0),
                  "probe write");
@@ -542,8 +569,8 @@ HostMoeMailbox::HostMoeMailbox(HostMoeMailboxConfig config, HostExpertService ex
                  "probe wait");
         cu_check(cuStreamWriteValue32(reinterpret_cast<CUstream>(s), device_word(v.done), 0, 0),
                  "probe reset");
-        CUDA_CHECK(cudaStreamSynchronize(s));
-        CUDA_CHECK(cudaStreamDestroy(s));
+        check_startup(cudaStreamSynchronize(s), "probe synchronize");
+        check_startup(cudaStreamDestroy(probe.release()), "probe destroy");
     }
 
     trace_.resize(static_cast<std::size_t>(c.trace_capacity));
@@ -560,17 +587,15 @@ HostMoeMailbox::HostMoeMailbox(HostMoeMailboxConfig config, HostExpertService ex
             dump_max_ = std::atoll(v);
         const std::size_t echo_bytes = 2 * sizeof(float) * static_cast<std::size_t>(c.layers) *
                                        kHostMaxTokens * static_cast<std::size_t>(c.hidden);
-        void* e = nullptr;
-        CUDA_CHECK(cudaHostAlloc(&e, echo_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
-        std::memset(e, 0xFF, echo_bytes);
-        echo_ = static_cast<float*>(e);
+        echo_storage_.emplace(echo_bytes, HostMapping::Yes);
+        echo_ = static_cast<float*>(echo_storage_->data());
+        std::memset(echo_, 0xFF, echo_bytes);
         dump_.reserve(std::size_t{256} << 20);
     }
     service_ = std::thread([this] { service(); });
     while (started_.load(std::memory_order_acquire) == 0) std::this_thread::yield();
     if (started_.load() < 0) {
         service_.join();
-        cudaFreeHost(host_);
         throw std::runtime_error("host MoE mailbox: " + error());
     }
 }
@@ -589,8 +614,6 @@ HostMoeMailbox::~HostMoeMailbox() {
         std::fprintf(stderr, "host MoE dump: %lld records, %zu bytes -> %s\n",
                      static_cast<long long>(dump_records_), dump_.size(), dump_path_.c_str());
     }
-    if (echo_) cudaFreeHost(echo_);
-    if (host_) cudaFreeHost(host_);
     if (!call_log_path_.empty()) {
         if (std::FILE* f = std::fopen(call_log_path_.c_str(), "a")) {
             std::fprintf(f, "layer,tokens,experts,pairs,seen_ns,done_ns,dispatch_ns,gate_end_ns,"
@@ -790,24 +813,36 @@ void HostMoeMailbox::accumulate(cudaStream_t stream, std::int32_t layer, std::in
     if (layer < 0 || layer >= config_.layers || tokens < 1 || tokens > config_.max_tokens) {
         throw std::invalid_argument("host MoE mailbox: accumulate out of range");
     }
-    const SlotView v = slot(layer);
-    cu_check(cuStreamWaitValue32(reinterpret_cast<CUstream>(stream), device_word(v.done), 1,
-                                 CU_STREAM_WAIT_VALUE_GEQ),
-             "wait done");
+    const SlotView v       = slot(layer);
     const int vectors      = tokens * config_.hidden / 4;
     constexpr int kThreads = 256;
-    accumulate_f32_kernel<<<(vectors + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-        y, v.out, const_cast<const std::uint32_t*>(v.active), vectors, accumulate_stamp(layer),
-        device_partial,
-        echo_ != nullptr && tokens <= kHostMaxTokens
-            ? echo_ + static_cast<std::size_t>(2 * layer) * kHostMaxTokens *
-                          static_cast<std::size_t>(config_.hidden)
-            : nullptr,
-        echo_ != nullptr && tokens <= kHostMaxTokens
-            ? echo_ + static_cast<std::size_t>(2 * layer + 1) * kHostMaxTokens *
-                          static_cast<std::size_t>(config_.hidden)
-            : nullptr);
-    CUDA_CHECK(cudaGetLastError());
+    const pdl::LaunchConfig launch{dim3(static_cast<unsigned>((vectors + kThreads - 1) / kThreads)),
+                                   dim3(kThreads), 0, stream};
+    const auto* const active = const_cast<const std::uint32_t*>(v.active);
+    float* echo              = nullptr;
+    float* echo_y            = nullptr;
+    if (echo_ != nullptr && tokens <= kHostMaxTokens) {
+        const auto stride = kHostMaxTokens * static_cast<std::size_t>(config_.hidden);
+        echo              = echo_ + static_cast<std::size_t>(2 * layer) * stride;
+        echo_y            = echo + stride;
+    }
+    const bool kernel_wait = config_.kernel_wait && tokens <= kHostMaxTokens;
+    if (kernel_wait && device_partial == nullptr) {
+        CUDA_CHECK(pdl::launch_dependent(launch, accumulate_f32_kernel, y, v.out, v.done, active,
+                                         vectors, accumulate_stamp(layer), device_partial, echo,
+                                         echo_y));
+        return;
+    }
+    if (!kernel_wait) {
+        cu_check(cuStreamWaitValue32(reinterpret_cast<CUstream>(stream), device_word(v.done), 1,
+                                     CU_STREAM_WAIT_VALUE_GEQ),
+                 "wait done");
+    }
+    // A device partial may come from a stream that the owner has just joined with an event: a
+    // programmatic dependent waits for the kernel before it alone.
+    CUDA_CHECK(pdl::launch_ordered(launch, accumulate_f32_kernel, y, v.out,
+                                   kernel_wait ? v.done : nullptr, active, vectors,
+                                   accumulate_stamp(layer), device_partial, echo, echo_y));
 }
 
 unsigned long long* HostMoeMailbox::accumulate_stamp(std::int32_t layer) const noexcept {
@@ -928,6 +963,12 @@ HostMoeCostFit fit_host_costs(std::span<const HostMoeCostSample> samples, float 
         const double mad = std::max(sorted[sorted.size() / 2], 0.5);
         for (std::size_t i = 0; i < samples.size(); ++i) keep[i] = r[i] <= 4.0 * mad ? 1 : 0;
     }
+    // Score the clamped FP32 coefficients returned to the caller. Outlier rejection
+    // above still uses the unconstrained fit.
+    fit.fixed_us      = static_cast<float>(std::max(k[0], 0.0));
+    fit.expert_us     = static_cast<float>(std::max(k[1], 0.0));
+    fit.column_us     = static_cast<float>(std::max(k[2], 0.0));
+    k                 = {fit.fixed_us, fit.expert_us, fit.column_us};
     double ss         = 0.0;
     std::int32_t kept = 0;
     for (std::size_t i = 0; i < samples.size(); ++i) {
@@ -935,11 +976,8 @@ HostMoeCostFit fit_host_costs(std::span<const HostMoeCostSample> samples, float 
         const double e = residual(samples[i]);
         ss += e * e, ++kept;
     }
-    fit.samples   = kept;
-    fit.fixed_us  = static_cast<float>(std::max(k[0], 0.0));
-    fit.expert_us = static_cast<float>(std::max(k[1], 0.0));
-    fit.column_us = static_cast<float>(std::max(k[2], 0.0));
-    fit.rms_us    = static_cast<float>(std::sqrt(ss / std::max(kept, 1)));
+    fit.samples = kept;
+    fit.rms_us  = static_cast<float>(std::sqrt(ss / std::max(kept, 1)));
     return fit;
 }
 

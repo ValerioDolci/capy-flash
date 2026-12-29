@@ -63,14 +63,15 @@ struct AttentionParameters {
 // backend (execution/m5_experts.h). Rank r of tp 2 holds the ids [r E/2, (r+1) E/2).
 struct RoutedBankParameters {
     WeightView up, down;
-    std::int32_t first_expert = 0;
-    std::int32_t experts      = 0;
+    std::int32_t first_expert        = 0;
+    std::int32_t experts             = 0;
+    ops::Relu2DownLayout down_layout = ops::Relu2DownLayout::RowMajor; // Model::expert_down_layout
 };
 
 struct MoeParameters {
     std::optional<Tensor> shortcut_read; // FP32 [3]; absent in the MTP layer
     Tensor shortcut_norm;                // BF16 [H]
-    Tensor router;                       // FP32 [H, E] (ne)
+    Tensor router;                       // BF16 [H, E] (ne), FP32 where it is not exact
     Tensor router_bias;                  // FP32 [E]
     LinearParameters down;               // [L, H]
     Tensor latent_norm;                  // BF16 [L]

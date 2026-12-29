@@ -55,6 +55,8 @@ QuantLayout parse_layout(std::string_view name) {
 }
 
 std::string_view format_name(QType format) noexcept {
+    // Resident only: parse_format() does not take it, since no artifact stores it.
+    if (format == QType::BF16_SPLIT12) { return "bf16_split12"; }
     for (const auto& [value, spelling] : kFormats) {
         if (value == format) { return spelling; }
     }

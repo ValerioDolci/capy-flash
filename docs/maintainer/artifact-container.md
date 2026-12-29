@@ -675,6 +675,12 @@ each file block is read only once and distributed to the devices that need it.
 Destination ranges within one device do not overlap; source ranges of different devices may
 overlap: a replicated parent is read from the file only once and then uploaded separately to each
 device that holds it.
+A family can keep some parents on the devices in an encoding of its own. `Binder::stage_device` sends
+them to a staging arena of each device, outside the planned weight capacity; once the upload is over
+the family's loader encodes them anew and `MaterializedArtifact::replace_staged_parents` puts the new
+parents, of the same shapes, where the views find them and frees the staging arena. Mistral 5 keeps
+the BF16 matrices of its GDP and MoE blocks [in 12 bits](mistral5-model.md#bf16-matrices-in-12-bits)
+and its routers [in BF16](mistral5-model.md#the-router-in-bf16) this way.
 `bind_view(reference, materialized, device)` maps a Part to the elements held by that device: `Rows`
 clips the row range and shrinks the first logical axis, `Columns` accepts only whole-row Parts and
 replaces the row width with the shard width; the view of a complete parent is unchanged.

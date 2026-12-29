@@ -22,7 +22,11 @@
 //     (tables == policy, exact slot bytes) holds;
 //   - lending of the base slots only (keep_elastic): the lent layers' elastic residents stay
 //     published and intact, prompts fill those slots only, a shrink while lent respects the lent
-//     base slots, the reclaim tops up in rank order; final state holds.
+//     base slots, the reclaim tops up in rank order; final state holds;
+//   - banks laid out unlike the slots (ExpertLayout::fill_copy): every word of the bank is masked
+//     and the layout's kernel takes the mask off, so an expert copied in any other way reads as
+//     wrong bytes, from page-locked banks and through the staging ring; without a block to run
+//     that kernel the cache is refused.
 // Exit 77 when no GPU is usable.
 
 #include "core/device.h"
@@ -42,6 +46,7 @@
 #include <numeric>
 #include <span>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -112,18 +117,56 @@ void check(bool ok, const std::string& what) {
     }
 }
 
+// The mask of the banks that only the layout's own kernel copies right.
+constexpr std::uint64_t kBankMask = 0x6A09E667F3BCC908ULL;
+
+struct UnmaskedCopies {
+    std::int32_t experts = 0;
+    std::int64_t bytes[kPlanes];
+    const std::uint64_t* src[ExpertCache::kFillChunkExperts * kPlanes];
+    std::uint64_t* dst[ExpertCache::kFillChunkExperts * kPlanes];
+};
+
+__global__ void unmasked_copy_kernel(const UnmaskedCopies c) {
+    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    for (int k = 0; k < c.experts * kPlanes; ++k) {
+        const std::int64_t words = c.bytes[k % kPlanes] / 8;
+        for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             i < words; i += stride) {
+            c.dst[k][i] = c.src[k][i] ^ kBankMask;
+        }
+    }
+}
+
+// ExpertLayout::fill_copy of the masked banks.
+void unmasked_copy(void* const* dst, const void* const* src, std::int32_t experts,
+                   std::int32_t blocks, cudaStream_t stream) {
+    UnmaskedCopies c;
+    c.experts = experts;
+    std::copy_n(kPlaneBytes, kPlanes, c.bytes);
+    for (std::int32_t k = 0; k < experts * kPlanes; ++k) {
+        c.src[k] = static_cast<const std::uint64_t*>(src[k]);
+        c.dst[k] = static_cast<std::uint64_t*>(dst[k]);
+    }
+    unmasked_copy_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(c);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // Fake banks: layers x planes x experts, stride = plane bytes + pad. Pinned (one cudaHostAlloc),
 // unless `pageable_layers` lists layers whose banks are plain malloc memory (pinned fallback:
-// those fill through the cache's pinned staging ring).
+// those fill through the cache's pinned staging ring). `mask`: XOR of every word (kBankMask: the
+// layout's own kernel copies the fills).
 struct Banks {
     std::byte* host     = nullptr;
     std::int32_t layers = 0, experts = 0;
     std::size_t bytes = 0;
     std::vector<std::byte*> layer_base; // [layers]
     std::vector<std::uint8_t> pageable; // [layers]
+    std::uint64_t mask = 0;
 
-    Banks(std::int32_t L, std::int32_t E, const std::vector<std::int32_t>& pageable_layers = {})
-        : layers(L), experts(E) {
+    Banks(std::int32_t L, std::int32_t E, const std::vector<std::int32_t>& pageable_layers = {},
+          std::uint64_t word_mask = 0)
+        : layers(L), experts(E), mask(word_mask) {
         std::size_t layer_bytes = 0;
         for (int q = 0; q < kPlanes; ++q) {
             layer_bytes += static_cast<std::size_t>(E) * (kPlaneBytes[q] + kBankPad);
@@ -148,7 +191,8 @@ struct Banks {
                     for (std::int64_t i = 0; i < kPlaneBytes[q] / 8; ++i) {
                         w[i] =
                             pattern(static_cast<std::uint32_t>(l), static_cast<std::uint32_t>(e),
-                                    static_cast<std::uint32_t>(q), static_cast<std::uint64_t>(i));
+                                    static_cast<std::uint32_t>(q), static_cast<std::uint64_t>(i)) ^
+                            mask;
                     }
                     std::memset(p + kPlaneBytes[q], 0x5A, kBankPad);
                     p += kPlaneBytes[q] + kBankPad;
@@ -175,9 +219,14 @@ struct Banks {
     }
 };
 
+// ExpertLayout::fill_blocks of the scenarios' caches (0 = the copy engine).
+std::int32_t fill_blocks = 0;
+
 ExpertLayout make_layout(const Banks& banks, bool contiguous_slots) {
     ExpertLayout layout;
-    layout.planes = kPlanes;
+    layout.fill_blocks = fill_blocks;
+    layout.fill_copy   = banks.mask != 0 ? unmasked_copy : nullptr;
+    layout.planes      = kPlanes;
     for (int q = 0; q < kPlanes; ++q) {
         layout.plane_bytes[q] = kPlaneBytes[q];
         layout.bank_stride[q] = kPlaneBytes[q] + kBankPad;
@@ -289,10 +338,13 @@ void check_final_state(const ExpertCache& cache, const Banks& banks, std::vector
                     gp.contiguous ? kSlotBytes + kPoolGap : kPlaneBytes[q] + kPoolGap;
                 const unsigned char* d = host[mq].data() + s * stride + (gp.contiguous ? off : 0);
                 if (e >= 0) {
-                    bad_slots += std::memcmp(d,
-                                             banks.base(l, q) + static_cast<std::int64_t>(e) *
-                                                                    (kPlaneBytes[q] + kBankPad),
-                                             static_cast<std::size_t>(kPlaneBytes[q])) != 0;
+                    const auto* const held = reinterpret_cast<const std::uint64_t*>(d);
+                    const auto* const bank = reinterpret_cast<const std::uint64_t*>(
+                        banks.base(l, q) +
+                        static_cast<std::int64_t>(e) * (kPlaneBytes[q] + kBankPad));
+                    bad_slots += !std::equal(
+                        held, held + kPlaneBytes[q] / 8, bank,
+                        [&](std::uint64_t a, std::uint64_t b) { return a == (b ^ banks.mask); });
                 } else if (!elastic) { // a released elastic slot keeps its last expert's bytes
                     bad_slots += std::any_of(d, d + kPlaneBytes[q],
                                              [](unsigned char b) { return b != kGuard; });
@@ -339,6 +391,9 @@ ScenarioResult run_windows(const std::vector<int>& devices, const PolicyConfig& 
         bindings.push_back(owned.back()->binding);
     }
     ExpertCache cache(pc, make_layout(banks, contiguous), bindings, depth_bytes);
+    if (fill_blocks > 0) {
+        check(cache.fill_blocks() == fill_blocks, "the fills are copied by the kernel");
+    }
 
     std::mt19937 rng(seed);
     std::vector<std::vector<std::int32_t>> order(static_cast<std::size_t>(pc.layers));
@@ -1130,6 +1185,23 @@ void column_ring_scenario(int device, const Banks& banks4) {
     (void)cudaStreamDestroy(ring);
 }
 
+// Without a block for the layout's own kernel nothing may fill the slots: the cache is refused.
+void own_copy_refusal(const Banks& masked) {
+    PolicyConfig pc;
+    pc.layers          = masked.layers;
+    pc.experts         = masked.experts;
+    pc.partitions      = 1;
+    pc.slots_per_layer = 2;
+    GpuPool pool(0, ExpertCache::pool_slots(pc, 0), ExpertCache::table_entries(pc), true);
+    ExpertLayout layout = make_layout(masked, true);
+    layout.fill_blocks  = 0;
+    bool refused        = false;
+    try {
+        const ExpertCache cache(pc, layout, std::span<const GpuBinding>(&pool.binding, 1));
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "the layout's own copy without a block is refused");
+}
+
 // --bench: fill bandwidth. Layer 0 only; each repetition routes a fresh set of experts that
 // misses everywhere, so every slot of every GPU is refilled (`per_gpu` experts per GPU).
 void bench(const std::vector<int>& devices, std::int32_t per_gpu, int reps) {
@@ -1301,6 +1373,19 @@ int main(int argc, char** argv) {
                 (void)run_windows({0, 1}, ela2, false, banks, 90, 4, 6, 100'000, 16,
                                   ExpertCache::kDefaultInFlightBytes);
             }
+            // Fills copied by a kernel of two blocks.
+            fill_blocks = 2;
+            std::printf(" 1 GPU, kernel fills, admission + cap 3, contiguous slots:\n");
+            (void)run_windows({0}, adm, true, banks, 60, 4, 6, 200'000, 20,
+                              ExpertCache::kDefaultInFlightBytes);
+            if (count >= 2) {
+                PolicyConfig two = lru;
+                two.partitions   = 2;
+                std::printf(" 2 GPUs, kernel fills, LRU partitioned by id, depth 8:\n");
+                (void)run_windows({0, 1}, two, false, banks, 60, 4, 6, 200'000, 21, shallow);
+            }
+            fence_scenario(0, banks);
+            fill_blocks = 0;
             // Pinned fallback: layer 1 pageable, a 2-slot staging ring (backpressure).
             setenv("NINFER_HOST_STAGING_MIB", "6", 1);
             {
@@ -1318,6 +1403,21 @@ int main(int argc, char** argv) {
                 std::printf(" 1 GPU, every layer pageable, 6 base + 3 elastic resized:\n");
                 (void)run_windows({0}, ela, false, all, 90, 4, 6, 100'000, 19,
                                   ExpertCache::kDefaultInFlightBytes);
+            }
+            {
+                Banks masked(3, 64, {1}, kBankMask);
+                fill_blocks = 3;
+                std::printf(" 1 GPU, the layout's own copy, layer 1 pageable, contiguous slots:\n");
+                (void)run_windows({0}, adm, true, masked, 60, 4, 6, 200'000, 22,
+                                  ExpertCache::kDefaultInFlightBytes);
+                if (count >= 2) {
+                    PolicyConfig two = lru;
+                    two.partitions   = 2;
+                    std::printf(" 2 GPUs, the layout's own copy, layer 1 pageable, depth 8:\n");
+                    (void)run_windows({0, 1}, two, false, masked, 60, 4, 6, 200'000, 23, shallow);
+                }
+                own_copy_refusal(masked);
+                fill_blocks = 0;
             }
             unsetenv("NINFER_HOST_STAGING_MIB");
             fence_scenario(0, banks);

@@ -408,6 +408,26 @@ struct Attention {
                            region.region.pages, 1.0F / 16.0F, *workspace, out, stream);
     }
 
+    // One lane's wide window in ranges of `step` columns, all with the window's first position
+    // (the composition of execution/kv_staging.cpp).
+    void decode_ranges(const Pool& pool, Region& region, int layer, std::int32_t step,
+                       cudaStream_t stream) {
+        cuda_check(cudaMemsetAsync(rewritten.p, 0xFF, rewritten.bytes, stream), "memset");
+        Tensor rew = rewritten_view();
+        Tensor out(out_act.p, DType::BF16, {kHeadDim, query_heads, width, 1});
+        for (std::int32_t w0 = 0; w0 < width; w0 += step) {
+            const std::int32_t n = std::min(step, width - w0);
+            Tensor part          = rew.slice(1, w0, n);
+            Tensor out_part      = out.slice(2, w0, n);
+            ops::dsa_stage_selected_blocks(tsel().slice(1, w0, n), tcnt().slice(0, w0, n),
+                                           tcache().slice(0, 0, n), pool.row(), pool.host,
+                                           region.region, layer, true, part, stream);
+            ops::dsa_attention(tq().slice(2, w0, n), part, tcnt().slice(0, w0, n),
+                               region.region.table_row.slice(0, 0, 1), region.region.pages,
+                               1.0F / 16.0F, *workspace, out_part, stream, width);
+        }
+    }
+
     void prefill(const Pool& pool, Region& region, std::uint32_t max_visible, cudaStream_t stream) {
         ops::dsa_stage_visible_pages(pool.host, tcache(), Tensor(), pool.row(), max_visible,
                                      region.region, true, stream);
@@ -554,6 +574,45 @@ int test_decode(ops::DsaKvProfile profile, std::int32_t heads) {
         cuda_synchronize();
         failures += a.compare(prefix + " after invalidation");
         failures += a.check_rows(pool, region, w, prefix + " after invalidation");
+    }
+    return failures;
+}
+
+// Prompt-lookup windows of one lane, 32 columns in ranges of 8 over an overflow area for 8: the
+// next window starts inside the last one (its later drafts were rejected) and still finds the
+// committed blocks the last one cached.
+int test_ranges(ops::DsaKvProfile profile, std::int32_t heads) {
+    int failures             = 0;
+    constexpr int kTokens    = 12000;
+    constexpr int kWidth     = 32;
+    const std::string prefix = std::string("stage window ranges ") + profile_name(profile) +
+                               " heads " + std::to_string(heads);
+    Pool pool((kTokens + 64 + kPage - 1) / kPage, profile);
+    Region region(pool, 1, 4096, 8);
+    const auto shared = random_blocks((kTokens - 64) / 4, 900, 0xE00U);
+    int p0            = kTokens - 32;
+    long long first = 0, before = 0;
+    for (int round = 0; round < 3; ++round) {
+        std::vector<int> positions;
+        for (int w = 0; w < kWidth; ++w) { positions.push_back(p0 + w); }
+        const Window w = window(positions, shared, 800, 0xE10U + static_cast<std::uint32_t>(round));
+        Attention a(w, heads, 0xE20U + static_cast<std::uint32_t>(round));
+        pool.rewrite(p0, kWidth, 0xE30U + static_cast<std::uint32_t>(round));
+        a.reference(pool, nullptr);
+        a.decode_ranges(pool, region, 0, 8, nullptr);
+        cuda_synchronize();
+        // Not check_rows: the ranges share the overflow area, so only the last one's rows are left.
+        failures += a.compare(prefix + " round " + std::to_string(round));
+        const long long misses = region.totals()[ops::kDsaStagingMisses];
+        std::cout << prefix << " round " << round << ": misses " << misses - before << '\n';
+        if (round == 0) {
+            first = misses;
+        } else if (4 * (misses - before) > first) {
+            std::cerr << prefix << ": the window forgot the blocks of the one before\n";
+            ++failures;
+        }
+        before = misses;
+        p0 += 5;
     }
     return failures;
 }
@@ -766,6 +825,7 @@ int main() {
              {ops::DsaKvProfile::Fp8E4M3G128, ops::DsaKvProfile::BFloat16}) {
             for (const std::int32_t heads : {16, 8}) {
                 failures += test_decode(profile, heads);
+                failures += test_ranges(profile, heads);
                 failures += test_stage(profile, heads);
                 failures += test_lanes(profile, heads);
                 failures += test_union(profile, heads);

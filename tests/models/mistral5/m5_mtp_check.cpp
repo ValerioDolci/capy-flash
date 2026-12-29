@@ -18,7 +18,8 @@
 #include "models/mistral5/execution/parameters.h"
 #include "models/mistral5/load.h"
 #include "models/mistral5/state/decoder_state.h"
-#include "ninfer/ops/linear.h"
+#include "ninfer/ops/m5_head.h"
+#include "ops/common/split_bf16_weight.h"
 
 #include <cuda_runtime.h>
 
@@ -288,12 +289,13 @@ int main(int argc, char** argv) {
         DeviceBuffer operand_backing(std::size_t(4) * (3 * R + 8) + std::size_t(2) * H * R * 2 +
                                      std::size_t(2) * V * R + (1U << 16));
         DeviceArena operands(DeviceSpan{operand_backing.p, operand_backing.bytes});
-        Tensor ids       = operands.alloc(DType::I32, {T});
-        Tensor positions = operands.alloc(DType::I32, {T});
-        Tensor table_row = operands.alloc(DType::I32, {1});
-        Tensor hidden    = operands.alloc(DType::BF16, {Hi, T});
-        Tensor out       = operands.alloc(DType::BF16, {Hi, T});
-        Tensor logits    = operands.alloc(DType::BF16, {Vi, T});
+        Tensor ids        = operands.alloc(DType::I32, {T});
+        Tensor positions  = operands.alloc(DType::I32, {T});
+        Tensor table_row  = operands.alloc(DType::I32, {1});
+        Tensor hidden     = operands.alloc(DType::BF16, {Hi, T});
+        Tensor out        = operands.alloc(DType::BF16, {Hi, T});
+        Tensor logits     = operands.alloc(DType::BF16, {Vi, T});
+        Tensor logits_f32 = operands.alloc(DType::FP32, {Vi, T});
         {
             std::vector<std::int32_t> host_ids(R), host_positions(R);
             for (std::size_t p = 0; p < R; ++p) {
@@ -332,7 +334,10 @@ int main(int argc, char** argv) {
             std::array<Tensor, 2> o{out.slice(1, first, n), Tensor{}};
             forward.run(i, h, o, false);
             Tensor l = logits.slice(1, first, n);
-            ops::linear(o[0], parameters.text.output_head.weight, l, stream);
+            Tensor f = logits_f32.slice(1, 0, n);
+            ops::head_f32(ops::detail::split_bf16_planes(parameters.text.output_head.weight), o[0],
+                          f, stream);
+            ops::convert_f32_to_bf16(f, l, stream);
         };
         const auto fetch = [&] {
             CUDA_CHECK(cudaStreamSynchronize(stream));

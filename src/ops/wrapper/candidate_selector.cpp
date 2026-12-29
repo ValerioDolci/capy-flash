@@ -93,7 +93,7 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& predecessor_codebook, const Tensor& successor_codebook,
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
-                             cudaStream_t stream, CandidateDraw draw, Tensor* leads) {
+                             cudaStream_t stream, CandidateDraw draw, Tensor* confidence) {
     const std::int32_t batch_size = candidate_ids.ne[2];
     const std::int32_t kSteps     = candidate_ids.ne[1];
     if (kSteps < 1 || kSteps > 15)
@@ -121,29 +121,31 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
     }
     require_nonoverlap(candidate_ids, unary_scores, projected_hidden, anchors, predecessor_codebook,
                        successor_codebook, base_positions, configs, drafts, proposal_q);
-    if (leads != nullptr) {
+    if (confidence != nullptr) {
         if (draw != CandidateDraw::SharedGumbel) {
-            throw std::invalid_argument("candidate_selector_path: leads need the shared draw");
+            throw std::invalid_argument(
+                "candidate_selector_path: confidence needs the shared draw");
         }
-        require_tensor(*leads, DType::FP32, kSteps, batch_size, 1, 1, "leads");
-        const Range range{leads->data, leads->bytes(), "leads"};
+        require_tensor(*confidence, DType::FP32, 2, kSteps, batch_size, 1, "confidence");
+        const Range range{confidence->data, confidence->bytes(), "confidence"};
         for (const Tensor* other :
              {&candidate_ids, &unary_scores, &projected_hidden, &anchors, &predecessor_codebook,
               &successor_codebook, &base_positions, static_cast<const Tensor*>(&drafts),
               static_cast<const Tensor*>(&proposal_q)}) {
             if (overlaps(range, {other->data, other->bytes(), "operand"})) {
-                throw std::invalid_argument("candidate_selector_path: leads overlap an operand");
+                throw std::invalid_argument(
+                    "candidate_selector_path: confidence overlaps an operand");
             }
         }
         if (overlaps(range, {configs, std::size_t(batch_size) * sizeof(SamplingConfig), ""})) {
-            throw std::invalid_argument("candidate_selector_path: leads overlap configs");
+            throw std::invalid_argument("candidate_selector_path: confidence overlaps configs");
         }
     }
 
     detail::candidate_selector_path_dispatch(
         candidate_ids, unary_scores, projected_hidden, anchors, predecessor_codebook,
         successor_codebook, base_positions, configs, draw, drafts, proposal_q,
-        leads != nullptr ? static_cast<float*>(leads->data) : nullptr, workspace, stream);
+        confidence != nullptr ? static_cast<float*>(confidence->data) : nullptr, workspace, stream);
 }
 
 } // namespace ninfer::ops

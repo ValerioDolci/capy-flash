@@ -95,6 +95,11 @@ struct SequenceLayout {
     std::uint32_t forward_tokens = 0;
     std::uint32_t logit_columns  = 0;
     std::size_t draft_bytes = 0; // per rank, the drafter's state, workspace and round; in fixed
+    // Per rank, what the drafter takes more to find its candidates through a screen of the output
+    // head (draft/dflash2.h); 0 without a drafter. In fixed_bytes with head_screen, which the plan
+    // chooses where they fit beside the KV pool and the state images.
+    std::size_t head_screen_bytes = 0;
+    bool head_screen              = false;
     // The Main KV page groups (the plan's) as one pool, shared by the running requests and, with
     // the context cache, the kept conversations. Without the cache a request holds the pages of all
     // its positions from admission to release; with it, those of its lease (kv_lease_window). 0 at
@@ -125,6 +130,16 @@ struct SequenceLayout {
         if (count <= max_concurrency) { shared_prefix_tokens = 0; }
         fixed_bytes += bytes;
         return bytes;
+    }
+
+    // Takes the drafter's screen into fixed_bytes and returns its bytes.
+    std::size_t take_head_screen() {
+        if (head_screen_bytes == 0 || head_screen) {
+            throw std::logic_error("a head screen needs a drafter without one");
+        }
+        head_screen = true;
+        fixed_bytes += head_screen_bytes;
+        return head_screen_bytes;
     }
 
     // Rank `rank`'s workspace: the forward's and its image regions; the larger of the ranks' is in

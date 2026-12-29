@@ -39,7 +39,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU), and Inkling 2 Mini, Mistral 5 and Muse Glimmer as model families of their own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.21.0**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.22.0**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA, Thinking Machines, Mistral or Meta.
 
@@ -55,15 +55,15 @@ NVIDIA, Thinking Machines, Mistral or Meta.
 | Flash-Next, NVIDIA NVFP4 (default) | two with 16 GB | a **96 GB** machine (~75 GiB free) | 158.8 tok/s | 126.6 GB / 135 GB | (default) |
 | Qwen4-35B-A3B, NVFP4 experts | **two** with 16 GB | ~10 GB free; the artifact on an SSD | 447 tok/s (below) | 42.8 GB / 47 GB | `--model qwen4-35b` |
 | Inkling 2 Mini, NVFP4 + MXFP8 (the checkpoint's own) | **two** with 16 GB | nothing special | 255.1 tok/s (205.0 with the DSpark drafter alone) | 20.3 GB / 23 GB | `--model inkling2-mini` |
-| NemoChonk Nano, MXFP4 experts (the release's own) | **one** or two with 16 GB | a **96 GB** machine (~60 GiB free); one GPU: a **64 GB** machine | 75.1 tok/s on one, 151.5 on two | 58.7 GB / 62 GB | `--model nemochonk-nano` |
-| Muse Glimmer 1.5, NVFP4 (the release's own) | **two** with 16 GB | nothing special | 174.5 tok/s (98.2 without the drafter) | 17.6 GB / 21 GB | `--model muse-glimmer` |
+| NemoChonk Nano, MXFP4 experts (the release's own) | **one** or two with 16 GB | a **96 GB** machine (~60 GiB free); one GPU: a **64 GB** machine | 121.0 tok/s on one, 232.4 on two | 58.7 GB / 62 GB | `--model nemochonk-nano` |
+| Muse Glimmer 1.5, NVFP4 (the release's own) | **two** with 16 GB | nothing special | 198.1 tok/s (97.8 without the drafter) | 17.6 GB / 21 GB | `--model muse-glimmer` |
 
 Decode on RTX 5070 Ti cards, as many as the GPUs column says, measured on v0.16.6 with the launchers' defaults
 (Inkling 2 Mini with `--spec auto`, its launcher's default since v0.16.7): 8 prose prompts, 256-token answers,
 temperature 0 ([benchmarks](#benchmarks)). Qwen4-35B-A3B, measured on v0.17.0 with its launcher's profile in another
 way: the 60 short prompts of our greedy gate, 128-token answers, temperature 0 ([its section](#qwen4-35b-a3b)).
-NemoChonk Nano, measured on v0.19.1 with its launcher's flags as the first rows ([its section](#nemochonk-nano)).
-Muse Glimmer 1.5, measured on v0.19.1 with its launcher's flags as the first rows ([its section](#muse-glimmer-15)).
+NemoChonk Nano, measured on v0.22.0 with its launcher's flags as the first rows ([its section](#nemochonk-nano)).
+Muse Glimmer 1.5, measured on v0.22.0 with its launcher's flags as the first rows ([its section](#muse-glimmer-15)).
 
 - **One GPU, little RAM:** the 3-bit 27B. It costs quality: GSM8K on par with the NVFP4 27B, MMLU-Pro about 0.72
   against 0.78 ([benchmarks](#benchmarks)).
@@ -534,10 +534,14 @@ experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to M
   measures them.
 - **Several requests:** `NINFER_MAX_CONCURRENCY=3` with `--spec off` after the artifact decodes three requests
   together (up to 8); they share the K/V pool of `--kv-capacity` tokens (default the context).
+- **Answers that copy:** `--prompt-lookup` after the artifact also drafts from the text already in the conversation, up
+  to 32 tokens a round: a JSON list written again decodes at 697 tok/s, and an ordinary answer is as fast as
+  without it ([prompt lookup](docs/serving/options.md#prompt-lookup)).
 - **One GPU:** with one id in `NINFER_DEVICES` the launcher serves on that GPU (`--tp 1`) with smaller RAM caches
   (`--host-kv-mib 1024 --host-state-slots 8`); the CPU then computes more of the experts, so the decode is about half
-  as fast. Measured on one RTX 5070 Ti in a 64 GiB memory limit: 131,072 tokens of context, decode 73-74 tok/s (MTP,
-  one draft; 69 tok/s without drafts), prefill about 3,200 tok/s on a 5,600-token prompt, 53.9 GiB of RAM in use.
+  as fast: 121.0 tok/s on one RTX 5070 Ti with v0.22.0. With v0.18.1, in a 64 GiB memory limit: 131,072 tokens of
+  context, decode 73-74 tok/s (MTP, one draft; 69 tok/s without drafts), prefill about 3,200 tok/s on a 5,600-token
+  prompt, 53.9 GiB of RAM in use.
   ```bash
   NINFER_DEVICES=0 ~/capy-flash/current/serve-nemochonk-nano.sh \
     ~/capy-flash/models/nemochonk-nano/nemochonk_nano_95b_a7b_mxfp4_a16.ninfer
@@ -552,15 +556,16 @@ experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to M
   `off` to `low`, `medium` to `high` and `xhigh` to `max`. Requests that set no sampling get Mistral's recommended
   temperature 1.0, top_p 1.0 and min_p 0.005. Tool calls follow Mistral's format (`[TOOL_CALLS]name[ARGS]{json}`).
 - **Measured** on our machine (Ryzen 9 9900X, 2x RTX 5070 Ti 16 GB without P2P):
-  - v0.19.1, the launcher's flags: decode, one request, 8 prose prompts with 256-token answers at temperature 0: 151.5
-    tok/s on two GPUs (v0.19.0: 144.3) and 75.1 on one (74.0); on 68 turns of recorded agent sessions one to three
+  - v0.22.0, the launcher's flags: decode, one request, 8 prose prompts with 256-token answers at temperature 0:
+    232.4 tok/s on two GPUs (v0.21.0: 155.9) and 121.0 on one (78.6);
+  - v0.22.0, three requests sent together: 333 tok/s in all with `--spec off` (v0.21.0: 221), 315 with the
+    launcher's drafts (212);
+  - v0.19.1, the launcher's flags: on 68 turns of recorded agent sessions one to three
     drafts per round decode 3.5 % faster than one (150.6 → 155.9 tok/s); prefill through the server, no cached prefix:
     5,390 tok/s on a 6,755-token prompt, 6,280 on a 48,463-token one (v0.19.0: 5,110 and 6,040), and 6.5 s for a tool
     conversation of 60 turns and 37,423 tokens (25.1);
   - the rest on v0.18.0. Decode, the same prompts, at 65,536 tokens of context: 144.2 tok/s (MTP, one draft, shortlist;
     55 % of the drafts accepted), 122.1 tok/s without drafts (`--spec off`);
-  - three requests sent together (three of those prompts), `--spec off`, 131,072 tokens of context shared: 254 tok/s
-    in all;
   - prefill through the Engine, the second and third run after loading, no cached prefix: 5,900 tok/s on an
     8,192-token prompt, 5,920 on a 65,525-token one;
   - with the K/V in RAM (`--kv-ram-active`): a 63,996-token prompt prefilled in 11.4 s and decoded at 144.1 tok/s
@@ -581,7 +586,8 @@ experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to M
 - **Accuracy** (development branch of this release with the BF16 Linear race fixed, two GPUs, `--spec off`, three
   requests at once, temperature 0, effort `high`, 5-shot chat with lm-eval, up to 32,768 tokens per answer): GSM8K,
   the first 330 questions, 97.6 % (95 % interval 95.3-98.8); MMLU-Pro, the first 18 questions of each of its 14
-  subjects (252), 82.5 % (77.4-86.7). Mistral's model card reports neither benchmark.
+  subjects (252), 82.5 % (77.4-86.7). With v0.22.0, the launcher's drafts and the same questions: 97.9 % and 81.3 %, 528
+  right answers in all against 530 (McNemar p 0.82). Mistral's model card reports neither benchmark.
 - **Limits:** images only with the artifact that has the tower (**Images** above), no video; one or two GPUs; at
   temperature 0 the text can depend on the drafts per round (none, one, one to three) where two tokens are near a tie;
   `tool_choice` automatic only; a preview; accuracy measured on the parts of GSM8K
@@ -643,17 +649,17 @@ FP32.
   1 to 15 with `--spec dflash2`). The drafter leaves the greedy text as it is without it: a verified position computes
   the same bits as a decode step. The 39 windowed layers keep a ring of K/V of fixed size; the 13 global layers keep
   BF16 K/V pages, 6,656 bytes per token on each GPU.
-- **Long context:** the launcher's 786,432 tokens leave about 1.5 GiB free on each card. The model's whole 1,048,576
+- **Long context:** the launcher's 786,432 tokens leave about 1.3 GiB free on each card. The model's whole 1,048,576
   tokens fit two cards that run nothing else, with about 0.2 GiB free on each:
   ```bash
   NINFER_MAX_CONTEXT=1048576 ~/capy-flash/current/serve-muse-glimmer.sh \
     ~/capy-flash/models/muse-glimmer/muse-glimmer-1.5-nvfp4.ninfer
   ```
-  A round of 7 drafts costs 1.5 to 1.6 ordinary steps at every context up to 786k tokens, so drafting pays at long
+  A round of 7 drafts costs 1.3 to 1.4 ordinary steps at every context up to 786k tokens, so drafting pays at long
   contexts as at short ones.
 
   With `--kv-dtype k8v4` after the artifact the 13 global layers keep their keys in INT8 and their values in NVFP4,
-  2,652 bytes per token instead of 6,656: the whole 1,048,576 tokens then leave 3.7 GiB free on each card, and the
+  2,652 bytes per token instead of 6,656: the whole 1,048,576 tokens then leave 3.6 GiB free on each card, and the
   attention of those layers takes about half the time from 64k tokens on, so a new prompt of 255k tokens is read in
   54 s instead of 77. It is reduced precision, so it is off by default: in nine prompts of 128k tokens, each with 48
   access codes and passwords that look alike hidden in it, it finds 361 of the 432 details where BF16 finds 360 (8
@@ -687,10 +693,9 @@ FP32.
   reasoning, content and tool calls, streamed or not, over the OpenAI and Anthropic endpoints.
 - **Measured** on our machine (Ryzen 9 9900X, 2x RTX 5070 Ti 16 GB without P2P), v0.19.0 with the launcher's flags:
   - decode, one request, 8 prose prompts with 256-token answers at temperature 0 (the default effort, `xhigh`; the
-    server's answer reserve ends the reasoning at 128 of the 256 tokens): on v0.19.1, 174.5 tok/s with `--spec auto`,
-    the default (174.4 to 174.6 in three starts), and 173.2 with `--spec dflash2` (a round of 7 drafts in every step,
-    1.53 accepted per round); 98.2 without drafts (`--spec off`); the same texts in all three. v0.19.0 gave 166 to
-    170, depending on the start;
+    server's answer reserve ends the reasoning at 128 of the 256 tokens): on v0.22.0, 198.1 tok/s with `--spec auto`,
+    the default (v0.21.0: 181.9), and 97.8 without drafts (`--spec off`), with the same texts; v0.19.1 gave 174.5, and
+    173.2 with `--spec dflash2` (a round of 7 drafts in every step, 1.53 accepted per round);
   - prefill through the server, no cached prefix: 7,430 tok/s on an 8,190-token prompt, 5,810 on a 63,283-token one
     (10.9 s);
   - long context, on the development branch of this release with `NINFER_MAX_CONTEXT=1048576`: the three passkeys
@@ -893,13 +898,13 @@ prefill and long context, memory and start-up, llama.cpp on the same machine, an
 | Flash-Next 64 GB | 2 | 136.2 → 197.5 (MTP 3) | 369.1 (no drafter) | 5,915 (22.1 s) |
 | Flash-Next 64 GB | 1 | 85.0 → 112.2 (MTP 3) | | 4,154 (31.5 s) |
 | Inkling 2 Mini | 2 | 205.0 → 255.1 (`--spec auto`); 205.0 with DSpark 3 alone, 255.1 with DFlash2 3 alone | | |
-| Muse Glimmer 1.5 | 2 | 98.2 → 174.5 (`--spec auto`); 173.2 with DFlash2 7 in every step | | 5,810 at 63,283 tokens (10.9 s) |
+| Muse Glimmer 1.5 | 2 | 97.8 → 198.1 (`--spec auto`) | | 5,810 at 63,283 tokens (10.9 s) |
 
 One request: 8 prose prompts, 256-token answers, temperature 0, total tokens over total decode time. Concurrent
 clients: each sends its next prompt as soon as its answer ends, throughput over a 40 s window; with more clients the
 best draft window gets narrower (report §7). Prefill: cold source-code prompts, the launcher's flags. Empty cells were
-not measured in that configuration. Muse Glimmer 1.5 was measured in the same way, its decode with the drafter on
-v0.19.1 and the rest on v0.19.0.
+not measured in that configuration. Muse Glimmer 1.5 was measured in the same way, its decode on v0.22.0 and
+its prefill on v0.19.0.
 
 **Reported by users** (not reproduced by us):
 
@@ -994,6 +999,37 @@ Working on the engine: [CONTRIBUTING.md](CONTRIBUTING.md), the
 [Adding a model](docs/maintainer/adding-a-model.md).
 
 ## What's new
+
+**v0.22.0** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.22.0)): NemoChonk Nano writes
+49 % faster, Muse Glimmer 1.5 is 8 to 9 % faster
+- NemoChonk Nano on two RTX 5070 Ti: 159.1 → 237.6 tok/s with one request, 221 → 333 with
+  three, and 79.9 → 124.0 on one card.
+  - The CPU skips the neurons that are off: in an expert of this model about one neuron in seven is on, and now only
+    those are read from RAM.
+  - The output head reads the first 8 bits of each weight and computes in full only the tokens that can still make
+    the best 20. The limit is certain, so tokens and probabilities do not change (idea of screening the head by
+    [@Mici81](https://github.com/Mici81), [#183](https://github.com/ValerioDolci/capy-flash/pull/183)).
+  - The BF16 matrices take 12 bits a weight without loss: a quarter less to read, and more experts fit the cards.
+  - The kernels of a block's mixer and of its experts leave room for each other on the GPU.
+- NemoChonk Nano, four changes by [@Mici81](https://github.com/Mici81): short prompts start sooner
+  ([#187](https://github.com/ValerioDolci/capy-flash/pull/187)), experts reach the GPU without slowing the messages
+  between the cards ([#186](https://github.com/ValerioDolci/capy-flash/pull/186)), fewer launches per round
+  ([#182](https://github.com/ValerioDolci/capy-flash/pull/182)), and `--prompt-lookup` verifies up to 32 tokens at a
+  time: a JSON list written again goes from 269 to 697 tok/s
+  ([#188](https://github.com/ValerioDolci/capy-flash/pull/188)).
+- Muse Glimmer 1.5, one request on two RTX 5070 Ti: 234.7 → 253.7 tok/s at temperature 0 and 216.8 → 235.8 at
+  temperature 1 (57 requests of ten kinds), with the same text.
+  - The drafter finds its candidates in a one-bit copy of the output head, 83 MiB of VRAM per card, and computes in full
+    only the rows that can lead. A miss costs a draft, never a word of the answer.
+  - The cards exchange the best tokens instead of the scores, and the number of drafts to verify follows how sure the
+    drafter is of each one.
+- Builds again with GCC 12 to 14 ([#181](https://github.com/ValerioDolci/capy-flash/issues/181), reported by
+  [@noldevin](https://github.com/noldevin)).
+- Four fixes by [@lupodevelop](https://github.com/lupodevelop): a failed start leaves nothing behind
+  ([#189](https://github.com/ValerioDolci/capy-flash/pull/189),
+  [#190](https://github.com/ValerioDolci/capy-flash/pull/190),
+  [#191](https://github.com/ValerioDolci/capy-flash/pull/191)), and `--miss-split calibrate` logs the fit
+  error of the costs in use ([#185](https://github.com/ValerioDolci/capy-flash/pull/185)).
 
 **v0.21.0** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.21.0)): longer contexts in the
 same VRAM, a faster NemoChonk Nano, LoRA adapters on Muse Glimmer 1.5

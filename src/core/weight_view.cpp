@@ -61,15 +61,23 @@ DType direct_dtype(QType format) {
 struct GgufBlock {
     std::uint64_t elements = 0, bytes = 0;
 };
+
 GgufBlock gguf_block(QType format) {
     switch (format) {
-    case QType::GGUF_IQ3_XXS: return {256, 98};
-    case QType::GGUF_IQ4_NL: return {32, 18};
-    case QType::GGUF_IQ3_S: return {256, 110};
-    case QType::GGUF_IQ2_S: return {256, 82};
-    case QType::GGUF_IQ4_XS: return {256, 136};
-    case QType::GGUF_Q2_0: return {64, 18};
-    default: return {};
+    case QType::GGUF_IQ3_XXS:
+        return {256, 98};
+    case QType::GGUF_IQ4_NL:
+        return {32, 18};
+    case QType::GGUF_IQ3_S:
+        return {256, 110};
+    case QType::GGUF_IQ2_S:
+        return {256, 82};
+    case QType::GGUF_IQ4_XS:
+        return {256, 136};
+    case QType::GGUF_Q2_0:
+        return {64, 18};
+    default:
+        return {};
     }
 }
 
@@ -205,7 +213,8 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         // them (block scales inside the blocks); one plane, no padding, no divisor.
         const auto block = gguf_block(format);
         if (!block.elements || k % block.elements) {
-            throw std::invalid_argument("GgufBlocks requires a ggml block format and whole blocks per row");
+            throw std::invalid_argument(
+                "GgufBlocks requires a ggml block format and whole blocks per row");
         }
         out.group_size         = block.elements;
         out.code_bytes_per_row = mul(k / block.elements, block.bytes);
@@ -418,10 +427,11 @@ Weight native_weight(const WeightView& view, float input_divisor) {
             "ggml block banks are read by the routed-expert paths, not as a native Weight");
     }
     const auto planes = weight_row_planes(region);
-    if ((g.layout == QuantLayout::RowScale || g.layout == QuantLayout::BlockScaleK16M128x4) &&
+    if ((g.layout == QuantLayout::RowScale || g.layout == QuantLayout::BlockScaleK16M128x4 ||
+         g.layout == QuantLayout::SplitPlanes) &&
         !is_complete_weight(view)) {
         throw std::invalid_argument(
-            "this native Weight input requires a complete FP8/NVFP4 parent");
+            "this native Weight input requires a complete FP8/NVFP4/split BF16 parent");
     }
     out.padded_shape[1]      = dimension(g.padded_columns);
     out.qdata                = planes.codes;
@@ -453,6 +463,8 @@ Weight native_weight(const WeightView& view, float input_divisor) {
         out.scale_nb[0] = 1;
         out.scale_nb[1] = static_cast<std::int64_t>(g.scale_bytes_per_row);
         out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[1] * out.n;
+    } else if (g.layout == QuantLayout::SplitPlanes) {
+        out.exceptions = region.parent->data + g.exception_offset;
     }
     return out;
 }

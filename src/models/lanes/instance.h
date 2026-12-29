@@ -126,9 +126,9 @@ construct_model(const EngineOptions& options, ExecutionContext& execution) {
     const auto budgets         = runtime::rank_free_bytes(execution);
     const ContextMemory memory = [&] {
         try {
-            return resolve_context_memory(options.kv_capacity, planner.capacity_curve(), budgets,
-                                          planner.state_image_bytes(),
-                                          options.context_cache.device_state_slots.value_or(0U));
+            return resolve_context_memory(
+                options.kv_capacity, planner.capacity_curve(), budgets, planner.state_image_bytes(),
+                options.context_cache.device_state_slots.value_or(0U), planner.head_screen_bytes());
         } catch (const std::invalid_argument& error) {
             // The refusal names what fits; requests are not shrunk silently.
             const auto fits = [&](const KvCapacityPolicy& kv_capacity, std::uint32_t lanes,
@@ -146,7 +146,8 @@ construct_model(const EngineOptions& options, ExecutionContext& execution) {
                                           options.max_concurrency, options.max_context, fits));
         }
     }();
-    auto sequence = std::move(planner).finalize(memory.pool.main_page_groups, memory.images);
+    auto sequence = std::move(planner).finalize(memory.pool.main_page_groups, memory.images,
+                                                memory.head_screen);
     if (sequence.device_reservation_bytes() != memory.pool.runtime_reservation_bytes ||
         sequence.kv_capacity() != memory.pool.resolved_tokens) {
         throw std::logic_error("resolved KV capacity does not match the finalized Program plan");

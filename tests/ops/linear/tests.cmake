@@ -71,6 +71,16 @@ ninfer_add_op_test(ninfer_linear_bf16_mistral5_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bf16_mistral5.cpp"
   LIBRARIES ninfer_ops)
 
+# The split planes of a BF16 matrix (QType::BF16_SPLIT12) against its words, bit for bit.
+ninfer_add_op_test(ninfer_linear_split_bf16_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_split_bf16.cpp"
+  LIBRARIES ninfer_ops)
+
+# ops::linear_beside: bits, and the order of the stream around it.
+ninfer_add_op_test(ninfer_linear_beside_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_beside.cu"
+  LIBRARIES ninfer_ops)
+
 # ops::linear with a bias operand (BF16 generic bias kernels) against an FP64 oracle.
 ninfer_add_op_test(ninfer_linear_bf16_bias_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bf16_bias.cpp"

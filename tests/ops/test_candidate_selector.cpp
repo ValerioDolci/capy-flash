@@ -32,8 +32,8 @@ constexpr std::int32_t kCodebookRows = 248320;
 constexpr std::int32_t kTokenDomain  = 248077;
 constexpr std::int32_t kMaxBatch     = 8;
 
-// FP32 scores of up to 2000.
-constexpr PointwiseCriterion kLeadCriterion{/*absolute=*/2.0e-3, /*relative=*/2.0e-6};
+// The logarithms of FP32 sums of 16 exponentials of FP32 scores over a temperature.
+constexpr PointwiseCriterion kConfidenceCriterion{/*absolute=*/2.0e-5, /*relative=*/2.0e-5};
 constexpr PointwiseCriterion kProbabilityCriterion{/*absolute=*/2.0e-6,
                                                    /*relative=*/2.0e-5};
 
@@ -215,7 +215,7 @@ double oracle_gumbel(std::uint64_t seed, std::int32_t position, std::int32_t tok
 struct WalkResult {
     std::vector<std::int32_t> drafts;
     std::vector<double> probabilities;
-    std::vector<double> leads; // the drawn score less the next best (0: not of this draw)
+    std::vector<double> confidence; // per draft: ln of its probability, the entropy
     std::array<double, kMaxBatch> minimum_decision_margin;
 };
 
@@ -226,8 +226,27 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
     WalkResult result;
     result.drafts.resize(static_cast<std::size_t>(kMaxBatch) * kSteps);
     result.probabilities.resize(static_cast<std::size_t>(kMaxBatch) * kSteps * kCandidates);
-    result.leads.resize(static_cast<std::size_t>(kMaxBatch) * kSteps);
+    result.confidence.resize(static_cast<std::size_t>(kMaxBatch) * kSteps * 2);
     result.minimum_decision_margin.fill(std::numeric_limits<double>::infinity());
+    // The softmax of a column's edges at a temperature (1 for a greedy row) says of the selected
+    // candidate its ln p and the entropy.
+    const auto note_confidence = [&](std::int32_t batch, std::int32_t step, std::size_t edge_base,
+                                     std::int32_t selected) {
+        const double temperature =
+            configs[batch].temperature > 0.0F ? double(configs[batch].temperature) : 1.0;
+        const auto edges = std::span(lattice).subspan(edge_base, kCandidates);
+        const double top = *std::ranges::max_element(edges);
+        double sum       = 0.0;
+        for (const double edge : edges) { sum += std::exp((edge - top) / temperature); }
+        double entropy = 0.0;
+        for (const double edge : edges) {
+            const double log_p = (edge - top) / temperature - std::log(sum);
+            if (std::isfinite(log_p)) { entropy -= std::exp(log_p) * log_p; }
+        }
+        double* out = &result.confidence[(static_cast<std::size_t>(batch) * kSteps + step) * 2];
+        out[0]      = (edges[selected] - top) / temperature - std::log(sum);
+        out[1]      = entropy;
+    };
     for (std::int32_t batch = 0; batch < kMaxBatch; ++batch) {
         std::int32_t predecessor_rank = 0;
         for (std::int32_t step = 0; step < kSteps; ++step) {
@@ -267,7 +286,7 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
                     }
                     result.minimum_decision_margin[batch] =
                         std::min(result.minimum_decision_margin[batch], best - second);
-                    result.leads[static_cast<std::size_t>(batch) * kSteps + step] = best - second;
+                    note_confidence(batch, step, edge_base, selected);
                     result.drafts[static_cast<std::size_t>(batch) * kSteps + step] =
                         candidate_ids[candidate_offset(batch, step, selected)];
                     predecessor_rank = selected;
@@ -304,7 +323,7 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
                 }
                 result.minimum_decision_margin[batch] =
                     std::min(result.minimum_decision_margin[batch], best - second);
-                result.leads[static_cast<std::size_t>(batch) * kSteps + step] = best - second;
+                note_confidence(batch, step, edge_base, selected);
                 for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
                     result.probabilities[candidate_offset(batch, step, candidate)] =
                         candidate == selected ? 1.0 : 0.0;
@@ -399,7 +418,8 @@ int verify_draws(const std::string& label, int batch, const std::vector<int>& id
     return failures;
 }
 
-int run(bool ties = false, bool dependent = false) {
+// With `empty` two places of every column hold no candidate: their scores are -inf.
+int run(bool ties = false, bool dependent = false, bool empty = false) {
 
     std::vector<std::int32_t> candidate_ids = make_candidate_ids();
     std::vector<float> unary_scores;
@@ -410,7 +430,11 @@ int run(bool ties = false, bool dependent = false) {
     bool stable = false;
     const std::vector<ops::SamplingConfig> greedy_probe(kMaxBatch);
     for (std::uint32_t salt = 0; salt < 64; ++salt) {
-        unary_scores     = make_unary_scores(salt);
+        unary_scores = make_unary_scores(salt);
+        for (std::size_t first = 0; empty && first < unary_scores.size(); first += kCandidates) {
+            unary_scores[first + 3] = unary_scores[first + kCandidates - 1] =
+                -std::numeric_limits<float>::infinity();
+        }
         lattice          = build_lattice(candidate_ids, unary_scores, projected_hidden, anchors);
         const auto probe = walk_oracle(candidate_ids, lattice, greedy_probe, base_positions);
         stable           = true;
@@ -505,12 +529,12 @@ int run(bool ties = false, bool dependent = false) {
         const std::size_t q_count     = draft_count * kCandidates;
         GuardedDeviceBuffer draft_device(draft_count * sizeof(std::int32_t));
         GuardedDeviceBuffer q_device(q_count * sizeof(float));
-        GuardedDeviceBuffer lead_device(draft_count * sizeof(float));
+        GuardedDeviceBuffer confidence_device(draft_count * 2 * sizeof(float));
         const bool shared = draw_mode == ops::CandidateDraw::SharedGumbel;
         draft_device.fill(0xff);
         q_device.fill(0xff);
-        lead_device.fill(0xff);
-        Tensor leads(lead_device.data(), DType::FP32, {kSteps, batch_size});
+        confidence_device.fill(0xff);
+        Tensor confidence(confidence_device.data(), DType::FP32, {2, kSteps, batch_size});
         Tensor ids(candidate_device.p, DType::I32, {kCandidates, kSteps, batch_size});
         Tensor unary(unary_device.p, DType::FP32, {kCandidates, kSteps, batch_size});
         Tensor hidden(hidden_device.p, DType::BF16, {kRank, kSteps, batch_size});
@@ -526,7 +550,7 @@ int run(bool ties = false, bool dependent = false) {
             ops::candidate_selector_path(
                 ids, unary, hidden, anchor, predecessor, successor, positions,
                 static_cast<const ops::SamplingConfig*>(config_device.p), drafts, q, workspace,
-                stream, draw_mode, shared ? &leads : nullptr);
+                stream, draw_mode, shared ? &confidence : nullptr);
         };
         launch(nullptr);
         cuda_synchronize();
@@ -546,12 +570,14 @@ int run(bool ties = false, bool dependent = false) {
         failures += verify_draws(label, batch_size, candidate_ids, configs, base_positions,
                                  from_device<int>(draft_device.data(), draft_count), actual_q);
         if (shared) {
-            const std::vector<float> actual = from_device<float>(lead_device.data(), draft_count);
+            const std::vector<float> actual =
+                from_device<float>(confidence_device.data(), draft_count * 2);
             failures += verify_pointwise(
-                label + " leads", std::vector<double>(actual.begin(), actual.end()),
-                std::span<const double>(expected.leads.data(), draft_count), kLeadCriterion);
+                label + " confidence", std::vector<double>(actual.begin(), actual.end()),
+                std::span<const double>(expected.confidence.data(), draft_count * 2),
+                kConfidenceCriterion);
         }
-        failures += lead_device.verify_guards(label + " leads");
+        failures += confidence_device.verify_guards(label + " confidence");
         failures += draft_device.verify_guards(label + " drafts");
         failures += q_device.verify_guards(label + " proposal_q");
         failures += scratch.verify_guards(label + " workspace");
@@ -706,6 +732,10 @@ int main() {
         }
         failures += run(true);
         failures += run(false, true);
+        for (const int steps : {4, 15}) {
+            kSteps = steps;
+            failures += run(false, false, true);
+        }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " candidate_selector_path\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

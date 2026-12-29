@@ -46,22 +46,19 @@ inline constexpr std::array<CostKnot, 6> kCosts{{
 }};
 
 // The chance that a draft is kept when the ones before it are (speculative/width.h), logistic in
-//   bias + lead min(lead, kLeadCap) + log_least log(least lead so far)
-//        + first (the block's first draft) + place / (its place, from 1)
-// with leads below kLeadFloor taken as that.
-struct KeepChance {
+//   bias + log_product ln(product of the drafts' probabilities up to it)
+//        + log_entropy ln(entropy of the drafter's choice + kEntropyFloor)
+//        + log_accepted ln(1 + the lane's mean of accepted drafts per round),
+// the same for sampled and greedy requests.
+struct Keep {
     double bias;
-    double lead;
-    double log_least;
-    double first;
-    double place;
+    double log_product;
+    double log_entropy;
+    double log_accepted;
 };
 
-inline constexpr double kLeadFloor = 1e-3;
-inline constexpr double kLeadCap   = 12.0;
-// Leads of draws with the text's noise (at the request's temperature), and of greedy choices.
-inline constexpr KeepChance kSampledKeep{-0.372, 0.571, 0.151, 0.775, -0.983};
-inline constexpr KeepChance kGreedyKeep{-0.047, 0.559, 0.121, 0.748, -1.237};
+inline constexpr double kEntropyFloor = 0.01;
+inline constexpr Keep kKeep{-0.558, 0.318, -0.893, 0.683};
 
 // With --adaptive-draft: the block of N drafts instead of K while the lane's fast mean of accepted
 // drafts per round (from kFastPrior, each round weighing kFastWeight) is at least kDeepMean.

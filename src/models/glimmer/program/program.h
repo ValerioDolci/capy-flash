@@ -35,6 +35,7 @@ struct ProgramFamily {
         "the context cache keeps finished conversations and shared leading blocks on the device, "
         "without a Host tier";
     static constexpr bool kContextPool = true;
+    static constexpr bool kHeadScreen  = true;
 
     using PreparedPrompt               = glimmer::PreparedPrompt;
     using Parameters                   = execution::Parameters;

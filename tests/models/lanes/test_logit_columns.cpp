@@ -4,9 +4,11 @@
 // one uniform per position); at a temperature and greedy, with top-k, top-p and min-p, with
 // penalties and token masks (which read the column) and without (which read its candidates), over
 // columns with random logits, with many equal ones and with more equal ones than the candidates
-// have room for, in any order of the columns, and after the next bind.
+// have room for, in any order of the columns, and after the next bind. The columns whose rows are
+// split over two devices (over two streams of the only one there is) give the same tokens.
 
 #include "core/device.h"
+#include "core/device_scope.h"
 #include "core/host_sampler.h"
 #include "models/lanes/logit_columns.h"
 #include "ops/op_tester.h"
@@ -64,9 +66,25 @@ std::vector<float> make_columns(const Family& family, std::uint32_t seed) {
     return out;
 }
 
-void run_family(const Family& family) {
+// The rows [first, first + count) of the columns [rows, C].
+std::vector<float> rows_of(const std::vector<float>& columns, std::int32_t rows, std::int32_t first,
+                           std::int32_t count) {
+    std::vector<float> out;
+    for (std::size_t at = 0; at < columns.size(); at += std::size_t(rows)) {
+        const auto begin = columns.begin() + std::ptrdiff_t(at) + first;
+        out.insert(out.end(), begin, begin + count);
+    }
+    return out;
+}
+
+void run_family(const Family& family, int peer_device) {
     DeviceContext device;
-    LogitColumns columns(0, device.stream, family.vocab, family.columns, family.rule, family.name);
+    const DeviceContext peer_context(peer_device);
+    device.bind_to_current_thread();
+    const LogitColumns::Device here{0, device.stream}, peer{peer_device, peer_context.stream};
+    LogitColumns columns(here, family.vocab, family.columns, family.rule, family.name);
+    LogitColumns split(here, family.vocab, family.columns, family.rule, family.name, peer);
+    const std::int32_t half = family.rows / 2;
     std::mt19937 engine(11);
     int draws = 0, from_candidates = 0;
     for (std::uint32_t round = 0; round < 6; ++round) {
@@ -75,6 +93,13 @@ void run_family(const Family& family) {
         const std::vector<float> logits = make_columns(family, 100 + round);
         const DeviceBuffer on_device    = to_device(logits);
         columns.bind(Tensor(on_device.p, DType::FP32, {family.rows, bound}));
+        const DeviceBuffer first_rows = to_device(rows_of(logits, family.rows, 0, half));
+        const DeviceBuffer peer_rows  = [&] {
+            const ScopedCurrentDevice scope(peer_device);
+            return to_device(rows_of(logits, family.rows, half, family.rows - half));
+        }();
+        split.bind(Tensor(first_rows.p, DType::FP32, {half, bound}),
+                   Tensor(peer_rows.p, DType::FP32, {family.rows - half, bound}));
         std::vector<std::int32_t> order(std::size_t(3 * bound));
         for (std::size_t i = 0; i < order.size(); ++i) { order[i] = std::int32_t(i) % bound; }
         std::shuffle(order.begin(), order.end(), engine);
@@ -109,15 +134,19 @@ void run_family(const Family& family) {
                     const std::span<const std::uint32_t> allowed =
                         masked ? std::span<const std::uint32_t>(mask)
                                : std::span<const std::uint32_t>();
-                    const TokenId got = columns.draw(c, sampling, generated, position, allowed);
                     const TokenId wanted =
                         sample_host(column, sampling, generated, position, family.rule, allowed);
                     ++draws;
                     from_candidates += !masked && samples_from_candidates(sampling);
-                    check(got == wanted,
-                          std::string(family.name) + " column " + std::to_string(c) + " T " +
-                              std::to_string(sampling.temperature) + (masked ? " masked" : "") +
-                              ": token " + std::to_string(got) + ", not " + std::to_string(wanted));
+                    for (LogitColumns* source : {&columns, &split}) {
+                        const TokenId got = source->draw(c, sampling, generated, position, allowed);
+                        check(got == wanted,
+                              std::string(family.name) + (source == &split ? " split" : "") +
+                                  " column " + std::to_string(c) + " T " +
+                                  std::to_string(sampling.temperature) + (masked ? " masked" : "") +
+                                  ": token " + std::to_string(got) + ", not " +
+                                  std::to_string(wanted));
+                    }
                 }
             }
         }
@@ -137,6 +166,13 @@ void run_family(const Family& family) {
               columns.bind(Tensor(wide.p, DType::FP32, {family.rows, family.columns + 1}));
           }),
           "more columns than planned were bound");
+    check(refuses([&] { columns.bind(Tensor(wide.p, DType::FP32, {half, 1})); }),
+          "half of the rows were bound as the whole columns");
+    check(refuses([&] {
+              columns.bind(Tensor(wide.p, DType::FP32, {half, 1}),
+                           Tensor(wide.p, DType::FP32, {family.rows - half, 1}));
+          }),
+          "split columns were bound without a peer");
     std::cout << "  " << family.name << ": " << draws << " draws, " << from_candidates
               << " without penalties and mask\n";
 }
@@ -148,8 +184,11 @@ int main() {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
-    run_family({"Glimmer", {64, HostDraw::Gumbel}, 202048, 202240, 16});
-    run_family({"Inkling 2", {20, HostDraw::InverseCdf}, 201024, 201024, 8});
+    int devices = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&devices));
+    const int peer = devices > 1 ? 1 : 0;
+    run_family({"Glimmer", {64, HostDraw::Gumbel}, 202048, 202240, 16}, peer);
+    run_family({"Inkling 2", {20, HostDraw::InverseCdf}, 201024, 201024, 8}, peer);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " logit columns\n";
     return failures == 0 ? 0 : 1;
 }

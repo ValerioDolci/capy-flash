@@ -1,10 +1,11 @@
 // FP64 oracle of the wide-block sliding attention (ninfer/ops/glimmer_draft.h): 16 columns at 32/8
-// and 16/4 heads of 128 with window 2048 (Muse Glimmer 1.5's drafter at tp 1 and tp 2), the
-// column-group boundary (8 and 9 columns) and a small window. Then the Ops of several rows, bit by
-// bit: a row of the attention has the bits of a call of its own over its sequence's cache; the
-// gathered columns are the sequences'; the stored context is context_kv_store's, one call per
-// sequence, and nothing else changes. The last case checks that the wrappers reject what is outside
-// the domain. `--case N` runs case N alone; without arguments every case runs.
+// and 16/4 heads of 128 with window 2048 (Muse Glimmer 1.5's drafter at tp 1 and tp 2), blocks
+// that fill the queries of every warp (8 columns) or not (9) and a small window. Then the Ops of
+// several rows, bit by bit: a row of the attention has the bits of a call of its own over its
+// sequence's cache; the gathered columns are the sequences'; the stored context is
+// context_kv_store's, one call per sequence, and nothing else changes. The last case checks that
+// the wrappers reject what is outside the domain. `--case N` runs case N alone; without arguments
+// every case runs.
 #include "ninfer/ops/glimmer_draft.h"
 
 #include "core/device.h"
@@ -32,8 +33,8 @@ using namespace ninfer::test;
 namespace {
 
 constexpr int D = 128;
-// The criterion of the DSpark drafter's sliding block attention (tests/ops/test_dflash2_draft.cpp),
-// the same arithmetic.
+// The criterion of the DSpark drafter's sliding block attention (tests/ops/test_dflash2_draft.cpp).
+// Here the softmax weights also enter the sums rounded to BF16.
 constexpr PointwiseCriterion kAttention{2e-3, 1.0 / 128.0};
 
 struct Case {
@@ -47,8 +48,8 @@ constexpr Case kCases[] = {
     {32, 8, 16, 2040, 2048, 2048, 33}, // the window starts inside the block
     {16, 4, 16, 2048, 2048, 2048, 34},
     {16, 4, 16, 13000, 2048, 2063, 35}, // ring wrapped, capacity past the window
-    {16, 4, 9, 3000, 2048, 2048, 36},   // a second column group of one column
-    {16, 4, 8, 500, 2048, 2048, 37},    // one column group
+    {16, 4, 9, 3000, 2048, 2048, 36},   // one column in the last warps
+    {16, 4, 8, 500, 2048, 2048, 37},    // every warp full
     {8, 2, 16, 100, 64, 64, 38},
 };
 
@@ -151,7 +152,7 @@ const std::vector<Rows>& row_cases() {
         {5, {4, 0, 2}, {90, 5000, 2048}},      // 3 rows of 4
         {4, {2, 3, 0, 4}, {1, 2047, 9000, 0}}, // 4 rows of 3
         {16, {1}, {3000}},                     // one row of another sequence
-        {9, {0, 4}, {2100, 40}},               // two column groups per row
+        {9, {0, 4}, {2100, 40}},               // one column in a row's last warps
     };
     return cases;
 }

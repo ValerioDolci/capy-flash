@@ -62,7 +62,7 @@ public:
                                      const StepCosts& costs);
 
     // What a token and one more verified draft are worth to the lane at `frontier`: the time per
-    // token of the better of a round and an ordinary step, and the draft's column.
+    // token of the better of a round and an ordinary step, the draft's column, and the mean.
     [[nodiscard]] speculative::WidthPrice price(std::uint32_t frontier,
                                                 const StepCosts& costs) const noexcept;
 

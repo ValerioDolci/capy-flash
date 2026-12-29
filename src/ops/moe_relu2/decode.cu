@@ -525,6 +525,10 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+// Blocks per SM of the two kernels of a decode call, fewer than fit: the registers left let the
+// GDP, FFN and residual kernels of the other stream run beside the experts.
+constexpr int kUpBlocksPerSm = 2, kDownBlocksPerSm = 1;
+
 // Resident CTAs of each kernel on the current device.
 struct Capacity {
     int up = 0, down = 0, group_up = 0, group_down = 0;
@@ -547,10 +551,12 @@ const Capacity& capacity() {
             CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, kThreads, 0));
             return sms * std::max(blocks, 1);
         };
-        table[device] = Capacity{resident(reinterpret_cast<const void*>(relu2_decode_up_kernel)),
-                                 resident(reinterpret_cast<const void*>(relu2_decode_down_kernel)),
-                                 resident(reinterpret_cast<const void*>(relu2_group_up_kernel)),
-                                 resident(reinterpret_cast<const void*>(relu2_group_down_kernel))};
+        const int up   = resident(reinterpret_cast<const void*>(relu2_decode_up_kernel));
+        const int down = resident(reinterpret_cast<const void*>(relu2_decode_down_kernel));
+        table[device] =
+            Capacity{std::min(up, sms * kUpBlocksPerSm), std::min(down, sms * kDownBlocksPerSm),
+                     resident(reinterpret_cast<const void*>(relu2_group_up_kernel)),
+                     resident(reinterpret_cast<const void*>(relu2_group_down_kernel))};
         known[device] = true;
     }
     return table[device];

@@ -34,13 +34,13 @@ void moe_sigmoid_route(const Tensor& x, const Tensor& router, const Tensor& bias
                        std::int32_t top_k, float route_scale, Tensor& ids, Tensor& weights,
                        cudaStream_t stream, const Tensor* valid_columns, const Tensor* workspace) {
     require_dense(x, DType::BF16, "x");
-    require_dense(router, DType::FP32, "router");
+    require_dense(router, router.dtype == DType::BF16 ? DType::BF16 : DType::FP32, "router");
     require_dense(bias, DType::FP32, "bias");
     require_dense(ids, DType::I32, "ids");
     require_dense(weights, DType::FP32, "weights");
     const std::int32_t hidden = x.ne[0], columns = x.ne[1], experts = router.ne[1];
     require(matrix(x, hidden, columns), "x must be [H,T]");
-    require(matrix(router, hidden, experts), "router must be FP32 [H,E]");
+    require(matrix(router, hidden, experts), "router must be [H,E]");
     require(experts >= 1 && experts <= kMoeSigmoidRouteMaxExperts, "E outside [1, 4096]");
     require(bias.numel() == experts, "bias must be [E]");
     require(top_k >= 1 && top_k <= experts && top_k <= kMoeSigmoidRouteMaxTopK,

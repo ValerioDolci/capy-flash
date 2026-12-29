@@ -543,6 +543,10 @@ void Program::install_script_mask(std::span<const std::uint32_t> words) {
     impl_->grammar_masks.install_script(words);
 }
 
+void Program::install_number_tokens(::ninfer::spec::NumberTokens numbers) {
+    impl_->number_tokens = std::move(numbers);
+}
+
 bool Program::peer_exchange_timed_out() const noexcept { return impl_->peer_exchange_timed_out(); }
 
 std::string Program::recover_peer_transport() { return impl_->recover_peer_transport(); }

@@ -3,7 +3,8 @@
 // prefill widths against the FP64 product of the represented operands under the BF16 A16 criterion
 // of the Linear suite (tests/ops/linear/test_bf16_a16.cpp), on sampled rows and columns; the
 // registered route gives the generic route's bits at every T (same per-element arithmetic, see
-// mistral5.cu), also replayed from a captured graph.
+// mistral5.cu), also replayed from a captured graph; at decode and verification widths (T <= 16)
+// the bits are those of the GEMV's order of operations, recomputed here for the sampled rows.
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/tensor.h"
@@ -16,6 +17,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -57,6 +60,36 @@ std::vector<std::int32_t> sample(std::int32_t n, int ends, int inner) {
     std::sort(v.begin(), v.end());
     v.erase(std::unique(v.begin(), v.end()), v.end());
     return v;
+}
+
+// One output of the generic route at T <= 16 (bf16_generic.cu): the row's 8-value vectors are dealt
+// to the lanes of 8 warps (1 from 4096 rows on), each lane chains FMAs in increasing K, a butterfly
+// adds a warp's lanes, the warps' sums are added from 0 in order.
+std::uint16_t gemv_bits(const HostWeight& weight, std::int32_t row, std::span<const float> x) {
+    constexpr int kLanes = 32, kValues = 8;
+    const int warps           = weight.n < 4096 ? 8 : 1;
+    const int vectors         = weight.k / kValues;
+    const std::uint16_t* bits = weight.bits.data() + static_cast<std::size_t>(row) * weight.k;
+    float total               = 0.0F;
+    for (int warp = 0; warp < warps; ++warp) {
+        std::array<float, kLanes> sum{};
+        for (int lane = 0; lane < kLanes; ++lane) {
+            for (int v = warp * kLanes + lane; v < vectors; v += warps * kLanes) {
+                for (int i = v * kValues; i < (v + 1) * kValues; ++i) {
+                    sum[static_cast<std::size_t>(lane)] =
+                        std::fma(bf16_to_f32(bits[i]), x[static_cast<std::size_t>(i)],
+                                 sum[static_cast<std::size_t>(lane)]);
+                }
+            }
+        }
+        for (int offset = kLanes / 2; offset > 0; offset /= 2) {
+            for (int lane = 0; lane < offset; ++lane) {
+                sum[static_cast<std::size_t>(lane)] += sum[static_cast<std::size_t>(lane + offset)];
+            }
+        }
+        total = warps > 1 ? total + sum[0] : sum[0];
+    }
+    return f32_to_bf16(total);
 }
 
 int run_case(const DeviceWeight& weight, std::int32_t t, bool graph, cudaStream_t stream) {
@@ -103,6 +136,7 @@ int run_case(const DeviceWeight& weight, std::int32_t t, bool graph, cudaStream_
     const std::vector<std::int32_t> tokens = t <= 256 ? sample(t, t, 0) : sample(t, 8, 48);
     std::vector<double> ideal, actual;
     std::vector<float> column(static_cast<std::size_t>(k));
+    std::size_t reordered = 0;
     for (const std::int32_t token : tokens) {
         for (std::int32_t i = 0; i < k; ++i) {
             column[static_cast<std::size_t>(i)] =
@@ -110,8 +144,14 @@ int run_case(const DeviceWeight& weight, std::int32_t t, bool graph, cudaStream_
         }
         for (const std::int32_t row : rows) {
             ideal.push_back(dot_fp64(weight.host, row, std::span<const float>(column)));
-            actual.push_back(bf16_to_f32(got[static_cast<std::size_t>(token) * n + row]));
+            const std::uint16_t value = got[static_cast<std::size_t>(token) * n + row];
+            actual.push_back(bf16_to_f32(value));
+            if (t <= 16) { reordered += value != gemv_bits(weight.host, row, column); }
         }
+    }
+    if (reordered != 0) {
+        std::cerr << label << ": " << reordered << " outputs are not the GEMV's\n";
+        ++failures;
     }
     failures += verify_reduction(label, actual, ideal, kA16Tolerance);
     std::cout << (failures ? "FAIL " : "ok   ") << label << " (generic bits "
@@ -145,10 +185,10 @@ int main() {
         for (const Shape& s : kShapes) {
             const DeviceWeight weight(make_patterned(s.n, s.k, s.seed));
             for (const std::int32_t t :
-                 {1, 2, 4, 16, 17, 64, 65, 127, 128, 129, 200, 512, 513, 1031, 4096}) {
+                 {1, 2, 3, 4, 5, 8, 11, 16, 17, 64, 65, 127, 128, 129, 200, 512, 513, 1031, 4096}) {
                 failures += run_case(weight, t, false, stream);
             }
-            failures += run_case(weight, 129, true, stream);
+            for (const std::int32_t t : {4, 129}) failures += run_case(weight, t, true, stream);
             if (s.n == 9264 || s.n == 768) failures += run_case(weight, 8448, false, stream);
             // An image's patches in one call (58 x 92 patches).
             if (s.n == 6144 && s.k == 2048) failures += run_case(weight, 5336, false, stream);

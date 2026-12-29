@@ -138,8 +138,7 @@ struct HostCpuTopology {
 // `reason` (optional) gets a one-line explanation for the startup log.
 [[nodiscard]] std::int32_t auto_expert_cpu_threads(const HostCpuTopology& topology, bool gguf,
                                                    std::string* reason = nullptr);
-// The same for the MXFP4 relu² banks of Mistral 5 (ops/host_relu2), which the CPU decodes to BF16
-// before its dots.
+// The same for the MXFP4 relu² banks of Mistral 5 (ops/host_relu2).
 [[nodiscard]] std::int32_t auto_relu2_expert_cpu_threads(const HostCpuTopology& topology,
                                                          std::string* reason = nullptr);
 
@@ -200,6 +199,12 @@ public:
     using Body = void (*)(void* context, std::int32_t member);
     void run(Body body, void* context);
 
+    // The same for a body whose members claim its work from shared counters: a member that has not
+    // started it when the caller's part returns skips it, so the call does not wait for a member
+    // whose cpu runs something else. Such a body does not use the barrier below, which waits for
+    // every member.
+    void run_claimed(Body body, void* context);
+
     // Barrier among the members of the current run(); `index` counts the barriers already passed
     // by the calling member in this run, starting at 1. barrier() = arrive() then spin until
     // released(index): a member may do useful work between the two (prefetching).
@@ -208,7 +213,15 @@ public:
     [[nodiscard]] bool released(std::int32_t index) const noexcept;
 
 private:
-    void worker(std::int32_t member, int cpu);
+    // The last generation a member started and the last it finished (or skipped).
+    struct alignas(64) Progress {
+        std::atomic<std::uint32_t> started{0}, finished{0};
+    };
+
+    void stop_workers() noexcept;
+    void worker(std::int32_t member);
+    std::uint32_t start(Body body, void* context);
+    void wait_for(std::int32_t member, std::uint32_t generation) const noexcept;
 
     std::int32_t size_ = 1;
     double spin_ms_    = 20.0;
@@ -216,8 +229,9 @@ private:
     std::vector<std::thread> threads_;
     Body body_     = nullptr;
     void* context_ = nullptr;
+    std::vector<Progress> progress_; // [size]
     alignas(64) std::atomic<std::uint32_t> generation_{0};
-    alignas(64) std::atomic<std::int32_t> finished_{0};
+    alignas(64) std::atomic<std::uint32_t> closed_{0}; // the last generation members may not start
     alignas(64) std::atomic<std::int32_t> arrived_{0};
     std::atomic<bool> stop_{false};
 };

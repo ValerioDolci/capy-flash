@@ -2,7 +2,8 @@
 
 #include "core/device.h"
 #include "core/device_scope.h"
-#include "ninfer/ops/m5_head.h"
+#include "ninfer/ops/allreduce.h"
+#include "ninfer/ops/glimmer_argmax.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 
@@ -125,8 +126,9 @@ void DraftRound::body() {
     }
     draft::DFlash2Round proposals = proposals_of({record_[0].get(), record_[1].get()}, width_, 1, K,
                                                  static_cast<std::int32_t>(pending_), lanes);
-    proposals.leads = Tensor(static_cast<std::byte*>(egress_->p) + offsetof(DraftEgress, leads),
-                             DType::FP32, {K});
+    proposals.confidence =
+        Tensor(static_cast<std::byte*>(egress_->p) + offsetof(DraftEgress, confidence), DType::FP32,
+               {2, K});
     drafter_.propose(proposals);
     const ScopedCurrentDevice scope(ranks_[0].device);
     const cudaStream_t stream = ranks_[0].stream;
@@ -150,6 +152,8 @@ void DraftRound::launch(bool graph) {
 // Rank r's device side of the round. Rank 0 also holds the egress record, the column argmax and
 // the sampling configurations of the acceptance.
 struct VerifyRound::Rank {
+    static constexpr std::size_t kPairBytes = std::size_t(kMaxWidth) * 4 * sizeof(float);
+
     DeviceBuffer ingress{sizeof(VerifyIngress)};
     DeviceBuffer physical{kMaxRows * 4}; // I32 [B] = K: the extents of the verify inputs
     DeviceBuffer columns{kMaxRows * 4};  // I32 [B] = K + 1: the columns whose features are kept
@@ -158,14 +162,17 @@ struct VerifyRound::Rank {
     DeviceBuffer egress{sizeof(VerifyEgress)};
     DeviceBuffer targets{kMaxWidth * 4};
     DeviceBuffer sampling{kMaxRows * sizeof(ops::SamplingConfig)};
+    DeviceBuffer partials{ops::glimmer_argmax_partial_bytes(kMaxWidth)};
+    DeviceBuffer pairs{kPairBytes}; // both ranks' best rows (glimmer_argmax_pack)
+    DeviceBuffer staging{kPairBytes};
     Tensor positions_view;
 };
 
 VerifyRound::VerifyRound(const TextConfig& config, std::array<RoundRank, 2> ranks, int width,
                          execution::ForwardCollectives collectives,
                          const DecodeGraphPeerBridge* bridge, std::uint32_t rows,
-                         std::uint32_t drafts, execution::ForwardBounds bounds, void* logits,
-                         draft::DFlash2Drafter* drafter, Drafts source)
+                         std::uint32_t drafts, execution::ForwardBounds bounds,
+                         std::array<void*, 2> logits, draft::DFlash2Drafter* drafter, Drafts source)
     : config_(config), ranks_(ranks), width_(width), collectives_(collectives), rows_(rows),
       drafts_(drafts), bounds_(bounds), drafter_(drafter), source_(source),
       graph_(ranks, width, bridge) {
@@ -177,8 +184,9 @@ VerifyRound::VerifyRound(const TextConfig& config, std::array<RoundRank, 2> rank
                                     std::to_string(kMaxWidth) + " columns in all");
     }
     const auto columns = static_cast<std::int32_t>(rows * (drafts + 1U));
-    if ((width != 1 && width != 2) || (width == 2 && bridge == nullptr) || logits == nullptr ||
-        bounds.max_tokens < columns || bounds.max_logit_columns < columns) {
+    if ((width != 1 && width != 2) || (width == 2 && bridge == nullptr) || logits[0] == nullptr ||
+        (width == 2 && logits[1] == nullptr) || bounds.max_tokens < columns ||
+        bounds.max_logit_columns < columns) {
         throw std::invalid_argument("Glimmer verification round: invalid width or bounds");
     }
     for (int r = 0; r < width_; ++r) {
@@ -197,21 +205,21 @@ VerifyRound::VerifyRound(const TextConfig& config, std::array<RoundRank, 2> rank
         words.fill(static_cast<std::int32_t>(drafts + 1U));
         own.columns.copy_from_host(words.data(), sizeof(words));
         own.positions_view = Tensor(own.positions.p, DType::I32, {columns});
+        logits_[at(r)] =
+            Tensor(logits[at(r)], DType::FP32, {rank.parameters->text.head_rows, columns});
         if (r == 0) {
             const std::array<ops::SamplingConfig, kMaxRows> greedy{};
             own.sampling.copy_from_host(greedy.data(), sizeof(greedy));
         }
     }
     const ScopedCurrentDevice scope(ranks_[0].device);
-    const auto Vp = static_cast<std::int32_t>(config_.padded_vocab_size);
-    const auto V  = static_cast<std::int32_t>(config_.vocab_size);
-    const auto K  = static_cast<std::int32_t>(drafts);
-    const auto B  = static_cast<std::int32_t>(rows);
-    logits_       = Tensor(logits, DType::FP32, {Vp, columns});
-    accept_work_  = std::make_unique<WorkspaceArena>(std::max<std::size_t>(
+    const auto V = static_cast<std::int32_t>(config_.vocab_size);
+    const auto K = static_cast<std::int32_t>(drafts);
+    const auto B = static_cast<std::int32_t>(rows);
+    accept_work_ = std::make_unique<WorkspaceArena>(std::max<std::size_t>(
         256, ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(V, K, K, B, B)));
-    host_     = std::make_unique<PinnedHostBuffer>(sizeof(VerifyIngress) + sizeof(VerifyEgress));
-    ingress() = VerifyIngress{};
+    host_        = std::make_unique<PinnedHostBuffer>(sizeof(VerifyIngress) + sizeof(VerifyEgress));
+    ingress()    = VerifyIngress{};
 }
 
 VerifyRound::~VerifyRound() = default;
@@ -229,7 +237,6 @@ void VerifyRound::body() {
     const auto B                    = static_cast<std::int32_t>(rows_);
     const auto K                    = static_cast<std::int32_t>(drafts_);
     const auto T                    = K + 1;
-    const auto Vp                   = static_cast<std::int32_t>(config_.padded_vocab_size);
     const auto V                    = static_cast<std::int32_t>(config_.vocab_size);
     constexpr std::size_t kAnchor   = offsetof(VerifyIngress, anchor);
     constexpr std::size_t kFrontier = offsetof(VerifyIngress, frontier);
@@ -287,10 +294,10 @@ void VerifyRound::body() {
     forward.run(ids,
                 execution::ForwardColumns{T * B, B == 1 ? ingress().frontier[0] : 0, T * B, B,
                                           std::uint32_t(T), bounds_.max_context},
-                execution::ForwardLogits{&logits_});
+                execution::ForwardLogits{.rows = &logits_});
     if (drafter_ != nullptr) { drafter_->keep(lanes, kept, B, T); }
 
-    // 5. Rank 0: the argmax per column, greedy acceptance over the true extents.
+    // 5. The argmax per column, then on rank 0 the greedy acceptance over the true extents.
     Rank& zero      = *rank_[0];
     Tensor targets  = words(zero.targets, 0, {T * B});
     Tensor anchor   = words(zero.ingress, kAnchor, {B});
@@ -298,8 +305,8 @@ void VerifyRound::body() {
     Tensor licensed = words(zero.egress, kLicensed, {T, B});
     Tensor count    = words(zero.egress, kCount, {B});
     Tensor accepted = words(zero.egress, kAccepted, {B});
-    ops::greedy_argmax_f32(logits_, nullptr, V, targets, stream(0));
-    const Tensor unread(logits_.data, DType::BF16, {2 * Vp, T, B});
+    choose(targets);
+    const Tensor unread(logits_[0].data, DType::BF16, {2 * logits_[0].ne[0], T, B});
     ops::speculative_accept_greedy_drafts(
         targets.view({T, B}), unread, words(zero.ingress, kDrafts, {K, B}),
         words(zero.ingress, kExtent, {B}), frontier, anchor, licensed, count, accepted, V,
@@ -313,6 +320,32 @@ void VerifyRound::body() {
     CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(host_->data()) + sizeof(VerifyIngress),
                                zero.egress.p, sizeof(VerifyEgress), cudaMemcpyDeviceToHost,
                                stream(0)));
+}
+
+void VerifyRound::choose(Tensor& targets) {
+    const std::int32_t columns = logits_[0].ne[1];
+    const auto partials        = [&](Rank& own) {
+        return Tensor(own.partials.p, DType::U8, {static_cast<std::int32_t>(own.partials.bytes)});
+    };
+    if (width_ == 1) {
+        Tensor scratch = partials(*rank_[0]);
+        ops::glimmer_argmax_f32(logits_[0], ranks_[0].parameters->text.valid_rows, scratch, targets,
+                                stream(0));
+        return;
+    }
+    std::array<Tensor, 2> pairs, staging;
+    for (int r = 0; r < width_; ++r) {
+        const ScopedCurrentDevice scope(ranks_[at(r)].device);
+        Rank& own        = *rank_[at(r)];
+        Tensor scratch   = partials(own);
+        pairs[at(r)]     = Tensor(own.pairs.p, DType::FP32, {2, 2, columns});
+        staging[at(r)]   = Tensor(own.staging.p, DType::FP32, {2, 2, columns});
+        const auto first = r * logits_[0].ne[0];
+        ops::glimmer_argmax_pack(logits_[at(r)], ranks_[at(r)].parameters->text.valid_rows, r,
+                                 first, scratch, pairs[at(r)], stream(r));
+    }
+    ops::allreduce_sum_f32(pairs, staging, nullptr, *collectives_.execution, *collectives_.events);
+    ops::glimmer_argmax_select(pairs[0], targets, stream(0));
 }
 
 void VerifyRound::launch(bool graph) {

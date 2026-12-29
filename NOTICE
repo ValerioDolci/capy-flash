@@ -76,7 +76,10 @@ MIT License:
 Prompt lookup and draft windows: prior work
 -------------------------------------------
 src/core/suffix_drafter.h and src/core/suffix_drafter.cpp (the prompt-lookup
-drafter of --prompt-lookup) are ported from the first project below, and
+drafter of --prompt-lookup) are ported from the first project below, with the
+growing tables, the long keys and the cursor of the second;
+src/core/series_drafter.h and src/core/series_drafter.cpp (the drafter of
+tables, lists and counters) follow an idea of the second; and
 src/core/draft_policy.h and src/core/draft_policy.cpp (how many drafts a verify
 round checks, and from which drafter) follow the draft policies of both. Both
 projects are licensed under the MIT License:
@@ -90,6 +93,10 @@ projects are licensed under the MIT License:
   * Jesús Gulfo -- Basalt, https://github.com/jesdga95/basalt
     Copyright (c) 2026 Jesús Gulfo.
     DraftPolicy: the choice of the verify window.
+    include/basalt/spec/suffix_drafter.hpp, SuffixDrafter: the tables that grow
+    with the history, the second table of long keys, the cursor that reads on
+    from the last source, and propose_series, the idea of series_drafter: rows
+    of one layout whose numbers advance in equal steps.
 
 Agentic A/B benchmark: prior work
 ---------------------------------

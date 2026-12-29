@@ -63,6 +63,9 @@ public:
     void set_shard_resolver(ShardResolver resolver);
 
     void require_device(ObjectHandle object, std::uint64_t alignment = 256);
+    // The device parents of `object` go to the staging arenas (DevicePlacement::staged), for a
+    // loader that encodes them anew before anything reads the model.
+    void stage_device(ObjectHandle object);
     [[nodiscard]] std::span<const std::byte> host_object(ObjectHandle object);
     [[nodiscard]] ObjectHandle resource(std::string_view component, std::string_view role);
     [[nodiscard]] HostValues values(const Binding& binding, std::optional<QType> format = {});
@@ -71,14 +74,14 @@ public:
 private:
     struct Demand {
         bool device             = false;
+        bool staged             = false;
         bool host               = false;
         bool file               = false;
         std::uint64_t alignment = 256;
         std::vector<std::byte> host_data;
     };
 
-    void place_device(MaterializationPlan& plan, ObjectHandle object,
-                      std::uint64_t alignment) const;
+    void place_device(MaterializationPlan& plan, ObjectHandle object, const Demand& demand) const;
 
     const Reader& reader_;
     int device_count_ = 1;

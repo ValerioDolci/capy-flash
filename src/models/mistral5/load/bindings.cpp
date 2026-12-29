@@ -52,6 +52,10 @@ WeightId Bindings::parameter(std::string name, artifact::Shape shape,
     return id;
 }
 
+void Bindings::stage(WeightId id) {
+    for (const auto& part : at(id).reference.binding.parts) { binder.stage_device(part.object); }
+}
+
 WeightId Bindings::direct(std::string name, artifact::Shape shape, QType format) {
     return parameter(std::move(name), std::move(shape), {}, format);
 }
@@ -69,18 +73,22 @@ GdpWeights bind_gdp(Bindings& b, const TextConfig& c, const std::string& prefix)
     const auto g = prefix + "gdp/";
     const std::vector<std::string> input{g + "input"};
     GdpWeights out;
-    out.query       = b.parameter(g + "query", {c.gdp_query_rows(), h}, input, QType::BF16);
-    out.key         = b.parameter(g + "key", {c.gdp_key_rows(), h}, input, QType::BF16);
-    out.value       = b.parameter(g + "value", {c.gdp_value_rows(), h}, input, QType::BF16);
-    out.gate        = b.parameter(g + "gate", {c.gdp_gate_rows(), h}, input, QType::BF16);
-    out.decay       = b.parameter(g + "decay", {c.gdp_heads, h}, input, QType::BF16);
-    out.beta        = b.parameter(g + "beta", {c.gdp_beta_rows(), h}, input, QType::BF16);
+    out.query = b.parameter(g + "query", {c.gdp_query_rows(), h}, input, QType::BF16);
+    out.key   = b.parameter(g + "key", {c.gdp_key_rows(), h}, input, QType::BF16);
+    out.value = b.parameter(g + "value", {c.gdp_value_rows(), h}, input, QType::BF16);
+    out.gate  = b.parameter(g + "gate", {c.gdp_gate_rows(), h}, input, QType::BF16);
+    out.decay = b.parameter(g + "decay", {c.gdp_heads, h}, input, QType::BF16);
+    out.beta  = b.parameter(g + "beta", {c.gdp_beta_rows(), h}, input, QType::BF16);
+    for (const auto id : {out.query, out.key, out.value, out.gate, out.decay, out.beta}) {
+        b.split(id);
+    }
     out.conv        = b.direct(g + "conv", {c.gdp_conv_kernel, c.gdp_conv_channels()});
     out.a_log       = b.direct(g + "A_log", {c.gdp_heads}, QType::FP32);
     out.dt_bias     = b.direct(g + "dt_bias", {c.gdp_heads}, QType::FP32);
     out.output_norm = b.direct(g + "output_norm", {c.gdp_gate_rows()});
     out.output =
         b.parameter(g + "output", {h, c.gdp_gate_rows()}, {g + "gated_output"}, QType::BF16);
+    b.split(out.output);
     return out;
 }
 
@@ -114,11 +122,14 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& prefix,
     MoeWeights out;
     if (shortcut_read) { out.shortcut_read = b.direct(o + "shortcut_read", {3}, QType::FP32); }
     out.shortcut_norm = b.direct(o + "shortcut_norm", {h});
-    out.router      = b.parameter(o + "router", {c.num_experts, h}, {o + "shortcut"}, QType::FP32);
+    out.router = b.parameter(o + "router", {c.num_experts, h}, {o + "shortcut"}, QType::FP32);
+    b.narrow(out.router);
     out.router_bias = b.direct(o + "router_bias", {c.num_experts}, QType::FP32);
     out.down        = b.parameter(o + "down", {c.expert_latent, h}, {o + "shortcut"}, QType::BF16);
     out.latent_norm = b.direct(o + "latent_norm", {c.expert_latent});
     out.up          = b.parameter(o + "up", {h, c.expert_latent}, {o + "latent"}, QType::BF16);
+    b.split(out.down);
+    b.split(out.up);
     out.shared_up = b.parameter(o + "shared/up", {c.shared_intermediate, h}, {o + "shared/input"});
     out.shared_down =
         b.parameter(o + "shared/down", {h, c.shared_intermediate}, {o + "shared/hidden"});
@@ -169,7 +180,7 @@ VisionWeights bind_vision(Bindings& b, const VisionConfig& c) {
     return out;
 }
 
-TextWeights bind_text(Bindings& b, const TextConfig& c, bool mtp) {
+TextWeights bind_text(Bindings& b, const TextConfig& c, bool mtp, bool split_head) {
     const auto h = c.hidden_size;
     TextWeights out;
     out.token_embedding = b.direct("text/token_embedding", {c.vocab_size, h});
@@ -178,8 +189,9 @@ TextWeights bind_text(Bindings& b, const TextConfig& c, bool mtp) {
     out.output_head =
         b.parameter("text/output_head", {c.vocab_size, h}, std::move(head_inputs), QType::BF16);
     out.output_head_use = b.use(out.output_head, "text/final_hidden");
-    out.final_norm      = b.direct("text/final_norm", {h});
-    out.readout         = b.direct("text/readout", {3}, QType::FP32);
+    if (split_head) { b.split(out.output_head); }
+    out.final_norm = b.direct("text/final_norm", {h});
+    out.readout    = b.direct("text/readout", {3}, QType::FP32);
     for (std::uint32_t index = 0; index < c.num_blocks(); ++index) {
         const auto& block = c.blocks[index];
         const auto p      = "text/layers/" + std::to_string(index) + "/";

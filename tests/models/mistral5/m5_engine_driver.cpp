@@ -7,6 +7,7 @@
 //       [--margin M] [--memory] [--out F] [--experts offload|mapped|resident]
 //       [--expert-slots N] [--stream-min-tokens N] [--ring-slots N] [--prompt-chunk N]
 //       [--pass-chunks N] [--kv-ram-active] [--kv-ram-region-tokens N] [--kv-ram-cache-blocks N]
+//       [--adaptive-draft N] [--freeze-experts] [--sampled SEED]
 //
 // FILE: a reference prompt ({"ids": [...]}), a greedy reference ({"prompt_ids": [...]}) or
 // whitespace-separated ids. ART defaults to NINFER_TEST_M5_ARTIFACT. One JSON line per run:
@@ -22,8 +23,11 @@
 // prompt_chunk, prompt_pass_chunks, cpu_threads, stream_cpu_tail, stream_cpu_expert_us /
 // stream_cpu_token_us / stream_link_us); --stream-host on without --stream-cost takes Mistral 5's
 // measured costs 60,24,124 (the host share is off at the Engine's default costs). --kv-ram-active
-// keeps the K/V in RAM (EngineOptions::kv_ram_active, with its region and cache sizes). Exit: 0
-// pass, 1 fail, 77 no artifact or no CUDA device.
+// keeps the K/V in RAM (EngineOptions::kv_ram_active, with its region and cache sizes).
+// --freeze-experts fixes the residency (ValidationOptions::expert_freeze): with the same
+// --expert-slots two builds place the experts alike, and equal arithmetic gives equal tokens.
+// --sampled follows every greedy run with one at temperature 1, its seed SEED plus the repeat.
+// Exit: 0 pass, 1 fail, 77 no artifact or no CUDA device.
 #include "ninfer/engine.h"
 
 #include <cuda_runtime.h>
@@ -107,6 +111,9 @@ int main(int argc, char** argv) {
         bool reuse            = false;
         bool memory           = false;
         bool mtp              = false;
+        bool freeze           = false;
+        std::uint32_t window  = 0;
+        std::optional<std::uint64_t> sampled;
         std::optional<ninfer::RoutedExpertBackend> backend;
         std::optional<std::uint32_t> expert_slots, stream_min_tokens, ring_slots, prompt_chunk;
         std::optional<std::uint32_t> pass_chunks, cpu_threads;
@@ -152,6 +159,12 @@ int main(int argc, char** argv) {
                 repeat = static_cast<std::uint32_t>(std::stoul(next()));
             } else if (arg == "--margin") {
                 margin = std::stod(next());
+            } else if (arg == "--adaptive-draft") {
+                window = static_cast<std::uint32_t>(std::stoul(next()));
+            } else if (arg == "--freeze-experts") {
+                freeze = true;
+            } else if (arg == "--sampled") {
+                sampled = std::stoull(next());
             } else if (arg == "--no-cuda-graph") {
                 graphs = false;
             } else if (arg == "--reuse-prefix") {
@@ -268,8 +281,13 @@ int main(int argc, char** argv) {
             options.context_cache.host_kv_capacity_bytes = 0;
         }
         if (mtp) {
-            options.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
-            options.speculative.draft_tokens = drafts;
+            options.speculative.backend         = ninfer::SpeculativeBackend::Mtp;
+            options.speculative.draft_tokens    = drafts;
+            options.speculative.adaptive_drafts = window;
+        }
+        if (freeze) {
+            options.validation.enabled       = true;
+            options.validation.expert_freeze = ninfer::ExpertResidencyFreeze::FreezeAll;
         }
         options.kv_ram_active        = kv_ram;
         options.kv_ram_region_tokens = kv_ram_region_tokens;
@@ -284,11 +302,13 @@ int main(int argc, char** argv) {
             out = &file;
         }
         bool pass = true;
-        for (std::uint32_t run = 0; run < repeat; ++run) {
+        for (std::uint32_t run = 0; run < repeat * (sampled ? 2U : 1U); ++run) {
+            const bool drawn = sampled && run % 2U == 1U;
             ninfer::RequestOptions request;
-            request.execution.requested_output_tokens    = max_new;
-            request.execution.allow_prefix_reuse         = reuse;
-            request.execution.sampling.temperature       = 0.0F;
+            request.execution.requested_output_tokens = max_new;
+            request.execution.allow_prefix_reuse      = reuse;
+            request.execution.sampling.temperature    = drawn ? 1.0F : 0.0F;
+            if (drawn) { request.execution.sampling.seed = *sampled + run / 2U; }
             request.execution.sampling.presence_penalty  = 0.0F;
             request.execution.sampling.frequency_penalty = 0.0F;
             request.stop.include_model_defaults          = false;
@@ -304,7 +324,8 @@ int main(int argc, char** argv) {
                 g.size() > 1 && result.timings.decode_seconds > 0
                     ? static_cast<double>(g.size() - 1) / result.timings.decode_seconds
                     : 0.0;
-            *out << "{\"run\":" << run << ",\"tp\":" << tp << ",\"mtp\":" << (mtp ? drafts : 0)
+            *out << "{\"run\":" << run << ",\"sampled\":" << (drawn ? "true" : "false")
+                 << ",\"tp\":" << tp << ",\"mtp\":" << (mtp ? drafts : 0)
                  << ",\"prompt_tokens\":" << reference.prompt.size()
                  << ",\"generated\":" << g.size() << ",\"reused\":" << result.reused_prompt_tokens
                  << ",\"prefill_seconds\":" << result.timings.prefill_seconds
@@ -333,7 +354,7 @@ int main(int argc, char** argv) {
                 std::cerr << "]";
             }
             std::cerr << '\n';
-            if (reference.generated.empty()) { continue; }
+            if (drawn || reference.generated.empty()) { continue; }
             const std::size_t n = std::min(g.size(), reference.generated.size());
             std::size_t step    = 0;
             while (step < n && g[step] == reference.generated[step]) { ++step; }

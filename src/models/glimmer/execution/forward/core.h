@@ -24,6 +24,14 @@
 
 namespace ninfer::models::glimmer::execution {
 
+// Bytes of the next GEMM's weight that a captured exchange of `columns` columns prefetches into L2
+// while it waits on PCIe. In a decode step about what the DRAM moves in that wait: a larger hint
+// keeps prefetching under the next kernels and slows the step. From four columns, a round's
+// verification, those kernels compute longer on every weight and leave the DRAM time for more.
+[[nodiscard]] constexpr std::size_t exchange_prefetch_bytes(std::int32_t columns) noexcept {
+    return std::size_t{columns < 4 ? 2U : 20U} << 20;
+}
+
 template <class Arena>
 Forward<Arena>::Forward(const TextConfig& config, std::array<Rank, 2> ranks, int width,
                         ForwardCollectives collectives, ForwardBounds bounds)
@@ -219,7 +227,7 @@ void Forward<Arena>::stage_prefetch(std::array<const Weight*, 2> next) {
         const std::size_t exchange = std::size_t(hidden()) * std::size_t(T_) * 2;
         ops::PeerMailbox* mailbox =
             ops::detail::captured_mailbox_for(exchange, *tp_.execution, *tp_.events);
-        if (mailbox == nullptr || mailbox->l2_prefetch_budget() == 0) { return; }
+        if (mailbox == nullptr) { return; }
         for (int r = 0; r < width_; ++r) {
             const Weight& w = *next[at(r)];
             if (w.qtype != QType::NVFP4 || w.layout != QuantLayout::BlockScaleK16M128x4 ||
@@ -229,7 +237,7 @@ void Forward<Arena>::stage_prefetch(std::array<const Weight*, 2> next) {
             // NVFP4 rows: K/2 code bytes each, then K/16 scale bytes each in tiles of 128 rows.
             const auto k            = std::size_t(w.k);
             const std::int64_t rows = std::min<std::int64_t>(
-                w.n, std::int64_t(mailbox->l2_prefetch_budget() / (k / 2 + k / 16)));
+                w.n, std::int64_t(exchange_prefetch_bytes(T_) / (k / 2 + k / 16)));
             const std::int64_t tiles = std::min<std::int64_t>((rows + 127) / 128 * 128, w.n);
             const std::array<ops::PeerL2Range, 2> ranges{
                 ops::PeerL2Range{w.qdata, std::size_t(rows) * (k / 2)},

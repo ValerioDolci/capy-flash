@@ -19,9 +19,25 @@ ninfer_add_test(ninfer_mistral5_decoder_state_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_runtime)
 
-# Loading at tp 1 and tp 2: every device parent byte-compared with the host-applied slice, the
-# expert banks one host copy, the per-rank views and Parameters. The artifact comes from
-# tools/convert/mistral5.py (synthetic or released checkpoint); left empty, the tests skip (77).
+# The BF16 matrices the loader keeps as split planes: every word back, one allocation of their size.
+ninfer_add_test(ninfer_mistral5_split_parents_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_split_parents.cpp"
+  LIBRARIES ninfer_model_loading)
+set_tests_properties(ninfer_mistral5_split_parents_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# The MTP shortlist's two row blocks at tp 1 and tp 2 over synthetic output heads, word for word
+# the head rows of the token IDs they map to.
+ninfer_add_test(ninfer_mistral5_draft_shortlist_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_draft_shortlist.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_mistral5_draft_shortlist_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# Loading at tp 1 and tp 2: every device parent byte-compared with the host-applied slice (split
+# planes unpacked first), the expert banks one host copy, the per-rank views and Parameters. The
+# artifact comes from tools/convert/mistral5.py (synthetic or released checkpoint); left empty, the
+# tests skip (77).
 set(NINFER_TEST_MISTRAL5_ARTIFACT "" CACHE FILEPATH
   "Mistral 5 artifact (tools/convert/mistral5.py) for the loading tests")
 set(mistral5_artifact_args)

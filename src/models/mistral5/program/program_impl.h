@@ -1,5 +1,6 @@
 #pragma once
 #include "models/mistral5/execution/draft_shortlist.h"
+#include "models/mistral5/execution/head_screen.h"
 #include "models/mistral5/execution/vision.h"
 #include "models/vision/prefill_plan.h"
 #include "models/vision/prefill_session.h"
@@ -15,6 +16,7 @@
 #include "models/mistral5/program/tp2/program_tp2.h"
 #include "core/gdn_replay_records.h"
 #include "core/draft_policy.h"
+#include "core/series_drafter.h"
 #include "core/suffix_drafter.h"
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/sampling.h"
@@ -261,12 +263,13 @@ public:
     // each with its own one-row graphs: a prompt lookup window (--prompt-lookup; Strata's suffix
     // drafter) or, with --adaptive-draft, the MTP's own drafts cut to the window their stated
     // probabilities favour.
-    bool lookup_enabled    = false;
-    bool adaptive_enabled  = false;
-    unsigned lookup_widths = 0;
+    bool lookup_enabled         = false;
+    bool adaptive_enabled       = false;
+    std::uint64_t lookup_widths = 0;
     // The drafts a round makes for the next one. mtp_graphs draft mtp_low_drafts (--draft-tokens;
     // mtp_drafts without the adaptive window), the narrow windows of --round-columns
-    // (mtp_low_graphs) what they verify, the policy's other windows (mtp_wide_graphs) mtp_drafts.
+    // (mtp_low_graphs) what they verify, the policy's other windows (mtp_wide_graphs) mtp_drafts,
+    // past the MTP's widest window mtp_low_drafts (wide_window_drafts).
     // With the adaptive window a one-row round drafts mtp_drafts after a round that kept every
     // draft it verified (the window widens after windows whose drafts were all kept), or when its
     // own window is wider than the base one.
@@ -278,6 +281,8 @@ public:
     // request in the lane starts it again).
     std::array<std::unique_ptr<::ninfer::spec::SuffixDrafter>, kMaximumConcurrency> lookup_drafters;
     std::array<std::uint64_t, kMaximumConcurrency> lookup_epochs{};
+    // Beside it the drafter of rows that count on, over the end of the same ledger.
+    std::array<std::unique_ptr<::ninfer::spec::SeriesDrafter>, kMaximumConcurrency> series_drafters;
     std::array<DecodeGraphFamily, mistral5::kMtpDecodeMaximumWidth + 1> mtp_wide_graphs;
 
     // A one-row round's outcome, given to the policy when the next round starts: its time then
@@ -323,6 +328,8 @@ public:
     std::optional<CudaCompletionEvent> peer_commit_event;
     // Validation and diagnostic hooks of the rounds (null when none is set).
     std::unique_ptr<ValidationHooks> validation;
+    // The output head and its screen (RoundState::head_screen), but for causal scoring.
+    std::unique_ptr<execution::HeadScreen> head_screen;
     // MTP: the draft shortlist head (RoundState::draft_shortlist), when planned.
     std::unique_ptr<execution::DraftShortlist> draft_shortlist;
     // The routed experts of every rank (execution/m5_experts.h).
@@ -365,6 +372,10 @@ private:
     [[nodiscard]] runtime::PrefillStepResult
     advance_prefill(SequenceState& sequence, RequestControl& request,
                     runtime::ExecutionTiming* failed_timing);
+    // Before a decode round launches: whether these rows need every logit (HeadScreen::set_every).
+    // Penalties and masks can move a choice past the unadjusted leading rows, and validation reads
+    // the whole column.
+    void require_logits(std::span<const ops::SamplingConfig> rows);
     void validate_licensed_tokens(std::span<const TokenId> tokens) const;
     void mark_workspace_usage(std::size_t phase_bytes) noexcept;
     [[nodiscard]] runtime::BatchedGeneratedRound

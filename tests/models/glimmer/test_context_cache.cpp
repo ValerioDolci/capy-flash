@@ -3191,11 +3191,12 @@ void random_mix(const Shape& base, std::uint32_t seed, Totals& totals) {
     session.close();
 }
 
-// The startup's memory: images never refuse a pool that fits without them, leave the room they
-// should, and take it from an automatic pool only above its smallest size.
+// The startup's memory: images and the drafter's screen never refuse a pool that fits without them,
+// leave the room they should, and take it from an automatic pool only above its smallest size. The
+// screen takes neither a page of an explicit pool nor an image.
 void startup_memory() {
     constexpr std::size_t mib   = std::size_t{1} << 20;
-    constexpr std::size_t image = 61 * mib, page = 416 * 1024;
+    constexpr std::size_t image = 61 * mib, page = 416 * 1024, screen = 83 * mib;
     rt::SequenceCapacityCurve curve;
     curve.main_page_tokens                     = kPage;
     curve.minimum_main_page_groups             = 4096;
@@ -3203,9 +3204,10 @@ void startup_memory() {
     curve.minimum_device_reservation_bytes     = 1000 * mib + 4096 * page;
     curve.bytes_per_additional_main_page_group = page;
     const auto resolve = [&](const ninfer::KvCapacityPolicy& policy, std::size_t bytes,
-                             std::uint32_t asked) {
+                             std::uint32_t asked, std::size_t screened = 0) {
         const std::array<std::size_t, 2> ranks{bytes + 5 * mib, bytes};
-        return ninfer::models::lanes::resolve_context_memory(policy, curve, ranks, image, asked);
+        return ninfer::models::lanes::resolve_context_memory(policy, curve, ranks, image, asked,
+                                                             screened);
     };
     const auto fixed    = ninfer::KvCapacityPolicy::explicit_capacity(4096 * kPage);
     const auto all      = ninfer::KvCapacityPolicy::automatic(256 * mib);
@@ -3238,6 +3240,48 @@ void startup_memory() {
                   (pool.planned_slack_bytes < 256 * mib + page || pool.main_page_groups == 12288),
               "startup: an automatic pool does not fill what the images leave");
     }
+
+    // With the screen: the same start, and the screen where it leaves 192 MiB beside the images.
+    std::uint32_t taken = 0, left_out = 0;
+    for (const std::uint32_t asked : {0U, 3U, 8U}) {
+        for (std::size_t spare = 0; spare < 1000 * mib; spare += 7 * mib) {
+            const auto alone = resolve(fixed, m + spare, asked);
+            const auto with  = resolve(fixed, m + spare, asked, screen);
+            const bool fits  = spare >= alone.images * image + screen + 192 * mib;
+            check(with.head_screen == fits && !alone.head_screen && with.images == alone.images &&
+                      with.pool.main_page_groups == alone.pool.main_page_groups &&
+                      with.pool.runtime_reservation_bytes ==
+                          alone.pool.runtime_reservation_bytes + (fits ? screen : 0) &&
+                      with.pool.runtime_reservation_bytes + with.pool.planned_slack_bytes ==
+                          m + spare,
+                  "startup: the screen beside an explicit pool and " +
+                      std::to_string(alone.images) + " images in " + std::to_string(spare / mib) +
+                      " MiB");
+            ++(fits ? taken : left_out);
+        }
+    }
+    check(taken > 100 && left_out > 100, "startup: a case of the screen is not covered");
+    for (std::size_t spare = 256 * mib; spare < 5000 * mib; spare += 37 * mib) {
+        const auto alone = resolve(all, m + spare, 8);
+        const auto with  = resolve(all, m + spare, 8, screen);
+        const bool fits  = spare >= alone.images * image + screen + 256 * mib;
+        check(with.head_screen == fits && with.images == alone.images &&
+                  with.pool.main_page_groups >= curve.minimum_main_page_groups &&
+                  with.pool.main_page_groups + screen / page + 1 >= alone.pool.main_page_groups &&
+                  with.pool.runtime_reservation_bytes + with.pool.planned_slack_bytes ==
+                      m + spare &&
+                  with.pool.planned_slack_bytes >= 256 * mib,
+              "startup: the screen before an automatic pool in " + std::to_string(spare / mib) +
+                  " MiB");
+    }
+
+    // The layout of a drafter: its reservation holds the screen's bytes once it is taken.
+    gl::detail::SequenceLayout layout;
+    layout.fixed_bytes       = 1000 * mib;
+    layout.head_screen_bytes = screen;
+    check(!layout.head_screen && layout.take_head_screen() == screen && layout.head_screen &&
+              layout.fixed_bytes == 1000 * mib + screen,
+          "startup: a layout does not count its screen");
 }
 
 } // namespace

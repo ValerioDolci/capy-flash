@@ -10,10 +10,11 @@
 //   arrears: they become context at the start of the next call.
 //   Block (propose, K drafts): X = [e(anchor), e(mask) x K] at positions P..P+K, e the Text token
 //   embedding without its norm. The unary scores of the candidates are the raw logits bf16(W_head
-//   x) (glimmer_head without the multiplier and the soft cap); the walk takes the argmax, or a draw
-//   at a temperature with the noise the target's sampler adds at that position. The block's width
-//   is the round's K + 1: the convolutions and the non-causal attention of a column read the whole
-//   block, so the drafts of K depend on K.
+//   x) (glimmer_head without the multiplier and the soft cap), of every row of the head or, with a
+//   screen of it, of the rows that the screen keeps (glimmer_head_screen_top16); the walk takes the
+//   argmax, or a draw at a temperature with the noise the target's sampler adds at that position.
+//   The block's width is the round's K + 1: the convolutions and the non-causal attention of a
+//   column read the whole block, so the drafts of K depend on K.
 //
 // Rows: a round drafts for `rows` sequences at once, each with the K of the round, its own anchor,
 // position and context. A row's drafts do not depend on the others.
@@ -32,6 +33,7 @@
 #include "models/glimmer/draft/parameters.h"
 #include "models/glimmer/execution/forward.h"
 #include "models/glimmer/execution/parameters.h"
+#include "ninfer/ops/glimmer_head_screen.h"
 #include "ninfer/ops/sampling.h"
 
 #include <cuda_runtime.h>
@@ -55,7 +57,7 @@ struct DFlash2Rank {
 
 // The core's taps, and the drafter's own: "embed" [H, W], the block's input; "final" [H, K], the
 // final norm of the proposals' columns; "logits" [V_r, K], the raw logits of each rank's vocabulary
-// rows.
+// rows, by a drafter without a screen of the head.
 using DraftTap = drafters::DraftTap;
 
 // The most sequences of one round, and its most columns: rows (K + 1).
@@ -71,16 +73,16 @@ inline constexpr std::int32_t kLaneColumns = 64;
 // (no data with one lane) and the destination of the drafts, row b's from b proposals on. `draw`
 // is each rank's device array of one configuration per row, the same on both ranks: at temperature
 // <= 0 a row's proposals are its argmax, otherwise the selector's draw with the noise of the row's
-// (seed, position) (CandidateDraw::SharedGumbel). `leads` (no data: not asked for) is rank 0's
-// destination of the proposals' leads, FP32 in the drafts' order: how far the draw's score of a
-// proposal lies above its best rival's (candidate_selector_path).
+// (seed, position) (CandidateDraw::SharedGumbel). `confidence` (no data: not asked for) is rank
+// 0's destination of the proposals' confidence, two FP32 per proposal in the drafts' order: ln of
+// the proposal's probability and the entropy of its 16 candidates (candidate_selector_path).
 struct DFlash2Round {
     std::int32_t rows      = 1;
     std::int32_t proposals = 0;
     std::int32_t width     = 0;
     std::array<Tensor, 2> anchor, frontier, pending, lanes, drafts;
     std::array<const ops::SamplingConfig*, 2> draw{};
-    Tensor leads;
+    Tensor confidence;
 };
 
 class DFlash2Drafter {
@@ -88,10 +90,11 @@ public:
     // `config` is the logical drafter config; `max_width` the widest call whose features the
     // drafter consumes (prefill blocks and verification calls), at least the block size; `lanes`
     // the sequences it holds a context of; `images` the state images it keeps room for
-    // (save_image). Every ring starts at zeros.
+    // (save_image); with `head_screen` the candidates come through a screen of the output head,
+    // built here. Every ring starts at zeros.
     DFlash2Drafter(const DFlash2Config& config, std::array<DFlash2Rank, 2> ranks, int width,
                    execution::ForwardCollectives collectives, std::int32_t max_width,
-                   std::int32_t lanes = 1, std::uint32_t images = 0);
+                   std::int32_t lanes = 1, std::uint32_t images = 0, bool head_screen = false);
     ~DFlash2Drafter();
 
     DFlash2Drafter(const DFlash2Drafter&)            = delete;
@@ -136,11 +139,13 @@ public:
     void save_image(std::int32_t lane, std::uint32_t image);
     void restore_image(std::int32_t lane, std::uint32_t image);
 
-    // Device bytes per rank of the state (without images) and of the workspace of a drafter of rank
-    // geometry `rank` (shard_dflash2_config of `config`) over `rows` output-head rows.
+    // Device bytes per rank of the state (without images; with the head's screen when it has one)
+    // and of the workspace of a drafter of rank geometry `rank` (shard_dflash2_config of `config`)
+    // over `rows` output-head rows.
     [[nodiscard]] static std::size_t planned_bytes(const DFlash2Config& config,
                                                    const DFlash2Config& rank, std::int32_t rows,
-                                                   std::int32_t max_width, std::int32_t lanes);
+                                                   std::int32_t max_width, std::int32_t lanes,
+                                                   bool head_screen);
 
     // Device bytes per rank of one state image: every layer's ring.
     [[nodiscard]] static std::size_t image_bytes(const DFlash2Config& rank) {
@@ -177,6 +182,8 @@ private:
     // materialization.
     std::array<Tensor, 2> features_, pending_, count_;
     std::array<execution::FeatureSink, 2> sink_;
+    bool head_screen_;
+    std::array<ops::GlimmerHeadScreen, 2> screen_{}; // of each rank's vocabulary rows
 };
 
 } // namespace ninfer::models::glimmer::draft

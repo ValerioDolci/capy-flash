@@ -152,10 +152,12 @@ struct ForwardColumns {
     std::uint32_t route_tokens     = 0;
 };
 
-// Rank 0's logits of the last `logit_columns` columns: FP32 [Vp, n], capped as the head computes
-// them, the rows past the vocabulary at -inf.
+// The logits of the last `logit_columns` columns, FP32, capped as the head computes them, the rows
+// past the vocabulary at -inf: every row on rank 0 in `logits` [Vp, n], or, where `rows` is given,
+// each rank's own rows in (*rows)[r] [Vp_r, n], which then stay on their rank.
 struct ForwardLogits {
-    Tensor* logits = nullptr;
+    Tensor* logits              = nullptr;
+    std::array<Tensor, 2>* rows = nullptr;
 };
 
 // The extents a planned forward covers: calls of up to `max_tokens` columns (one row), of up to
@@ -296,7 +298,7 @@ private:
                              RankTensors& y);
 
     // At tp 2, for each rank's next captured exchange of a [H, T_] BF16 value: the leading rows of
-    // that rank's `next` weight (the GEMM after the exchange), up to the mailbox's prefetch budget,
+    // that rank's `next` weight (the GEMM after the exchange), up to exchange_prefetch_bytes(T_),
     // to prefetch into L2 while the exchange waits on PCIe (PeerMailbox::set_l2_prefetch). No-op
     // without a captured mailbox; changes no result bit.
     void stage_prefetch(std::array<const Weight*, 2> next);

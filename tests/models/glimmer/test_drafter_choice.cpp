@@ -219,7 +219,8 @@ int main() {
                          costs.ms(StepKind::Round, shortest) / (1.0 + good.mean())) &&
                         near(bad.price(shortest, costs).token_ms,
                              costs.ms(StepKind::Ordinary, shortest)) &&
-                        near(good.price(shortest, costs).column_ms, costs.column_ms(shortest)),
+                        near(good.price(shortest, costs).column_ms, costs.column_ms(shortest)) &&
+                        near(good.price(shortest, costs).accepted, good.mean()),
                     "a round's drafts are not weighed at the time of the lane's better step");
         }
         {

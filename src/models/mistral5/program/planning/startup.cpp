@@ -1,6 +1,8 @@
 #include "models/mistral5/execution/vision.h"
 #include "models/mistral5/execution/forward.h"
 #include "models/mistral5/execution/forward/mtp.h"
+#include "ninfer/ops/m5_head_screen.h"
+#include "models/mistral5/execution/kv_staging.h"
 #include "models/mistral5/execution/tp.h"
 #include "models/mistral5/program/planning/graph_profiles.h"
 #include "models/mistral5/program/internal.h"
@@ -139,8 +141,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan, int rank_index)
     decoder_spec.text_physical_page_groups = physical_pages;
     decoder_spec.mtp_physical_page_groups  = mtp ? mtp_physical_pages : 0U;
     if (plan.inputs.kv_ram_active) {
-        decoder_spec.kv_ram_active  = true;
-        decoder_spec.staging_window = static_cast<std::int32_t>(plan.inputs.draft_window + 1U);
+        decoder_spec.kv_ram_active = true;
+        decoder_spec.staging_window =
+            std::min(static_cast<std::int32_t>(plan.inputs.draft_window + 1U),
+                     execution::kStagingWindowColumns);
         decoder_spec.staging_cache_blocks  = plan.inputs.kv_ram_cache_blocks;
         decoder_spec.staging_region_tokens = plan.inputs.kv_ram_region_tokens;
     }
@@ -345,24 +349,32 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                                         width * batch);
         f.plan(append_only);
     };
-    // The output head over `columns` x_final columns (TextContext::head_logits): the complete FP32
-    // logits [V, columns] on rank 0, kept for the sampling that follows; at tp 2 each rank's
-    // vocabulary rows into its FP32 half [n_r, columns], rank 0 also a staging of rank 1's half for
-    // the gather. The BF16 Linear's scratch covers the causal-score tiles' BF16 head.
+    // The output head over `columns` x_final columns: the complete FP32 logits [V, columns] on
+    // rank 0, kept for the sampling that follows. Every row (TextContext::block_logits): at tp 2
+    // each rank's vocabulary rows into its FP32 half [n_r, columns], rank 0 also a staging of rank
+    // 1's half for the gather. The leading rows (TextContext::leading_logits): the screen's
+    // workspace, on rank 1 beside its half. The causal-score tiles read a BF16 head with
+    // ops::linear.
     const auto logits = [&](Layouts& layout, std::int32_t first, std::int32_t last) {
         (void)layout.main[0].alloc(DType::FP32, {vocab, last});
-        if (!tp2) {
-            linear_scratch(layout.main[0], parameters.text.output_head, first, last);
-            return;
-        }
         for (int r = 0; r < ranks; ++r) {
             auto& own                               = layout.main[static_cast<std::size_t>(r)];
             const execution::LinearParameters& head = rank_parameters(r).text.output_head;
-            const execution::LinearParameters& peer = rank_parameters(1 - r).text.output_head;
-            auto call                               = own.scope();
-            (void)own.alloc(DType::FP32, {dimension(head.weight.n), last});
-            if (r == 0) { (void)own.alloc(DType::FP32, {dimension(peer.weight.n), last}); }
-            linear_scratch(own, head, first, last);
+            {
+                auto every_row = own.scope();
+                if (tp2) { (void)own.alloc(DType::FP32, {dimension(head.weight.n), last}); }
+                if (tp2 && r == 0) {
+                    const std::int32_t peer = rank_parameters(1).text.output_head.weight.n;
+                    (void)own.alloc(DType::FP32, {dimension(peer), last});
+                }
+                if (plan.inputs.causal_scoring) { linear_scratch(own, head, first, last); }
+            }
+            if (plan.inputs.causal_scoring) { continue; }
+            auto leading       = own.scope();
+            const auto columns = std::min(last, ops::kHeadScreenColumns);
+            if (r == 1) { (void)own.alloc(DType::FP32, {dimension(head.weight.n), columns}); }
+            (void)own.alloc_bytes(
+                ops::head_screen_workspace_bytes(dimension(head.weight.n), columns));
         }
     };
     const auto head = [&](Layouts& layout, std::int32_t columns) {
@@ -681,22 +693,16 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             // with prompt lookup, each lookup window (one row).
             const std::uint32_t drafts =
                 impl->inputs.mtp_drafts != 0 ? impl->inputs.mtp_drafts : impl->inputs.draft_window;
+            // Per device and class: at tp 1 the captures of 131,072 tokens take 2 to 3 MiB; tp 2
+            // has its measured allowance (core/tp2/device_tuning.h).
+            const std::size_t class_allowance =
+                impl->inputs.tp == 1
+                    ? 12ULL * kMiB
+                    : tp2::device_tuning(impl->inputs.device).tp2_mtp_graph_class_allowance_bytes;
             const auto family_allowance = [&](std::uint32_t width, std::uint32_t k) {
-                const auto profiles = mtp_graph_profiles(impl->inputs.capacity, width, k);
-                // Per device; tp 2 uses its measured class allowance (core/tp2/device_tuning.h).
                 return graph_topology_allowance(
-                    profiles,
-                    [&](GraphExecutionProfile profile) -> std::size_t {
-                        if (impl->inputs.tp != 1) {
-                            return tp2::device_tuning(impl->inputs.device)
-                                .tp2_mtp_graph_class_allowance_bytes;
-                        }
-                        const std::uint64_t final_visible = std::min<std::uint64_t>(
-                            impl->inputs.capacity,
-                            static_cast<std::uint64_t>(profile.max) + (width - 1ULL) + k);
-                        return (final_visible <= 4096 ? 12ULL : 82ULL) * kMiB;
-                    },
-                    "MTP graph allowance");
+                    mtp_graph_profiles(impl->inputs.capacity, width, k),
+                    [&](GraphExecutionProfile) { return class_allowance; }, "MTP graph allowance");
             };
             // The families of ProgramImpl: the base window (every batch size) drafting the base
             // drafts, and one-row windows of the draft policy (prompt lookup, adaptive window).
@@ -708,23 +714,14 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             impl->graph_allowance_bytes =
                 checked_mul(family_allowance(t_mtp, base_drafts), impl->inputs.max_concurrency,
                             "MTP exact-b graph allowance");
-            unsigned widths = 0;
-            if (impl->inputs.adaptive_window) {
-                // The base window and the wider ones, drafting the more drafts (ProgramImpl:
-                // the window never narrows below the base one).
-                for (std::uint32_t w = t_mtp; w <= std::min(drafts + 1U, t_max); ++w) {
-                    widths |= 1U << w;
-                }
-            }
-            if (impl->inputs.prompt_lookup) {
-                for (const std::uint32_t w : {t_mtp + 1U, t_mtp + 2U, t_max}) {
-                    if (w > t_mtp && w <= t_max) { widths |= 1U << w; }
-                }
-            }
+            const std::uint64_t widths =
+                draft_policy_widths(impl->inputs.adaptive_window, impl->inputs.prompt_lookup, t_mtp,
+                                    drafts + 1U, t_max);
             for (std::uint32_t w = 2U; w <= t_max; ++w) {
                 if (((widths >> w) & 1U) == 0) { continue; }
                 impl->graph_allowance_bytes =
-                    checked_add(impl->graph_allowance_bytes, family_allowance(w, drafts),
+                    checked_add(impl->graph_allowance_bytes,
+                                family_allowance(w, wide_window_drafts(w, drafts, base_drafts)),
                                 "lookup graph allowance");
             }
             // --round-columns: the narrower window of each batch size that passes the budget
@@ -769,14 +766,18 @@ std::string draft_shortlist_path(const EngineOptions& options, bool mtp_rounds) 
     return path == "none" ? std::string{} : path;
 }
 
-// The widest window a round verifies past its anchor. MTP with --prompt-lookup or the adaptive
-// window: up to kMaximumMtpDraftTokens, the MTP's own drafts stay at --draft-tokens. Otherwise
+// The widest window a round verifies past its anchor. MTP with --prompt-lookup: up to
+// kVerifyMaximumDrafts for one row, kMaximumMtpDraftTokens with more; with the adaptive window
+// alone up to kMaximumMtpDraftTokens. The MTP's own drafts stay at --draft-tokens. Otherwise
 // --draft-tokens.
 std::uint32_t verified_draft_window(const EngineOptions& options) {
     if ((options.speculative.prompt_lookup || options.speculative.adaptive_drafts != 0) &&
         options.speculative.backend == SpeculativeBackend::Mtp &&
         options.purpose != EnginePurpose::CausalScoring) {
-        return std::max(options.speculative.draft_tokens, kMaximumMtpDraftTokens);
+        // The round frame holds the logits of every row at the widest window.
+        const bool wide = options.speculative.prompt_lookup && options.max_concurrency == 1;
+        return std::max(options.speculative.draft_tokens,
+                        wide ? kVerifyMaximumDrafts : kMaximumMtpDraftTokens);
     }
     return options.speculative.draft_tokens;
 }

@@ -7,13 +7,16 @@
 // banks per MoE layer); the per-rank device bytes are printed by class.
 // Materialize (tp CUDA devices): the device memory each rank's weights take; every device parent
 // byte-identical to the slice of its artifact parent the host applies itself (reader bytes +
-// PlaneCopy list); every rank's views of a split parameter with the narrowed shape; the expert
-// banks one page-locked copy that every rank addresses, the spans of experts 0, E/2-1, E/2, E-1 of
-// the first and last MoE layer (routed_expert_spans: codes and scales of each bank, 3 342 336 B
-// for the released geometry) equal to the artifact's bytes; each rank's Parameters (its GDP and
-// query heads, its half of the expert ids).
+// PlaneCopy list), the GDP and latent MoE projections and the output head after unpacking the split
+// planes they are kept in and the routers after widening the BF16 copy they are kept in where it is
+// exact; every rank's views of a split parameter with the narrowed shape; the expert banks one
+// page-locked copy that every rank addresses, the spans of experts 0, E/2-1, E/2, E-1 of the first
+// and last MoE layer (routed_expert_spans: codes and scales of each bank, 3 342 336 B for the
+// released geometry) equal to the artifact's bytes; each rank's Parameters (its GDP and query
+// heads, its half of the expert ids).
 
 #include "artifact/fixture.h"
+#include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "artifact/slices.h"
 #include "core/device.h"
@@ -21,10 +24,13 @@
 #include "models/mistral5/execution/parameters.h"
 #include "models/mistral5/load.h"
 #include "models/mistral5/load/sharding.h"
+#include "ninfer/ops/split_bf16.h"
+#include "ops/common/split_bf16_weight.h"
 
 #include <cuda_runtime.h>
 
 #include <array>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -34,6 +40,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -67,6 +74,40 @@ std::vector<std::byte> download(const std::byte* data, std::uint64_t bytes) {
         throw std::runtime_error("reading a parent failed");
     }
     return out;
+}
+
+// The format a staged parent is kept in, from its `bytes` in the artifact: BF16 matrices as split
+// planes, FP32 ones as BF16 where every value is one.
+QType kept_format(const std::vector<std::byte>& bytes, std::uint64_t elements) {
+    if (bytes.size() == 2 * elements) { return QType::BF16_SPLIT12; }
+    std::vector<std::uint32_t> values(static_cast<std::size_t>(elements));
+    std::memcpy(values.data(), bytes.data(), bytes.size());
+    std::uint32_t seen = 0;
+    for (const auto value : values) { seen |= value; }
+    return (seen & 0xFFFFU) == 0 ? QType::BF16 : QType::FP32;
+}
+
+// The bytes of a parent as the artifact encodes them: split planes give their BF16 words back, the
+// BF16 copy of an FP32 matrix its values.
+std::vector<std::byte> stored_bytes(const WeightParent& parent, std::size_t bytes) {
+    if (parent.geometry.format == QType::BF16 && bytes == 4 * parent.geometry.elements) {
+        const auto words = download(parent.data, parent.geometry.bytes);
+        std::vector<std::byte> out(bytes, std::byte{0});
+        for (std::size_t i = 0; i < words.size() / 2; ++i) {
+            std::memcpy(out.data() + 4 * i + 2, words.data() + 2 * i, 2);
+        }
+        return out;
+    }
+    if (parent.geometry.layout != QuantLayout::SplitPlanes) {
+        return download(parent.data, parent.geometry.bytes);
+    }
+    const Weight weight = native_weight(
+        {parent.geometry.shape, {WeightRegion{&parent, 0, parent.geometry.elements}}});
+    const DeviceBuffer back(static_cast<std::size_t>(parent.geometry.elements) * 2);
+    Tensor words(back.p, DType::BF16, {weight.k, weight.n});
+    ops::split_bf16_unpack(ops::detail::split_bf16_planes(weight), words, nullptr);
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    return download(static_cast<const std::byte*>(back.p), back.bytes);
 }
 
 int check_expert_spans(const m5::Model& model, const artifact::Reader& reader, int tp) {
@@ -300,6 +341,7 @@ int run(const std::filesystem::path& path, int tp, bool plan_only, bool embeddin
     }
     std::uint64_t compared       = 0;
     std::size_t parents_compared = 0;
+    std::map<QType, std::pair<std::size_t, std::uint64_t>> staged; // parents and bytes
     for (const auto& placement : placements) {
         const auto found = parents.find({placement.object.index, placement.device});
         if (found == parents.end()) {
@@ -320,11 +362,20 @@ int run(const std::filesystem::path& path, int tp, bool plan_only, bool embeddin
         } else {
             want = std::move(source);
         }
-        require(parent.geometry.bytes == want.size(), "device parent size");
         if (cudaSetDevice(placement.device) != cudaSuccess) {
             throw std::runtime_error("cudaSetDevice failed");
         }
-        if (download(parent.data, want.size()) != want) {
+        if (placement.staged) {
+            require(parent.geometry.format == kept_format(want, parent.geometry.elements),
+                    "a staged parent is kept in the format of fewest bytes");
+            auto& [count, bytes] = staged[parent.geometry.format];
+            ++count;
+            bytes += parent.geometry.bytes;
+        } else {
+            require(parent.geometry.layout != QuantLayout::SplitPlanes,
+                    "only staged parents are kept in split planes");
+        }
+        if (stored_bytes(parent, want.size()) != want) {
             std::cerr << "object " << placement.object.index << " device " << placement.device
                       << ": bytes differ from the slice\n";
             ++failures;
@@ -335,6 +386,20 @@ int run(const std::filesystem::path& path, int tp, bool plan_only, bool embeddin
     std::printf("materialized: %zu device parents compared byte for byte (%.2f GiB), %zu split "
                 "views checked\n",
                 parents_compared, double(compared) / (1ULL << 30), views_checked);
+    for (const auto& [format, kept] : staged) {
+        std::cout << "staged, kept in " << artifact::format_name(format) << ": " << kept.first
+                  << " parents, " << kept.second << " B\n";
+    }
+    // The input parent and the output of a GDP block, the latent projections and the router of a
+    // MoE block, the output head.
+    const auto ranks   = static_cast<std::size_t>(tp);
+    const auto split   = staged[QType::BF16_SPLIT12].first;
+    const auto routers = staged[QType::BF16].first + staged[QType::FP32].first;
+    if (split != (2 * (model->config().text.count(m5::Mixer::Gdp) + moe_layers) + 1) * ranks ||
+        routers != moe_layers * ranks) {
+        std::cerr << split << " parents in split planes and " << routers << " staged routers\n";
+        ++failures;
+    }
     failures += check_expert_spans(*model, reader, tp);
     for (int device = 0; device < tp; ++device) {
         failures += check_parameters(*model, device, tp);

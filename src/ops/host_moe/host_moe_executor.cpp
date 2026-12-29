@@ -30,11 +30,14 @@ constexpr std::int32_t kMaxItemRows = 4 * kSliceRows; // rows of one Static run
 // 384 KiB no better than none). Results never change.
 constexpr std::size_t kDownPrefetchBytes = std::size_t{32} << 10;
 
-void pin_current_thread(int cpu) {
+void pin_thread(pthread_t thread, int cpu) {
     cpu_set_t set;
     CPU_ZERO(&set);
+    if (cpu < 0 || cpu >= CPU_SETSIZE) {
+        throw std::runtime_error("host MoE pool: CPU index out of range: " + std::to_string(cpu));
+    }
     CPU_SET(cpu, &set);
-    if (pthread_setaffinity_np(pthread_self(), sizeof set, &set) != 0) {
+    if (pthread_setaffinity_np(thread, sizeof set, &set) != 0) {
         throw std::runtime_error("host MoE pool: cannot pin a thread to cpu " +
                                  std::to_string(cpu));
     }
@@ -234,11 +237,11 @@ std::int32_t auto_expert_cpu_threads(const HostCpuTopology& topology, bool gguf,
 }
 
 std::int32_t auto_relu2_expert_cpu_threads(const HostCpuTopology& topology, std::string* reason) {
-    // MXFP4 relu² banks: the CPU decodes the codes to BF16 before its dots, compute-bound below one
-    // thread per core (9900X, Mistral 5 Nano decode with MTP 1: 6, 8, 10, 12 threads = 136.4,
-    // 140.9, 143.9, 145.1 tok/s).
+    // MXFP4 relu² banks: the calls of a decode round are bound by the memory bandwidth (9900X,
+    // AVX-512 BF16, Mistral 5 Nano with MTP 1: the same ms per round at 8, 10 and 12 threads), the
+    // wider ones of a short prompt by the dots (its first token 4 % later at 8 threads than at 12).
     return finish_auto_threads(topology, std::max<std::int32_t>(1, topology.physical_cores),
-                               "one per physical core (MXFP4 relu2 banks, compute-bound)", reason);
+                               "one per physical core (MXFP4 relu2 banks)", reason);
 }
 
 std::vector<int> spread_cpus(std::int32_t count) {
@@ -327,25 +330,33 @@ bool hybrid_members(std::span<const int> cpus, std::span<const int> big) {
 // ------------------------------------------------------------------ pool
 HostCpuPool::HostCpuPool(std::span<const int> cpus, double spin_ms)
     : size_(static_cast<std::int32_t>(cpus.size())), spin_ms_(spin_ms),
-      cpus_(cpus.begin(), cpus.end()) {
+      cpus_(cpus.begin(), cpus.end()), progress_(cpus.size()) {
     if (cpus.empty()) throw std::invalid_argument("host MoE pool: no cpus");
-    pin_current_thread(cpus[0]);
     threads_.reserve(cpus.size() - 1);
-    for (std::size_t i = 1; i < cpus.size(); ++i) {
-        threads_.emplace_back(
-            [this, i, cpu = cpus[i]] { worker(static_cast<std::int32_t>(i), cpu); });
+    try {
+        // Pin from the constructor so affinity errors reach the caller. Workers wait for
+        // the first run(). Pin the caller last so a failed start leaves its affinity intact.
+        for (std::size_t i = 1; i < cpus.size(); ++i) {
+            threads_.emplace_back([this, i] { worker(static_cast<std::int32_t>(i)); });
+            pin_thread(threads_.back().native_handle(), cpus[i]);
+        }
+        pin_thread(pthread_self(), cpus[0]);
+    } catch (...) {
+        stop_workers();
+        throw;
     }
 }
 
-HostCpuPool::~HostCpuPool() {
+HostCpuPool::~HostCpuPool() { stop_workers(); }
+
+void HostCpuPool::stop_workers() noexcept {
     stop_.store(true, std::memory_order_seq_cst);
     generation_.fetch_add(1, std::memory_order_seq_cst);
     generation_.notify_all();
     for (auto& t : threads_) t.join();
 }
 
-void HostCpuPool::worker(std::int32_t member, int cpu) {
-    pin_current_thread(cpu);
+void HostCpuPool::worker(std::int32_t member) {
     using clock = std::chrono::steady_clock;
     // Generation 0 is the constructor's: a run() may bump it before this thread gets here.
     std::uint32_t seen  = 0;
@@ -365,21 +376,45 @@ void HostCpuPool::worker(std::int32_t member, int cpu) {
         }
         seen = g;
         if (stop_.load(std::memory_order_acquire)) return;
-        body_(context_, member);
-        finished_.fetch_add(1, std::memory_order_acq_rel);
+        // Sequentially consistent with run_claimed(): either it sees the member started and waits
+        // for it, or the member sees the generation closed and leaves body_ and context_ alone.
+        Progress& progress = progress_[static_cast<std::size_t>(member)];
+        progress.started.store(g, std::memory_order_seq_cst);
+        const std::uint32_t closed = closed_.load(std::memory_order_seq_cst);
+        if (static_cast<std::int32_t>(closed - g) < 0) { body_(context_, member); }
+        progress.finished.store(g, std::memory_order_release);
     }
 }
 
-void HostCpuPool::run(Body body, void* context) {
+std::uint32_t HostCpuPool::start(Body body, void* context) {
     body_    = body;
     context_ = context;
-    finished_.store(0, std::memory_order_relaxed);
     arrived_.store(0, std::memory_order_relaxed);
-    generation_.fetch_add(1, std::memory_order_seq_cst);
+    const std::uint32_t g = generation_.fetch_add(1, std::memory_order_seq_cst) + 1;
     // Sleeping members only: a waiter registers before re-reading the generation.
     generation_.notify_all();
     body(context, 0);
-    while (finished_.load(std::memory_order_acquire) != size_ - 1) _mm_pause();
+    return g;
+}
+
+void HostCpuPool::wait_for(std::int32_t member, std::uint32_t generation) const noexcept {
+    const Progress& progress = progress_[static_cast<std::size_t>(member)];
+    while (progress.finished.load(std::memory_order_acquire) != generation) _mm_pause();
+}
+
+void HostCpuPool::run(Body body, void* context) {
+    const std::uint32_t g = start(body, context);
+    for (std::int32_t m = 1; m < size_; ++m) wait_for(m, g);
+    closed_.store(g, std::memory_order_relaxed);
+}
+
+void HostCpuPool::run_claimed(Body body, void* context) {
+    const std::uint32_t g = start(body, context);
+    closed_.store(g, std::memory_order_seq_cst);
+    for (std::int32_t m = 1; m < size_; ++m) {
+        const Progress& progress = progress_[static_cast<std::size_t>(m)];
+        if (progress.started.load(std::memory_order_seq_cst) == g) wait_for(m, g);
+    }
 }
 
 void HostCpuPool::arrive() noexcept { arrived_.fetch_add(1, std::memory_order_acq_rel); }

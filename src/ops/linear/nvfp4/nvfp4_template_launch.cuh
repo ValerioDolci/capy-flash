@@ -86,10 +86,12 @@ void launch_nvfp4_a16_sliced_k_mma(const Nvfp4A16Operands& p, Output output, Epi
     for_each_token_slice(p.tokens, capacity, [&](int offset, int count) {
         const dim3 grid(p.rows / Schedule::kBlockRows, div_up(count, capacity));
         if constexpr (nvfp4_dependent_launch<Schedule>) {
-            CUDA_CHECK(
-                pdl::launch_dependent(pdl::LaunchConfig{grid, dim3(Schedule::kThreads),
-                                                        static_cast<std::size_t>(bytes), stream},
-                                      kernel, p, output, epilogue, rows, offset));
+            const pdl::LaunchConfig launch{.grid               = grid,
+                                           .block              = dim3(Schedule::kThreads),
+                                           .dynamic_smem_bytes = static_cast<std::size_t>(bytes),
+                                           .stream             = stream,
+                                           .own_split          = true};
+            CUDA_CHECK(pdl::launch_dependent(launch, kernel, p, output, epilogue, rows, offset));
         } else {
             kernel<<<grid, Schedule::kThreads, bytes, stream>>>(p, output, epilogue, rows, offset);
             CUDA_CHECK(cudaGetLastError());

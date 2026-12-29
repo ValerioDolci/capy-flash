@@ -17,7 +17,8 @@
 //                  read once from mapped memory; skipped when the host had no expert)
 // The wait is executed by the stream front end: it holds no SM, so cooperative kernels queued on
 // other streams (the hyper-connection kernel at T <= 8 needs every SM) are unaffected, and the
-// stream is held only where the sum is needed. No kernel ever spins on a host flag.
+// stream is held only where the sum is needed. An owner without such kernels can leave the wait to
+// the kernel of the FP32 sum (HostMoeMailboxConfig::kernel_wait).
 //
 // Host side: one service thread (member 0 of the pinned HostCpuPool) polls ready[l] of the layer it
 // expects next and of the layer it served last (a layer called in several slices of <= max_tokens
@@ -36,6 +37,7 @@
 // exception) makes failed() true and from then on answers every doorbell at once with active = 0:
 // no window can block, and the owner must discard the outputs of windows that saw the failure.
 
+#include "core/arena.h"
 #include "ops/host_moe/host_moe_executor.h"
 
 #include <cuda_bf16.h>
@@ -48,6 +50,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -141,8 +144,15 @@ struct HostMoeMailboxConfig {
     // Routing log for the owner's cache policy (publish_table): per layer the full routed ids of
     // up to this many tokens (0 = no log).
     std::int32_t route_log_tokens = 0;
-    // %globaltimer stamps per layer (publish_table, stamp, accumulate), for timing breakdowns.
+    // %globaltimer stamps per layer (publish_table, stamp, accumulate), for timing breakdowns. A
+    // stamp is a kernel of its own: with kernel_wait the accumulate then starts after the experts.
     bool gpu_stamps = false;
+    // For calls of <= kHostMaxTokens tokens the kernel of the FP32 accumulate waits for the host,
+    // not the stream's front end, which takes at least 5 us to go on after the kernels before it.
+    // The kernel starts as a programmatic dependent of the one before it, unless it adds a device
+    // partial too, and holds its blocks' share of a few SMs meanwhile (a wide call's blocks would
+    // fill the device): not for an owner whose other streams run kernels that need every SM.
+    bool kernel_wait = false;
 };
 
 // The host computation behind the doorbells: everything of the mailbox that depends on the experts'
@@ -341,8 +351,8 @@ private:
     HostExpertService experts_;
     std::size_t ids_off_ = 0, alpha_off_ = 0, x_off_ = 0, out_off_ = 0;
     std::size_t log_off_ = 0, log_stride_ = 0, stamp_off_ = 0, clock_off_ = 0;
-    std::byte* host_   = nullptr; // mapped allocation (same address on the device: UVA)
-    std::byte* device_ = nullptr;
+    std::optional<PinnedHostBuffer> storage_;
+    std::byte* host_ = nullptr; // view of storage_ (same address on the device: UVA)
 
     std::thread service_;
     std::atomic<bool> stop_{false};
@@ -373,6 +383,7 @@ private:
     std::int64_t dump_serial_        = 0;
     std::int64_t dump_pending_       = -1; // byte offset of the last record's echo block, or -1
     std::int32_t dump_pending_layer_ = 0, dump_pending_tokens_ = 0;
+    std::optional<PinnedHostBuffer> echo_storage_;
     float* echo_ = nullptr; // mapped [layers][kHostMaxTokens * hidden]
 };
 

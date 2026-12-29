@@ -101,9 +101,13 @@ inline constexpr std::int32_t kAllowA4DecodeMaxWidth = 7;
  * problems register the five non-vocabulary FP8 geometries and accept every positive T. Q8 also
  * registers `[5120,25600]` at every positive T. BF16 registers `[14336,5120]`,
  * `[5120,6144]`, and `[256,5120]` at every positive T. Text and MTP packed-weight problems accept
- * every positive column extent T. Registered Vision problems accept raw-patch P in
- * `{4,8,...,131072}` or merged-token V in `[1,32768]`; a matrix column does not inherently
- * represent a text token. FP32 is unsupported.
+ * every positive column extent T. BF16_SPLIT12, the lossless 12-bit planes of a BF16 matrix
+ * (ninfer/ops/split_bf16.h), registers `[18528,3072]`, `[9264,3072]`, `[768,3072]`, `[3072,1536]`
+ * and `[3072,768]` at every positive T, with the bits of the BF16 route over the same words; more
+ * than 384 columns take workspace, and two calls over one weight must not overlap on its device (a
+ * word beside the planes deals the rows of the tall ones). Registered Vision problems accept
+ * raw-patch P in `{4,8,...,131072}` or merged-token V in `[1,32768]`; a matrix column does not
+ * inherently represent a text token. FP32 is unsupported.
  *
  * @par Numerical contract
  * Test fixture code materializes the persistent weight as its logical FP32 dequantized matrix.
@@ -143,6 +147,19 @@ inline constexpr std::int32_t kAllowA4DecodeMaxWidth = 7;
  */
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
             WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
+ * @brief Applies the matrix projection beside the previous kernel of the stream.
+ *
+ * @details The projection of the policy-bearing overload, same bits, for an `x` that the previous
+ * kernel of `stream` did not write. That kernel must wait for its own predecessors before it lets
+ * the next one launch, as every kernel of the Ops does except the one launched here: two such calls
+ * may not follow each other. The projection may then compute while the previous kernel runs, and
+ * still ends after it: the next work of the stream finds the results of both. The BF16_SPLIT12
+ * `[768,3072]` matrix at up to 16 columns uses the permission; every other call is `linear`.
+ */
+void linear_beside(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
+                   WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
  * @brief Applies the A16-only form of the bias-free matrix projection.

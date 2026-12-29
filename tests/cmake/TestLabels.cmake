@@ -101,6 +101,7 @@ set(NINFER_CPU_TESTS
   ninfer_runtime_counters_test
   ninfer_sampling_defaults_test
   ninfer_script_mask_test
+  ninfer_series_drafter_test
   ninfer_serve_options_test
   ninfer_suffix_drafter_test
   ninfer_tensor_test

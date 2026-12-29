@@ -27,7 +27,10 @@ struct DevicePlacement {
     std::uint64_t bytes     = 0;
     std::uint64_t alignment = 256;
     int device              = 0;
-    ShardAxis axis          = ShardAxis::Replicated;
+    // In the device's staging arena instead of its weight arena, until the model's loader hands
+    // over the parent it made of it (MaterializedArtifact::replace_staged_parents).
+    bool staged    = false;
+    ShardAxis axis = ShardAxis::Replicated;
     std::vector<SliceRange> ranges;
     std::vector<PlaneCopy> copies;
 };
@@ -36,6 +39,19 @@ struct HostPlacement {
     ObjectHandle object;
     // Already-read resources move into final storage without invalidating their byte views.
     std::vector<std::byte> data;
+};
+
+// `units` consecutive blocks of `unit_bytes` from byte `offset` of a host-mapped parent whose bytes
+// are held in another order than the artifact's: apply(stored, held) writes one block, in its own
+// place, from its stored bytes (no overlap, `stored` with any alignment). A model's load plan uses
+// it for a parent that only its own readers interpret.
+struct HostRearrangement {
+    std::uint64_t offset                                    = 0;
+    std::uint64_t unit_bytes                                = 0;
+    std::uint64_t units                                     = 0;
+    void (*apply)(const std::byte* stored, std::byte* held) = nullptr;
+
+    friend bool operator==(const HostRearrangement&, const HostRearrangement&) = default;
 };
 
 // A complete parent placed ShardAxis::HostMapped: its encoded bytes at `offset` of the plan's one
@@ -55,6 +71,9 @@ struct HostMappedPlacement {
     // page-locked room follow the rest of the parent.
     std::uint64_t tail_bytes  = 0;
     std::uint64_t spare_bytes = 0;
+    // Blocks held in another order, ascending and disjoint, applied as the parent is read. Not with
+    // a tail; a rearranged parent is never mapped from its file.
+    std::vector<HostRearrangement> rearranged;
 };
 
 // Exclusive tier: the tails of the host-mapped parents (HostMappedPlacement::tail_bytes), in one
@@ -86,6 +105,8 @@ struct MaterializationPlan {
     int device_count                    = 1;
     std::uint64_t device_capacity_bytes = 0; // Sum over devices.
     std::array<std::uint64_t, kMaximumDevices> per_device_capacity_bytes{};
+    // The staging arenas (DevicePlacement::staged), outside the capacities above.
+    std::array<std::uint64_t, kMaximumDevices> per_device_staged_bytes{};
     std::uint64_t prior_read_bytes  = 0;
     std::uint64_t owned_value_bytes = 0;
     // Object order, then device order within one object.
@@ -201,6 +222,15 @@ public:
 
     [[nodiscard]] const MaterializationStats& stats() const noexcept { return stats_; }
 
+    // The staged parents of `device`, in object order; none once replaced.
+    [[nodiscard]] std::span<const ObjectHandle> staged_parents(int device = 0) const;
+    // Puts `parents`, one for each of staged_parents(device) in that order and of the same shapes,
+    // in the place of the staged ones, keeps `storage` (their bytes) with the artifact and frees
+    // the device's staging arena. Views bound before stay valid: they address the parents, which
+    // do not move.
+    void replace_staged_parents(int device, std::unique_ptr<DeviceArena> storage,
+                                std::span<const WeightParent> parents);
+
     // Exclusive tier: the parents' tails, null without any. The model backend that places their
     // experts releases them.
     [[nodiscard]] HostTails* host_tails() const noexcept { return host_tails_.get(); }
@@ -236,7 +266,14 @@ private:
         std::optional<WeightGeometry> file_geometry;
     };
 
+    // Placed bytes of `axis` on `device` in the statistics.
+    [[nodiscard]] std::uint64_t& placed_bytes(ShardAxis axis, std::size_t device);
+
     std::array<std::unique_ptr<DeviceArena>, kMaximumDevices> arenas_;
+    // The staged parents' uploads until replace_staged_parents(), and what replaced them.
+    std::array<std::unique_ptr<DeviceArena>, kMaximumDevices> staging_;
+    std::array<std::vector<ObjectHandle>, kMaximumDevices> staged_parents_;
+    std::array<std::unique_ptr<DeviceArena>, kMaximumDevices> replaced_;
     // The HostMapped parents' bytes; every device's parent of such an object points into it.
     std::unique_ptr<PinnedHostBuffer> host_mapped_;
     // Pinned fallback: the HostMapped parents that did not fit the page-locked allocation.

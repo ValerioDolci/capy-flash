@@ -54,6 +54,7 @@
 #include "models/mistral5/state/decoder_state.h"
 #include "ninfer/ops/m5_head.h"
 #include "ninfer/ops/linear.h"
+#include "ops/common/split_bf16_weight.h"
 
 #include "artifact/schema.h"
 
@@ -237,7 +238,8 @@ public:
              const Tensor& weights, Tensor& partial, WorkspaceArena& work,
              cudaStream_t stream) override {
         const auto& stored = *banks_.at(static_cast<std::size_t>(layer));
-        const ops::MoeBankRelu2 bank{stored.up, stored.down, stored.first_expert};
+        const ops::MoeBankRelu2 bank{stored.up, stored.down, stored.first_expert,
+                                     stored.down_layout};
         ops::moe_bank_relu2(x, ids, weights, bank, ops::MoeBankOutput::Store, partial, work,
                             stream);
     }
@@ -523,12 +525,13 @@ public:
                 auto& s = ranks_[static_cast<std::size_t>(r)];
                 const ScopedCurrentDevice device(r);
                 const Weight& head = s.parameters.text.output_head.weight;
-                if (head.qtype != QType::BF16 || head.n != static_cast<std::int32_t>(rows) ||
-                    head.payload_bytes != std::uint64_t(2) * rows * std::uint64_t(head.k)) {
-                    throw std::runtime_error("the output head is not a contiguous BF16 [V/tp, H]");
+                if (head.qtype != QType::BF16_SPLIT12 ||
+                    head.n != static_cast<std::int32_t>(rows)) {
+                    throw std::runtime_error("the output head is not in split planes [V/tp, H]");
                 }
                 Tensor logits(s.logits.data, DType::FP32, {head.n, width});
-                ops::head_f32(head, pass[static_cast<std::size_t>(i)].x_final[at(r)], logits,
+                ops::head_f32(ops::detail::split_bf16_planes(head),
+                              pass[static_cast<std::size_t>(i)].x_final[at(r)], logits,
                               execution_.dev[at(r)]->stream);
                 CUDA_CHECK(cudaStreamSynchronize(execution_.dev[at(r)]->stream));
                 CUDA_CHECK(cudaMemcpy(host.data(), s.logits.data, host.size() * sizeof(float),

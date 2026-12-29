@@ -194,7 +194,7 @@ public:
         capped_mem_         = std::make_unique<DeviceBuffer>(V * std::size_t(max_logits_) * 4);
         argmax_mem_         = std::make_unique<DeviceBuffer>(std::size_t(lanes_) * 4);
         host_columns_       = std::make_unique<lanes::LogitColumns>(
-            execution_.dev[0]->device, stream(0), std::int32_t(V),
+            lanes::LogitColumns::Device{execution_.dev[0]->device, stream(0)}, std::int32_t(V),
             std::int32_t(std::max(lanes_, layout_.draft_tokens + 1U)), kHostSampler, "Inkling 2");
         if (layout_.draft_tokens > 0) { create_drafter(); }
         prepare();

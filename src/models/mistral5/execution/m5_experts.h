@@ -79,30 +79,20 @@ struct M5ColumnGroups {
 
 inline thread_local M5ColumnGroups* m5_column_groups = nullptr;
 
-// One layer's routed experts as stored: the layer's host-mapped mxfp4 banks seen as a slot pool,
+// One layer's routed experts as loaded: the layer's host-mapped mxfp4 banks seen as a slot pool,
 // slot = expert id (E slots), each plane an expert's row block of its bank (up codes, up scales,
-// down codes, down scales; ops::Relu2SlotPool).
+// down codes, down scales; ops::Relu2SlotPool). M5OffloadExperts needs the down planes
+// NeuronMajor (its CPU executor reads the active neurons of the missing experts), the backends
+// whose kernels read or copy the banks as they are need them RowMajor.
 struct M5ExpertBank {
     ops::Relu2SlotPool bank;
 };
 
 // The bank of one layer from its whole stacked views up [E*I, H] and down [E*H, I]
-// (mxfp4_e2m1_g32_ue8m0 / block_scale_k32_v1, complete resident parents).
-[[nodiscard]] M5ExpertBank m5_expert_bank(const WeightView& up, const WeightView& down);
-
-// Where one routed expert lives in its layer's banks: per bank the parent and the two byte ranges
-// (codes, scales) of its row block (the artifact's bank layout). An expert cache slot is these four
-// ranges copied back to back.
-struct M5ExpertSpans {
-    const WeightParent* up_parent   = nullptr;
-    const WeightParent* down_parent = nullptr;
-    std::vector<ByteSpan> up, down;
-
-    [[nodiscard]] std::uint64_t bytes() const noexcept;
-};
-
-[[nodiscard]] M5ExpertSpans m5_expert_spans(const WeightView& up, const WeightView& down,
-                                            std::uint32_t expert);
+// (mxfp4_e2m1_g32_ue8m0 / block_scale_k32_v1, complete resident parents), the down planes in
+// `down_layout` (Model::expert_down_layout).
+[[nodiscard]] M5ExpertBank m5_expert_bank(const WeightView& up, const WeightView& down,
+                                          ops::Relu2DownLayout down_layout);
 
 enum class M5Window : std::uint8_t {
     Decode, // one decode round (T <= 8 columns per layer)
@@ -245,10 +235,15 @@ private:
 };
 
 // Calls of at least this many columns run grouped by expert (moe_grouped_relu2): prompt chunks
-// only, since a decode or verification window has at most 8 lanes x 6 columns. Narrower calls run
-// moe_slots_relu2 in slices of kMoeSlotsMaxTokens columns. A column's bits do not depend on the
-// route nor on the other columns of the call (moe_relu2.h).
+// only, since a decode or verification window has at most 8 lanes x 6 columns or one of 32.
+// Narrower calls run moe_slots_relu2 in slices of kMoeSlotsMaxTokens columns. A column's bits do
+// not depend on the route nor on the other columns of the call (moe_relu2.h).
 inline constexpr std::int32_t kM5ResidentGroupedColumns = 64;
+
+// The widest decode call: a one-row round that verifies a window copied from the text
+// (kMtpDecodeMaximumWidth). Its ids are published for the host experts right after the router, as
+// a narrow round's.
+inline constexpr std::int32_t kM5WindowMaxTokens = 32;
 
 // Copy groups of a streamed prefill call (M5OffloadOptions::stream_copy_groups). Two: the first
 // group's expert kernel overlaps the second group's copy (8k prompt at tp 2, PERF=1: 5 900 tok/s
@@ -779,6 +774,10 @@ private:
     // the ring in elastic columns (`column_ring`) or in the last Text layers.
     [[nodiscard]] std::int32_t workspace_layers_for(std::int32_t columns, std::int32_t chunks,
                                                     bool column_ring) const noexcept;
+    // Chunks of up to `columns` columns the lent slots hold in one pass, with the ring there
+    // (1: every chunk alone).
+    [[nodiscard]] std::int32_t pass_chunks_for(std::int32_t columns,
+                                               bool column_ring) const noexcept;
     // Whether the open window's calls of Text layer `layer` have all logged their routing.
     [[nodiscard]] bool layer_logged(std::int32_t layer) const;
     // Routing-log offset of a publish of `tokens` columns of `layer` (0 for the Text layers;
@@ -851,9 +850,9 @@ private:
     bool streaming_              = false; // the open window streams
     // Borrowed prompt workspace: the layers below the ring that hold the widest chunk planned
     // next to a ring in the last Text layers (0 = none), the widest planned chunk whose
-    // workspace fits with the ring in the last Text layers / in elastic columns (0 = none), the
-    // prepared width of the next prompt chunk, and whether each GPU's compute stream has waited
-    // for the current lending.
+    // workspace fits with the ring in the last Text layers (of those, the one whose pass holds the
+    // most columns) / in elastic columns (0 = none), the prepared width of the next prompt chunk,
+    // and whether each GPU's compute stream has waited for the current lending.
     std::int32_t workspace_layers_ = 0;
     std::array<std::int32_t, 2> wide_columns_{};
     std::int32_t prompt_columns_ = 0;

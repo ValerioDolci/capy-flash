@@ -14,7 +14,9 @@ namespace {
 // measured round times replace both). It sits between the measured curves: steeper with every
 // missed expert on the CPU, flatter when the experts are resident.
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {
-    0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6, 3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4};
+    0.0,  1.0,  1.35, 1.7,  2.05, 2.45,  2.85, 3.25,  3.6,  3.95,  4.3,
+    4.65, 5.0,  5.35, 5.7,  6.05, 6.4,   6.75, 7.1,   7.45, 7.8,   8.15,
+    8.5,  8.85, 9.2,  9.55, 9.9,  10.25, 10.6, 10.95, 11.3, 11.65, 12.0};
 // A round's cost is scale x base(size): the scale follows every round fast, each size's base
 // follows its own rounds slowly.
 constexpr double kScaleAlpha = 0.2;
@@ -29,7 +31,7 @@ constexpr double kTokAlpha = 0.05; // EMA weight of a new MTP window outcome
 constexpr double kDecay    = 0.97; // lookup counts: older windows fade
 // Before a bucket has data: the longer the match, the likelier its continuation; worth 4
 // observations, so a few real windows override it.
-constexpr double kPriorQ[DraftPolicy::kBuckets] = {0.75, 0.88, 0.93, 0.96};
+constexpr double kPriorQ[DraftPolicy::kBuckets] = {0.75, 0.88, 0.93, 0.96, 0.93};
 constexpr double kPriorN                        = 4.0;
 constexpr int kProbes = 3; // a size is tried this often before its guessed cost can veto it
 // Stated chances: the bins' upper edges, finest near 1, where long windows are decided. Each bin
@@ -67,10 +69,10 @@ constexpr double kPoolDecay     = 0.7; // all drafts tested, per round
 DraftPolicy::DraftPolicy(int max_t, double margin, bool timed)
     : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {}
 
-void DraftPolicy::set_sizes(unsigned mask) { sizes_ = mask | 2U; }
+void DraftPolicy::set_sizes(std::uint64_t mask) { sizes_ = mask | 2U; }
 
 void DraftPolicy::disable(int t) {
-    if (t > 1 && t <= kMaxT) { sizes_ &= ~(1U << t); }
+    if (t > 1 && t <= kMaxT) { sizes_ &= ~(std::uint64_t{1} << t); }
 }
 
 int DraftPolicy::fit(int t) const {
@@ -80,7 +82,10 @@ int DraftPolicy::fit(int t) const {
     return 1;
 }
 
-int DraftPolicy::bucket(int match) { return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3; }
+int DraftPolicy::bucket(int match) {
+    if (match >= kSeriesMatch) { return 4; }
+    return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
+}
 
 int DraftPolicy::chance_bin(float chance) {
     int b = 0;
@@ -207,10 +212,11 @@ double DraftPolicy::drafter_tokens(const float* chance, int t) const {
 DraftPolicy::Pick DraftPolicy::lookup_over(int t, double rate, int lookup_k, int match) const {
     Pick p;
     p.t            = t;
+    const int most = match >= kSeriesMatch || copy_cap_ == 0 ? max_t_ : std::min(max_t_, copy_cap_);
     const double q = lookup_rate(match);
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
-    for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
+    for (int k = 1; k <= std::min(lookup_k, most - 1); ++k) {
         qi *= q;
         e += qi;
         if (!allowed(k + 1)) { continue; }
@@ -228,7 +234,7 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double rate, int lookup_k, int
     // A guessed cost can keep the policy from ever measuring a size: the first few times a
     // confident lookup would need a size not measured yet (or not for long), it is tried
     // (verification keeps the output; only the one round's speed is at stake).
-    const int t_full = fit(std::min(lookup_k, max_t_ - 1) + 1);
+    const int t_full = fit(std::min(lookup_k, most - 1) + 1);
     if (t_full > p.t && unmeasured(t_full) && q >= 0.85) {
         p.lookup = true;
         p.t      = t_full;
@@ -421,6 +427,13 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         const int b = bucket(match);
         ok_[b]      = kDecay * ok_[b] + accepted;
         bad_[b]     = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
+        if (match < kSeriesMatch && copy_cap_ > 0) {
+            if (accepted >= t - 1 && t >= copy_cap_) {
+                copy_cap_ = std::min(2 * copy_cap_, kMaxT);
+            } else if (2 * accepted < t - 1) {
+                copy_cap_ = kFirstCopy;
+            }
+        }
     } else {
         const double got = accepted + 1.0;
         mtp_tok_[t]      = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;

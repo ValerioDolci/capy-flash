@@ -59,11 +59,6 @@ constexpr std::int32_t kScoreColumns = 64;
 // The mailbox slot of the captured decode step's all-reduces (one token's BF16 partial sums).
 constexpr std::size_t kMailboxSlotBytes = std::size_t{16} << 10;
 
-// Bytes of the next GEMM's weight each captured exchange prefetches into L2 while it waits on
-// PCIe (PeerMailbox::set_l2_prefetch, the forward's stage_prefetch hints): about what the DRAM
-// moves in that wait. A larger hint keeps prefetching under the next kernels and slows the step.
-constexpr std::size_t kExchangePrefetchBytes = std::size_t{2} << 20;
-
 // Device memory planned per rank for the startup warmup and the decode graph: the kernels' code
 // loaded on first launch, the instantiated graph and its upload.
 constexpr std::size_t kGraphAllowanceBytes = std::size_t{16} << 20;
@@ -202,9 +197,13 @@ public:
         argmax_partials_     = std::make_unique<DeviceBuffer>(
             ops::glimmer_argmax_partial_bytes(static_cast<std::int32_t>(lanes_)));
         step_io_ = std::make_unique<PinnedHostBuffer>(kStepWords * lanes_ * sizeof(std::int32_t));
+        const auto device_of = [&](int r) {
+            return lanes::LogitColumns::Device{execution_.dev[at(r)]->device, stream(r)};
+        };
         host_columns_ = std::make_unique<lanes::LogitColumns>(
-            execution_.dev[0]->device, stream(0), std::int32_t(config_.vocab_size),
-            std::int32_t(std::max(lanes_, speculative::kMaxWidth)), kHostSampler, "Glimmer");
+            device_of(0), std::int32_t(config_.vocab_size),
+            std::int32_t(std::max(lanes_, speculative::kMaxWidth)), kHostSampler, "Glimmer",
+            tp_ == 2 ? std::optional(device_of(1)) : std::nullopt);
         if (layout_.draft_tokens > 0) { create_drafter(); }
         if (layout_.vision[at(layout_.vision_rank)]) {
             encoder_.emplace(execution_.dev[at(layout_.vision_rank)]->device);
@@ -611,7 +610,11 @@ public:
                      ? " or an ordinary step, chosen per step"
                      : "") +
                 speculative::describe(draft_draw_) +
-                (tp_ == 2 ? ", split by heads and vocabulary over 2 ranks" : "");
+                (tp_ == 2 ? ", split by heads and vocabulary over 2 ranks" : "") +
+                (layout_.head_screen
+                     ? ", its candidates through a screen of the output head"
+                     : ", its candidates from the whole output head: no memory for the screen of " +
+                           std::to_string(layout_.head_screen_bytes >> 20) + " MiB per rank");
             if (lanes_ > 1) {
                 out.drafter += "; together";
                 for (std::uint32_t rows = 2; rows <= lanes_ && round_rows(rows); ++rows) {
@@ -794,9 +797,8 @@ private:
         drafter_round->launch(layout_.cuda_graph);
         const speculative::DraftEgress& block = drafter_round->egress();
         const speculative::VerifyIngress& in  = drafter_round->ingress();
-        const std::uint32_t verified =
-            speculative::choose_drafts(std::span(block.leads).first(drafts),
-                                       in.proposal[0].temperature > 0.0F, row.extent, row.price);
+        const std::uint32_t verified          = speculative::choose_drafts(
+            std::span(block.confidence).first(drafts), row.extent, row.price);
         const std::size_t index = speculative::round_index(verified);
         auto& round             = given_rounds_.at(index);
         if (!round) {
@@ -824,8 +826,20 @@ private:
         return std::make_unique<speculative::VerifyRound>(
             config_, round_ranks(), tp_,
             exec::ForwardCollectives{&execution_, events_ ? &*events_ : nullptr},
-            bridge_ ? &*bridge_ : nullptr, std::uint32_t(B), K, bounds_, logits_mem_->p,
+            bridge_ ? &*bridge_ : nullptr, std::uint32_t(B), K, bounds_, round_logits(),
             drafter_.get(), source);
+    }
+
+    // The rounds' logits: rank 0's where every other call's are, the peer's rows of the widest
+    // round in memory of their own.
+    [[nodiscard]] std::array<void*, 2> round_logits() {
+        if (tp_ != 2) { return {logits_mem_->p, nullptr}; }
+        if (!peer_logits_mem_) {
+            const ScopedCurrentDevice scope(execution_.dev[1]->device);
+            peer_logits_mem_ = std::make_unique<DeviceBuffer>(
+                std::size_t(parameters_[1]->text.head_rows) * speculative::kMaxWidth * 4);
+        }
+        return {logits_mem_->p, peer_logits_mem_->p};
     }
 
     [[nodiscard]] std::array<speculative::RoundRank, 2> round_ranks() {
@@ -846,7 +860,14 @@ private:
     [[nodiscard]] std::vector<TokenId> sample_row(const speculative::VerifyRound& round,
                                                   const RoundRow& row, std::uint32_t extent,
                                                   std::size_t first, const TokenId* drafts) {
-        host_columns_->bind(round.logits().slice(1, std::int32_t(first), std::int32_t(extent) + 1));
+        const auto columns = [&](int r) {
+            return round.logits()[at(r)].slice(1, std::int32_t(first), std::int32_t(extent) + 1);
+        };
+        if (tp_ == 2) {
+            host_columns_->bind(columns(0), columns(1));
+        } else {
+            host_columns_->bind(columns(0));
+        }
         std::vector<TokenId> history(row.generated.begin(), row.generated.end());
         std::vector<TokenId> taken;
         for (std::uint32_t j = 0; j <= extent; ++j) {
@@ -872,7 +893,6 @@ private:
         // reads the stream's data, so an exchange may release it at entry: it launches while the
         // exchange waits on the peer.
         mailbox_->set_release_dependents(true);
-        mailbox_->set_l2_prefetch_budget(kExchangePrefetchBytes);
         events_->attach_mailbox(&*mailbox_);
         bridge_.emplace(execution_.dev[0]->device, execution_.dev[1]->device);
     }
@@ -1005,7 +1025,8 @@ private:
         drafter_ = std::make_unique<draft::DFlash2Drafter>(
             logical, ranks, tp_,
             exec::ForwardCollectives{&execution_, events_ ? &*events_ : nullptr},
-            draft_width(layout_, logical), std::int32_t(lanes_), layout_.image_slots);
+            draft_width(layout_, logical), std::int32_t(lanes_), layout_.image_slots,
+            layout_.head_screen);
         context_ = DrafterContext(dflash2_config_.sliding_window, lanes_, layout_.image_slots);
         pending_.assign(lanes_, 0);
         feeds_ = layout_.draft_backend == SpeculativeBackend::Auto || lanes_ > 1;
@@ -1374,8 +1395,9 @@ private:
     std::array<std::unique_ptr<WorkspaceArena>, 2> work_;
     std::optional<exec::VisionEncoder> encoder_; // on rank layout_.vision_rank
     std::size_t handoff_peak_bytes_ = 0;         // of the images' merged embeddings
-    // Rank 0's capped FP32 logits [Vp, columns] of the last call, and the rows' argmax.
-    std::unique_ptr<DeviceBuffer> logits_mem_, argmax_mem_, argmax_partials_;
+    // Rank 0's capped FP32 logits [Vp, columns] of the last call, and the rows' argmax. After a
+    // round logits_mem_ holds rank 0's rows of its columns, peer_logits_mem_ rank 1's.
+    std::unique_ptr<DeviceBuffer> logits_mem_, argmax_mem_, argmax_partials_, peer_logits_mem_;
     // The Host sampler over columns of those logits.
     std::unique_ptr<lanes::LogitColumns> host_columns_;
     // The step words of a step of B rows, B of each StepWord: token and position (read by the
@@ -1511,11 +1533,14 @@ SequenceLayout plan_sequence_layout(const exec::Parameters& parameters,
             layout.graph_allowance_bytes +=
                 kRowsGraphAllowanceBytes * (speculative::kVerifyDrafts.size() + 1U);
         }
-        layout.draft_bytes = draft::DFlash2Drafter::planned_bytes(
-                                 dflash2->config, draft::shard_dflash2_config(dflash2->config, tp),
-                                 parameters.text.head_rows, draft_width(layout, dflash2->config),
-                                 std::int32_t(lanes)) +
-                             kRoundAllowanceBytes;
+        const auto drafter_bytes = [&](bool head_screen) {
+            return draft::DFlash2Drafter::planned_bytes(
+                dflash2->config, draft::shard_dflash2_config(dflash2->config, tp),
+                parameters.text.head_rows, draft_width(layout, dflash2->config),
+                std::int32_t(lanes), head_screen);
+        };
+        layout.draft_bytes       = drafter_bytes(false) + kRoundAllowanceBytes;
+        layout.head_screen_bytes = drafter_bytes(true) - drafter_bytes(false);
         if (layout.context_cache) {
             layout.image_bytes += draft::DFlash2Drafter::image_bytes(
                 draft::shard_dflash2_config(dflash2->config, tp));

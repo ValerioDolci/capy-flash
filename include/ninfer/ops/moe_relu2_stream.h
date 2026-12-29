@@ -1,7 +1,8 @@
 #pragma once
 
-// ninfer::ops - prefill streaming of the relu² routed experts (moe_relu2.h), planned on the device
-// from the call's own routing.
+// ninfer::ops - copies of the relu² routed experts (moe_relu2.h) from a stored bank into device
+// slots by the SMs, and the prefill streaming built on them, planned on the device from the call's
+// own routing.
 //
 // A prefill chunk routes its tokens very unevenly over a layer's experts (Mistral 5 Nano, 8192
 // tokens of text: on average 93 of the 512 experts get no token, half of them fewer than 34). An
@@ -18,13 +19,20 @@
 //     layer of experts). The copies come in groups, each with its own slot table, so the expert
 //     kernel of a group can run while the next group copies;
 //   * moe_relu2_stream_merge adds a group's FP32 partial into the layer's.
+//
+// moe_relu2_expert_copy and moe_relu2_pick_copy copy experts chosen elsewhere: the fills of an
+// expert cache (a list known to the host) and the picks of a miss split (a list in device memory).
+// The three copies read a host bank whose down planes are NeuronMajor (Relu2DownLayout), as the CPU
+// executor of the missing experts reads them, and write slots by rows.
 
 #include "core/tensor.h"
 #include "ninfer/ops/moe_relu2.h"
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops {
 
@@ -116,18 +124,50 @@ void moe_relu2_stream_plan(const Tensor& ids, const std::int32_t* resident,
  *   c = plan_out[kRelu2StreamGroupEnds + group], e = plan_out[kRelu2StreamHeader + i], each of
  *   the four planes q (up codes, up scales, down codes, down scales, kMoeM5Nano's bytes):
  *     pool.q.base + (ring_first + i) * pool.q.stride  <-  bank.q.base + e * bank.q.stride
+ *   the up planes byte for byte, the down planes from the NeuronMajor to the RowMajor order.
  * Logical shapes: `bank` the layer's stored experts as a slot pool (slot = expert id, in mapped
  *   page-locked host memory or on the device), `pool` this GPU's slot pool.
  * Supported domain: c <= pool.slots - ring_first; every plane base and stride 16-byte aligned;
- *   0 <= group < kRelu2StreamMaxGroups; 1 <= blocks <= 1024.
+ *   bank.down_layout NeuronMajor and pool.down_layout RowMajor; 0 <= group <
+ *   kRelu2StreamMaxGroups; 1 <= blocks <= 1024.
  * Effects: writes the n ring slots only.
- * Execution: `blocks` CTAs of 512 threads, each keeping 8 loads of 16 bytes in flight; stream
+ * Execution: `blocks` CTAs of 128 threads, each with at most 6 KiB of the bank in flight; stream
  *   ordered (plan_out read at execution), CUDA Graph capturable. Launch it on a high-priority
  *   stream to take SMs as the kernels beside it retire.
  */
 void moe_relu2_stream_copy(const std::int32_t* plan_out, const Relu2SlotPool& bank,
                            const Relu2SlotPool& pool, std::int32_t ring_first, std::int32_t group,
                            std::int32_t blocks, cudaStream_t stream);
+
+/**
+ * Op: copy of picked experts into the first slots of a pool
+ *
+ * As moe_relu2_stream_copy with the experts e = picks[i], i in [0, *count), into slot i of `pool`:
+ * `picks` and `count` are in device memory, read at execution.
+ */
+void moe_relu2_pick_copy(const std::int32_t* picks, const std::int32_t* count,
+                         const Relu2SlotPool& bank, const Relu2SlotPool& pool, std::int32_t blocks,
+                         cudaStream_t stream);
+
+// One expert of moe_relu2_expert_copy: where its planes are (up codes, up scales, down codes, down
+// scales) in host memory the device reads in place, and in the slot that receives them.
+struct Relu2ExpertCopy {
+    std::array<const void*, 4> bank{};
+    std::array<void*, 4> slot{};
+};
+
+inline constexpr std::int32_t kRelu2CopyMaxExperts = 16;
+
+/**
+ * Op: copy of listed experts into their slots
+ *
+ * As moe_relu2_stream_copy for the experts of a host list, read at the call: every plane by its own
+ * address, 16-byte aligned, the down planes NeuronMajor in the bank and RowMajor in the slot.
+ * Supported domain: at most kRelu2CopyMaxExperts experts (none: nothing is launched);
+ *   1 <= blocks <= 1024.
+ */
+void moe_relu2_expert_copy(std::span<const Relu2ExpertCopy> experts, std::int32_t blocks,
+                           cudaStream_t stream);
 
 /**
  * Op: merge of a copy group's partial

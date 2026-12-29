@@ -343,6 +343,50 @@ int run_lora_linear() {
     return failures;
 }
 
+// The convolution coefficients of Muse Glimmer's drafter (shapes/glimmer.cu): the oracle at a
+// block's widths, a column's bits at every width up to 16, and the generic route beyond.
+int run_glimmer_draft_linear() {
+    constexpr std::int32_t n = 1664, k = 6656, widest = 16;
+    DeviceWeight weight(make_patterned(n, k, 491U));
+    int failures = 0;
+    for (int tokens = 1; tokens <= widest + 1; ++tokens) {
+        failures += run_bf16_linear_case(weight, tokens);
+    }
+    for (int tokens : {4, 8, 16}) { failures += run_bf16_linear_case(weight, tokens, true); }
+
+    // Magnitudes over eight binades: the sums are inexact, so another order gives other bits.
+    std::vector<std::uint16_t> bits(static_cast<std::size_t>(k) * widest);
+    for (std::size_t i = 0; i < bits.size(); ++i) {
+        const std::uint32_t h = static_cast<std::uint32_t>(i) * 2654435761U;
+        bits[i] =
+            static_cast<std::uint16_t>(((h >> 16) & 0x807FU) | ((0x78U + (h >> 8) % 8U) << 7));
+    }
+    DeviceBuffer input = to_device(bits);
+    DeviceArena scratch(256);
+    const auto run = [&](std::int32_t first, std::int32_t tokens) {
+        DeviceBuffer buffer(static_cast<std::size_t>(n) * tokens * 2);
+        Tensor x(static_cast<std::uint16_t*>(input.p) + static_cast<std::size_t>(first) * k,
+                 DType::BF16, {k, tokens});
+        Tensor output(buffer.p, DType::BF16, {n, tokens});
+        ops::linear(x, weight.view(), output, ops::LinearPolicy::A16Only, scratch, nullptr);
+        cuda_synchronize();
+        return from_device<std::uint16_t>(buffer, static_cast<std::size_t>(n) * tokens);
+    };
+    const auto whole = run(0, widest);
+    for (int tokens : {1, 4, 8}) {
+        for (std::int32_t first = 0; first + tokens <= widest; first += tokens) {
+            const auto part = run(first, tokens);
+            if (!std::equal(part.begin(), part.end(),
+                            whole.begin() + static_cast<std::ptrdiff_t>(first) * n)) {
+                std::cerr << "BF16_A16 Linear [1664,6656]: columns from " << first << " of "
+                          << tokens << " differ from the same columns of 16\n";
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -352,7 +396,8 @@ int main() {
     }
 
     try {
-        const int failures = run_bf16_linear() + run_qwen4_linear() + run_lora_linear();
+        const int failures =
+            run_bf16_linear() + run_qwen4_linear() + run_lora_linear() + run_glimmer_draft_linear();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " BF16_A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

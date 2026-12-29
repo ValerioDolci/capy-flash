@@ -5,7 +5,9 @@
 // (ops::DsaStagingRegion). The attention reads the same bytes in the same selection order as over
 // the Host planes, so its output is bit-identical to the one with the K/V in VRAM.
 //
-//   decode/verify: the selected 4-token blocks of every lane through the layer's block cache;
+//   decode/verify: the selected 4-token blocks of every lane through the layer's block cache; one
+//     lane's window wider than kStagingWindowColumns in ranges of that many columns, which share
+//     the region's overflow area;
 //   prefill (one lane): the visible pages of the layer while the region holds them and the chunk
 //     may select as many blocks as there are; otherwise the union of the selections of as many
 //     columns as the region surely holds, then their attention, column range by column range.
@@ -24,6 +26,9 @@ namespace ninfer::models::mistral5::execution {
 
 // The widest column range of a prompt chunk that stages the union of its selections.
 inline constexpr std::int32_t kStagingUnionColumns = 128;
+// The widest window of a lane the overflow area is planned for (DecoderStateSpec::staging_window).
+// At 32 columns it would take the VRAM of two expert slots a layer.
+inline constexpr std::int32_t kStagingWindowColumns = 8;
 
 // Workspace the staging adds to a dsa_attention call of `columns` columns (decode: W x B) with
 // selections of `top_k`, visible extent at most `max_visible`: the rewritten selection and the

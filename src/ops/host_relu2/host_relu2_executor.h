@@ -1,20 +1,31 @@
 #pragma once
 
-// Weight-major host executor of the relu² routed experts a layer could not find on the GPU
+// Host executor of the relu² routed experts a layer could not find on the GPU
 // (include/ninfer/ops/moe_relu2.h). One call computes, for T <= max_tokens tokens,
 //   out[t] = sum over the host pairs (t, j) of alpha[t][j] * W2_e . h(t, e)
 //   h(t, e) = BF16(relu(16 tanh(W1_e . x_t / 16))^2)
-// with the mxfp4 weights read in place from the pinned host banks and decoded exactly as on the
-// GPU (ops/moe_relu2/mxfp4.h: E2M1 to BF16 by table, then s - 127 added to the exponent of the
-// nonzero codes), A16 activations and FP32 dots: the GPU's math and roundings, with the FP32 sums
-// in another order (dot lanes; a token's pairs in ascending expert id, then position). Each expert
-// is read once per call (weight-major):
-//   phase 1  items of 32 rows of one expert's W1: a and h of every token routed to it
-//   phase 2  items of 16 rows of W2: for each host expert in ascending id order the o rows of its
-//            tokens, added as fl32(w * o) into the tokens' rows, written for all T tokens (+0 where
-//            the token has no host pair)
-// Items are claimed from shared counters by the members of the pinned pool. The output does not
-// depend on the number of members or on which member runs an item.
+// with the mxfp4 weights read in place from the host banks: W1 by rows, W2 by neurons
+// (ops/moe_relu2/neuron_major.h). relu² leaves few of the 4096 neurons active (10-20 % of them in
+// the released model), a zero h adds nothing to any output, and host memory bandwidth bounds the
+// call: the executor reads W1, the scale words of W2 and the codes of the active neurons alone.
+//
+// The math and the roundings are the GPU's (ops/moe_relu2/mxfp4.h: exact weights, A16 activations,
+// FP32 sums), with the FP32 sums in another order. W1's dots add by lanes. W2_e . h adds, per
+// output, the products of a group of 32 neurons without their common scale, neurons ascending; the
+// groups of a slice of neurons, each times its scale, ascending; the kSlices slices, ascending. A
+// token's pairs add fl32(alpha * o) in ascending expert id, then position; a token without a host
+// pair gets +0.
+//
+// Work is cut into items that the members of the pinned pool claim from shared counters:
+//   slice   one slice of up to kUnitPairs pairs of one expert, both matrices: a group's rows of W1
+//           give the activations, which name the neurons whose weights are prefetched; their
+//           outputs run one group later, into the slice's row of partial sums of each pair
+//   range   64 outputs of every pair: its slices added up, then into its token's row
+// A batch of at most kBatchPairs pairs runs its slices, then its ranges. Members wait for items,
+// not for one another (HostCpuPool::run_claimed): one whose cpu runs another process when the call
+// starts does not hold it. The sums above depend on neither the member that runs an item nor the
+// other pairs of the call: the output has the same bits for every number of members, and a token's
+// row the same bits in every call that routes it to the same host experts.
 //
 // Kernels: AVX-512 BF16 (vdpbf16ps; denormal products flush to zero) or AVX2 FP32 FMA.
 
@@ -23,6 +34,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -41,9 +53,11 @@ enum class HostRelu2Isa : std::uint8_t {
 [[nodiscard]] HostRelu2Isa host_relu2_isa();
 [[nodiscard]] const char* host_relu2_isa_name(HostRelu2Isa isa) noexcept;
 
-// One layer's experts in host memory, as moe_relu2's bank rows or slot planes: expert e's up
-// codes at up_codes + e * up_codes_stride (row r at r * H/2), its up scales at up_scales + e *
-// up_scales_stride (row r at r * H/32), and the same for down with I. H = 768, I = 4096.
+// One layer's experts in host memory. Expert e's up codes start at up_codes + e * up_codes_stride
+// (row r at r * H/2) and its up scales at up_scales + e * up_scales_stride (row r at r * H/32); its
+// down codes and scales at down_codes + e * down_codes_stride and down_scales + e *
+// down_scales_stride, in the neuron-major layout of ops/moe_relu2/neuron_major.h. H = 768 latent
+// inputs and outputs, I = 4096 neurons.
 struct HostRelu2Layer {
     const std::uint8_t* up_codes    = nullptr;
     const std::uint8_t* up_scales   = nullptr;
@@ -77,36 +91,62 @@ public:
 
     [[nodiscard]] HostRelu2Isa isa() const noexcept { return isa_; }
 
+    // FP32 dots of one mxfp4 row of k weights (k / 2 code bytes, k / 32 scale words; k a multiple
+    // of 128) with `n` operands, out[n], each in one fixed order whatever n is.
     template <class T>
     using RowDots = void (*)(const std::uint8_t* codes, const std::uint8_t* scales, std::int32_t k,
                              const T* const* inputs, std::int32_t n, float* out);
 
     // The kernels of one ISA (host_relu2_avx512.cpp, host_relu2_avx2.cpp).
     struct Kernels {
-        // The K exact BF16 weights of one mxfp4 row (K / 2 code bytes, K / 32 scale words).
-        void (*decode_row)(const std::uint8_t* codes, const std::uint8_t* scales, std::int32_t k,
-                           std::uint16_t* out);
-        // FP32 dot of two BF16 vectors of length k (a multiple of 32), in one fixed order.
-        float (*dot)(const std::uint16_t* a, const std::uint16_t* b, std::int32_t k);
-        // decode_row and dot of one stored row against `n` operands in one pass over the codes,
-        // out[n], with the bits of the two calls. Each ISA has one of the two forms: the operands
-        // as BF16, or widened to FP32.
+        // Each ISA has one of the two forms: the operands as BF16, or widened to FP32.
         RowDots<std::uint16_t> row_dots = nullptr;
         RowDots<float> row_dots_f32     = nullptr;
+        // One group of 32 neurons for `n` columns: `codes` its first neuron's, `scales` its scale
+        // words, h[c][i] the activation of neuron i for column c (BF16), `active` the neurons with
+        // an h other than +0 in some column. Adds 2^(s - 127) * (sum of code * h over the active
+        // neurons, ascending) to out[c][scale_word(r)] for every output r, in FP32.
+        void (*group_outputs)(const std::uint8_t* codes, const std::uint8_t* scales,
+                              std::uint32_t active, const std::uint16_t (*h)[32], std::int32_t n,
+                              float* const* out) = nullptr;
     };
 
 private:
+    static constexpr std::int32_t kSlices       = 16;
+    static constexpr std::int32_t kSliceNeurons = kIntermediate / kSlices;
+    static constexpr std::int32_t kUnitPairs    = 8;
+    static constexpr std::int32_t kBatchPairs   = 128;
+    static constexpr std::int32_t kRangeOutputs = 64;
+    static constexpr std::int32_t kRanges       = kHidden / kRangeOutputs;
+
+    // Pairs [pair, pair + pairs) of the call, all of one expert; their partial sums are the rows
+    // from `row` on.
+    struct Unit {
+        std::int32_t expert = 0;
+        std::int32_t pair   = 0;
+        std::int32_t pairs  = 0;
+        std::int32_t row    = 0;
+    };
+
+    // Units up to units_end (from the previous batch's), pairs [pair, pair + pairs).
+    struct Batch {
+        std::int32_t units_end = 0;
+        std::int32_t pair      = 0;
+        std::int32_t pairs     = 0;
+    };
+
+    struct Free {
+        void operator()(void* p) const noexcept { std::free(p); }
+    };
+
+    void plan(const HostRelu2Layer& layer, const HostMoeJob& job);
     static void body(void* self, std::int32_t member);
-    void member(std::int32_t member);
-    void up_item(std::int32_t item, std::uint16_t* row);
-    void down_item(std::int32_t item, std::uint16_t* row, float* acc);
-    // The items of a narrow call: the rows from r0 on of the call's expert `u` for all its pairs,
-    // on the operands of `row_dots`.
+    void member();
+    void slice_item(const Unit& unit, std::int32_t slice);
     template <class T>
-    void up_rows(RowDots<T> row_dots, const T* x, T* hidden, std::size_t u, std::int32_t r0);
-    template <class T>
-    void down_rows(RowDots<T> row_dots, const T* hidden, std::size_t u, std::int32_t r0,
-                   float* acc);
+    void run_slice(RowDots<T> row_dots, const T* const* x, const Unit& unit, std::int32_t slice);
+    void range_item(const Batch& batch, std::int32_t range, bool first);
+    [[nodiscard]] float* partial(std::int32_t row, std::int32_t slice) const noexcept;
 
     HostCpuPool& pool_;
     std::int32_t max_tokens_, max_top_k_;
@@ -116,21 +156,18 @@ private:
     // Current call: pairs grouped by expert, experts ascending, positions ascending within one.
     const HostRelu2Layer* layer_ = nullptr;
     const HostMoeJob* job_       = nullptr;
-    std::vector<std::int32_t> unique_;     // [U] expert id
-    std::vector<std::int32_t> pair_begin_; // [U + 1]
     std::vector<std::int32_t> pair_token_; // [P]
     std::vector<float> pair_weight_;       // [P]
-    std::vector<std::uint16_t> hidden_;    // [P][I] h of each pair
-    // A narrow call: at most kNarrowTokens columns, and pairs per expert. It runs
-    // Kernels::row_dots, or row_dots_f32 on x and h widened to FP32.
-    static constexpr std::int32_t kNarrowTokens = 8;
-    bool narrow_                                = false;
-    std::vector<float> x_f32_, hidden_f32_;
-    std::vector<std::vector<std::uint16_t>> member_row_; // per member: one decoded row [I]
-    std::vector<std::vector<float>> member_acc_;         // per member: [max_tokens][16]
+    std::vector<Unit> units_;
+    std::vector<Batch> batches_;
+    std::unique_ptr<float[], Free> partial_; // [kBatchPairs][kSlices][H], outputs by scale_word()
 
-    alignas(64) std::atomic<std::int32_t> next_up_{0};
-    alignas(64) std::atomic<std::int32_t> next_down_{0};
+    // Of each kind of item, numbered through all the batches of the call: the next one to claim,
+    // and how many are done (of the ranges, up to the last batch, which nothing waits for).
+    alignas(64) std::atomic<std::int32_t> next_slice_{0};
+    alignas(64) std::atomic<std::int32_t> next_range_{0};
+    alignas(64) std::atomic<std::int32_t> done_slices_{0};
+    alignas(64) std::atomic<std::int32_t> done_ranges_{0};
 };
 
 } // namespace ninfer::ops::host

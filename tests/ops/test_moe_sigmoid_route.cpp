@@ -14,6 +14,8 @@
 // (k + 4) FP32 roundings of the result. Masked columns hold ids -1 and weights 0 exactly.
 // Replication: a column's bits do not depend on T (the T=1 call of a column equals that column of
 // the T=16 call) and, with two devices, device 1 gives the same bits as device 0.
+// BF16 router: every case also runs over its router rounded to BF16, once stored in BF16 and once
+// widened to FP32: the same bits.
 // Workspace: the Mistral 5 Nano decode cases also run with the optional workspace (the spread
 // routes of src/ops/moe_sigmoid_route/kernels.cu at T <= 4) and must give the bits of the same
 // call without it, as well as passing the oracle.
@@ -93,28 +95,36 @@ struct RouteOutputs {
     std::vector<float> weights;
 };
 
+// `router`: the type the router is stored in; BF16 rounds it.
 RouteOutputs run_op(const RouteCase& c, const RouteInputs& in, int device, int first_column,
-                    int columns) {
+                    int columns, DType router = DType::FP32) {
     CUDA_CHECK(cudaSetDevice(device));
     std::vector<std::uint16_t> x_bits(static_cast<std::size_t>(c.hidden) * columns);
     for (std::size_t i = 0; i < x_bits.size(); ++i) {
         x_bits[i] = f32_to_bf16(in.x[static_cast<std::size_t>(first_column) * c.hidden + i]);
     }
-    GuardedDeviceBuffer dx(x_bits.size() * 2), drouter(in.router.size() * 4),
-        dbias(in.bias.size() * 4), dids(static_cast<std::size_t>(c.top_k) * columns * 4),
+    GuardedDeviceBuffer dx(x_bits.size() * 2),
+        drouter(in.router.size() * (router == DType::BF16 ? 2 : 4)), dbias(in.bias.size() * 4),
+        dids(static_cast<std::size_t>(c.top_k) * columns * 4),
         dweights(static_cast<std::size_t>(c.top_k) * columns * 4),
         dvalid(std::max<std::size_t>(c.valid.size(), 1) * 4),
         dwork(static_cast<std::size_t>(
                   c.workspace ? ops::moe_sigmoid_route_workspace_elements(c.experts, columns) : 1) *
               4);
     dx.copy_from_host(x_bits.data(), dx.bytes());
-    drouter.copy_from_host(in.router.data(), drouter.bytes());
+    if (router == DType::BF16) {
+        std::vector<std::uint16_t> bits(in.router.size());
+        std::transform(in.router.begin(), in.router.end(), bits.begin(), f32_to_bf16);
+        drouter.copy_from_host(bits.data(), drouter.bytes());
+    } else {
+        drouter.copy_from_host(in.router.data(), drouter.bytes());
+    }
     dbias.copy_from_host(in.bias.data(), dbias.bytes());
     dids.fill(0x7f);
     dweights.fill(0x7f);
     if (!c.valid.empty()) { dvalid.copy_from_host(c.valid.data(), c.valid.size() * 4); }
     Tensor tx(dx.data(), DType::BF16, {c.hidden, columns});
-    Tensor trouter(drouter.data(), DType::FP32, {c.hidden, c.experts});
+    Tensor trouter(drouter.data(), router, {c.hidden, c.experts});
     Tensor tbias(dbias.data(), DType::FP32, {c.experts});
     Tensor tids(dids.data(), DType::I32, {c.top_k, columns});
     Tensor tweights(dweights.data(), DType::FP32, {c.top_k, columns});
@@ -269,6 +279,16 @@ int check_case(const RouteCase& c, int devices) {
             ++failures;
         }
     }
+    {
+        RouteInputs rounded = in;
+        round_to_bf16(rounded.router);
+        const RouteOutputs wide   = run_op(c, rounded, 0, 0, c.tokens);
+        const RouteOutputs narrow = run_op(c, rounded, 0, 0, c.tokens, DType::BF16);
+        if (!same_bits(wide, narrow, 0, static_cast<std::size_t>(K) * c.tokens)) {
+            std::cerr << c.label << ": a BF16 router differs from its FP32 copy\n";
+            ++failures;
+        }
+    }
     if (devices >= 2) {
         const RouteOutputs other = run_op(c, in, 1, 0, c.tokens);
         if (!same_bits(out, other, 0, static_cast<std::size_t>(K) * c.tokens)) {
@@ -278,7 +298,7 @@ int check_case(const RouteCase& c, int devices) {
     }
     std::cout << "CASE " << c.label << " H=" << H << " E=" << E << " k=" << K << " T=" << c.tokens
               << " max_weight_err=" << worst_weight << " (limit ratio " << worst_weight_ratio
-              << ") near_tie_positions=" << near_tie_positions
+              << ") near_tie_positions=" << near_tie_positions << " bf16_router=same"
               << (devices >= 2 ? " device1=same" : "") << (c.workspace ? " workspace=same" : "")
               << (failures ? " FAIL" : " ok") << '\n';
     return failures;

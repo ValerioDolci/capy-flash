@@ -621,9 +621,11 @@ values such as indexes and activation divisors where necessary. Native Op prepar
 queries, warmup or execution check actual operand support. There is no separate whole-model
 capability registry.
 
-The runtime uploads encoded payloads and keeps their physical representation. It does not scan
-every code, scale or padding byte before upload. Codec and Op tests independently protect the
-producer contract and the represented values.
+The runtime uploads encoded payloads and keeps their physical representation, but for the parents a
+family stages to hold the same words in an encoding of its own
+([container §11.2](artifact-container.md#112-range-reads-and-materialization)). It does not scan every
+code, scale or padding byte before upload. Codec and Op tests independently protect the producer
+contract and the represented values.
 
 ### 8.4 Kernel and operator
 
@@ -635,8 +637,8 @@ observable Op result is qualified against the independent oracle with the Op's n
 that implementation profile. Kernel implementation details do not alter the persistent format and
 must not be needed to decode an artifact independently.
 
-An unsupported native combination fails at its consumer. Loading does not repack or requantize
-weights to obtain another execution path.
+An unsupported native combination fails at its consumer. Loading does not requantize weights, nor
+repack them to find another execution path for a combination that lacks one.
 
 ## 9. Conformance evidence
 

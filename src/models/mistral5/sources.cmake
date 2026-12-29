@@ -6,6 +6,7 @@ target_sources(ninfer_model_loading PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/load.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/bindings.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/sharding.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/load/split_parents.cpp"
 )
 
 target_sources(ninfer_model_runtime PRIVATE

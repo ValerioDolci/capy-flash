@@ -9,7 +9,9 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
+#include <span>
 
 namespace ninfer::test {
 void materialization_cuda_errors(DeviceContext& device);
@@ -71,6 +73,61 @@ void materialization(DeviceContext& device) {
     require(code[0] == std::byte{0x52}, "native row pointer addressed a different row");
 }
 
+// A staged parent lies outside the weight arena until the loader puts another in its place: the
+// views address the new one, the statistics count its bytes, the staging memory is free again.
+void staged_parents(DeviceContext& device) {
+    Fixture fixture;
+    fixture.write(true);
+    std::optional<MaterializedArtifact> backing;
+    ParameterReference matrix;
+    ObjectHandle quantized;
+    ObjectHandle divisors;
+    {
+        Reader reader(fixture.entry);
+        Binder binder(reader);
+        matrix    = binder.parameter("matrix", {2, 130});
+        quantized = matrix.binding.parts.at(0).object;
+        divisors  = reader.find("divisors");
+        binder.require_device(divisors);
+        binder.stage_device(quantized);
+        auto plan = std::move(binder).finish();
+        require(plan.per_device_staged_bytes[0] == 528 && plan.device_capacity_bytes == 8,
+                "a staged parent was planned in the weight arena");
+        backing.emplace(materialize(reader, std::move(plan), device));
+    }
+    const auto staged = backing->staged_parents();
+    require(staged.size() == 1 && staged[0] == quantized && backing->stats().h2d_bytes == 536 &&
+                backing->stats().replicated_bytes[0] == 536,
+            "the staged parent was not uploaded beside the others");
+    const auto view           = bind_view(matrix, *backing);
+    const WeightParent before = backing->device_parent(quantized);
+    rejects([&] { backing->replace_staged_parents(0, nullptr, {}); },
+            "a staged parent went without its replacement");
+    WeightParent after   = before;
+    auto storage         = std::make_unique<DeviceArena>(1024);
+    after.data           = static_cast<const std::byte*>(storage->alloc_bytes(512).data);
+    after.geometry.bytes = 512;
+    {
+        WeightParent other   = after;
+        other.geometry.shape = {1, 260};
+        rejects(
+            [&] {
+                backing->replace_staged_parents(0, std::make_unique<DeviceArena>(256),
+                                                std::span<const WeightParent>(&other, 1));
+            },
+            "a replacement of another shape was taken");
+    }
+    backing->replace_staged_parents(0, std::move(storage),
+                                    std::span<const WeightParent>(&after, 1));
+    require(view.parts.at(0).parent->data == after.data &&
+                view.parts.at(0).parent->geometry.bytes == 512,
+            "a bound view does not reach the new parent");
+    require(backing->staged_parents().empty() && backing->stats().replicated_bytes[0] == 520 &&
+                backing->stats().device_capacity_bytes == 8 + 1024 &&
+                backing->stats().per_device_capacity_bytes[0] == 8 + 1024,
+            "the statistics still count the staged parent");
+}
+
 // A HostFile object is mapped, not read: one read-only segment per file it crosses, addressed by
 // object offset, holding exactly the stored bytes; no device or host copy is made.
 void file_mapping(DeviceContext& device) {
@@ -104,6 +161,103 @@ void file_mapping(DeviceContext& device) {
     }
     require(backing->file_geometry(quantized).format == QType::Q5_G64_FP16,
             "file-mapped tensor geometry lost");
+}
+
+// Blocks of a host-mapped parent held in another order (HostRearrangement): each one is written in
+// its own place from its stored bytes, also where files end inside it, and the bytes outside them
+// stay as stored. Kept host weights are adopted only by a plan that holds them in the same order.
+void rearranged_host_parent(DeviceContext& device) {
+    constexpr std::size_t kWide = 512, kNarrow = 96, kWides = 16, kNarrows = 8;
+    constexpr std::size_t kGap     = 64; // after each run of blocks
+    constexpr std::size_t kNarrow0 = kWides * kWide + kGap;
+    constexpr std::size_t kBytes   = kNarrow0 + kNarrows * kNarrow + kGap;
+    constexpr std::size_t kOffset  = 256;
+    const HostRearrangement wide{.offset     = 0,
+                                 .unit_bytes = kWide,
+                                 .units      = kWides,
+                                 .apply      = [](const std::byte* stored, std::byte* held) {
+                                     std::reverse_copy(stored, stored + kWide, held);
+                                 }};
+    const HostRearrangement narrow{.offset     = kNarrow0,
+                                   .unit_bytes = kNarrow,
+                                   .units      = kNarrows,
+                                   .apply      = [](const std::byte* stored, std::byte* held) {
+                                       for (std::size_t i = 0; i < kNarrow; ++i) {
+                                           held[i] = stored[(i + 1) % kNarrow] ^ std::byte{0x5A};
+                                       }
+                                   }};
+    Fixture fixture;
+    fixture.payload.resize(kOffset + kBytes);
+    for (std::size_t i = kOffset; i < fixture.payload.size(); ++i) {
+        fixture.payload[i] = std::byte((i * 17 + i / 256 * 5) % 251);
+    }
+    // Files end inside wide block 1 (twice), between two blocks and inside narrow block 3.
+    const std::array<std::size_t, 5> ends = {700, 800, 8 * kWide, kNarrow0 + 3 * kNarrow + 50,
+                                             kBytes};
+    fixture.root["objects"].erase(fixture.root["objects"].begin() + 1,
+                                  fixture.root["objects"].end());
+    fixture.root["objects"].push_back({{"id", "bank"},
+                                       {"kind", "tensor"},
+                                       {"shape", {kBytes / 2}},
+                                       {"format", "bf16"},
+                                       {"layout", "contiguous_le_v1"},
+                                       {"offset", kOffset},
+                                       {"bytes", kBytes}});
+    fixture.root["bindings"] = {{"bank", {{"object", "bank"}}}};
+    fixture.root["uses"]     = Json::array();
+    fixture.root["files"]    = Json::array();
+    for (std::size_t i = 0; i < ends.size(); ++i) {
+        fixture.root["files"].push_back(
+            {{"path", i == 0 ? Json(nullptr) : Json("part-" + std::to_string(i) + ".bin")},
+             {"payload_bytes", ends[i] - (i == 0 ? 0 : ends[i - 1]) + (i == 0 ? kOffset : 0)}});
+    }
+    fixture.write();
+    Reader reader(fixture.entry);
+    const auto plan = [&](std::vector<HostRearrangement> rearranged) {
+        Binder binder(reader);
+        binder.set_shard_resolver([](ObjectHandle, const WeightGeometry&) {
+            return ShardPlacement{.axis = ShardAxis::HostMapped};
+        });
+        (void)binder.parameter("bank", {kBytes / 2});
+        auto out                                 = std::move(binder).finish();
+        out.host_mapped_objects.at(0).rearranged = std::move(rearranged);
+        return out;
+    };
+    const std::vector<std::byte> stored(fixture.payload.begin() + kOffset, fixture.payload.end());
+    auto turned = stored;
+    for (std::size_t b = 0; b < kWides; ++b) {
+        wide.apply(stored.data() + b * kWide, turned.data() + b * kWide);
+    }
+    for (std::size_t b = 0; b < kNarrows; ++b) {
+        narrow.apply(stored.data() + kNarrow0 + b * kNarrow,
+                     turned.data() + kNarrow0 + b * kNarrow);
+    }
+    const auto held = [&](const MaterializedArtifact& backing) {
+        std::vector<std::byte> bytes(kBytes);
+        CUDA_CHECK(cudaMemcpy(bytes.data(), backing.device_parent(reader.find("bank")).data,
+                              bytes.size(), cudaMemcpyHostToHost));
+        return bytes;
+    };
+    auto backing = materialize(reader, plan({wide, narrow}), device);
+    require(held(backing) == turned, "rearranged host blocks differ from their definition");
+
+    auto same          = plan({wide, narrow});
+    same.retained_host = backing.release_host_weights();
+    auto adopted       = materialize(reader, std::move(same), device);
+    require(adopted.stats().host_mapped_retained && held(adopted) == turned,
+            "kept host weights in the same order were not adopted");
+    auto as_stored          = plan({});
+    as_stored.retained_host = adopted.release_host_weights();
+    const auto fresh        = materialize(reader, std::move(as_stored), device);
+    require(!fresh.stats().host_mapped_retained && held(fresh) == stored,
+            "kept host weights in another order were adopted");
+
+    auto beyond  = narrow;
+    beyond.units = kNarrows + 1;
+    rejects([&] { (void)materialize(reader, plan({wide, beyond}), device); },
+            "a rearrangement beyond the parent was accepted");
+    rejects([&] { (void)materialize(reader, plan({narrow, wide}), device); },
+            "rearrangements out of order were accepted");
 }
 
 void failure_and_host_only(DeviceContext& device) {
@@ -310,7 +464,9 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("expected [--artifact|--writer-fixture PATH]");
         }
         materialization(device);
+        staged_parents(device);
         file_mapping(device);
+        rearranged_host_parent(device);
         failure_and_host_only(device);
         ninfer::test::materialization_cuda_errors(device);
         staging_reuse(device);

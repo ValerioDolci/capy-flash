@@ -53,8 +53,8 @@ void mtp_prepare_next_round(const Tensor& verify_ids, const Tensor& next_anchors
     constexpr const char* op = "mtp_prepare_next_round";
     const std::int32_t T     = verify_ids.ne[0];
     const std::int32_t batch = verify_ids.ne[1];
-    if (T < 2 || T > 8) {
-        throw std::invalid_argument("mtp_prepare_next_round: T must be in [2,8]");
+    if (T < 2 || T > 32) {
+        throw std::invalid_argument("mtp_prepare_next_round: T must be in [2,32]");
     }
     if (drafts < 1 || drafts > 7) {
         throw std::invalid_argument("mtp_prepare_next_round: drafts must be in [1,7]");

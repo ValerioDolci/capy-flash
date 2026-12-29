@@ -29,7 +29,8 @@ namespace ninfer::ops {
  * p with P + t - p < window, i.e. [max(0, P + t - window + 1), P), read from slot p mod capacity of
  * the cache of sequence lanes[b], and all W block keys of its row:
  *   out[:, h, t, b] = bf16(sum_j softmax_j(scale * f32(q_{h,t}) . f32(k_j)) f32(v_j)), head h
- *   reading KV head h / (Hq / Hkv). FP32 scores and softmax.
+ *   reading KV head h / (Hq / Hkv). FP32 scores and sums; the weights enter the sums rounded to
+ *   BF16, as in glimmer_attention.
  * A row has the same bits whatever B and the other rows.
  * Logical shapes: cache K and V BF16 [D, Hkv, >= capacity, sequences]; lanes device I32 [B] (null:
  * one row, sequence 0); frontiers device I32 [B]; out BF16 [Hq D, W, B] contiguous, overlapping no

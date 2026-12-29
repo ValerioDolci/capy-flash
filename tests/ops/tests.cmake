@@ -72,15 +72,23 @@ set(ninfer_op_tests
   gated_delta_product_chunked
   gdp_replay_fold
   linear_relu2
+  m5_argmax
   m5_linear_shapes
   m5_route_wide
   gdp_decode_layer
-  l2_preload)
+  l2_preload
+  split_bf16
+  m5_head_screen)
 foreach(op IN LISTS ninfer_op_tests)
   ninfer_add_op_test(ninfer_${op}_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
     LIBRARIES ninfer_ops)
 endforeach()
+
+ninfer_add_op_test(ninfer_peer_mailbox_startup_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_mailbox_startup.cpp"
+  LIBRARIES ninfer_ops
+  WRAP cudaMalloc cudaFree cudaHostAlloc cudaFreeHost cudaMemsetAsync cudaStreamSynchronize)
 
 # Host only; compares the NVFP4 route inventory with tests/ops/nvfp4_routes.txt.
 ninfer_add_op_test(ninfer_decode_policy_routes_test
@@ -113,7 +121,8 @@ ninfer_add_op_test(ninfer_moe_relu2_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_relu2.cu"
   LIBRARIES ninfer_ops)
 
-# moe_relu2_stream_plan and moe_relu2_stream_copy against a host reference of their contracts.
+# The prompt plan, the copies of whole experts from a neuron-major bank and the merge of
+# moe_relu2_stream.h against a host reference of their contracts.
 ninfer_add_op_test(ninfer_moe_relu2_stream_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_relu2_stream.cu"
   LIBRARIES ninfer_ops)
@@ -371,8 +380,8 @@ ninfer_add_op_test(ninfer_moe_grouped_scan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_grouped_scan.cu"
   LIBRARIES ninfer_core)
 
-# glimmer_embedding_nvfp4 and glimmer_head against FP64 oracles; one part per run with its argument
-# (embedding, head or columns).
+# glimmer_embedding_nvfp4 and glimmer_head against FP64 oracles, the head's screen against
+# glimmer_head; one part per run with its argument (embedding, head, columns or screen).
 ninfer_add_op_test(ninfer_glimmer_head_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_head.cpp"
   LIBRARIES ninfer_ops)

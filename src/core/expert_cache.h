@@ -23,14 +23,18 @@
 // whose slot was reassigned before it was issued (a backlog never copies stale experts). The
 // queue advances whenever the cache is called (begin_window, submit_fills, poll).
 //
-// SM fills (NINFER_QWEN4_FILL_SM=<ctas>, off by default): the batches are
-// copied by a kernel of <ctas> blocks on the fill stream that reads the host bank in place (mapped
-// pinned memory) instead of the copy engine. Same bytes, same events, same ordering. A copy engine
-// keeps enough reads in flight to fill the link, and every small PCIe read of the same GPU (the TP
-// exchange's flag and payload, the host experts' partial) waits behind them: a fill measurably
-// slows the decode exchange (about 3x with one link busy, 5x with both). A kernel of a few blocks
-// bounds the fill's reads in flight (256 threads x 4 x 16 B = 16 KiB per block) at the price of a
-// slower fill.
+// SM fills (ExpertLayout::fill_blocks, off by default; NINFER_QWEN4_FILL_SM=<ctas> overrides it):
+// the batches are copied by a kernel of that many blocks on the fill stream that reads the host
+// bank in place (mapped pinned memory) instead of the copy engine. Same bytes, same events, same
+// ordering. A copy engine keeps enough reads in flight to fill the link, and every small PCIe read
+// of the same GPU (the TP exchange's flag and payload, the host experts' partial) waits behind
+// them: a fill measurably slows the decode exchange (about 3x with one link busy, 5x with both). A
+// kernel of a few blocks bounds the fill's reads in flight (256 threads x 4 x 16 B = 16 KiB per
+// block) at the price of a slower fill.
+//
+// Banks laid out unlike the slots (ExpertLayout::fill_copy): the model's own kernel copies the
+// batches in the place of the one above, with the same blocks, events and ordering, and rearranges
+// each expert on the way. Neither the copy engine nor the byte copy above ever fills such a cache.
 //
 // Epoch fence: an evicted expert is unpublished (table entry -1) at the next begin_window, and
 // every fill batch first waits for the fence of the last window launched before it is issued, so
@@ -53,9 +57,9 @@
 // Pageable banks (pinned fallback): a layer whose bank planes are not page-locked host memory
 // (cudaPointerGetAttributes: unregistered) is filled through a ring of pinned staging slots of one
 // expert each, per GPU: the execution thread copies the expert into a free staging slot (memcpy)
-// and the slot joins the batch's cudaMemcpyBatchAsync; it is free again once that batch's event
-// completed. A batch takes no more pageable fills than free staging slots (the rest stays queued).
-// Layers whose banks are pinned are copied exactly as before.
+// and the slot joins the batch's copy; it is free again once that batch's event completed. A batch
+// takes no more pageable fills than free staging slots (the rest stays queued). Layers whose banks
+// are pinned are copied from them directly.
 //
 // Not thread-safe: every call comes from the Program's execution thread. The caller owns the
 // device pool and table memory (sizes from pool_slots / table_entries) and the host banks, and
@@ -109,6 +113,19 @@ struct ExpertLayout {
     std::vector<std::uint8_t> exclusive_layer; // [layers]
     std::vector<std::int32_t> tail_first;      // [layers]
     std::vector<const std::byte*> tail_base;   // [layers * planes], null after release_tails()
+
+    // Blocks of the kernel that copies the fills (SM fills, see above) when every bank is mapped
+    // for its GPU; 0 = the copy engine.
+    std::int32_t fill_blocks = 0;
+
+    // The kernel that copies the fills when the banks do not hold an expert as its slot does:
+    // launches the copy of `experts` experts on the current device's `stream` in `blocks` blocks.
+    // `dst` and `src` hold the `planes` addresses of each expert in turn; a source is the bank, or
+    // for a pageable one the staging slot with the bank's bytes. fill_blocks must then be at least
+    // 1, every page-locked bank mapped for every GPU, and there is no exclusive tier.
+    using FillCopy     = void (*)(void* const* dst, const void* const* src, std::int32_t experts,
+                              std::int32_t blocks, cudaStream_t stream);
+    FillCopy fill_copy = nullptr;
 
     [[nodiscard]] bool variable() const noexcept { return !slot_offset.empty(); }
 
@@ -421,6 +438,9 @@ public:
 
     [[nodiscard]] std::int32_t publish_lag() const noexcept { return publish_lag_; }
 
+    // Blocks of the kernel that copies the fills; 0 = the copy engine does.
+    [[nodiscard]] std::int32_t fill_blocks() const noexcept { return sm_fill_ctas_; }
+
     [[nodiscard]] bool frozen() const noexcept { return frozen_; }
 
     // Replace the whole residency by `profile` (one list per layer, as initialize), between
@@ -560,8 +580,8 @@ private:
     std::int64_t fenced_   = 0; // windows whose fence is recorded
     bool initialized_      = false;
     bool frozen_           = false;
-    // NINFER_QWEN4_FILL_SM=<ctas>: CTAs of the kernel that copies fills
-    // from the mapped host bank instead of the copy engine; 0 = copy engine (cudaMemcpyBatchAsync).
+    // CTAs of the kernel that copies fills from the mapped host bank instead of the copy engine
+    // (ExpertLayout::fill_blocks, NINFER_QWEN4_FILL_SM); 0 = copy engine (cudaMemcpyBatchAsync).
     std::int32_t sm_fill_ctas_ = 0;
     std::int32_t publish_lag_  = -1; // set_publish_lag
 

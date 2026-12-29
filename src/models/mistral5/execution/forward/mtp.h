@@ -27,9 +27,9 @@
 #include "models/mistral5/execution/forward.h"
 #include "models/mistral5/execution/kv_staging.h"
 #include "models/mistral5/execution/parameters.h"
+#include "models/mistral5/execution/row_blocks.h"
 #include "models/mistral5/state/decoder_state.h"
 #include "ninfer/ops/allreduce.h"
-#include "ninfer/ops/copy_rows.h"
 #include "ninfer/ops/dsa.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/layer_norm.h"
@@ -227,32 +227,6 @@ private:
         }
     }
 
-    Tensor split_rows(int r, const Tensor& source, std::int32_t row0, std::int32_t rows,
-                      const Tensor& destination) {
-        if constexpr (kExecute) {
-            const std::int64_t cols   = source.numel() / source.ne[0];
-            const std::size_t element = dtype_size(source.dtype);
-            if (cols == 1) {
-                Tensor view = destination;
-                view.data =
-                    static_cast<std::byte*>(source.data) + static_cast<std::size_t>(row0) * element;
-                return view;
-            }
-            ops::copy_rows(destination.data,
-                           static_cast<const std::byte*>(source.data) +
-                               static_cast<std::size_t>(row0) * element,
-                           static_cast<std::size_t>(source.ne[0]) * element,
-                           static_cast<std::size_t>(rows) * element, static_cast<std::size_t>(cols),
-                           s(r));
-        } else {
-            (void)r;
-            (void)source;
-            (void)row0;
-            (void)rows;
-        }
-        return destination;
-    }
-
     void exchange(RankTensors& x, const RankTensors& staging) {
         if constexpr (kExecute) {
             if (width_ == 2) { ops::allreduce_sum(x, staging, *tp_.execution, *tp_.events); }
@@ -349,16 +323,18 @@ private:
                 const ops::DsaKvLayerView kv = r_[at(r)].kv->layer_view(0);
                 const Tensor valid = col.valid_columns != nullptr ? *col.valid_columns : Tensor{};
                 Tensor tq          = q[at(r)];
-                Tensor tk          = split_rows(r, kv_proj[at(r)], 0, p.kv_rows, k[at(r)]);
-                Tensor tv          = split_rows(r, kv_proj[at(r)], p.kv_rows, p.kv_rows, v[at(r)]);
-                Tensor key         = split_rows(r, kw[at(r)], 0, index_dim, ikey[at(r)]);
+                std::array<Tensor, 2> kv_parts{k[at(r)], v[at(r)]};
+                std::array<Tensor, 2> kw_parts{ikey[at(r)], hw[at(r)]};
+                split_row_blocks(kv_proj[at(r)], kv_parts, s(r));
+                split_row_blocks(kw[at(r)], std::span(kw_parts).first(append_only ? 1 : 2), s(r));
+                const auto& [tk, tv]            = kv_parts;
+                const auto& [key, head_weights] = kw_parts;
                 ops::dsa_append(tk.view({D, W, B}), tv.view({D, W, B}), key.view({index_dim, W, B}),
                                 p.indexer.key_norm_weight, p.indexer.key_norm_bias,
                                 *col.cache_positions, valid, *col.table_rows, kv, s(r));
                 if (append_only) { return; }
-                Tensor head_weights = split_rows(r, kw[at(r)], index_dim, index_heads, hw[at(r)]);
-                Tensor selected     = sel[at(r)].view({top_k, W, B});
-                Tensor count        = counts[at(r)].view({W, B});
+                Tensor selected = sel[at(r)].view({top_k, W, B});
+                Tensor count    = counts[at(r)].view({W, B});
                 {
                     auto scope = work(r).scope();
                     ops::dsa_select(iq[at(r)].view({index_dim, index_heads, W, B}),
@@ -439,7 +415,8 @@ private:
                     experts->run(m.moe_layer, bank, latent[at(r)], ids[at(r)], weights[at(r)],
                                  partial[at(r)], work(r), s(r));
                 } else {
-                    const ops::MoeBankRelu2 bank{m.bank.up, m.bank.down, m.bank.first_expert};
+                    const ops::MoeBankRelu2 bank{m.bank.up, m.bank.down, m.bank.first_expert,
+                                                 m.bank.down_layout};
                     ops::moe_bank_relu2(latent[at(r)], ids[at(r)], weights[at(r)], bank,
                                         ops::MoeBankOutput::Store, partial[at(r)], work(r), s(r));
                 }

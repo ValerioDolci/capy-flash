@@ -6,6 +6,7 @@
 // the experts outnumber the threads) and the weights. A logit's reduction order
 // depends only on H, so every device of one architecture gives the same bits for the same column.
 #include "ops/moe_sigmoid_route/launch.h"
+#include "ops/moe_sigmoid_route/router_value.cuh"
 #include "ops/moe_sigmoid_route/wide.h"
 
 #include "core/device.h"
@@ -85,9 +86,9 @@ __device__ void select_rounds(const float* key, int experts, int top_k, int* cho
     }
 }
 
-template <int kCluster, int kWarps>
+template <int kCluster, int kWarps, class Router>
 __global__ void __cluster_dims__(kCluster, 1, 1) __launch_bounds__(kWarps * 32)
-    moe_sigmoid_route_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ router,
+    moe_sigmoid_route_kernel(const __nv_bfloat16* __restrict__ x, const Router* __restrict__ router,
                              const float* __restrict__ bias, std::int32_t hidden,
                              std::int32_t experts, std::int32_t top_k, float route_scale,
                              std::int32_t* __restrict__ ids, float* __restrict__ weights,
@@ -124,9 +125,11 @@ __global__ void __cluster_dims__(kCluster, 1, 1) __launch_bounds__(kWarps * 32)
     float* leader_key      = cluster.map_shared_rank(key, 0);
     const __nv_bfloat16* u = x + static_cast<std::int64_t>(column) * hidden;
     for (int e = rank * kWarps + warp; e < experts; e += kCluster * kWarps) {
-        const float* row = router + static_cast<std::int64_t>(e) * hidden;
-        float sum        = 0.0F;
-        for (int h = lane; h < hidden; h += 32) { sum = fmaf(row[h], __bfloat162float(u[h]), sum); }
+        const Router* row = router + static_cast<std::int64_t>(e) * hidden;
+        float sum         = 0.0F;
+        for (int h = lane; h < hidden; h += 32) {
+            sum = fmaf(router_value(row[h]), __bfloat162float(u[h]), sum);
+        }
         sum = warp_sum(sum);
         if (lane == 0) {
             const float s   = 1.0F / (1.0F + expf(-sum));
@@ -195,10 +198,10 @@ std::size_t decode_column_offset(std::int32_t experts) {
     return (2 * static_cast<std::size_t>(experts) * sizeof(float) + 15) / 16 * 16;
 }
 
-template <int kCluster, int kWarps>
+template <int kCluster, int kWarps, class Router>
 __global__ void __cluster_dims__(kCluster, 1, 1) __launch_bounds__(kWarps * 32)
     moe_sigmoid_route_decode_kernel(const __nv_bfloat16* __restrict__ x,
-                                    const float* __restrict__ router,
+                                    const Router* __restrict__ router,
                                     const float* __restrict__ bias, std::int32_t hidden,
                                     std::int32_t experts, std::int32_t top_k, float route_scale,
                                     std::int32_t* __restrict__ ids, float* __restrict__ weights,
@@ -219,11 +222,11 @@ __global__ void __cluster_dims__(kCluster, 1, 1) __launch_bounds__(kWarps * 32)
     const int lane            = static_cast<int>(threadIdx.x) & 31;
     const int e               = rank * kWarps + warp;
     float w[kDecodeLane];
-    const float* row = router + static_cast<std::int64_t>(e) * hidden;
+    const Router* row = router + static_cast<std::int64_t>(e) * hidden;
 #pragma unroll
     for (int i = 0; i < kDecodeLane; ++i) {
         const int h = lane + 32 * i;
-        w[i]        = e < experts && h < hidden ? __ldg(row + h) : 0.0F;
+        w[i]        = e < experts && h < hidden ? router_value(__ldg(row + h)) : 0.0F;
     }
 
     pdl_enter();
@@ -300,54 +303,40 @@ __global__ void __cluster_dims__(kCluster, 1, 1) __launch_bounds__(kWarps * 32)
 
 // Decode route for many experts with a workspace (columns <= kDecodeMaxColumns,
 // kDecodeCluster * kDecodeWarps < E <= 32 * kSpreadSelect, H <= 32 * kSpreadLane, e.g. Mistral 5
-// Nano's 512 x 3072, whose FP32 router a cluster's SMs cannot read fast enough): two kernels.
-// moe_sigmoid_route_spread_kernel: warp w of block b evaluates expert b * kSpreadWarps + w over
-// every column, its router row in registers loaded before the wait for the previous kernel (lane
-// l holds h = l + 32 i, the order of its chain), the columns staged in shared memory, and stores
-// score and key in the workspace. moe_sigmoid_route_select_kernel: one warp per column selects the
-// k by k warp-wide arg-max rounds over the (key, id) order. Same chains, butterfly, keys, selection
-// and weights as moe_sigmoid_route_kernel: the same bits.
+// Nano's 512 x 3072, a router that a cluster's SMs cannot read fast enough): two kernels.
+// moe_sigmoid_route_spread_kernel: block e, one warp, evaluates expert e over every column, its
+// router row in registers loaded before the wait for the previous kernel (lane l holds
+// h = l + 32 i, the order of its chain), and stores score and key in the workspace.
+// moe_sigmoid_route_select_kernel: one warp per column selects the k by k warp-wide arg-max rounds
+// over the (key, id) order. Same chains, butterfly, keys, selection and weights as
+// moe_sigmoid_route_kernel: the same bits.
+//
+// The kernels of another stream may be running. A spread block fits beside theirs in an SM: 1/16 of
+// its registers and no shared memory.
 constexpr int kSpreadLane   = 96;
-constexpr int kSpreadWarps  = 8;
+constexpr int kSpreadBlocks = 16; // blocks an SM holds: at most 128 registers a thread
 constexpr int kSpreadSelect = 16; // experts per lane of the selecting warp: E <= 512
 
-__global__ void __launch_bounds__(kSpreadWarps * 32)
+template <class Router>
+__global__ void __launch_bounds__(32, kSpreadBlocks)
     moe_sigmoid_route_spread_kernel(const __nv_bfloat16* __restrict__ x,
-                                    const float* __restrict__ router,
+                                    const Router* __restrict__ router,
                                     const float* __restrict__ bias, std::int32_t hidden,
                                     std::int32_t experts, std::int32_t columns,
                                     float* __restrict__ workspace) {
-    extern __shared__ __align__(16) unsigned char spread_shared[];
-    auto* s_u      = reinterpret_cast<__nv_bfloat16*>(spread_shared); // [T][H]
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int e    = static_cast<int>(blockIdx.x) * kSpreadWarps + warp;
+    const int lane = static_cast<int>(threadIdx.x);
+    const int e    = static_cast<int>(blockIdx.x);
     float w[kSpreadLane];
-    const float* row = router + static_cast<std::int64_t>(min(e, experts - 1)) * hidden;
+    const Router* row = router + static_cast<std::int64_t>(e) * hidden;
 #pragma unroll
     for (int i = 0; i < kSpreadLane; ++i) {
         const int h = lane + 32 * i;
-        w[i]        = h < hidden ? __ldg(row + h) : 0.0F;
+        w[i]        = h < hidden ? router_value(__ldg(row + h)) : 0.0F;
     }
 
     pdl_enter();
-    const int staged = columns * hidden;
-    if (hidden % 8 == 0) {
-        // 16-byte copies (x is 16-byte aligned and every column starts on a multiple of 8).
-        const auto* src = reinterpret_cast<const uint4*>(x);
-        auto* dst       = reinterpret_cast<uint4*>(s_u);
-        for (int i = static_cast<int>(threadIdx.x); i < staged / 8; i += kSpreadWarps * 32) {
-            dst[i] = src[i];
-        }
-    } else {
-        for (int i = static_cast<int>(threadIdx.x); i < staged; i += kSpreadWarps * 32) {
-            s_u[i] = x[i];
-        }
-    }
-    __syncthreads();
-    if (e >= experts) { return; }
     for (int c = 0; c < columns; ++c) {
-        const __nv_bfloat16* u = s_u + c * hidden;
+        const __nv_bfloat16* u = x + static_cast<std::int64_t>(c) * hidden;
         float sum              = 0.0F;
 #pragma unroll
         for (int i = 0; i < kSpreadLane; ++i) {
@@ -462,12 +451,16 @@ std::size_t tile_shared_bytes(std::int32_t hidden, std::int32_t experts) {
     return tile_input_bytes(hidden) + 2 * static_cast<std::size_t>(kTileColumns) * experts * 4;
 }
 
-__global__ void __launch_bounds__(kTileThreads) moe_sigmoid_route_tile_kernel(
-    const __nv_bfloat16* __restrict__ x, const float* __restrict__ router,
-    const float* __restrict__ bias, std::int32_t hidden, std::int32_t experts, std::int32_t top_k,
-    float route_scale, std::int32_t* __restrict__ ids, float* __restrict__ weights,
-    const std::int32_t* __restrict__ valid_columns, std::int32_t lane_width, std::int32_t columns,
-    std::uint32_t input_bytes) {
+template <class Router>
+__global__ void __launch_bounds__(kTileThreads)
+    moe_sigmoid_route_tile_kernel(const __nv_bfloat16* __restrict__ x,
+                                  const Router* __restrict__ router, const float* __restrict__ bias,
+                                  std::int32_t hidden, std::int32_t experts, std::int32_t top_k,
+                                  float route_scale, std::int32_t* __restrict__ ids,
+                                  float* __restrict__ weights,
+                                  const std::int32_t* __restrict__ valid_columns,
+                                  std::int32_t lane_width, std::int32_t columns,
+                                  std::uint32_t input_bytes) {
     extern __shared__ unsigned char tile_shared[];
     auto* s_u      = reinterpret_cast<__nv_bfloat16*>(tile_shared);       // [kTileColumns][H]
     float* s_score = reinterpret_cast<float*>(tile_shared + input_bytes); // [kTileColumns][E]
@@ -520,8 +513,9 @@ __global__ void __launch_bounds__(kTileThreads) moe_sigmoid_route_tile_kernel(
         const auto load = [&](int h, float (&w)[kTileExperts]) {
 #pragma unroll
             for (int j = 0; j < kTileExperts; ++j) {
-                w[j] = e0 + j < experts ? router[static_cast<std::int64_t>(e0 + j) * hidden + h]
-                                        : 0.0F;
+                w[j] = e0 + j < experts
+                           ? router_value(router[static_cast<std::int64_t>(e0 + j) * hidden + h])
+                           : 0.0F;
             }
         };
         int h = lane;
@@ -586,12 +580,10 @@ __global__ void __launch_bounds__(kTileThreads) moe_sigmoid_route_tile_kernel(
     }
 }
 
-} // namespace
-
-void moe_sigmoid_route_launch(const Tensor& x, const Tensor& router, const Tensor& bias,
-                              std::int32_t top_k, float route_scale, Tensor& ids, Tensor& weights,
-                              const Tensor* valid_columns, const Tensor* workspace,
-                              cudaStream_t stream) {
+template <class Router>
+void launch_route(const Tensor& x, const Tensor& router, const Tensor& bias, std::int32_t top_k,
+                  float route_scale, Tensor& ids, Tensor& weights, const Tensor* valid_columns,
+                  const Tensor* workspace, cudaStream_t stream) {
     const std::int32_t hidden  = x.ne[0];
     const std::int32_t columns = x.ne[1];
     const std::int32_t experts = router.ne[1];
@@ -604,7 +596,7 @@ void moe_sigmoid_route_launch(const Tensor& x, const Tensor& router, const Tenso
         launch_maybe_dependent(
             columns <= kDependentLaunchMaxTokens, dim3(static_cast<unsigned>(columns * cluster)),
             dim3(static_cast<unsigned>(warps * 32)), shared_bytes, stream, kernel,
-            static_cast<const __nv_bfloat16*>(x.data), static_cast<const float*>(router.data),
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<const Router*>(router.data),
             static_cast<const float*>(bias.data), hidden, experts, top_k, route_scale,
             static_cast<std::int32_t*>(ids.data), static_cast<float*>(weights.data), valid,
             lane_width);
@@ -618,32 +610,30 @@ void moe_sigmoid_route_launch(const Tensor& x, const Tensor& router, const Tenso
             columns <= kDependentLaunchMaxTokens,
             dim3(static_cast<unsigned>(columns * kDecodeCluster)), dim3(kDecodeWarps * 32),
             offset + static_cast<std::size_t>(hidden) * 2, stream,
-            moe_sigmoid_route_decode_kernel<kDecodeCluster, kDecodeWarps>,
-            static_cast<const __nv_bfloat16*>(x.data), static_cast<const float*>(router.data),
+            moe_sigmoid_route_decode_kernel<kDecodeCluster, kDecodeWarps, Router>,
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<const Router*>(router.data),
             static_cast<const float*>(bias.data), hidden, experts, top_k, route_scale,
             static_cast<std::int32_t*>(ids.data), static_cast<float*>(weights.data), valid,
             lane_width, static_cast<std::uint32_t>(offset));
     } else if (workspace != nullptr && columns <= kDecodeMaxColumns &&
-               experts <= 32 * kSpreadSelect && hidden <= 32 * kSpreadLane &&
-               static_cast<std::int64_t>(columns) * hidden * 2 <= 48 * 1024) {
+               experts <= 32 * kSpreadSelect && hidden <= 32 * kSpreadLane) {
         auto* ws = static_cast<float*>(workspace->data);
-        launch_maybe_dependent(
-            true, dim3(static_cast<unsigned>((experts + kSpreadWarps - 1) / kSpreadWarps)),
-            dim3(kSpreadWarps * 32), static_cast<std::size_t>(columns) * hidden * 2, stream,
-            moe_sigmoid_route_spread_kernel, static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const float*>(router.data), static_cast<const float*>(bias.data), hidden,
-            experts, columns, ws);
+        launch_maybe_dependent(true, dim3(static_cast<unsigned>(experts)), dim3(32), 0, stream,
+                               moe_sigmoid_route_spread_kernel<Router>,
+                               static_cast<const __nv_bfloat16*>(x.data),
+                               static_cast<const Router*>(router.data),
+                               static_cast<const float*>(bias.data), hidden, experts, columns, ws);
         launch_maybe_dependent(true, dim3(static_cast<unsigned>(columns)), dim3(32), 0, stream,
                                moe_sigmoid_route_select_kernel, static_cast<const float*>(ws),
                                experts, top_k, route_scale, static_cast<std::int32_t*>(ids.data),
                                static_cast<float*>(weights.data), valid, lane_width);
     } else if (columns < kClusterMaxColumns) {
-        launch(moe_sigmoid_route_kernel<8, 16>, 8, 16);
+        launch(moe_sigmoid_route_kernel<8, 16, Router>, 8, 16);
     } else if (columns >= kTileMinColumns && experts <= kTileThreads &&
                tile_bytes <= kTileMaxSharedBytes) {
         const auto blocks = static_cast<unsigned>((columns + kTileColumns - 1) / kTileColumns);
-        moe_sigmoid_route_tile_kernel<<<blocks, kTileThreads, tile_bytes, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data), static_cast<const float*>(router.data),
+        moe_sigmoid_route_tile_kernel<Router><<<blocks, kTileThreads, tile_bytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<const Router*>(router.data),
             static_cast<const float*>(bias.data), hidden, experts, top_k, route_scale,
             static_cast<std::int32_t*>(ids.data), static_cast<float*>(weights.data), valid,
             lane_width, columns, static_cast<std::uint32_t>(tile_input_bytes(hidden)));
@@ -652,9 +642,20 @@ void moe_sigmoid_route_launch(const Tensor& x, const Tensor& router, const Tenso
         moe_sigmoid_route_wide_launch(x, router, bias, top_k, route_scale, ids, weights, valid,
                                       lane_width, stream);
     } else {
-        launch(moe_sigmoid_route_kernel<1, 8>, 1, 8);
+        launch(moe_sigmoid_route_kernel<1, 8, Router>, 1, 8);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void moe_sigmoid_route_launch(const Tensor& x, const Tensor& router, const Tensor& bias,
+                              std::int32_t top_k, float route_scale, Tensor& ids, Tensor& weights,
+                              const Tensor* valid_columns, const Tensor* workspace,
+                              cudaStream_t stream) {
+    const auto launch =
+        router.dtype == DType::BF16 ? launch_route<__nv_bfloat16> : launch_route<float>;
+    launch(x, router, bias, top_k, route_scale, ids, weights, valid_columns, workspace, stream);
 }
 
 } // namespace ninfer::ops::detail

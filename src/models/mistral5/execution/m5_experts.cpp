@@ -7,6 +7,7 @@
 #include "core/device_scope.h"
 #include "core/settled_copy.h"
 #include "ninfer/ops/moe_relu2.h"
+#include "ninfer/ops/moe_relu2_stream.h"
 #include "ops/host_moe/host_moe_mailbox.h"
 #include "ops/host_relu2/host_relu2_service.h"
 
@@ -35,11 +36,13 @@ constexpr std::int32_t kHidden  = ops::kMoeM5Nano.hidden;
 constexpr std::int32_t kInter   = ops::kMoeM5Nano.intermediate;
 // Routing-log room of a later (MTP) layer beyond one call of the widest kind: a prompt window logs
 // its chunk's call (<= prompt_tokens columns) and then one column per draft (<= 5); a decode window
-// its alignment call ((K+1) x B <= 8 columns) and the AR drafts ((K-1) x B <= 8).
-constexpr std::int32_t kExtraLayerLogTokens = 2 * ops::kMoeSlotsMaxTokens;
+// its alignment call ((K+1) x B columns, or a lookup window's) and the AR drafts ((K-1) x B <= 8).
+constexpr std::int32_t kExtraLayerLogTokens = kM5WindowMaxTokens + ops::kMoeSlotsMaxTokens;
 // Calls of a later (MTP) layer per window: one chunk or alignment call and up to 5 drafts (with
 // margin; the expert trace keeps one record per call).
 constexpr std::int64_t kExtraLayerCalls = 8;
+// Blocks of the miss split's copy: the GPU's share waits for it alone, so it takes the link whole.
+constexpr std::int32_t kPickCopyBlocks = 16;
 
 ops::Relu2SlotsLayer slots_layer(const Tensor& table) {
     return ops::Relu2SlotsLayer{.geometry = ops::kMoeM5Nano, .slot_table = table};
@@ -57,9 +60,9 @@ void require_operands(const Tensor& x, const Tensor& ids, const Tensor& weights,
     }
 }
 
-// The host executor reads the bank in place: per layer the up matrix [512*4096, 768] and the down
-// matrix [512*768, 4096], each expert a contiguous row block (the bank's plane strides must equal
-// the expert plane sizes).
+// The host executor reads the bank in place: per layer the up matrix [512*4096, 768] by rows and
+// each expert's down matrix [768, 4096] by neurons, each expert a contiguous block of every plane
+// (the bank's plane strides must equal the expert plane sizes).
 ops::host::HostRelu2Layer host_layer(const M5ExpertBank& bank) {
     const ops::Relu2SlotPool& b = bank.bank;
     if (b.up_codes.stride != ops::kMoeM5Nano.up_code_bytes() ||
@@ -67,6 +70,10 @@ ops::host::HostRelu2Layer host_layer(const M5ExpertBank& bank) {
         b.down_codes.stride != ops::kMoeM5Nano.down_code_bytes() ||
         b.down_scales.stride != ops::kMoeM5Nano.down_scale_bytes() || b.slots != kExperts) {
         throw std::invalid_argument("Mistral 5 expert bank is not a contiguous stacked bank");
+    }
+    if (b.down_layout != ops::Relu2DownLayout::NeuronMajor) {
+        throw std::invalid_argument("Mistral 5 offload experts: the host banks must hold W2 "
+                                    "neuron-major (LoadOptions::offload_experts)");
     }
     ops::host::HostRelu2Layer layer;
     layer.up_codes           = static_cast<const std::uint8_t*>(b.up_codes.base);
@@ -79,6 +86,20 @@ ops::host::HostRelu2Layer host_layer(const M5ExpertBank& bank) {
     layer.down_scales_stride = b.down_scales.stride;
     layer.experts            = kExperts;
     return layer;
+}
+
+// ExpertLayout::fill_copy: the four planes of each expert, from its neuron-major bank into its
+// slot.
+void fill_slots(void* const* dst, const void* const* src, std::int32_t experts, std::int32_t blocks,
+                cudaStream_t stream) {
+    static_assert(expert_cache::ExpertCache::kFillChunkExperts <= ops::kRelu2CopyMaxExperts);
+    std::array<ops::Relu2ExpertCopy, expert_cache::ExpertCache::kFillChunkExperts> copies;
+    for (std::int32_t i = 0; i < experts; ++i) {
+        auto& copy = copies.at(static_cast<std::size_t>(i));
+        std::copy_n(src + 4 * i, 4, copy.bank.begin());
+        std::copy_n(dst + 4 * i, 4, copy.slot.begin());
+    }
+    ops::moe_relu2_expert_copy({copies.data(), static_cast<std::size_t>(experts)}, blocks, stream);
 }
 
 const char* window_name(M5Window kind) { return kind == M5Window::Decode ? "decode" : "prompt"; }
@@ -271,7 +292,8 @@ BankPlanes bank_planes(const WeightView& view, std::uint64_t rows, std::uint64_t
 
 } // namespace
 
-M5ExpertBank m5_expert_bank(const WeightView& up, const WeightView& down) {
+M5ExpertBank m5_expert_bank(const WeightView& up, const WeightView& down,
+                            ops::Relu2DownLayout down_layout) {
     const auto& g      = ops::kMoeM5Nano;
     const auto experts = static_cast<std::uint64_t>(g.experts);
     const BankPlanes u = bank_planes(up, experts * g.intermediate, g.hidden, "up");
@@ -282,32 +304,8 @@ M5ExpertBank m5_expert_bank(const WeightView& up, const WeightView& down) {
     bank.bank.down_codes  = {d.codes, g.down_code_bytes()};
     bank.bank.down_scales = {d.scales, g.down_scale_bytes()};
     bank.bank.slots       = g.experts;
+    bank.bank.down_layout = down_layout;
     return bank;
-}
-
-std::uint64_t M5ExpertSpans::bytes() const noexcept {
-    std::uint64_t out = 0;
-    for (const ByteSpan& s : up) { out += s.bytes; }
-    for (const ByteSpan& s : down) { out += s.bytes; }
-    return out;
-}
-
-M5ExpertSpans m5_expert_spans(const WeightView& up, const WeightView& down, std::uint32_t expert) {
-    const auto& g      = ops::kMoeM5Nano;
-    const auto experts = static_cast<std::uint64_t>(g.experts);
-    if (expert >= experts) {
-        throw std::out_of_range("Mistral 5 expert spans: expert " + std::to_string(expert));
-    }
-    const BankPlanes u = bank_planes(up, experts * g.intermediate, g.hidden, "up");
-    const BankPlanes d = bank_planes(down, experts * g.hidden, g.intermediate, "down");
-    M5ExpertSpans out;
-    out.up_parent   = u.parent;
-    out.down_parent = d.parent;
-    out.up   = weight_row_block_spans(u.parent->geometry, std::uint64_t{expert} * g.intermediate,
-                                      static_cast<std::uint64_t>(g.intermediate));
-    out.down = weight_row_block_spans(d.parent->geometry, std::uint64_t{expert} * g.hidden,
-                                      static_cast<std::uint64_t>(g.hidden));
-    return out;
 }
 
 // ---- M5ResidentExperts ----------------------------------------------------------------------
@@ -358,9 +356,10 @@ M5ResidentExperts::M5ResidentExperts(const ops::Relu2ExpertGeometry& geometry,
         const ops::Relu2SlotPool& b = banks[static_cast<std::size_t>(l)].bank;
         const std::array<const ops::MoeSlotPlane*, 4> source{&b.up_codes, &b.up_scales,
                                                              &b.down_codes, &b.down_scales};
-        if (b.slots != E) {
+        if (b.slots != E || b.down_layout != ops::Relu2DownLayout::RowMajor) {
             throw std::invalid_argument("Mistral 5 resident experts: layer " + std::to_string(l) +
-                                        " is not a bank of " + std::to_string(E) + " experts");
+                                        " is not a bank of " + std::to_string(E) +
+                                        " experts by rows");
         }
         for (std::size_t q = 0; q < 4; ++q) {
             const auto width = static_cast<std::size_t>(bytes[q]);
@@ -518,7 +517,7 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
       text_layers_(options.text_layers > 0 ? options.text_layers
                                            : static_cast<std::int32_t>(banks.size())),
       log_tokens_(
-          std::max({options.prompt_tokens, ops::kMoeSlotsMaxTokens,
+          std::max({options.prompt_tokens, kM5WindowMaxTokens,
                     options.prompt_workspace_steps.empty() || options.prompt_pass_chunks <= 1
                         ? 0
                         : options.prompt_pass_columns}) +
@@ -645,6 +644,11 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
         layout.bank_stride = layout.plane_bytes;
         const auto strides = pool_strides();
         std::copy(strides.begin(), strides.end(), layout.pool_stride.begin());
+        // The banks hold W2 by neurons, the slots by rows. Five blocks have 30 KiB of the bank in
+        // flight, what fills an x8 link and no more: the small reads that share it, the exchanges
+        // and the host partials, wait behind little else.
+        layout.fill_copy   = fill_slots;
+        layout.fill_blocks = 5;
         layout.bank_base.reserve(static_cast<std::size_t>(layers_) * 4);
         for (const M5ExpertBank& bank : banks) {
             for (const ops::MoeSlotPlane* plane : {&bank.bank.up_codes, &bank.bank.up_scales,
@@ -719,8 +723,8 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
     ops::host::HostMoeMailboxConfig config;
     config.device = device;
     config.layers = layers_;
-    // Decode calls hand over <= 8 columns, prefill chunks their whole width in one call.
-    config.max_tokens   = std::max(options_.prompt_tokens, ops::kMoeSlotsMaxTokens);
+    // Decode calls hand over <= 32 columns, prefill chunks their whole width in one call.
+    config.max_tokens   = std::max(options_.prompt_tokens, kM5WindowMaxTokens);
     config.top_k        = kTopK;
     config.hidden       = kHidden;
     config.intermediate = kInter;
@@ -729,6 +733,7 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
     config.cpus_explicit    = !options_.cpus.empty();
     config.route_log_tokens = log_tokens_;
     config.gpu_stamps       = tracing;
+    config.kernel_wait      = true;
     // One record per publish: the Text layers once per window, every later (MTP) layer once per
     // call (a prompt chunk and its drafts, or an alignment and the AR drafts of a round).
     config.trace_capacity =
@@ -777,6 +782,23 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
             } else {
             }
             if (wide_columns_[1] > wide_columns_[0]) {}
+            // A pass copies the experts once for all its chunks: take the width whose pass holds
+            // the most columns, the widest of equals. Not one chunk alone in a whole pass at tp 2,
+            // where only the chunks of a pass overlap their exchanges (27.9k tokens, 2x 16 GB:
+            // 3.71 s in two chunks, 4.14 s in one).
+            const std::int32_t widest = wide_columns_[0];
+            std::int32_t held         = 0;
+            for (const auto& step : options_.prompt_workspace_steps) {
+                if (step.columns > widest) { break; }
+                const std::int32_t chunks  = pass_chunks_for(step.columns, false);
+                const std::int32_t columns = step.columns * chunks;
+                const bool alone = partitions_ == 2 && chunks == 1 && held == columns &&
+                                   columns == options_.prompt_pass_columns;
+                if (columns < held || alone) { continue; }
+                held              = columns;
+                wide_columns_[0]  = step.columns;
+                workspace_layers_ = workspace_layers_for(step.columns, chunks, false);
+            }
         }
         const auto any_pageable = [&](std::int32_t first, std::int32_t end) {
             for (std::int32_t l = std::max(first, 0); l < end; ++l) {
@@ -900,11 +922,11 @@ void M5OffloadExperts::setup_split_calibration() {
     if (options_.split.mode != ops::host::HostMoeSplit::Mode::Cost) { return; }
     // The share runs on rank 1 at tp 2 (its own link), else on this GPU. Every bank is page-locked
     // whenever the split is on, so layer 0's bank stands for all.
-    const int rank                         = split_on_peer_ ? 1 : 0;
-    std::int32_t* picks                    = rank == 1 ? peer_.picks : memory_.picks;
-    const std::array<std::byte*, 4> stage  = rank == 1 ? peer_.staging : memory_.staging;
-    const ops::Relu2SlotPool& b            = banks_.front().bank;
-    const std::array<std::int64_t, 4> unit = planar_strides();
+    const int rank                        = split_on_peer_ ? 1 : 0;
+    std::int32_t* picks                   = rank == 1 ? peer_.picks : memory_.picks;
+    const std::array<std::byte*, 4> stage = rank == 1 ? peer_.staging : memory_.staging;
+    const ops::Relu2SlotPool& b           = banks_.front().bank;
+    const ops::Relu2SlotPool scratch      = slot_pool(stage, planar_strides(), kMissSplitSlots);
     {
         const ScopedCurrentDevice on(device_ids_[static_cast<std::size_t>(rank)]);
         cudaStream_t s = nullptr;
@@ -920,12 +942,8 @@ void M5OffloadExperts::setup_split_calibration() {
             float best = std::numeric_limits<float>::max();
             for (int rep = 0; rep < 14; ++rep) {
                 CUDA_CHECK(cudaEventRecord(e0, s));
-                ops::host::stage_device_share(s, picks,
-                                              {static_cast<const std::byte*>(b.up_codes.base),
-                                               static_cast<const std::byte*>(b.up_scales.base),
-                                               static_cast<const std::byte*>(b.down_codes.base),
-                                               static_cast<const std::byte*>(b.down_scales.base)},
-                                              stage, {unit[0], unit[1], unit[2], unit[3]});
+                ops::moe_relu2_pick_copy(picks, picks + kMissSplitSlots, b, scratch,
+                                         kPickCopyBlocks, s);
                 CUDA_CHECK(cudaEventRecord(e1, s));
                 CUDA_CHECK(cudaEventSynchronize(e1));
                 float ms = 0.0F;
@@ -986,9 +1004,9 @@ void M5OffloadExperts::finish_split_calibration(cudaStream_t stream) {
 M5OffloadSplitCounters M5OffloadExperts::split_counters() const noexcept { return split_totals_; }
 
 bool M5OffloadExperts::early_reclaim_waits() const noexcept {
-    // Deterministic publication waits for the refill: with the refill overlapping the chunk and
-    // copies slowed down (NINFER_QWEN4_FILL_SM=2), the text of a 200k-token prompt still changed
-    // between runs; waiting first made it reproducible.
+    // Deterministic publication waits for the refill: while it overlaps the chunk, the residency
+    // the next windows see depends on how fast its copies run, and the text after a 200k-token
+    // prompt changes between runs.
     return cache_->publish_lag() > 0;
 }
 
@@ -1084,15 +1102,9 @@ void M5OffloadExperts::fork_device_reads(std::int32_t layer, const M5ExpertBank&
     CUDA_CHECK(cudaStreamWaitEvent(side_, fork_, 0));
     // Every byte of the picked experts crosses the link once, into VRAM scratch slots; the expert
     // kernel then reads them there (scratch table: picked id -> slot, else -1).
-    const ops::Relu2SlotPool& b = bank.bank;
-    ops::host::stage_device_share(side_, memory_.picks,
-                                  {static_cast<const std::byte*>(b.up_codes.base),
-                                   static_cast<const std::byte*>(b.up_scales.base),
-                                   static_cast<const std::byte*>(b.down_codes.base),
-                                   static_cast<const std::byte*>(b.down_scales.base)},
-                                  memory_.staging, planar_strides());
-    const ops::Relu2SlotPool pool =
-        slot_pool(memory_.staging, planar_strides(), ops::host::HostMoeSplit::kMaxReads);
+    const ops::Relu2SlotPool pool = slot_pool(memory_.staging, planar_strides(), kMissSplitSlots);
+    ops::moe_relu2_pick_copy(memory_.picks, memory_.picks + kMissSplitSlots, bank.bank, pool,
+                             kPickCopyBlocks, side_);
     ops::moe_slots_relu2(x, reads, weights, view, pool, ops::MoeSlotsOutput::Store, partial,
                          scratch, side_);
     CUDA_CHECK(cudaEventRecord(join_, side_));
@@ -1110,9 +1122,18 @@ void M5OffloadExperts::routed(std::int32_t layer, const M5ExpertBank& bank, cons
     // A Text forward begins: the later layers' routing logs restart (the offsets are fixed when a
     // round is captured, so they must follow the forward, not the window).
     if (layer == 0) { std::fill(extra_offset_.begin(), extra_offset_.end(), 0); }
-    if (T > ops::kMoeSlotsMaxTokens) { return; } // run() publishes slice by slice
+    if (T > kM5WindowMaxTokens || streams_call(layer, T)) { return; } // run() publishes
     // At tp 2 the publish reads rank 0's residency mirror of both GPUs.
     const std::int32_t* row = residency_table(layer);
+    if (T > ops::kMoeSlotsMaxTokens) {
+        // A lookup window: no miss split.
+        mailbox_->publish_table(stream, layer, T, static_cast<const __nv_bfloat16*>(x.data),
+                                static_cast<const std::int32_t*>(ids.data),
+                                static_cast<const float*>(weights.data), row, kExperts,
+                                log_offset(layer, T));
+        published_layer_ = layer;
+        return;
+    }
     // The doorbell rings before the shared expert, so the host starts while the GPU works.
     mailbox_->publish_table(
         stream, layer, T, static_cast<const __nv_bfloat16*>(x.data),
@@ -1177,12 +1198,16 @@ void M5OffloadExperts::run(std::int32_t layer, const M5ExpertBank& bank, const T
         mailbox_->accumulate(stream, layer, T, static_cast<float*>(partial.data), side);
         return;
     }
-    // Wider calls (prefill chunks): one handshake for the whole call (the host reads each
-    // missing expert once for all its columns), the resident experts in calls of <= 8 columns.
-    mailbox_->publish_table(stream, layer, T, static_cast<const __nv_bfloat16*>(x.data),
-                            static_cast<const std::int32_t*>(ids.data),
-                            static_cast<const float*>(weights.data), residency_table(layer),
-                            kExperts, log_offset(layer, T));
+    // Wider calls (lookup windows, prefill chunks): one handshake for the whole call (the host
+    // reads each missing expert once for all its columns), the resident experts in calls of <= 8
+    // columns.
+    if (published_layer_ != layer) {
+        mailbox_->publish_table(stream, layer, T, static_cast<const __nv_bfloat16*>(x.data),
+                                static_cast<const std::int32_t*>(ids.data),
+                                static_cast<const float*>(weights.data), residency_table(layer),
+                                kExperts, log_offset(layer, T));
+    }
+    published_layer_ = -1;
     for (std::int32_t begin = 0; begin < T; begin += ops::kMoeSlotsMaxTokens) {
         const std::int32_t count = std::min(ops::kMoeSlotsMaxTokens, T - begin);
         Tensor out               = partial.slice(1, begin, count);
@@ -1196,9 +1221,9 @@ void M5OffloadExperts::run(std::int32_t layer, const M5ExpertBank& bank, const T
 // A wide prefill call of a Text layer: every routed expert on the GPU, the non-resident ones
 // streamed into the lent ring (M5ExpertStream); the routing goes to the policy's log only.
 bool M5OffloadExperts::streams_call(std::int32_t layer, std::int32_t columns) const noexcept {
-    return stream_ != nullptr && columns > ops::kMoeSlotsMaxTokens &&
-           columns >= options_.stream_min_tokens && layer < text_layers_ &&
-           pageable_[static_cast<std::size_t>(layer)] == 0;
+    return stream_ != nullptr && open_ && kind_ == M5Window::Prompt &&
+           columns > ops::kMoeSlotsMaxTokens && columns >= options_.stream_min_tokens &&
+           layer < text_layers_ && pageable_[static_cast<std::size_t>(layer)] == 0;
 }
 
 void M5OffloadExperts::open_stream() {
@@ -1584,13 +1609,13 @@ std::int32_t M5OffloadExperts::workspace_layers_for(std::int32_t columns, std::i
     return 0;
 }
 
-std::int32_t M5OffloadExperts::prompt_pass_chunks(std::int32_t columns) const noexcept {
+std::int32_t M5OffloadExperts::pass_chunks_for(std::int32_t columns,
+                                               bool column_ring) const noexcept {
     // Every chunk of a pass streams every Text layer without a host share, and the layers after
     // the first are planned whole (kM5StreamAheadColumns), so one copy serves all the chunks. The
     // chunks after the first are at least kM5StreamAheadColumns wide: with a higher streaming
     // threshold one could take the slot path on lent layers.
-    if (stream_ == nullptr || options_.stream_cpu_tail || pageable_layers_ > 0 ||
-        columns <= prompt_arena_columns() || columns < kM5StreamAheadColumns ||
+    if (options_.stream_cpu_tail || pageable_layers_ > 0 || columns < kM5StreamAheadColumns ||
         options_.stream_min_tokens > kM5StreamAheadColumns) {
         return 1;
     }
@@ -1598,10 +1623,15 @@ std::int32_t M5OffloadExperts::prompt_pass_chunks(std::int32_t columns) const no
     const std::int32_t most =
         std::min(options_.prompt_pass_chunks, options_.prompt_pass_columns / columns);
     std::int32_t chunks = 1;
-    while (chunks < most && workspace_layers_for(columns, chunks + 1, ring_columns_now() > 0) > 0) {
+    while (chunks < most && workspace_layers_for(columns, chunks + 1, column_ring) > 0) {
         ++chunks;
     }
     return chunks;
+}
+
+std::int32_t M5OffloadExperts::prompt_pass_chunks(std::int32_t columns) const noexcept {
+    if (stream_ == nullptr || columns <= prompt_arena_columns()) { return 1; }
+    return pass_chunks_for(columns, ring_columns_now() > 0);
 }
 
 std::int32_t M5OffloadExperts::ring_columns_now() const noexcept {
@@ -2213,19 +2243,13 @@ void M5OffloadExperts::run_peer_share(std::int32_t layer, const Tensor& x, const
                                                                  .picks       = peer_.picks,
                                                                  .stage_table = peer_.stage_table,
                                                                  .live        = split_live_[1]});
-    const M5ExpertBank& bank    = banks_[static_cast<std::size_t>(layer)];
-    const ops::Relu2SlotPool& b = bank.bank;
-    ops::host::stage_device_share(stream, peer_.picks,
-                                  {static_cast<const std::byte*>(b.up_codes.base),
-                                   static_cast<const std::byte*>(b.up_scales.base),
-                                   static_cast<const std::byte*>(b.down_codes.base),
-                                   static_cast<const std::byte*>(b.down_scales.base)},
-                                  peer_.staging, planar_strides());
+    const ops::Relu2SlotPool pool = slot_pool(peer_.staging, planar_strides(), kMissSplitSlots);
+    ops::moe_relu2_pick_copy(peer_.picks, peer_.picks + kMissSplitSlots,
+                             banks_[static_cast<std::size_t>(layer)].bank, pool, kPickCopyBlocks,
+                             stream);
     const Tensor table(peer_.stage_table, DType::I32, {kExperts});
     const ops::Relu2SlotsLayer view = slots_layer(table);
     const Tensor reads(peer_.reads, DType::I32, {kTopK, T});
-    const ops::Relu2SlotPool pool =
-        slot_pool(peer_.staging, planar_strides(), ops::host::HostMoeSplit::kMaxReads);
     auto scope = work.scope();
     WorkspaceArena scratch(
         work.alloc_bytes(ops::moe_slots_relu2_workspace_bytes(ops::kMoeM5Nano, T)));

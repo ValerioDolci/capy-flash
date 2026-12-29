@@ -14,7 +14,6 @@
 #include <cstdlib>
 #include <optional>
 #include <stdexcept>
-#include <utility>
 
 namespace ninfer::models::mistral5::execution {
 namespace {
@@ -41,6 +40,7 @@ struct MtpRoundView {
     Tensor licensed_tokens;
     Tensor licensed_counts;
     Tensor accepted;
+    DeviceSpan acceptance;
     Tensor next_extents;
     Tensor alignment_ids;
     Tensor alignment_hidden;
@@ -95,6 +95,7 @@ MtpRoundView slice_mtp_frame(mistral5::MtpDecodeState& frame, std::int32_t batch
     out.licensed_tokens     = dense_prefix(frame.licensed_tokens, {width, b});
     out.licensed_counts     = frame.licensed_counts.slice(0, 0, b);
     out.accepted            = frame.accepted_drafts.slice(0, 0, b);
+    out.acceptance          = frame.acceptance;
     out.next_extents        = frame.next_extents.slice(0, 0, b);
     out.alignment_ids       = dense_prefix(frame.alignment_ids, {width, b});
     out.alignment_hidden    = dense_prefix(frame.alignment_hidden, {hidden, width, b});
@@ -127,6 +128,7 @@ TargetVerifyFrameView verify_view(const MtpRoundView& view, const GdnReplayRecor
         .licensed_tokens         = view.licensed_tokens,
         .licensed_counts         = view.licensed_counts,
         .accepted_drafts         = view.accepted,
+        .acceptance              = view.acceptance,
         .selected_hidden         = view.selected_hidden,
         .forced_targets          = view.forced_targets,
         .replay_records          = records,
@@ -241,10 +243,9 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                                    stream));
         // Tensor-parallel width 2: rank 1 runs the round from its own upload of the same ingress
         // record. Everything else it needs is derived from that record by the same Ops on rank 1,
-        // except the acceptance results, which only rank 0 computes and which are copied to rank
-        // 1 (accepted counts in target_verify_accept; anchors, frontiers and licensed counts
-        // below). Rank 1 never samples or accepts, so the record's sampling configs are never
-        // read there.
+        // except the acceptance results, which only rank 0 computes and target_verify_accept
+        // copies to rank 1. Rank 1 never samples or accepts, so the record's sampling configs are
+        // never read there.
         const TpExecution* tp      = state.execution.tp;
         const DeviceContext* rank1 = tp != nullptr ? &*tp->execution->dev[1] : nullptr;
         std::optional<MtpRoundView> peer;
@@ -300,25 +301,15 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
         {
             nvtx::ScopedRange draft_range(nvtx::Name::DecodeMtpDraft, nvtx::Category::Mtp,
                                           static_cast<std::uint64_t>(k) * batch_size);
-            // From here on the round interleaves cross-device copies (acceptance to rank 1,
-            // proposal logits to rank 0) with the MTP head's all-reduces.
+            // From here on the round interleaves cross-device copies (proposal logits to rank 0,
+            // drafts to rank 1) with the MTP head's all-reduces.
             std::optional<ops::PeerEvents::StagedScope> staged_draft;
             if (peer && tp->staged_draft_collectives) { staged_draft.emplace(*tp->events); }
             prepare_next_round(round, state.execution.work, max_context, drafts, stream);
             if (peer) {
-                // Rank 0's acceptance updated anchors, frontiers and licensed counts in place;
-                // rank 1 pulls them and prepares its copy of the next round from the same inputs.
-                const ops::PeerEvents& events = *tp->events;
-                CUDA_CHECK(cudaEventRecord(events.inputs_ready(0), stream));
+                // Its own copy of the next round, the MTP layer's ids included, from the same
+                // inputs.
                 const ScopedCurrentDevice scope(rank1->device);
-                CUDA_CHECK(cudaStreamWaitEvent(rank1->stream, events.inputs_ready(0), 0));
-                for (const auto& [destination, source] :
-                     {std::pair{peer->anchors, round.anchors},
-                      std::pair{peer->frontiers, round.frontiers},
-                      std::pair{peer->licensed_counts, round.licensed_counts}}) {
-                    CUDA_CHECK(::ninfer::memcpy_device_async(destination.data, source.data,
-                                                             source.bytes(), rank1->stream));
-                }
                 prepare_next_round(*peer, *tp->work, max_context, drafts, rank1->stream);
             }
 
@@ -333,8 +324,10 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                 return &logprob_views[static_cast<std::size_t>(step)];
             };
             if (peer) {
-                // Each rank runs the MTP layer on its own copy of the target hidden (the stem is
-                // replicated; the ids are copied to rank 1).
+                // Each rank runs the MTP layer on its own copy of the ids and of the target hidden
+                // (the stem is replicated).
+                const TextContext::RankTensors alignment_ids{round.alignment_ids,
+                                                             peer->alignment_ids};
                 const TextContext::RankTensors target_hidden{round.target_hidden,
                                                              peer->target_hidden};
                 const TextContext::RankTensors target_positions{round.target_positions,
@@ -344,7 +337,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                 const TextContext::RankTensors mtp_rows{round.mtp_rows, peer->mtp_rows};
                 const TextContext::RankTensors alignment_hidden{round.alignment_hidden,
                                                                 peer->alignment_hidden};
-                card.mtp_forward_decode_batch(round.alignment_ids, target_hidden, target_positions,
+                card.mtp_forward_decode_batch(alignment_ids, target_hidden, target_positions,
                                               licensed_counts, mtp_rows, envelopes.batch,
                                               alignment_hidden);
             } else {
@@ -391,7 +384,8 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                     const TextContext::RankTensors mtp_rows{round.mtp_rows, peer->mtp_rows};
                     const TextContext::RankTensors next_hidden{
                         next_hidden_batch, peer->next_hidden.view({hidden_size, 1, batch_size})};
-                    card.mtp_forward_decode_batch(previous, hidden, positions, valids, mtp_rows,
+                    card.mtp_forward_decode_batch(TextContext::RankTensors{previous, Tensor{}},
+                                                  hidden, positions, valids, mtp_rows,
                                                   envelopes.ar[step], next_hidden);
                     const TextContext::RankTensors proposal_hidden{round.next_hidden,
                                                                    peer->next_hidden};

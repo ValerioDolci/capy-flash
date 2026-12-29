@@ -58,12 +58,9 @@ std::size_t glimmer_sliding_block_attention_workspace_bytes(std::int32_t query_h
         block > launch::kMaxBlock || rows <= 0 || rows > launch::kMaxRows) {
         throw std::invalid_argument(std::string(kAttention) + "_workspace_bytes: invalid geometry");
     }
-    // Partials of every row's column groups, KV head, chunk and query row of the group:
-    // (max, sum, 128 values).
-    const std::size_t groups = std::size_t(rows) * std::size_t((block + launch::kGroupColumns - 1) /
-                                                               launch::kGroupColumns);
-    return groups * std::size_t(launch::kChunks) * std::size_t(query_heads) *
-           launch::kGroupColumns * (kHeadDim + 2) * sizeof(float);
+    // Partials of every row, KV head, chunk and query of the block: (max, sum, 128 values).
+    return std::size_t(rows) * std::size_t(launch::kChunks) * std::size_t(query_heads) *
+           std::size_t(block) * (kHeadDim + 2) * sizeof(float);
 }
 
 void glimmer_sliding_block_attention(const Tensor& qkv, std::int32_t query_heads,

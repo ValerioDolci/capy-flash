@@ -5,6 +5,7 @@
 #include "core/nvtx.h"
 #include "models/mistral5/execution/draft_shortlist.h"
 #include "models/mistral5/execution/forward/mtp.h"
+#include "models/mistral5/execution/head_screen.h"
 #include "models/mistral5/execution/tp.h"
 #include "models/mistral5/program/round_buffers.h"
 #include "models/mistral5/program/speculative/mtp_alignment.h"
@@ -432,13 +433,12 @@ void output_logits_split_rank0(const std::array<Tensor, 2>& x,
 }
 
 Tensor TextContext::head_logits(const RankTensors& x, Tensor& logits) {
-    const Weight& head0 = parameters_.text.output_head.weight;
-    return block_logits(x, logits, head0,
-                        tp2() ? &tp_->parameters->text.output_head.weight : nullptr);
+    const auto& rank = io_.head_screen->rank;
+    return block_logits(x, logits, rank[0].weight, tp2() ? &rank[1].weight : nullptr);
 }
 
-Tensor TextContext::block_logits(const RankTensors& x, Tensor& logits, const Weight& first,
-                                 const Weight* second) {
+Tensor TextContext::block_logits(const RankTensors& x, Tensor& logits, const ops::SplitBf16& first,
+                                 const ops::SplitBf16* second) {
     const std::int32_t columns = x[0].ne[1];
     const std::int32_t rows0   = first.n;
     const std::int32_t rows1   = second != nullptr ? second->n : 0;
@@ -505,6 +505,61 @@ Tensor TextContext::block_logits(const RankTensors& x, Tensor& logits, const Wei
     return f32;
 }
 
+Tensor TextContext::leading_logits(const RankTensors& x, const ops::HeadScreen& first,
+                                   const ops::HeadScreen* second, ops::HeadLeading leading,
+                                   const std::int32_t* every) {
+    const std::int32_t columns = x[0].ne[1];
+    const std::int32_t rows0   = first.weight.n;
+    const std::int32_t rows1   = second != nullptr ? second->weight.n : 0;
+    const std::int32_t rows    = rows0 + rows1;
+    Tensor f32                 = work_.alloc(DType::FP32, {rows, columns});
+    auto* const out            = static_cast<float*>(f32.data);
+    const auto score = [&](int rank, const ops::HeadScreen& block, float* to, std::int64_t stride) {
+        void* const workspace =
+            rank_work(rank)
+                .alloc_bytes(ops::head_screen_workspace_bytes(block.weight.n, columns))
+                .data;
+        ops::head_f32_screened(block, x[static_cast<std::size_t>(rank)], leading, to, stride,
+                               workspace, every, rank_stream(rank));
+        return workspace;
+    };
+    const RankScopes scopes({&work_, tp2() ? tp_->work : nullptr});
+    if (second == nullptr || !tp2()) {
+        (void)score(0, first, out, rows);
+        if (second != nullptr) { (void)score(0, *second, out + rows0, rows); }
+        return f32;
+    }
+    // Rank 1 lists its rows in pinned memory; rank 0 spreads them over its half of -inf.
+    const ops::PeerEvents& events = *tp_->events;
+    void* const exchange          = io_.head_screen->exchange;
+    const ScopedCurrentDevice restore;
+    ScopedCurrentDevice::select(rank_device(0));
+    (void)score(0, first, out, rows);
+    ops::head_screen_clear(out + rows0, rows, rows1, columns, ctx_.stream);
+    ScopedCurrentDevice::select(rank_device(1));
+    const Tensor partial        = tp_->work->alloc(DType::FP32, {rows1, columns});
+    const void* const workspace = score(1, *second, static_cast<float*>(partial.data), rows1);
+    ops::head_screen_publish(partial, workspace, exchange, rank_stream(1));
+    CUDA_CHECK(cudaEventRecord(events.inputs_ready(1), rank_stream(1)));
+    ScopedCurrentDevice::select(rank_device(0));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx_.stream, events.inputs_ready(1), 0));
+    ops::head_screen_merge(exchange, out + rows0, rows, rows1, columns, ctx_.stream);
+    CUDA_CHECK(cudaEventRecord(events.pull_done(0), ctx_.stream));
+    // Rank 1 reuses the exchange only after rank 0 has read it.
+    ScopedCurrentDevice::select(rank_device(1));
+    CUDA_CHECK(cudaStreamWaitEvent(rank_stream(1), events.pull_done(0), 0));
+    return f32;
+}
+
+Tensor TextContext::round_logits(const RankTensors& x, Tensor& logits) {
+    const HeadScreenView& head = *io_.head_screen;
+    if (x[0].ne[1] > head.columns) { return head_logits(x, logits); }
+    Tensor f32 = leading_logits(x, head.rank[0], tp2() ? &head.rank[1] : nullptr,
+                                ops::HeadLeading::Sampled, head.every);
+    ops::convert_f32_to_bf16(f32, logits, ctx_.stream);
+    return f32;
+}
+
 void TextContext::sample_logits(const Tensor& logits, const Tensor& logits_f32,
                                 const SampleRequest& sample) {
     const auto vocabulary = dimension(config_.vocab_size);
@@ -523,31 +578,31 @@ void TextContext::sample_logits(const Tensor& logits, const Tensor& logits_f32,
 void TextContext::propose(const RankTensors& hidden, Tensor& logits, Tensor& draft_tokens,
                           Tensor* draft_logprobs) {
     const std::int32_t B = hidden[0].ne[1];
-    if (const DraftShortlistHead* draft = io_.draft_shortlist) {
-        // The shortlist rows only; the proposal logits buffer holds their BF16 copy [rows, B].
-        const std::int32_t rows = draft->rows();
+    // The shortlist's rows, or the whole head's; the proposal logits buffer holds the BF16 copy
+    // [rows, B] that the log-probabilities need.
+    const DraftShortlistHead* const draft = io_.draft_shortlist;
+    const HeadScreenView& head            = *io_.head_screen;
+    const ops::HeadScreen& first          = draft != nullptr ? draft->first : head.rank[0];
+    const ops::HeadScreen* second         = tp2() ? &head.rank[1] : nullptr;
+    if (draft != nullptr) { second = draft->second_rows > 0 ? &draft->second : nullptr; }
+    const std::int32_t rows = first.weight.n + (second != nullptr ? second->weight.n : 0);
+    auto scope              = work_.scope();
+    if (draft_logprobs == nullptr) {
+        const Tensor f32 = leading_logits(hidden, first, second, ops::HeadLeading::Argmax, nullptr);
+        ops::greedy_argmax_f32(f32, nullptr, rows, draft_tokens, ctx_.stream);
+    } else {
         if (logits.dtype != DType::BF16 || !logits.is_contiguous() ||
             static_cast<std::int64_t>(logits.numel()) < static_cast<std::int64_t>(rows) * B) {
-            throw std::invalid_argument("Mistral 5 draft shortlist: proposal logits too small");
+            throw std::invalid_argument("Mistral 5 proposal: proposal logits too small");
         }
         Tensor window(logits.data, DType::BF16, {rows, B});
-        auto scope       = work_.scope();
-        const Tensor f32 = block_logits(hidden, window, draft->first,
-                                        draft->second_rows > 0 ? &draft->second : nullptr);
+        const Tensor f32 = block_logits(hidden, window, first.weight,
+                                        second != nullptr ? &second->weight : nullptr);
         ops::greedy_argmax_f32(f32, nullptr, rows, draft_tokens, ctx_.stream);
-        if (draft_logprobs != nullptr) {
-            ops::target_logprobs(window, draft_tokens, rows, *draft_logprobs, ctx_.stream);
-        }
-        ops::proposal_remap_token_ids(draft_tokens, draft->token_ids, rows, ctx_.stream);
-        return;
+        ops::target_logprobs(window, draft_tokens, rows, *draft_logprobs, ctx_.stream);
     }
-    const auto vocabulary = dimension(config_.vocab_size);
-    Tensor window         = logits.slice(1, 0, B);
-    auto scope            = work_.scope();
-    const Tensor f32      = head_logits(hidden, window);
-    ops::greedy_argmax_f32(f32, nullptr, vocabulary, draft_tokens, ctx_.stream);
-    if (draft_logprobs != nullptr) {
-        ops::target_logprobs(window, draft_tokens, vocabulary, *draft_logprobs, ctx_.stream);
+    if (draft != nullptr) {
+        ops::proposal_remap_token_ids(draft_tokens, draft->token_ids, rows, ctx_.stream);
     }
 }
 
@@ -999,7 +1054,7 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
         if (ranks == 2) { x[1] = tp_->work->alloc(DType::BF16, {H, batch}); }
         Forward<WorkspaceArena> forward(config_, rank_ops, ranks, collectives(), batch, batch);
         forward.run(rank_ids_, x);
-        const Tensor f32 = head_logits(x, logits);
+        const Tensor f32 = round_logits(x, logits);
         if (sample != nullptr) { sample_logits(logits, f32, *sample); }
     }
     reset_arenas();
@@ -1069,8 +1124,8 @@ void TextContext::target_verify_batch(const RankTensors& ids, const RankTensors&
         Forward<WorkspaceArena> forward(config_, rank_ops, ranks, collectives(), T, T);
         forward.run(flat_ids, x);
         Tensor flat_logits = logits.view({dimension(config_.vocab_size), T});
-        const Tensor f32   = head_logits(x, flat_logits);
         Tensor flat_tokens = target_tokens.view({T});
+        const Tensor f32   = round_logits(x, flat_logits);
         ops::greedy_argmax_f32(f32, nullptr, dimension(config_.vocab_size), flat_tokens,
                                ctx_.stream);
     }
@@ -1120,20 +1175,20 @@ void TextContext::mtp_forward_decode_batch(const Tensor& ids, const Tensor& hidd
                                            ops::CausalAttentionExecutionEnvelope envelope,
                                            Tensor& mtp_hidden) {
     mtp_forward_decode_batch(
-        ids, RankTensors{hidden, Tensor{}}, RankTensors{cache_positions, Tensor{}},
-        RankTensors{valid_columns, Tensor{}}, RankTensors{kv_table_rows, Tensor{}}, envelope,
-        RankTensors{mtp_hidden, Tensor{}});
+        RankTensors{ids, Tensor{}}, RankTensors{hidden, Tensor{}},
+        RankTensors{cache_positions, Tensor{}}, RankTensors{valid_columns, Tensor{}},
+        RankTensors{kv_table_rows, Tensor{}}, envelope, RankTensors{mtp_hidden, Tensor{}});
 }
 
-void TextContext::mtp_forward_decode_batch(const Tensor& ids, const RankTensors& hidden,
+void TextContext::mtp_forward_decode_batch(const RankTensors& ids, const RankTensors& hidden,
                                            const RankTensors& cache_positions,
                                            const RankTensors& valid_columns,
                                            const RankTensors& kv_table_rows,
                                            ops::CausalAttentionExecutionEnvelope envelope,
                                            const RankTensors& mtp_hidden) {
     const int ranks      = width();
-    const std::int32_t W = ids.ne[0];
-    const std::int32_t B = ids.ne[1];
+    const std::int32_t W = ids[0].ne[0];
+    const std::int32_t B = ids[0].ne[1];
     const std::int32_t T = W * B;
     const std::int32_t H = dimension(config_.hidden_size);
     std::optional<ScopedCurrentDevice> device;
@@ -1141,7 +1196,7 @@ void TextContext::mtp_forward_decode_batch(const Tensor& ids, const RankTensors&
     const RankScopes scope({&work_, tp2() ? tp_->work : nullptr});
     nvtx::ScopedRange range(nvtx::Name::MtpForward, nvtx::Category::Mtp,
                             static_cast<std::uint64_t>(T));
-    const RankTensors ids_by_rank = rank_ids(ids);
+    const RankTensors ids_by_rank = ids[1].data != nullptr ? ids : rank_ids(ids[0]);
     RankTensors flat_ids, in, out;
     std::array<std::array<Tensor, 3>, 2> operands;
     for (int rank = 0; rank < ranks; ++rank) {

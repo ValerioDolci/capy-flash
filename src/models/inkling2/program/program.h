@@ -34,6 +34,7 @@ struct ProgramFamily {
         "one request at a time; the context cache keeps one resident sequence with its prompt "
         "anchor on the device";
     static constexpr bool kContextPool = false;
+    static constexpr bool kHeadScreen  = false;
 
     using PreparedPrompt               = inkling2::PreparedPrompt;
     using Parameters                   = execution::Parameters;

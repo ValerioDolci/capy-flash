@@ -19,8 +19,9 @@
 //     the residual.
 //   proposal_states: the final norm of columns 1..K of each block, which the family's head turns
 //     into BF16 logits (the unary scores).
-//   offer_candidates, select: the 16 best rows of every rank's logits, exchanged, and the walk of
-//     the selector from the anchor (scores = unary + predecessor/successor correction).
+//   offer_candidates or candidate_slots, select: the 16 best rows of every rank's logits,
+//     exchanged, and the walk of the selector from the anchor (scores = unary +
+//     predecessor/successor correction).
 //
 // Every step but the convolutions and the norms before them runs over the columns of all blocks
 // together. No block reads another's columns.
@@ -118,12 +119,12 @@ struct DFlash2Blocks {
 // The walk over the offered candidates: the anchors and their positions (I32 [rows]), one sampling
 // configuration per row, the destination of the drafts (I32 [rows proposals], row by row). A row's
 // base position is its anchor's: draft i is drawn with the noise of the column that verifies it.
-// `leads` (no data: not asked for) is rank 0's destination of the drafts' leads, FP32 in the
-// drafts' order (candidate_selector_path).
+// `confidence` (no data: not asked for) is rank 0's destination of the drafts' confidence, two FP32
+// per draft in the drafts' order (candidate_selector_path).
 struct DFlash2Walk {
     std::int32_t rows = 1, proposals = 0;
     PerRank<Tensor> anchor, frontier, drafts;
-    Tensor leads;
+    Tensor confidence;
     PerRank<const ops::SamplingConfig*> configs{};
     ops::CandidateDraw draw = ops::CandidateDraw::Categorical;
 };
@@ -184,6 +185,9 @@ public:
     // Rank r's 16 best rows of each column of `logits` (BF16 [rank rows, columns]), whose first row
     // is the vocabulary's `first`.
     void offer_candidates(int r, const Tensor& logits, std::int32_t first);
+    // Where a family whose head finds rank r's best rows itself writes them, in place of
+    // offer_candidates: FP32 [2, 16, columns, ranks], vocab_top16_slots' pairs.
+    [[nodiscard]] Tensor candidate_slots(int r, std::int32_t columns) const;
     void select(const DFlash2Walk& walk, const PerRank<Tensor>& states);
 
     // Every layer's ring of `lane` into or from state image `image`, on every rank; waits.
@@ -222,8 +226,8 @@ private:
         Tensor ids, values;     // I32 / FP32 [16, proposals]: the merged candidates
         Tensor proposal_q;      // FP32 [16, proposals]: the selector's distribution
         // The selector's 16-byte aligned operands: I32 [rows], [rows], [proposals] and FP32
-        // [proposals].
-        Tensor anchor, base, drafts, leads;
+        // [2, proposals].
+        Tensor anchor, base, drafts, confidence;
     };
 
     DFlash2Core(const DFlash2Geometry& geometry, PerRank<DFlash2CoreRank> ranks, int width,

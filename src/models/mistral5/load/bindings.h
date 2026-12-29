@@ -32,6 +32,12 @@ public:
     [[nodiscard]] WeightId direct(std::string name, artifact::Shape shape,
                                   QType format = QType::BF16);
 
+    // The parents of a BF16 parameter stay on the devices as split planes (load/split_parents.h).
+    void split(WeightId id) { stage(id); }
+
+    // The parents of an FP32 parameter stay on the devices as BF16 if it holds every value (idem).
+    void narrow(WeightId id) { stage(id); }
+
     [[nodiscard]] const PendingWeight& at(WeightId id) const { return weights.at(id.index); }
 
     [[nodiscard]] WeightUseId use(WeightId id, std::string_view input) const;
@@ -40,11 +46,15 @@ public:
     std::vector<PendingWeight> weights;
 
 private:
+    void stage(WeightId id);
+
     std::map<std::string, WeightId, std::less<>> parameters_;
 };
 
-// `mtp`: the output head also has the MTP layer's Use (mtp/final_hidden).
-[[nodiscard]] TextWeights bind_text(Bindings& bindings, const TextConfig& config, bool mtp);
+// `mtp`: the output head also has the MTP layer's Use (mtp/final_hidden). `split_head`: the devices
+// keep it as split BF16 planes.
+[[nodiscard]] TextWeights bind_text(Bindings& bindings, const TextConfig& config, bool mtp,
+                                    bool split_head);
 [[nodiscard]] VisionWeights bind_vision(Bindings& bindings, const VisionConfig& config);
 [[nodiscard]] MtpWeights bind_mtp(Bindings& bindings, const TextConfig& config,
                                   const TextWeights& target);

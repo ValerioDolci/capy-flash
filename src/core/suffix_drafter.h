@@ -7,13 +7,23 @@
 // suffix: when the output quotes its input (edits, refactors, repeated code) the continuation is
 // usually exact, and one verify window accepts many tokens at once.
 //
+// The tables that grow, the long keys and the cursor are Basalt's (include/basalt/spec/
+// suffix_drafter.hpp, MIT License, Copyright (c) 2026 Jesús Gulfo).
+//
 // Index: every trigram of the history (prompt + accepted output) maps to its kWays most recent end
-// positions in a fixed-size open-addressing table, so memory is bounded (~20 bytes per history
-// token) and appends are O(1). A proposal checks those candidates, extends each match backwards up
-// to `max_match`, and takes the longest (most recent on ties). Matches shorter than `min_match`
-// propose nothing.
+// positions in an open-addressing table, and so does every kLongOrder-gram in a second one: a
+// common trigram's few entries fill with recent repeats, the longer key still finds an old source
+// of the text being quoted. The tables double with the history up to its nominal capacity, and a
+// reset clears the entries in use only. A proposal checks the candidates of both, extends each
+// match backwards up to `max_match`, and takes the longest (most recent on ties). Matches shorter
+// than `min_match` propose nothing.
+//
+// Output that quotes its input follows one source for hundreds of tokens, so the drafter keeps the
+// position its last proposal read from and reads on from there while the history reproduces it: no
+// search, and no jump to another occurrence of the same suffix.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -22,7 +32,8 @@ namespace ninfer::spec {
 
 class SuffixDrafter {
 public:
-    static constexpr int kWays = 4;
+    static constexpr int kWays      = 8;
+    static constexpr int kLongOrder = 8;
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32,
                            std::size_t capacity_tokens = std::size_t{1} << 19);
@@ -50,19 +61,39 @@ public:
 
 private:
     struct Slot {
-        std::uint64_t key        = 0;  // trigram hash + 1 (0 = empty)
-        std::uint32_t pos[kWays] = {}; // end positions, most recent first
-        std::uint8_t n           = 0;
+        std::uint64_t key    = 0; // the n-gram's hash (0 = empty)
+        std::uint32_t latest = 0; // its most recent end position
+        std::uint32_t older  = 0; // index + 1 into older_ (0 = seen once)
     };
 
-    Slot* find_slot(std::uint64_t key, bool insert);
+    using Older = std::array<std::uint32_t, kWays - 1>; // the positions before, most recent first
+
+    static constexpr std::size_t kFirstSlots = std::size_t{1} << 13;
+
+    struct Table {
+        std::vector<Slot> slots;
+        std::vector<std::uint32_t> used; // the slots in use, in the order they were filled
+
+        [[nodiscard]] Slot* find(std::uint64_t key, bool insert);
+    };
+
+    void reserve(std::size_t tokens); // the tables for a history of that many
+    void widen(std::size_t slots);
+    void push(Slot* s, std::size_t end);
+    void advance(std::int32_t token); // the cursor over a token that joins the history
     [[nodiscard]] std::uint64_t key_at(std::size_t end) const;
+    [[nodiscard]] std::uint64_t long_key_at(std::size_t end) const;
+    // The tokens from `next` on; past the history's end the text repeats when its period is no
+    // longer than the match.
+    int read(std::size_t next, int match, int max_k, std::int32_t* out) const;
 
     int min_match_, max_match_;
     std::vector<std::int32_t> hist_;
-    std::vector<Slot> table_;
-    std::size_t mask_ = 0;
-    int last_match_   = 0;
+    Table short_, long_;
+    std::vector<Older> older_;
+    std::size_t max_slots_ = 1;
+    int last_match_        = 0;
+    std::size_t cursor_    = 0; // the position of the next expected token (0 = none)
 };
 
 } // namespace ninfer::spec

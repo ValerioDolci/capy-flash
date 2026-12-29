@@ -3,12 +3,56 @@
 #include "artifact/reader.h"
 #include "models/mistral5/load/bindings.h"
 #include "models/mistral5/load/sharding.h"
+#include "models/mistral5/load/split_parents.h"
+#include "ops/moe_relu2/neuron_major.h"
+#include "ops/moe_relu2/neuron_major_rows.h"
 
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 namespace ninfer::models::mistral5 {
+namespace {
+
+// The routed experts' W2 banks held neuron-major: every expert's codes and scale words are
+// rearranged in their own place as the bank is read.
+void hold_down_banks_by_neuron(artifact::MaterializationPlan& plan, const artifact::Reader& reader,
+                               std::span<const loading::PendingWeight> pending,
+                               const ModelWeights& weights) {
+    using namespace ops::neuron_major;
+    std::unordered_set<std::size_t> banks;
+    const auto collect = [&](const MoeWeights& moe) {
+        for (const ExpertWeights& expert : moe.experts) {
+            for (const auto& part : pending[expert.down.index].reference.binding.parts) {
+                banks.insert(part.object.index);
+            }
+        }
+    };
+    for (const BlockWeights& block : weights.text.blocks) {
+        if (block.moe) { collect(*block.moe); }
+    }
+    if (weights.mtp) { collect(weights.mtp->moe); }
+    for (artifact::HostMappedPlacement& placement : plan.host_mapped_objects) {
+        if (!banks.contains(placement.object.index)) { continue; }
+        const WeightGeometry& g     = reader.geometry(placement.object);
+        const std::uint64_t experts = g.shape.empty() ? 0 : g.shape.front() / kOutputs;
+        if (g.format != QType::MXFP4_E2M1_G32_UE8M0 ||
+            g.shape != artifact::Shape{experts * kOutputs, kNeurons} ||
+            g.code_bytes != experts * kCodeBytes || g.scale_bytes != experts * kScaleBytes) {
+            throw artifact::ArtifactError(
+                "Mistral 5 routed experts: a down bank is not [E * 768, 4096] in mxfp4");
+        }
+        placement.rearranged = {
+            {.offset = 0, .unit_bytes = kCodeBytes, .units = experts, .apply = codes_from_rows},
+            {.offset     = g.scale_offset,
+             .unit_bytes = kScaleBytes,
+             .units      = experts,
+             .apply      = scales_from_rows}};
+    }
+}
+
+} // namespace
 
 struct LoadPlan::Impl {
     Config config;
@@ -65,8 +109,10 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     artifact::Binder binder(reader, options.tp);
     out->resources = loading::bind_resources(binder);
     loading::Bindings bindings(binder);
-    const auto& text  = out->config.text;
-    out->weights.text = loading::bind_text(bindings, text, out->config.mtp);
+    const auto& text = out->config.text;
+    // Causal scoring reads the head with the BF16 tensor-core Linear.
+    out->weights.text = loading::bind_text(bindings, text, out->config.mtp,
+                                           options.purpose == EnginePurpose::Generation);
     if (out->config.mtp) {
         out->weights.mtp = loading::bind_mtp(bindings, text, out->weights.text);
     }
@@ -79,6 +125,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->materialization.host_pinned_limit_bytes = options.host_pinned_max_bytes;
     // Resident experts: the banks are only the source of the startup copy to the GPUs.
     out->materialization.host_pageable_ranked = options.resident_experts;
+    if (expert_down_layout(options) == ops::Relu2DownLayout::NeuronMajor) {
+        hold_down_banks_by_neuron(out->materialization, reader, out->pending, out->weights);
+    }
     out->info.name = reader.directory().metadata.value("name", std::string(kTextArchitecture));
     out->info.metadata_json   = reader.directory().metadata.dump();
     out->info.provenance_json = reader.directory().provenance.dump();
@@ -92,6 +141,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     auto data    = std::move(plan.impl_);
     auto backing = artifact::materialize(*data->materialization.source,
                                          std::move(data->materialization), device, observer);
+    loading::split_staged_parents(backing, 0, device.device);
     Model::DeviceWeights bound;
     bound[0] = loading::resolve_weights(std::move(data->pending), backing);
     return std::unique_ptr<Model>(new Model(
@@ -113,8 +163,9 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, ExecutionContext& exec
                                          std::move(data->materialization), execution, observer);
     Model::DeviceWeights bound;
     for (int device = 0; device < tp; ++device) {
-        bound[static_cast<std::size_t>(device)] =
-            loading::resolve_weights(data->pending, backing, device);
+        const auto rank = static_cast<std::size_t>(device);
+        loading::split_staged_parents(backing, device, execution.dev[rank]->device);
+        bound[rank] = loading::resolve_weights(data->pending, backing, device);
     }
     return std::unique_ptr<Model>(new Model(
         std::move(data->config), data->options, std::move(data->weights), std::move(bound), tp,
