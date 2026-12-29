@@ -11666,7 +11666,7 @@ inline ssize_t detail::BodyReader::read(char *buf, size_t len) {
 inline ThreadPool::ThreadPool(size_t n, size_t max_n, size_t mqr,
                               time_t idle_timeout_sec)
     : base_thread_count_(n), max_queued_requests_(mqr),
-      idle_timeout_sec_(idle_timeout_sec), idle_thread_count_(0),
+      idle_timeout_sec_(idle_timeout_sec), idle_thread_count_(n),
       shutdown_(false) {
 #ifndef CPPHTTPLIB_NO_EXCEPTIONS
   if (max_n != 0 && max_n < n) {
@@ -11710,11 +11710,25 @@ inline bool ThreadPool::enqueue(std::function<void()> fn) {
     }
     jobs_.push_back(std::move(fn));
 
-    // Spawn a dynamic thread if no idle threads and under max
-    if (idle_thread_count_ == 0 &&
+    // capy-flash: count workers starting up as idle, and account for jobs
+    // already queued. A burst can arrive before any notified worker wakes.
+    cleanup_finished_threads();
+    if (jobs_.size() > idle_thread_count_ &&
         threads_.size() + dynamic_threads_.size() < max_thread_count_) {
-      cleanup_finished_threads();
-      dynamic_threads_.emplace_back(std::thread([this]() { worker(true); }));
+#ifndef CPPHTTPLIB_NO_EXCEPTIONS
+      try {
+#endif
+        dynamic_threads_.emplace_back([this]() { worker(true); });
+        ++idle_thread_count_;
+#ifndef CPPHTTPLIB_NO_EXCEPTIONS
+      } catch (const std::system_error &) {
+        // Existing workers can still drain the bounded queue.
+        if (threads_.empty() && dynamic_threads_.empty()) {
+          jobs_.pop_back();
+          return false;
+        }
+      }
+#endif
     }
   }
 
@@ -11769,11 +11783,11 @@ inline void ThreadPool::cleanup_finished_threads() {
 }
 
 inline void ThreadPool::worker(bool is_dynamic) {
-  for (;;) {
+  for (bool first = true;; first = false) {
     std::function<void()> fn;
     {
       std::unique_lock<std::mutex> lock(mutex_);
-      idle_thread_count_++;
+      if (!first) { ++idle_thread_count_; } // already counted at creation
 
       if (is_dynamic) {
         auto has_work =
