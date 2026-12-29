@@ -420,9 +420,15 @@ int rotation_of(const AVStream* stream) {
     if (tag != nullptr) {
         rotation = static_cast<int>(std::nearbyint(std::strtod(tag->value, nullptr)));
     }
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 30, 100)
     const AVPacketSideData* side =
         av_packet_side_data_get(stream->codecpar->coded_side_data,
                                 stream->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+#else // before FFmpeg 6.1 the demuxer's side data is in the stream
+    AVPacketSideData stored{};
+    stored.data = av_stream_get_side_data(stream, AV_PKT_DATA_DISPLAYMATRIX, &stored.size);
+    const AVPacketSideData* side = stored.data != nullptr ? &stored : nullptr;
+#endif
     if (side != nullptr && side->size >= 9 * sizeof(std::int32_t)) {
         rotation = static_cast<int>(std::nearbyint(
             -av_display_rotation_get(reinterpret_cast<const std::int32_t*>(side->data))));
