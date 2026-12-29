@@ -1,5 +1,6 @@
 #include "serve/generation_service.h"
 #include "serve/prompt_overlap.h"
+#include "serve/request_capacity.h"
 #include "serve/turn_anchors.h"
 
 #include "product/media_acquire/acquire.h"
@@ -19,61 +20,6 @@
 #include <utility>
 
 namespace ninfer::serve {
-
-struct RequestCapacity {
-    explicit RequestCapacity(std::size_t limit) : maximum(limit) {}
-
-    std::mutex mutex;
-    std::size_t active = 0;
-    const std::size_t maximum;
-    // Engine calls outside a request (token counting): they hold the Engine like a request, so
-    // an unload waits for neither and refuses both.
-    std::size_t users = 0;
-    // When a request or a use last started or ended (steady clock ns): --idle-unload-seconds.
-    std::atomic<std::int64_t> last_activity_ns{0};
-
-    void touch() noexcept {
-        last_activity_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
-                               std::memory_order_relaxed);
-    }
-};
-
-// An Engine call outside a request reservation (token counting): counted in
-// RequestCapacity::users while it runs.
-struct EngineUse {
-    explicit EngineUse(std::shared_ptr<RequestCapacity> owner) : capacity(std::move(owner)) {
-        std::lock_guard lock(capacity->mutex);
-        ++capacity->users;
-    }
-
-    ~EngineUse() {
-        std::lock_guard lock(capacity->mutex);
-        --capacity->users;
-        capacity->touch();
-    }
-
-    EngineUse(const EngineUse&)            = delete;
-    EngineUse& operator=(const EngineUse&) = delete;
-
-    std::shared_ptr<RequestCapacity> capacity;
-};
-
-struct RequestLifetime {
-    RequestLifetime(std::shared_ptr<RequestCapacity> owner,
-                    std::chrono::steady_clock::time_point begin,
-                    std::chrono::steady_clock::time_point limit)
-        : capacity(std::move(owner)), started(begin), deadline(limit) {}
-
-    ~RequestLifetime() {
-        std::lock_guard lock(capacity->mutex);
-        --capacity->active;
-        capacity->touch();
-    }
-
-    std::shared_ptr<RequestCapacity> capacity;
-    std::chrono::steady_clock::time_point started;
-    std::chrono::steady_clock::time_point deadline;
-};
 
 namespace {
 // The grammar vendor prefixes its errors with a timestamp and the server's source path
@@ -661,7 +607,7 @@ EngineTransition GenerationService::unload(std::string_view reason) {
             return EngineTransition{.result = EngineTransition::Result::Already};
         }
         std::lock_guard capacity(request_capacity_->mutex);
-        const std::size_t holding = request_capacity_->active + request_capacity_->users;
+        const std::size_t holding = request_capacity_->requests + request_capacity_->token_counts;
         if (holding != 0) {
             return EngineTransition{.result = EngineTransition::Result::Busy,
                                     .message =
@@ -815,27 +761,19 @@ void GenerationService::run_idle_unload() {
 
 std::shared_ptr<RequestLifetime>
 GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy) const {
-    const auto started = Clock::now();
-    {
-        std::lock_guard lock(request_capacity_->mutex);
-        if (request_capacity_->active >= request_capacity_->maximum) {
-            throw_request_error(ninfer::RequestError(RequestErrorKind::Overloaded,
-                                                     "inference request queue is full"));
-        }
-        ++request_capacity_->active;
-        request_capacity_->touch();
+    const auto started  = Clock::now();
+    const auto timeout  = std::chrono::milliseconds(options_.pending_timeout_ms);
+    const auto deadline = deadline_policy == DeadlinePolicy::UnboundedStartup
+                              ? Clock::time_point::max()
+                              : started + timeout;
+    auto lifetime       = std::make_shared<RequestLifetime>(request_capacity_, started, deadline);
+    if (deadline_policy == DeadlinePolicy::ClientPendingTimeout &&
+        engine_state() != EngineState::Loaded) {
+        // The reservation keeps the Engine loaded. Loading time is outside the pending timeout.
+        ensure_loaded("request");
+        lifetime->deadline = Clock::now() + timeout;
     }
-    try {
-        const Clock::time_point deadline =
-            deadline_policy == DeadlinePolicy::UnboundedStartup
-                ? Clock::time_point::max()
-                : started + std::chrono::milliseconds(options_.pending_timeout_ms);
-        return std::make_shared<RequestLifetime>(request_capacity_, started, deadline);
-    } catch (...) {
-        std::lock_guard lock(request_capacity_->mutex);
-        --request_capacity_->active;
-        throw;
-    }
+    return lifetime;
 }
 
 PreparedRequest GenerationService::prepare(const GenerationRequest& request,
@@ -872,18 +810,9 @@ PreparedRequest GenerationService::prepare_impl(
     prepared.reasoning_effort       = semantics.reasoning_effort;
     prepared.reasoning_effort_level = semantics.reasoning_effort_level;
     prepared.preserve_thinking      = semantics.preserve_thinking;
-    prepared.lifetime               = acquire_request_lifetime(deadline_policy);
-    if (deadline_policy == DeadlinePolicy::ClientPendingTimeout &&
-        engine_state() != EngineState::Loaded) {
-        // An unloaded Engine is loaded for this request; the load does not count against the
-        // request's pending timeout.
-        ensure_loaded("request");
-        prepared.lifetime->deadline =
-            std::max(prepared.lifetime->deadline,
-                     Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms));
-    }
 
     try {
+        prepared.lifetime              = acquire_request_lifetime(deadline_policy);
         const auto acquisition_started = Clock::now();
         std::size_t remaining_media_bytes =
             std::min(options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes);
@@ -961,7 +890,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& original,
     const GenerationRequest without_media =
         omit_media ? media_as_text(original) : GenerationRequest{};
     const GenerationRequest& request = omit_media ? without_media : original;
-    const EngineUse use(request_capacity_);
+    const EngineUse use(request_capacity_, EngineUse::Kind::TokenCount);
     ensure_loaded("token count");
     const Clock::time_point deadline =
         Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
