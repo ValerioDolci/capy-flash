@@ -106,6 +106,9 @@ int rate_and_history_tests() {
                           near(history.at("gpus").at(0).at("power_watts").at(1), 120.0),
                       "history keeps each GPU's power");
 
+    const auto snapshot = live.server_metrics();
+    failures += check(snapshot.gpus.size() == 1 && snapshot.gpus.front().power_watts == 120.0,
+                      "metrics reuse the sampler's GPU reading");
     const Json& one = out.at("now").at("rates").at("1s");
     failures += check(near(one.at("seconds"), 1.0), "the 1 s window spans four ticks");
     failures += check(near(one.at("prefill_tokens_per_second"), 400.0), "live prefill rate");
@@ -303,6 +306,75 @@ int request_tests() {
     failures += check(out.at("finished").at(0).at("finish") == "rejected", "rejections are listed");
     failures += check(out.at("now").at("requests").at("rejected").at("invalid_parameter") == 1,
                       "rejections count by code");
+    rejected.error.code = "queue_full";
+    live.request_rejected(rejected);
+    const auto metrics = live.server_metrics();
+    failures += check(metrics.completed == 1 && metrics.failed == 1 && metrics.rejected == 2,
+                      "metrics aggregate outcomes across error codes");
+    return failures;
+}
+
+int prometheus_tests() {
+    int failures = 0;
+    EngineMetrics engine;
+    ServerMetrics server;
+    const auto empty = render_prometheus(engine, server);
+    failures += check(empty.find("capy_flash_engine_loaded 0\n") != std::string::npos &&
+                          empty.find("capy_flash_decode_tokens_total 0\n") != std::string::npos &&
+                          empty.find("capy_flash_gpu_") == std::string::npos &&
+                          empty.find("_experts_total") == std::string::npos &&
+                          empty.find("kv_cache_usage_ratio") == std::string::npos,
+                      "unavailable gauges and unsupported experts must be absent");
+
+    ninfer::RuntimeStats stats;
+    stats.computed_prefill_tokens         = 20;
+    stats.committed_decode_tokens         = 7;
+    stats.reused_prompt_tokens            = 30;
+    stats.expert_cache.present            = true;
+    stats.expert_cache.decode_cpu_experts = 5;
+    stats.expert_cache.decode_gpu_experts = 3;
+    engine.counters.add(stats);
+    stats.committed_decode_tokens = 1;
+    engine.counters.add(stats);
+    engine.loaded    = true;
+    engine.running   = 2;
+    engine.waiting   = 4;
+    engine.kv_usage  = 0.125;
+    server.completed = 7;
+    server.failed    = 2;
+    server.rejected  = 3;
+    server.gpus.resize(2);
+    server.gpus[0].device              = 3;
+    server.gpus[0].utilization_percent = 0;
+    server.gpus[0].memory_used_bytes   = 12ULL << 30;
+    server.gpus[1].device              = 1;
+    server.gpus[1].utilization_percent = 75;
+    server.gpus[1].power_watts         = 41.5;
+    server.gpus[1].temperature_celsius = 45;
+
+    const auto text = render_prometheus(engine, server);
+    for (const std::string sample :
+         {"engine_loaded 1", "requests_running 2", "requests_waiting 4",
+          "kv_cache_usage_ratio 0.125", "requests_completed_total 7", "requests_failed_total 2",
+          "requests_rejected_total 3", "prefill_tokens_total 40", "decode_tokens_total 8",
+          "prefix_cache_hit_tokens_total 60", "decode_cpu_experts_total 10",
+          "decode_gpu_experts_total 6", "gpu_utilization_ratio{device=\"3\"} 0",
+          "gpu_utilization_ratio{device=\"1\"} 0.75",
+          "gpu_memory_used_bytes{device=\"3\"} 12884901888", "gpu_power_watts{device=\"1\"} 41.5",
+          "gpu_temperature_celsius{device=\"1\"} 45"}) {
+        const auto name   = "capy_flash_" + sample.substr(0, sample.find_first_of(" {"));
+        const auto type   = name.ends_with("_total") ? " counter\n" : " gauge\n";
+        const auto help   = text.find("# HELP " + name + " ");
+        const auto header = text.find("# TYPE " + name + type);
+        const auto value  = text.find("\ncapy_flash_" + sample + "\n");
+        failures += check(help < header && header < value && value != std::string::npos &&
+                              text.rfind("# TYPE " + name + " ") == header &&
+                              text.rfind("# HELP " + name + " ") == help,
+                          sample.c_str());
+    }
+    failures += check(text.ends_with('\n') &&
+                          text.find("gpu_power_watts{device=\"3\"}") == std::string::npos,
+                      "omit missing device samples and terminate the last line");
     return failures;
 }
 
@@ -354,6 +426,7 @@ int main() {
     failures += position_tests();
     failures += host_tests();
     failures += request_tests();
+    failures += prometheus_tests();
     failures += skipped_reading_tests();
     failures += throwing_sample_tests();
     if (failures != 0) {

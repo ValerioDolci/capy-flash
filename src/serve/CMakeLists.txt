@@ -24,6 +24,7 @@ add_library(ninfer_serve STATIC
   host_telemetry.cpp
   request_log.cpp
   live_stats.cpp
+  prometheus.cpp
   http_server.cpp
   openai_responses_http.cpp
   serve_options.cpp

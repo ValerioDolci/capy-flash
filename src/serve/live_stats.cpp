@@ -112,6 +112,16 @@ void LiveStats::stop() {
     thread_.join();
 }
 
+ServerMetrics LiveStats::server_metrics() const {
+    std::lock_guard lock(mutex_);
+    ServerMetrics metrics;
+    metrics.completed = requests_done_;
+    for (const auto& [_, count] : failures_) { metrics.failed += count; }
+    for (const auto& [_, count] : rejections_) { metrics.rejected += count; }
+    if (gpu_samples_) { metrics.gpus = *gpu_samples_; }
+    return metrics;
+}
+
 void LiveStats::run() {
     SteadyClock::time_point next = SteadyClock::now();
     for (;;) {

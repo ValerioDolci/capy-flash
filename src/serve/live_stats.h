@@ -7,6 +7,7 @@
 
 #include "ninfer/types.h"
 #include "serve/generation_service.h"
+#include "serve/metrics.h"
 #include "serve/gpu_telemetry.h"
 #include "serve/host_telemetry.h"
 #include "serve/request_events.h"
@@ -88,6 +89,7 @@ public:
     // `gpus` and `host` are sampled once a second from the sampler thread.
     void configure(LiveServerInfo info, std::function<std::optional<LiveEngineReading>()> read,
                    LiveGpuSource gpus = {}, std::function<HostTelemetrySample()> host = {});
+    [[nodiscard]] ServerMetrics server_metrics() const;
     void start();
     void stop();
 
