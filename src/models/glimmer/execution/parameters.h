@@ -5,15 +5,12 @@
 #include "core/weight_view.h"
 #include "models/glimmer/execution/vision.h"
 #include "models/glimmer/model.h"
+#include "models/lora/parameters.h"
 #include "ninfer/ops/weight_input.h"
 
 #include <cstdint>
 #include <optional>
 #include <vector>
-
-namespace ninfer::models::glimmer::loading {
-struct Lora;
-} // namespace ninfer::models::glimmer::loading
 
 namespace ninfer::models::glimmer::execution {
 
@@ -24,13 +21,7 @@ namespace ninfer::models::glimmer::execution {
 // heads for the released model, half of the FFN width and half of the padded output head.
 using LinearParameters = ops::SingleProjectionWeight;
 
-// A LoRA adapter of one Linear operand (load/lora.h): y += b (a x), a [R, K] and b [N, R] BF16.
-// Absent (a.weight.n == 0) without an adapter for it.
-struct LoraParameters {
-    LinearParameters a, b;
-
-    [[nodiscard]] bool present() const noexcept { return a.weight.n != 0; }
-};
+using lora::LoraParameters;
 
 struct LayerLora {
     LoraParameters attention_input, attention_output, ffn_input, ffn_down;
@@ -77,7 +68,7 @@ public:
     explicit Parameters(const Model& source) : Parameters(source, 0) {}
 
     // Uploads this rank's part of `lora`, when given.
-    Parameters(const Model& source, int device, const loading::Lora* lora = nullptr);
+    Parameters(const Model& source, int device, const lora::Lora* lora = nullptr);
     Parameters(const Parameters&)            = delete;
     Parameters& operator=(const Parameters&) = delete;
     Parameters(Parameters&&)                 = delete;
@@ -90,7 +81,7 @@ public:
     std::optional<VisionHostWeights> vision;
 
 private:
-    void upload_lora(const loading::Lora& lora);
+    void upload_lora(const lora::Lora& lora);
 
     DeviceBuffer inv_freq_;
     DeviceBuffer lora_;
