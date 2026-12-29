@@ -65,7 +65,7 @@ struct ServeOptions {
     std::uint32_t rope_original_max_position = 262144;
     SpeculativeOptions speculative;
     LoopContrastOptions loop_contrast; // --loopcd (Inkling 2)
-    LoraOptions lora;                  // --lora, --lora-scale (Muse Glimmer 1.5)
+    LoraOptions lora;                  // --lora, --lora-scale (Muse Glimmer 1.5, Qwen4 35B-A3B)
     ContextCacheOptions context_cache;
     bool enable_vision = false;
     std::optional<int> vision_device;                      // CUDA device of the Vision tower

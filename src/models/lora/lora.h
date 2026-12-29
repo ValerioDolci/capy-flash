@@ -14,8 +14,9 @@
 
 namespace ninfer::models::lora {
 
-// A LoRA adapter on the host, sharded for the ranks (docs/maintainer/glimmer-lora.md). B holds
-// S * scaling, multiplied in once by load_lora(); execution applies y += B (A x) and no factor.
+// A LoRA adapter on the host, sharded for the ranks (docs/maintainer/glimmer-lora.md,
+// qwen4-lora.md). B holds S * scaling, multiplied in once by load_lora(); execution applies
+// y += B (A x) and no factor.
 struct LoraMatrix {
     std::uint32_t rows = 0, columns = 0;
     std::vector<std::uint16_t> values; // BF16, row-major
@@ -30,7 +31,7 @@ struct LoraGroup {
     [[nodiscard]] bool present() const noexcept { return a.rows != 0; }
 };
 
-// One layer's operands, in the order of Spec::operands.
+// One layer's operands, in the order of Spec::layers.
 using LoraLayer = std::vector<LoraGroup>;
 
 struct Lora {
@@ -53,11 +54,24 @@ struct Leaf {
     std::uint64_t n, k; // the base projection [n, k]
 };
 
+// Consecutive rows of an operand: the rows `rows` of B of leaf `leaf`, which are the base parameter
+// `name` of the layer and take its shard.
+struct Part {
+    std::size_t leaf = 0;
+    std::string_view name;
+    std::vector<artifact::SliceRange> rows;
+};
+
+// One Linear operand of a layer: the sites that share its input and, in the row order of the rank's
+// parent, its rows. Without parts every leaf is one base parameter, whole, in the order of leaves.
+struct Operand {
+    std::vector<Leaf> leaves;
+    std::vector<Part> parts = {};
+};
+
 // What a model family gives the loader.
 struct Spec {
-    std::uint32_t layers = 0;
-    // The sites of each operand of a layer, in the row order of the rank's parent.
-    std::vector<std::vector<Leaf>> operands;
+    std::vector<std::vector<Operand>> layers;
     // Checks the members of the file's text config besides kind, format_version and sites.
     std::function<void(const artifact::Json& config)> check_config;
     // The family's logical_shard() for the ranks of load_lora().

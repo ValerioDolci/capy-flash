@@ -25,6 +25,10 @@ Rows = all positions; hidden.L<i> = wide residual [T, hc_count*hidden] after dec
   ref_dump.py --checkpoint DIR --impl fp64 --tokens toks.txt --out ref64.tfdump [--mtp] [--layers all|none|0,3]
   ref_dump.py --checkpoint DIR --impl hf --text-file pg19_4096.txt --max-tokens 64 --out hf.tfdump --device cpu
 
+--lora PEFT_DIR (fp64 and hf) applies a PEFT adapter to the main decoder layers, read from its own files: fp64 adds
+scaling * B A to the weights in FP64, hf adds B (A x) to each module's output with scaling * B and A in BF16. MTP
+runs without it.
+
 Requires NumPy and safetensors; --impl hf also PyTorch and transformers with `qwen4_exp`; --impl official
 transformers with the Qwen4 classes (huggingface/transformers e5f7ee36 or later); --text-file also tokenizers
 (versions in tools/README.md).
@@ -35,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 import time
 from collections import OrderedDict
@@ -86,6 +91,60 @@ def read_tokens(args, root):
     if args.max_tokens:
         ids = ids[: args.max_tokens]
     return ids.astype(np.int64)
+
+
+class Lora:
+    """A PEFT adapter: {"layers.0.self_attn.q_proj": (A [r, K], B [N, r], scaling)}, the factors as trained."""
+
+    NAME = re.compile(r"base_model\.model\.model\.(?:language_model\.)?(layers\.\d+\.[\w.]+)\.lora_([AB])\.weight")
+
+    def __init__(self, path):
+        from safetensors.torch import load_file
+
+        cfg = json.loads((Path(path) / "adapter_config.json").read_text())
+        factors = {}
+        for name, tensor in load_file(str(Path(path) / "adapter_model.safetensors")).items():
+            match = self.NAME.fullmatch(name)
+            if match is None:
+                raise SystemExit(f"--lora: unexpected tensor {name}")
+            factors.setdefault(match[1], {})[match[2]] = tensor
+        self.sites = {}
+        for module, ab in factors.items():
+            # PEFT: the first pattern that matches the end of the module's path, at a dot.
+            patterns = (cfg.get("alpha_pattern") or {}).items()
+            alpha = next((v for k, v in patterns if re.fullmatch(rf"(?:.*\.)?(?:{k})", module)), cfg["lora_alpha"])
+            r = ab["A"].shape[0]
+            self.sites[module] = (ab["A"], ab["B"], alpha / (math.sqrt(r) if cfg.get("use_rslora") else r))
+        self.used = set()
+
+    def merge(self, name, weight):
+        """The FP64 weight ``name`` with the adapter's product added."""
+        module = name.removesuffix(".weight")
+        if module not in self.sites:
+            return weight
+        a, b, scaling = self.sites[module]
+        self.used.add(module)
+        return weight + scaling * (b.double().numpy() @ a.double().numpy())
+
+    def hook(self, layer, index, device):
+        """Adds the adapter's BF16 products to the outputs of a transformers decoder layer's modules."""
+        import torch
+
+        prefix = f"layers.{index}."
+        for module, (a, b, scaling) in self.sites.items():
+            if module.startswith(prefix):
+                a = a.to(device, torch.bfloat16)
+                b = (b.to(device, torch.float32) * scaling).to(torch.bfloat16)
+                layer.get_submodule(module.removeprefix(prefix)).register_forward_hook(
+                    lambda m, i, o, a=a, b=b: (
+                        o + torch.nn.functional.linear(torch.nn.functional.linear(i[0], a.contiguous()), b.contiguous())
+                    )
+                )
+                self.used.add(module)
+
+    def finish(self):
+        if self.used != self.sites.keys():
+            raise SystemExit(f"--lora: not applied: {sorted(self.sites.keys() - self.used)[:8]}")
 
 
 def want_layer(spec, i):
@@ -249,8 +308,8 @@ class LazyHead:
 class LazyWeights:
     """Oracle names (``layers.N.*``, ``embed_tokens.weight``, ``mtp.*``) -> FP64 arrays, one layer group resident."""
 
-    def __init__(self, store: Store, expert_cache=96):
-        self.store, self.expert_cache = store, expert_cache
+    def __init__(self, store: Store, expert_cache=96, lora=None):
+        self.store, self.expert_cache, self.lora = store, expert_cache, lora
         self.group, self.cache = None, {}
 
     def _src(self, name):
@@ -283,6 +342,8 @@ class LazyWeights:
             v = LazyHead(self.store, src)
         else:
             v = self.store.f64(src)
+            if self.lora is not None:
+                v = self.lora.merge(name, v)
         self.cache[key] = v
         return v
 
@@ -299,7 +360,8 @@ def run_fp64(root, ids, args):
 
     cfg = ref.TextConfig.from_hf(text_config_json(root))
     store = Store(root)
-    W = LazyWeights(store, args.expert_cache)
+    lora = Lora(args.lora) if args.lora else None
+    W = LazyWeights(store, args.expert_cache, lora)
     toks = [int(t) for t in ids]
     T = len(toks)
     dump = tfdump.Dump(ids)
@@ -319,6 +381,8 @@ def run_fp64(root, ids, args):
             f"peakRSS {rss_gib():.1f} GiB anon {anon():.1f} GiB",
             flush=True,
         )
+    if lora is not None:
+        lora.finish()
     final = ref.hyper_connection_mix(cfg, W, "hyper_connection_mixer", x, combine=False)
     logits = final @ W["lm_head.weight"].T
     if args.layers != "none":
@@ -349,6 +413,7 @@ def run_hf(root, ids, args):
     text._attn_implementation = "sdpa"
     device = torch.device(args.device)
     ckpt = fr.Checkpoint(root)
+    lora = Lora(args.lora) if args.lora else None
     dump = tfdump.Dump(ids)
     with torch.no_grad():
         idt = torch.tensor(ids, dtype=torch.long)[None].to(device)
@@ -363,6 +428,8 @@ def run_hf(root, ids, args):
         for idx in range(min(text.num_hidden_layers, args.max_layers or 10**9)):
             t0 = time.time()
             layer = fr.materialize_layer(config, idx, ckpt, device)
+            if lora is not None:
+                lora.hook(layer, idx, device)
             t1 = time.time()
             stream = layer(
                 stream,
@@ -380,6 +447,8 @@ def run_hf(root, ids, args):
                 flush=True,
             )
             del layer
+        if lora is not None:
+            lora.finish()
         with torch.device("meta"):
             mixer = fr.Qwen4ExpTextGatedResidual(text, use_combine=False)
         mixer.to_empty(device=device)
@@ -472,6 +541,7 @@ def main():
     p.add_argument("--out", required=True, help="output dir (tfdump) or .safetensors")
     p.add_argument("--layers", default="all", help="all | none | comma list of layer indices to dump")
     p.add_argument("--mtp", action="store_true", help="also the MTP head, teacher-forced")
+    p.add_argument("--lora", help="fp64 and hf: a PEFT adapter directory applied to the main decoder layers")
     p.add_argument("--no-logits", action="store_true", help="keep only token_logprobs (long sequences)")
     p.add_argument("--device", default="cpu", help="hf only: cpu or cuda:N")
     p.add_argument("--threads", type=int, default=0, help="hf and official: torch CPU threads")
@@ -487,6 +557,8 @@ def main():
     )
     p.add_argument("--dense-qsa", action="store_true", help="fp64 only: dense causal attention (no indexer)")
     args = p.parse_args()
+    if args.lora and args.impl == "official":
+        p.error("--lora needs --impl fp64 or hf")
     root = Path(args.checkpoint)
     ids = read_tokens(args, root)
     t0 = time.time()
@@ -508,6 +580,7 @@ def main():
         {
             "producer": f"tools/ref_q4/ref_dump.py --impl {args.impl}",
             "checkpoint": root.name,
+            "lora": Path(args.lora).name if args.lora else None,
             "impl": args.impl,
             "device": args.device if args.impl == "hf" else "cpu",
             "n_tokens": int(T),

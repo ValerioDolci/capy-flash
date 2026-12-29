@@ -38,6 +38,14 @@ void residual_add_f32(const Tensor* x, const Tensor& y, Tensor& sum, cudaStream_
     detail::residual_add_f32_launch(x, y, sum, stream);
 }
 
+void residual_accumulate_f32(const Tensor& y, Tensor& sum, cudaStream_t stream) {
+    constexpr const char* op = "residual_accumulate_f32";
+    require_like(y, DType::BF16, y, op, "y");
+    require_like(sum, DType::FP32, y, op, "sum");
+    require(!detail::overlaps(sum, y), op, "sum must not overlap y");
+    detail::residual_accumulate_f32_launch(y, sum, stream);
+}
+
 void residual_add_round_bf16(const Tensor& sum, const Tensor& z, Tensor& out, cudaStream_t stream) {
     constexpr const char* op = "residual_add_round_bf16";
     require_like(z, DType::BF16, z, op, "z");

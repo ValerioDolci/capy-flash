@@ -388,6 +388,14 @@ private:
         linear(r, x, p, out, s(r));
     }
 
+    // out += b (a x) of rank r's adapter `p` over the columns of `x`, by slices of
+    // kLoraSliceColumns; nothing when p is null or absent. `out` is BF16, or an FP32 partial, which
+    // takes the BF16 correction in FP32.
+    void lora_add(int r, const Tensor& x, const LoraParameters* p, Tensor& out);
+
+    // Bounds the workspace of a wide prompt chunk's correction (docs/maintainer/qwen4-lora.md).
+    static constexpr std::int32_t kLoraSliceColumns = 1024;
+
     // Copy of rows [row0, row0+rows) into `destination` [rows, T] (always a copy).
     void copy_rows(const Tensor& source, std::int32_t row0, std::int32_t rows,
                    const Tensor& destination, cudaStream_t stream);
@@ -411,8 +419,8 @@ private:
     static constexpr std::int32_t kBranchMaxColumns = 16;
 
     // Whether a branch of these Linears can fork: a tp 2 decode window of at most
-    // kBranchMaxColumns columns, and no Linear takes scratch (the main stream reuses the arena
-    // while the branch runs).
+    // kBranchMaxColumns columns, no Linear takes scratch (the main stream reuses the arena while
+    // the branch runs), and no LoRA adapter, whose products do.
     [[nodiscard]] bool can_branch(std::initializer_list<const LinearParameters*> linears) const;
 
     // Rank r's side stream, ordered after the work issued so far on its main stream.
@@ -446,18 +454,20 @@ private:
     // A block's closing row-parallel projection (mixer output or dense FFN down): at one device a
     // Linear; at tp 2 each rank contracts its head block through its column shard and one BF16
     // all-reduce leaves the identical sum on both. `site` labels the exchange for
-    // Qwen4Taps::capture_exchange (0 = mixer output, 1 = dense FFN down).
+    // Qwen4Taps::capture_exchange (0 = mixer output, 1 = dense FFN down). Each rank's `lora` (null:
+    // none) corrects its partial before the exchange.
     // tp 2 prompt chunk: after the mixer all-reduce of `layer` (Qwen4RoutedExperts).
     void mixer_exchanged(std::int32_t layer);
     void output_projection(const RankTensors& x, std::array<const LinearParameters*, 2> p,
                            RankTensors& y, const RankTensors& staging, std::int32_t layer = -1,
-                           int site = 0);
+                           int site = 0, std::array<const LoraParameters*, 2> lora = {});
 
     // The closing projection of a block: without hyper-connections added into the residual x (one
     // device: linear_add; tp 2: row-parallel with the residual folded into its all-reduce), with
-    // them the block output y (output_projection).
+    // them the block output y (output_projection), the only form that takes `lora`.
     void close(const RankTensors& in, std::array<const LinearParameters*, 2> p, RankTensors& out,
-               const RankTensors& staging, std::int32_t layer, int site);
+               const RankTensors& staging, std::int32_t layer, int site,
+               std::array<const LoraParameters*, 2> lora = {});
 
     // The taps of the exchanges, when a teacher-forcing dump asks for them (tp 2 prefill).
     [[nodiscard]] Qwen4Taps* exchange_taps() const;

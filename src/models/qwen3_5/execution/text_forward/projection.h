@@ -65,10 +65,11 @@ void TextForward<Arena>::mixer_exchanged(std::int32_t layer) {
 template <class Arena>
 void TextForward<Arena>::output_projection(const RankTensors& x,
                                            std::array<const LinearParameters*, 2> p, RankTensors& y,
-                                           const RankTensors& staging, std::int32_t layer,
-                                           int site) {
+                                           const RankTensors& staging, std::int32_t layer, int site,
+                                           std::array<const LoraParameters*, 2> lora) {
     if (width_ == 1) {
         linear(0, x[0], *p[0], y[0]);
+        lora_add(0, x[0], lora[0], y[0]);
         return;
     }
     // The mixer output exchange carries the ranks' FP32 partials (an FP16 payload in prompt
@@ -106,6 +107,7 @@ void TextForward<Arena>::output_projection(const RankTensors& x,
                         auto slice_scope = scopes();
                         Tensor out       = part[at(r)].slice(1, first, n);
                         linear(r, x[at(r)].slice(1, first, n), *p[at(r)], out);
+                        lora_add(r, x[at(r)].slice(1, first, n), lora[at(r)], out);
                         sliced->columns_ready(r, first, n);
                     }
                 });
@@ -125,7 +127,10 @@ void TextForward<Arena>::output_projection(const RankTensors& x,
                 return;
             }
         }
-        each([&](int r) { linear(r, x[at(r)], *p[at(r)], part[at(r)]); });
+        each([&](int r) {
+            linear(r, x[at(r)], *p[at(r)], part[at(r)]);
+            lora_add(r, x[at(r)], lora[at(r)], part[at(r)]);
+        });
         if constexpr (kExecute) {
             (void)staging;
             if (Qwen4Taps* taps = exchange_taps()) { // FP32 partials of the mixer
@@ -152,10 +157,17 @@ void TextForward<Arena>::output_projection(const RankTensors& x,
         return;
     }
     if constexpr (kExecute) {
-        if (Qwen4Taps* taps = exchange_taps()) {
-            // linear_row_parallel unrolled: each rank's partial, the tap, the BF16 all-reduce.
-            each([&](int r) { linear(r, x[at(r)], *p[at(r)], y[at(r)]); });
-            taps->capture_exchange(layer, site, y[0], y[1], c(0).first_position, s(0), s(1));
+        Qwen4Taps* taps = exchange_taps();
+        if (taps != nullptr || (lora[0] != nullptr && lora[0]->present())) {
+            // linear_row_parallel unrolled: each rank's partial with its adapter, the tap, the BF16
+            // all-reduce.
+            each([&](int r) {
+                linear(r, x[at(r)], *p[at(r)], y[at(r)]);
+                lora_add(r, x[at(r)], lora[at(r)], y[at(r)]);
+            });
+            if (taps != nullptr) {
+                taps->capture_exchange(layer, site, y[0], y[1], c(0).first_position, s(0), s(1));
+            }
             ops::allreduce_sum(y, staging, *tp_.execution, *tp_.events);
             return;
         }
@@ -167,6 +179,7 @@ void TextForward<Arena>::output_projection(const RankTensors& x,
             reserve(ops::linear_workspace_capacity_bytes(rp.weight.qtype, rp.weight.n, rp.weight.k,
                                                          rp.policy, first_, last_),
                     r);
+            lora_add(r, x[at(r)], lora[at(r)], y[at(r)]);
         }
     }
 }
@@ -174,9 +187,9 @@ void TextForward<Arena>::output_projection(const RankTensors& x,
 template <class Arena>
 void TextForward<Arena>::close(const RankTensors& in, std::array<const LinearParameters*, 2> p,
                                RankTensors& out, const RankTensors& staging, std::int32_t layer,
-                               int site) {
+                               int site, std::array<const LoraParameters*, 2> lora) {
     if (has_hc()) {
-        output_projection(in, p, out, staging, layer, site);
+        output_projection(in, p, out, staging, layer, site, lora);
         return;
     }
     if constexpr (kExecute) {

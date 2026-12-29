@@ -8,8 +8,9 @@
 # `decmtp`, MTP K=3 verify rounds compared on the engine's own sequence). Each dump is compared with
 # tf_compare.py against the oracle under the bf16 profile (2 x floor) and the w4a4 profile (10 x
 # floor); DECIDE names the one that decides (default bf16: 16-bit activations; w4a4 for NVFP4 routed
-# experts, whose activations are FP4), the other is reported for information. w4a4 is strictly less
-# severe than bf16, so it cannot fail where bf16 passes.
+# experts, whose activations are FP4; w4a16, 3 x floor, for NVFP4 routed experts with 16-bit
+# activations, compared only then), the others are reported for information. The factors rise from
+# bf16 to w4a4, so a profile cannot fail where a stricter one passes.
 #
 #   tools/ref_q4/engine_check.sh <build-dir> <artifact.ninfer> <checkpoint-dir> \
 #       <oracle.fp64.tfdump> <floor.json> <prompt.ids.txt> <out-dir>
@@ -17,12 +18,13 @@
 # PYTHON: an interpreter with numpy (tf_compare.py), default python3. TPS: tp widths
 # (default "1 2"). RUNS: subset of "score chunk128 tfmtp dec decmtp". DRIVER_ARGS: more driver
 # arguments for every run (e.g. "--experts resident"). The caller's environment reaches every run
-# (e.g. NINFER_QWEN4_FUSED=0). PHASE=engine runs the driver alone (the GPU part) and PHASE=compare
-# the references and comparisons of those dumps alone (CPU: the decmtp FP64 reference of a MoE takes
-# minutes), so the GPU lease covers the first only; default all. Exit 0 when every comparison passes
-# the DECIDE profile (PHASE=engine: when every run succeeds).
+# (e.g. NINFER_QWEN4_FUSED=0). LORA: a PEFT directory for the decmtp reference (lora_check.sh).
+# PHASE=engine runs the driver alone (the GPU part) and PHASE=compare the references and comparisons
+# of those dumps alone (CPU: the decmtp FP64 reference of a MoE takes minutes), so the GPU lease
+# covers the first only; default all. Exit 0 when every comparison passes the DECIDE profile
+# (PHASE=engine: when every run succeeds).
 set -u
-[ $# -eq 7 ] || { sed -n 2,23p "$0"; exit 2; }
+[ $# -eq 7 ] || { sed -n 2,25p "$0"; exit 2; }
 build=$1 artifact=$2 checkpoint=$3 oracle=$4 floor=$5 tokens=$6 out=$7
 py=${PYTHON:-python3}
 here=$(cd "$(dirname "$0")" && pwd)
@@ -42,8 +44,9 @@ if not (dump / "tokens.npy").exists():
 PY
 }
 compare() { # dump reference
-  local dump=$1 ref=$2 prof
-  for prof in w4a4 bf16; do
+  local dump=$1 ref=$2 prof profiles="w4a4 bf16"
+  [ "$decide" = w4a16 ] && profiles="w4a4 w4a16 bf16"
+  for prof in $profiles; do
     "$py" "$here/tf_compare.py" "$ref" "$dump" --profile $prof --floor "$floor" --json "$dump.$prof.json" \
       > "$dump.$prof.txt" 2>&1
     local rc=$?
@@ -57,7 +60,7 @@ compare() { # dump reference
 decide=${DECIDE:-bf16}
 phase=${PHASE:-all}
 case $phase in all | engine | compare) ;; *) echo "PHASE must be all, engine or compare" >&2; exit 2 ;; esac
-case $decide in bf16 | w4a4) ;; *) echo "DECIDE must be bf16 or w4a4" >&2; exit 2 ;; esac
+case $decide in bf16 | w4a16 | w4a4) ;; *) echo "DECIDE must be bf16, w4a16 or w4a4" >&2; exit 2 ;; esac
 for run in ${RUNS:-}; do
   case $run in score | chunk128 | tfmtp | dec | decmtp) ;; *) echo "unknown run $run" >&2; exit 2 ;; esac
 done
@@ -70,9 +73,9 @@ for tp in ${TPS:-1 2}; do
     dump=$base.$run
     [ $run = tfmtp ] && [ "$tp" != 1 ] && continue
     if [ "$phase" = compare ]; then
-      [ -e "$dump.json" ] || { echo "$(basename "$dump") run FAIL: no dump (PHASE=engine first)" | tee -a "$out/summary.txt"; failed=1; continue; }
+      [ -e "$dump.done" ] || { echo "$(basename "$dump") run FAIL: no complete dump (PHASE=engine first)" | tee -a "$out/summary.txt"; failed=1; continue; }
     else
-      rm -rf "$dump"
+      rm -rf "$dump" "$dump.json" "$dump.done"
       case $run in
         score)   NINFER_QWEN4_TFDUMP=$dump "$driver" score "$artifact" "$tokens" "${common[@]}" --out "$dump.json" ;;
         chunk128) NINFER_QWEN4_TFDUMP=$dump "$driver" score "$artifact" "$tokens" "${common[@]}" --chunk 128 --out "$dump.json" ;;
@@ -85,6 +88,7 @@ for tp in ${TPS:-1 2}; do
       esac > "$dump.log" 2>&1
       rc=$?
       [ $rc = 0 ] || { echo "$(basename "$dump") run FAIL rc=$rc" | tee -a "$out/summary.txt"; failed=1; continue; }
+      touch "$dump.done"
       [ "$phase" = engine ] && continue
     fi
     [ $run = score ] && echo "tp$tp $(grep -m1 '^projection routes' "$dump.log")" | tee -a "$out/summary.txt"
@@ -94,7 +98,7 @@ for tp in ${TPS:-1 2}; do
       "$py" -c 'import sys, numpy as np; print(" ".join(map(str, np.load(sys.argv[1]))))' "$dump/tokens.npy" \
         > "$dump.ids.txt"
       "$py" "$here/ref_dump.py" --checkpoint "$checkpoint" --impl fp64 --tokens "$dump.ids.txt" --layers none \
-        --out "$dump.fp64.tfdump" > "$dump.fp64.log" 2>&1 || { echo "$(basename "$dump") reference FAIL" | tee -a "$out/summary.txt"; failed=1; continue; }
+        ${LORA:+--lora "$LORA"} --out "$dump.fp64.tfdump" > "$dump.fp64.log" 2>&1 || { echo "$(basename "$dump") reference FAIL" | tee -a "$out/summary.txt"; failed=1; continue; }
       compare "$dump" "$dump.fp64.tfdump"
     else
       compare "$dump" "$oracle"

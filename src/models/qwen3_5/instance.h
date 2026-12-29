@@ -31,7 +31,8 @@ struct ModelInstance {
     const std::uint32_t capacity;
     std::unique_ptr<Program> program;
 
-    ModelInstance(std::unique_ptr<Model> model, const EngineOptions& options);
+    ModelInstance(std::unique_ptr<Model> model, const EngineOptions& options,
+                  const lora::Lora* lora = nullptr);
     ~ModelInstance();
     ModelInstance(const ModelInstance&)            = delete;
     ModelInstance& operator=(const ModelInstance&) = delete;

@@ -91,6 +91,7 @@ set(NINFER_CPU_TESTS
   ninfer_qwen3_5_vision_identity_test
   ninfer_qwen4_draft_head_test
   ninfer_qwen4_gguf_pool_test
+  ninfer_qwen4_lora_test
   ninfer_qwen4_shard_map_test
   ninfer_reasoning_retry_test
   ninfer_regex_choice_oracle_test

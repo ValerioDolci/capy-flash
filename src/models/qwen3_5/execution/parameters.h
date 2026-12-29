@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/weight_view.h"
+#include "models/lora/parameters.h"
 #include "models/qwen3_5/execution/ple_gather.h"
 #include "models/qwen3_5/model.h"
 #include "ninfer/ops/hyper_connection.h"
@@ -20,6 +21,7 @@
 namespace ninfer::models::qwen3_5::execution {
 
 using LinearParameters = ops::SingleProjectionWeight;
+using lora::LoraParameters;
 
 [[nodiscard]] inline std::int32_t dimension(std::uint64_t value) {
     if (value > std::uint64_t(std::numeric_limits<std::int32_t>::max())) {
@@ -44,6 +46,8 @@ struct GdnParameters {
     ops::ProjectionWeights control;
     Tensor a_log, dt_bias, convolution, norm;
     LinearParameters output;
+    // Qwen4Exp Text layers under --lora (load/lora.h), else absent.
+    LoraParameters projection_lora{}, control_lora{}, output_lora{};
 };
 
 // The Text embedding and output head; the blocks and the final norm are Qwen4Parameters.
@@ -145,6 +149,7 @@ struct QsaParameters {
     LinearParameters output;
     LinearParameters indexer; // indexer query rows, then the raw key row block
     Tensor indexer_query_norm, indexer_key_norm;
+    LoraParameters projection_lora{}, output_lora{}; // Text layers under --lora, else absent
 };
 
 // Shape-keyed routes of a Qwen4 block (docs/maintainer/qwen4-exp-model.md): the 27B's fused Ops
@@ -196,6 +201,7 @@ struct Qwen4ExpertBank {
 struct Qwen4SharedExpertParameters {
     LinearParameters gate_up;
     LinearParameters down;
+    LoraParameters gate_up_lora{}, down_lora{}; // Text layers under --lora, else absent
 };
 
 // The routed-expert geometry of a MoE configuration (std::bad_variant_access for a dense FFN).
@@ -283,7 +289,8 @@ struct Qwen4MtpParameters {
 };
 
 // Cold native preparation for the fixed model implementation. This owner is stable before
-// startup sizing, execution, or Graph capture; all weight addresses borrow the source Model.
+// startup sizing, execution, or Graph capture; all weight addresses borrow the source Model,
+// except a LoRA adapter's, which this object owns.
 // Shape-dependent kernel selection and scratch remain with the calling implementation and Op.
 //
 // A tensor-parallel Model has one Parameters per rank. Its operands are that rank's shards,
@@ -293,7 +300,8 @@ class Parameters {
 public:
     explicit Parameters(const Model& source) : Parameters(source, 0) {}
 
-    Parameters(const Model& source, int device);
+    // Uploads this rank's part of `lora` (load/lora.h), when given, for the Text layers.
+    Parameters(const Model& source, int device, const lora::Lora* lora = nullptr);
     Parameters(const Parameters&)            = delete;
     Parameters& operator=(const Parameters&) = delete;
     Parameters(Parameters&&)                 = delete;
@@ -319,6 +327,13 @@ public:
     std::optional<Qwen4Parameters> qwen4_decode;
     // Qwen4Exp MTP layer, when the artifact's MTP component is loaded.
     std::optional<Qwen4MtpParameters> qwen4_mtp;
+    // Whether this rank applies a LoRA adapter to any operand of the Text layers.
+    bool adapted = false;
+
+private:
+    void attach_lora(const lora::Lora& lora, Qwen4Parameters& text_layers);
+
+    DeviceBuffer lora_;
 };
 
 // The Text layers' projection routes for the startup log: per fused Op of Qwen4FusedRoutes, how

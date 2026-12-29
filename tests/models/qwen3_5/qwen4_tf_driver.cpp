@@ -34,6 +34,8 @@
 //   cpu_fixed,cpu_expert,cpu_column,cpu_read_slowdown,gpu_fixed,gpu_expert,gpu_column]. The
 //   resolved slot count and the device memory budget are printed to stderr (memory: ...), with the
 //   Text layers' projection routes (projection routes: ..., as in the startup log).
+// LoRA (all modes): [--lora FILE] [--lora-scale S], a converted adapter (docs/maintainer/
+//   qwen4-lora.md), with --experts resident.
 // IDS is a text file of whitespace-separated token ids.
 #include "ninfer/engine.h"
 
@@ -262,6 +264,10 @@ int main(int argc, char** argv) {
                 if (c.size() != 7) { throw std::invalid_argument("--split-costs needs 7 values"); }
                 auto& k = options.routed_experts.miss_split.costs;
                 k       = {c[0], c[1], c[2], c[3], c[4], c[5], c[6]};
+            } else if (arg == "--lora") {
+                options.lora.path = next();
+            } else if (arg == "--lora-scale") {
+                options.lora.scale = std::stof(next());
             } else if (arg == "--embedding-host") {
                 options.embedding_host = true;
             } else if (arg == "--kv-ram-active") {

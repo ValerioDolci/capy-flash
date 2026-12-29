@@ -277,6 +277,12 @@ ninfer_add_test(ninfer_qwen4_shard_map_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_shard_map_qwen4.cpp"
   LIBRARIES ninfer_model_loading ninfer_model_runtime)
 
+# The Qwen4 LoRA adapter's file checks, scaling and per-rank operands against a one-device reference
+# (CPU only).
+ninfer_add_test(ninfer_qwen4_lora_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora.cpp"
+  LIBRARIES ninfer_model_loading)
+
 ninfer_add_test(ninfer_qwen3_5_sharded_load_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sharded_load_real.cpp"
   LIBRARIES ninfer_model_runtime)

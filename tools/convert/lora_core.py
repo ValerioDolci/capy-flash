@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 import re
 import sys
-from typing import Protocol
+from typing import Callable, Protocol
 
 from safetensors import SafetensorError, safe_open
 import torch
@@ -82,6 +82,8 @@ class Spec:
     base_models: tuple[str, ...]  # accepted base_model_name_or_path
     sites: dict[str, str]  # PEFT module below the layer -> site name, in file order
     tensor_name: re.Pattern  # groups module, layer, leaf, factor
+    # Further checks: (adapter directory, PEFT config, adapted module paths, geometry)
+    check: Callable[[Path, dict, set[str], Geometry], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +136,7 @@ def _scaling(config: dict, module: str) -> tuple[int, float]:
     return rank, alpha / (math.sqrt(rank) if config.get("use_rslora") else rank)
 
 
-def _plan_sites(source, config: dict, spec: Spec, geometry: Geometry) -> dict[str, Site]:
+def _plan_sites(source, config: dict, spec: Spec, geometry: Geometry, adapter: Path) -> dict[str, Site]:
     """Assign every source tensor to a site and check its shape; reads no tensor data."""
     sites: dict[str, Site] = {}
     for name in source.keys():
@@ -164,9 +166,11 @@ def _plan_sites(source, config: dict, spec: Spec, geometry: Geometry) -> dict[st
         if len(site.tensors) != 2:
             ((factor, name),) = site.tensors.items()
             raise AdapterError(f"{name}: lora_{'B' if factor == 'A' else 'A'} is missing")
+    modules = {spec.tensor_name.fullmatch(name)["module"] for name in source.keys()}
+    if spec.check is not None:
+        spec.check(adapter, config, modules, geometry)
     # A listed target without any tensor means a truncated adapter.
     targets = config.get("target_modules")
-    modules = {spec.tensor_name.fullmatch(name)["module"] for name in source.keys()}
     for target in targets if isinstance(targets, list) else ():
         if not any(f".{module}".endswith(f".{target}") for module in modules):
             raise AdapterError(f"target_modules lists {target!r}, but the adapter has no tensors for it")
@@ -205,7 +209,7 @@ def convert_adapter(
     with weights.open("rb") as file:
         sha256 = hashlib.file_digest(file, "sha256").hexdigest()
     with safe_open(weights, framework="pt", device="cpu") as source:
-        sites = _plan_sites(source, config, spec, geometry)
+        sites = _plan_sites(source, config, spec, geometry, adapter)
         tensors = {
             f"{site_id}/lora_{factor.lower()}": site.tensors[factor]
             for site_id, site in sites.items()

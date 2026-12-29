@@ -45,9 +45,9 @@ void check_config(const artifact::Directory& directory, const Spec& spec) {
 // Every site is a projection of this model, and every object one of a site's two.
 void check_names(const artifact::Directory& directory, const Json& sites, const Spec& spec) {
     std::set<std::string> known;
-    for (std::uint32_t layer = 0; layer < spec.layers; ++layer) {
-        for (const auto& leaves : spec.operands) {
-            for (const Leaf& leaf : leaves) { known.insert(site_id(layer, leaf.name)); }
+    for (std::uint32_t layer = 0; layer < spec.layers.size(); ++layer) {
+        for (const Operand& operand : spec.layers[layer]) {
+            for (const Leaf& leaf : operand.leaves) { known.insert(site_id(layer, leaf.name)); }
         }
     }
     for (const auto& [id, unused] : sites.items()) {
@@ -108,7 +108,7 @@ Site read_site(const artifact::Reader& reader, const Json& sites, const std::str
              std::to_string(kMaximumRank));
     }
     if (!entry.at("scaling").is_number()) { fail(id + " scaling is not a number"); }
-    // The one place the adapter's strength enters (glimmer-lora.md).
+    // The one place the adapter's strength enters (glimmer-lora.md, qwen4-lora.md).
     const float factor = static_cast<float>(double(scale) * entry.at("scaling").get<double>());
     if (!std::isfinite(factor)) { fail(id + " scaling is not finite"); }
     out.rank = static_cast<std::uint32_t>(rank);
@@ -121,46 +121,59 @@ Site read_site(const artifact::Reader& reader, const Json& sites, const std::str
     return out;
 }
 
-// Rank `rank`'s operand from its sites: the base projections' own rows and columns.
-LoraGroup shard_group(const std::vector<Leaf>& leaves, const std::vector<Site>& sites,
-                      const Spec& spec, int tp, std::size_t rank) {
+// Rank `rank`'s operand from its sites: the base parameters' own rows and columns.
+LoraGroup shard_group(const Operand& operand, const std::vector<Site>& sites, const Spec& spec,
+                      std::uint32_t layer, int tp, std::size_t rank) {
     using artifact::ShardAxis;
     using artifact::SliceRange;
-    std::vector<std::pair<SliceRange, SliceRange>> ranges; // each site's rows and columns
-    std::uint64_t total = 0, rows = 0;
-    for (std::size_t i = 0; i < leaves.size(); ++i) {
-        const Leaf& leaf = leaves[i];
-        const auto shard = spec.shard(site_id(0, leaf.name), {leaf.n, leaf.k});
-        const auto range = [&](ShardAxis axis, std::uint64_t extent) {
-            return tp > 1 && shard.axis == axis ? shard.ranges[rank].front()
-                                                : SliceRange{0, extent};
-        };
-        ranges.emplace_back(range(ShardAxis::Rows, leaf.n), range(ShardAxis::Columns, leaf.k));
-        total += sites[i].rank;
-        rows += ranges.back().first.count;
-    }
+    const auto& leaves = operand.leaves;
     LoraGroup out;
+    std::vector<std::size_t> columns; // the first column of each site's block of b
+    std::size_t total = 0;
+    for (const Site& site : sites) {
+        columns.push_back(total);
+        total += site.rank;
+    }
     if (total == 0) { return out; }
-    const auto R =
-        static_cast<std::uint32_t>((total + kRankMultiple - 1) / kRankMultiple * kRankMultiple);
-    out.a = {R, static_cast<std::uint32_t>(ranges.front().second.count), {}};
-    out.b = {static_cast<std::uint32_t>(rows), R, {}};
-    out.a.values.resize(std::size_t(R) * out.a.columns);
-    out.b.values.resize(std::size_t(rows) * R);
-    std::size_t row = 0, column = 0; // the site's block of b
-    for (std::size_t i = 0; i < leaves.size(); ++i) {
-        const auto& [own_rows, own_columns] = ranges[i];
-        const std::size_t r                 = sites[i].rank;
-        for (std::size_t j = 0; j < r; ++j) {
-            std::copy_n(sites[i].a.begin() + j * leaves[i].k + own_columns.begin, own_columns.count,
-                        out.a.values.begin() + (column + j) * out.a.columns);
+    std::vector<Part> parts = operand.parts;
+    for (std::size_t i = 0; operand.parts.empty() && i < leaves.size(); ++i) {
+        parts.push_back({i, leaves[i].name, {{0, leaves[i].n}}});
+    }
+    SliceRange inputs{0, leaves.front().k};
+    std::vector<std::pair<std::size_t, std::uint64_t>> rows; // each own row: its site and B row
+    for (const Part& part : parts) {
+        std::vector<std::uint64_t> source;
+        for (const SliceRange& range : part.rows) {
+            for (std::uint64_t i = 0; i < range.count; ++i) { source.push_back(range.begin + i); }
         }
-        for (std::size_t j = 0; r != 0 && j < own_rows.count; ++j) {
-            std::copy_n(sites[i].b.begin() + (own_rows.begin + j) * r, r,
-                        out.b.values.begin() + (row + j) * R + column);
+        SliceRange own{0, source.size()};
+        if (tp > 1) {
+            const auto shard =
+                spec.shard(site_id(layer, part.name), {source.size(), leaves[part.leaf].k});
+            if (shard.axis == ShardAxis::SingleDevice && shard.device != int(rank)) { return out; }
+            if (shard.axis == ShardAxis::Rows) { own = shard.ranges[rank].front(); }
+            if (shard.axis == ShardAxis::Columns) { inputs = shard.ranges[rank].front(); }
         }
-        row += own_rows.count;
-        column += r;
+        for (std::uint64_t i = 0; i < own.count; ++i) {
+            rows.emplace_back(part.leaf, source[own.begin + i]);
+        }
+    }
+    const std::size_t R = (total + kRankMultiple - 1) / kRankMultiple * kRankMultiple;
+    out.a = {static_cast<std::uint32_t>(R), static_cast<std::uint32_t>(inputs.count), {}};
+    out.b = {static_cast<std::uint32_t>(rows.size()), static_cast<std::uint32_t>(R), {}};
+    out.a.values.resize(R * inputs.count);
+    out.b.values.resize(rows.size() * R);
+    for (std::size_t s = 0; s < sites.size(); ++s) {
+        for (std::size_t j = 0; j < sites[s].rank; ++j) {
+            std::copy_n(sites[s].a.begin() + j * leaves[s].k + inputs.begin, inputs.count,
+                        out.a.values.begin() + (columns[s] + j) * inputs.count);
+        }
+    }
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+        const auto [s, source] = rows[row];
+        const std::size_t r    = sites[s].rank;
+        std::copy_n(sites[s].b.begin() + source * r, r,
+                    out.b.values.begin() + row * R + columns[s]);
     }
     return out;
 }
@@ -190,23 +203,21 @@ Lora load_lora(const LoraOptions& options, const Spec& spec, int tp) {
         const Json& sites = root.at("sites");
         check_names(reader.directory(), sites, spec);
         Lora out;
-        out.name           = artifact::require_id(root.at("name"), "name");
-        out.scale          = options.scale;
-        out.sites          = sites.size();
-        const auto& groups = spec.operands;
-        for (int rank = 0; rank < tp; ++rank) {
-            out.ranks[std::size_t(rank)].resize(spec.layers, LoraLayer(groups.size()));
-        }
-        for (std::uint32_t layer = 0; layer < spec.layers; ++layer) {
-            for (std::size_t g = 0; g < groups.size(); ++g) {
+        out.name  = artifact::require_id(root.at("name"), "name");
+        out.scale = options.scale;
+        out.sites = sites.size();
+        for (std::uint32_t layer = 0; layer < spec.layers.size(); ++layer) {
+            for (int rank = 0; rank < tp; ++rank) { out.ranks[std::size_t(rank)].emplace_back(); }
+            for (const Operand& operand : spec.layers[layer]) {
                 std::vector<Site> loaded;
-                for (const Leaf& leaf : groups[g]) {
+                for (const Leaf& leaf : operand.leaves) {
                     loaded.push_back(
                         read_site(reader, sites, site_id(layer, leaf.name), leaf, options.scale));
                     out.max_rank = std::max(out.max_rank, loaded.back().rank);
                 }
                 for (std::size_t rank = 0; rank < std::size_t(tp); ++rank) {
-                    out.ranks[rank][layer][g] = shard_group(groups[g], loaded, spec, tp, rank);
+                    out.ranks[rank][layer].push_back(
+                        shard_group(operand, loaded, spec, layer, tp, rank));
                 }
             }
         }

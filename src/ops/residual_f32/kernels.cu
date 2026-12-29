@@ -29,6 +29,15 @@ __global__ void residual_add_f32_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+__global__ void residual_accumulate_f32_kernel(const __nv_bfloat16* __restrict__ y,
+                                               float* __restrict__ sum, std::int64_t n) {
+    const std::int64_t step = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += step) {
+        sum[i] = __fadd_rn(sum[i], __bfloat162float(y[i]));
+    }
+}
+
 // `z` and `out` may be the same storage: each element is read before it is written.
 __global__ void residual_add_round_bf16_kernel(const float* __restrict__ sum,
                                                const __nv_bfloat16* z, __nv_bfloat16* out,
@@ -46,6 +55,13 @@ void residual_add_f32_launch(const Tensor* x, const Tensor& y, Tensor& sum, cuda
     const std::int64_t n = y.numel();
     residual_add_f32_kernel<<<grid_for(n), kBlock, 0, stream>>>(
         x == nullptr ? nullptr : static_cast<const __nv_bfloat16*>(x->data),
+        static_cast<const __nv_bfloat16*>(y.data), static_cast<float*>(sum.data), n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void residual_accumulate_f32_launch(const Tensor& y, Tensor& sum, cudaStream_t stream) {
+    const std::int64_t n = y.numel();
+    residual_accumulate_f32_kernel<<<grid_for(n), kBlock, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(y.data), static_cast<float*>(sum.data), n);
     CUDA_CHECK(cudaGetLastError());
 }

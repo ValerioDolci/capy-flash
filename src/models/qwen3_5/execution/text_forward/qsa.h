@@ -123,7 +123,10 @@ void TextForward<Arena>::qsa(std::size_t layer, const RankTensors& x, RankTensor
     each([&](int r) {
         const std::size_t i = at(r);
         qsa_indexer(layer, r, x[i], b, kv_layer, y != nullptr);
-        if (!b.fused) { linear(r, x[i], p(r).projection, b.projection[i]); }
+        if (!b.fused) {
+            linear(r, x[i], p(r).projection, b.projection[i]);
+            lora_add(r, x[i], &p(r).projection_lora, b.projection[i]);
+        }
     });
     if (b.fused) { qsa_input_projection(layer, x, b.q, b.gate, b.k, b.v); }
     if constexpr (!kExecute) {
@@ -143,7 +146,8 @@ void TextForward<Arena>::qsa(std::size_t layer, const RankTensors& x, RankTensor
     const RankTensors flat{b.attended[0].view({qw, T}),
                            width_ == 2 ? b.attended[1].view({qw, T}) : Tensor{}};
     output_projection(flat, {&p(0).output, width_ == 2 ? &p(1).output : nullptr}, *y, staging,
-                      static_cast<std::int32_t>(layer));
+                      static_cast<std::int32_t>(layer), 0,
+                      {&p(0).output_lora, width_ == 2 ? &p(1).output_lora : nullptr});
 }
 
 // The operands every Op of one QSA call reads per column.

@@ -41,6 +41,9 @@
 //      hyper-connection small-T route) of one prompt on two fresh Engines writes the same MTP
 //      logits bit for bit: a buffer that two launches of the pass read and write concurrently
 //      (as the MTP layer's FFN mixer gates, which have a buffer of their own) would change them.
+// With NINFER_TEST_QWEN4_LORA (an adapter of the artifact: tools/ref_q4/synthetic_lora.py) only the
+// exactness and prefix-reuse checks run, with that adapter and every expert in VRAM, and the
+// refusals of the settings it does not support.
 #include "ninfer/engine.h"
 
 #include <cuda_runtime.h>
@@ -100,7 +103,10 @@ private:
     const char* name_;
 };
 
-enum class Experts { Mapped, Offload };
+enum class Experts { Mapped, Offload, Resident };
+
+// NINFER_TEST_QWEN4_LORA (empty = none).
+std::string g_lora;
 
 ninfer::EngineOptions options(const char* artifact, Experts experts, std::uint32_t lanes) {
     ninfer::EngineOptions o;
@@ -114,7 +120,10 @@ ninfer::EngineOptions options(const char* artifact, Experts experts, std::uint32
     o.context_cache.enabled    = false;
     o.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
     o.speculative.draft_tokens = kDrafts;
-    if (experts == Experts::Mapped) {
+    o.lora.path                = g_lora;
+    if (experts == Experts::Resident) {
+        o.routed_experts.backend = ninfer::RoutedExpertBackend::Resident;
+    } else if (experts == Experts::Mapped) {
         o.routed_experts.backend = ninfer::RoutedExpertBackend::Mapped;
     } else {
         o.routed_experts.backend         = ninfer::RoutedExpertBackend::Offload;
@@ -447,6 +456,27 @@ void prefix_reuse(const char* artifact, Experts experts, int tp, const char* lab
     }
 }
 
+void lora_refusals(const char* artifact) {
+    const auto refuses = [&](const ninfer::EngineOptions& o, const std::string& text) {
+        std::string message = "no error";
+        try {
+            const ninfer::Engine engine(o);
+        } catch (const std::invalid_argument& error) { message = error.what(); }
+        check(message.find(text) != std::string::npos, "LoRA refusal: " + text + ": " + message);
+    };
+    refuses(options(artifact, Experts::Offload, 1), "--lora on Qwen4 needs --experts resident");
+    refuses(options(artifact, Experts::Mapped, 1), "--lora on Qwen4 needs --experts resident");
+    ninfer::EngineOptions host      = options(artifact, Experts::Resident, 1);
+    host.routed_experts.host_layers = 2;
+    refuses(host, "--lora on Qwen4 cannot be used with --expert-host-layers");
+    // The Engine turns a disk cache without a size off.
+    ninfer::EngineOptions disk             = options(artifact, Experts::Resident, 1);
+    disk.context_cache.enabled             = true;
+    disk.context_cache.disk_directory      = scratch_path("ninfer_qwen4_lora_disk_");
+    disk.context_cache.disk_capacity_bytes = 1ULL << 30;
+    refuses(disk, "--lora cannot be used with the disk cache");
+}
+
 } // namespace
 
 int main() {
@@ -461,6 +491,19 @@ int main() {
         return 77;
     }
     try {
+        if (const char* lora = std::getenv("NINFER_TEST_QWEN4_LORA"); lora != nullptr && *lora) {
+            g_lora = lora;
+            lora_refusals(artifact);
+            if (devices < 2) { std::cout << "skip: LoRA at tp 2 needs two devices\n"; }
+            for (int tp = 1; tp <= std::min(devices, 2); ++tp) {
+                const std::string label = "LoRA, resident experts, tp " + std::to_string(tp);
+                prefix_reuse(artifact, Experts::Resident, tp, label.c_str());
+                g_tp = tp;
+                exactness(artifact, Experts::Resident, label.c_str());
+            }
+            std::cout << (failures == 0 ? "OK" : "FAIL") << " qwen4 mtp engine (LoRA)\n";
+            return failures == 0 ? 0 : 1;
+        }
         // 6. prefix reuse through the MTP bridge, first: NINFER_TEST_QWEN4_REUSE_ONLY=1
         //    runs it alone. Residency fixed at initialization: the offload backend's GPU (W4A4)
         //    and CPU (W4A8) experts are not bit-identical.

@@ -80,7 +80,8 @@ void TextForward<Arena>::gdn(std::size_t layer, const RankTensors& in, RankTenso
     gdn_recurrence(layer, gl, gidx, qc, kc, vc, decay, beta, zs, o, on);
     const RankTensors flat{on[0].view({vw, T}), width_ == 2 ? on[1].view({vw, T}) : Tensor{}};
     close(flat, {&p(0).output, width_ == 2 ? &p(1).output : nullptr}, y, staging,
-          static_cast<std::int32_t>(layer), 0);
+          static_cast<std::int32_t>(layer), 0,
+          {&p(0).output_lora, width_ == 2 ? &p(1).output_lora : nullptr});
 }
 
 template <class Arena>
@@ -133,6 +134,7 @@ void TextForward<Arena>::gdn_controls(std::size_t layer, const RankTensors& in, 
                 const bool branch                  = can_branch({&projection});
                 const cudaStream_t stream          = branch ? fork_branch(r) : s(r);
                 linear(r, x[at(r)], projection, control[at(r)], stream);
+                lora_add(r, x[at(r)], &p(r).control_lora, control[at(r)]); // rules out the branch
                 if constexpr (kExecute) {
                     // a|b read in place from the projection (no row-split copies).
                     ops::gdn_gating(control[at(r)].slice(0, 0, heads),
@@ -162,6 +164,7 @@ void TextForward<Arena>::generic_gdn_input(std::size_t layer, const RankTensors&
     RankTensors qkv        = alloc(DType::BF16, {conv, T});
     each([&](int r) {
         linear(r, x[at(r)], generic_projection(p(r).projection), projection[at(r)]);
+        lora_add(r, x[at(r)], &p(r).projection_lora, projection[at(r)]);
         preload(r, p(r).output);
     });
     if constexpr (kExecute) {

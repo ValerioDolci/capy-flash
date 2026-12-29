@@ -100,12 +100,14 @@ void TextForward<Arena>::moe_route_shared(std::size_t layer, const RankTensors& 
         }
         if (p.shared) {
             linear(r, x[i], p.shared->gate_up, b.gate_up[i], shared_stream);
+            lora_add(r, x[i], &p.shared->gate_up_lora, b.gate_up[i]); // rules out the branch
             if constexpr (kExecute) {
                 ops::silu_mul(b.gate_up[i].slice(0, 0, shared_w),
                               b.gate_up[i].slice(0, shared_w, shared_w), b.activation[i],
                               shared_stream);
             }
             linear(r, b.activation[i], p.shared->down, b.shared[i], shared_stream);
+            lora_add(r, b.activation[i], &p.shared->down_lora, b.shared[i]);
             if (branch) { close_branch(r); }
         }
     });
