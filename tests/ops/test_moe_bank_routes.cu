@@ -541,8 +541,7 @@ int run_wide(const Config& c, const std::vector<int>& widths, std::uint32_t seed
 // piece would take the narrow route, whose bits differ from a wider call's, and the engine keeps
 // such a chunk whole. The pieces run on the one full-width workspace, as the engine's single
 // scratch does, and write slices of one partial.
-int run_split(const Config& c, const std::vector<std::vector<int>>& splits,
-              std::uint32_t seed) {
+int run_split(const Config& c, const std::vector<std::vector<int>>& splits, std::uint32_t seed) {
     const int H = c.hidden, F = c.intermediate, K = 8;
     const auto gu =
         make_parent(c.nvfp4, static_cast<std::uint64_t>(c.parent_experts) * 2 * F, H,
@@ -608,8 +607,8 @@ int run_split(const Config& c, const std::vector<std::vector<int>>& splits,
         // Accumulate: the same init on both, the pieces adding in column order.
         dacc.copy_from_host(init.data(), n * 4);
         dacc_split.copy_from_host(init.data(), n * 4);
-        Tensor acc_out(dacc.p, DType::FP32, {H, T}), acc_split_out(dacc_split.p, DType::FP32,
-                                                                   {H, T});
+        Tensor acc_out(dacc.p, DType::FP32, {H, T}),
+            acc_split_out(dacc_split.p, DType::FP32, {H, T});
         ops::moe_bank_capped_swiglu(tx, tids, tw, bank, {4.0F, 25.0F},
                                     ops::MoeBankOutput::Accumulate, acc_out, work, nullptr);
         begin = 0;
@@ -621,10 +620,10 @@ int run_split(const Config& c, const std::vector<std::vector<int>>& splits,
             begin += count;
         }
         cuda_synchronize();
-        const auto whole_bits = from_device<std::uint32_t>(dwhole.p, n),
-                   piece_bits = from_device<std::uint32_t>(dpiece.p, n),
-                   acc_bits   = from_device<std::uint32_t>(dacc.p, n),
-                   split_bits = from_device<std::uint32_t>(dacc_split.p, n);
+        const auto whole_bits  = from_device<std::uint32_t>(dwhole.p, n),
+                   piece_bits  = from_device<std::uint32_t>(dpiece.p, n),
+                   acc_bits    = from_device<std::uint32_t>(dacc.p, n),
+                   split_bits  = from_device<std::uint32_t>(dacc_split.p, n);
         std::size_t diff_store = 0, diff_acc = 0, unwritten = 0, nonzero = 0;
         for (std::size_t i = 0; i < n; ++i) {
             diff_store += whole_bits[i] != piece_bits[i];
@@ -634,9 +633,9 @@ int run_split(const Config& c, const std::vector<std::vector<int>>& splits,
         }
         const bool ok = diff_store == 0 && diff_acc == 0 && unwritten == 0 && nonzero > 0;
         std::cout << "CASE split " << c.label << " T=" << T << " pieces=" << split.size()
-                  << " store_bits_differ=" << diff_store
-                  << " accumulate_bits_differ=" << diff_acc << " unwritten=" << unwritten
-                  << " nonzero=" << nonzero << (ok ? " ok" : " FAIL") << '\n';
+                  << " store_bits_differ=" << diff_store << " accumulate_bits_differ=" << diff_acc
+                  << " unwritten=" << unwritten << " nonzero=" << nonzero << (ok ? " ok" : " FAIL")
+                  << '\n';
         failures += ok ? 0 : 1;
     }
     return failures;
@@ -980,9 +979,8 @@ int main() {
                               {{2 * P + 952}, {P, P, 952}, {P, P, P}, {P, 48}}, 45);
         failures += run_split({"syn bf16", false, 512, 256, 8, 0, 8, 0, 16, 1},
                               {{2 * P + 77}, {P, P + 77}}, 46);
-        failures +=
-            run_split({"real nvfp4 E'=64 off 64", true, 2304, 1152, 64, 0, 64, 64, 128, 1},
-                      {{2 * P + 952}}, 47);
+        failures += run_split({"real nvfp4 E'=64 off 64", true, 2304, 1152, 64, 0, 64, 64, 128, 1},
+                              {{2 * P + 952}}, 47);
         failures += run_mxfp8("syn", 512, 256, 8, 8, 16, {1, 8, 47, 48, 512}, 39);
         failures += run_mxfp8("real 16 experts", 2304, 1152, 16, 0, 32, {1, 8, 64}, 40);
         // The Qwen4-35B-A3B experts (decode kernels of their own), and planes that are not whole
