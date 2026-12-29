@@ -154,7 +154,7 @@ int SuffixDrafter::propose(int max_k, std::int32_t* out) {
     };
     if (cursor_ != 0 && cursor_ <= cur) {
         const int len = match(cursor_ - 1);
-        if (len >= min_match_) {
+        if (len >= std::max(min_match_, kQuote)) {
             last_match_ = len;
             return read(cursor_, len, max_k, out);
         }
@@ -162,13 +162,13 @@ int SuffixDrafter::propose(int max_k, std::int32_t* out) {
     cursor_              = 0;
     std::size_t best_end = 0;
     int best_len         = 0;
-    // Longest match, the long key's first; among one key's the most recent.
-    const auto search = [&](const Slot* s) {
+    const auto search    = [&](const Slot* s) {
         if (s == nullptr) { return; }
         const auto candidate = [&](std::size_t p) {
             if (p == 0 || p >= cur) { return; } // none, or the current suffix itself
             const int len = match(p);
-            if (len > best_len) {
+            if (len < min_match_) { return; }
+            if (rank(len) > rank(best_len) || (rank(len) == rank(best_len) && p > best_end)) {
                 best_len = len;
                 best_end = p;
             }
@@ -179,7 +179,7 @@ int SuffixDrafter::propose(int max_k, std::int32_t* out) {
     };
     if (n >= static_cast<std::size_t>(kLongOrder)) { search(long_.find(long_key_at(cur), false)); }
     search(short_.find(key_at(cur), false));
-    if (best_len < min_match_) { return 0; }
+    if (best_len == 0) { return 0; }
     last_match_ = best_len;
     cursor_     = best_end + 1;
     return read(cursor_, best_len, max_k, out);

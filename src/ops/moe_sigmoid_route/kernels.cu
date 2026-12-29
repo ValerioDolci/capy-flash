@@ -461,7 +461,7 @@ __global__ void __launch_bounds__(kTileThreads)
                                   const std::int32_t* __restrict__ valid_columns,
                                   std::int32_t lane_width, std::int32_t columns,
                                   std::uint32_t input_bytes) {
-    extern __shared__ unsigned char tile_shared[];
+    extern __shared__ __align__(16) unsigned char tile_shared[];
     auto* s_u      = reinterpret_cast<__nv_bfloat16*>(tile_shared);       // [kTileColumns][H]
     float* s_score = reinterpret_cast<float*>(tile_shared + input_bytes); // [kTileColumns][E]
     float* s_key   = s_score + kTileColumns * experts;                    // [kTileColumns][E]

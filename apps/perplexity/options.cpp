@@ -32,12 +32,18 @@ std::string usage_text() {
            "(--corpus <manifest.json> [--quick] | --text <utf8-file>)\n"
            "       [--context N] [--stride N] [--prefill-chunk N] [--device N]\n"
            "       [--tp 1|2 --devices A,B]\n"
-           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4] [--embedding-host]\n"
+           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4] [--embedding-host] [--no-tp-p2p]\n"
            "       [--output <directory>]\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n"
            "--tp 2 --devices A,B scores on two GPUs (rank 0 on A); it needs --kv-dtype "
            "bf16|int8|nvfp4.\n"
            "--embedding-host reads the token embedding table in place from pinned host memory.\n"
+           "--no-tp-p2p disables direct peer access at --tp 2 (automatic driver-gated detection "
+           "otherwise); it is ignored at --tp 1 and fixed for the Engine lifetime (restart to "
+           "change). The Engine skips enabling peer access, which keeps direct P2P off in a fresh "
+           "process; mappings already enabled in the process remain. On Qwen4-35B-A3B, disabling "
+           "P2P can change the prefill exchange payload from FP32 to FP16, so outputs can "
+           "differ.\n"
            "--prefill-chunk N tokens per prefill step (multiple of 128, default 1024); a wider\n"
            "chunk reads each offloaded expert once for more tokens.\n";
 }
@@ -52,6 +58,7 @@ Options parse_options(int argc, char** argv) {
     Options out;
     out.artifact         = argv[1];
     bool device_explicit = false;
+    bool tp_p2p_disabled = false;
     for (int i = 2; i < argc; ++i) {
         const std::string_view option = argv[i];
         const auto value              = [&](const char* label) -> std::string_view {
@@ -82,6 +89,8 @@ Options parse_options(int argc, char** argv) {
             out.kv = ninfer::product::parse_kv_dtype(value("--kv-dtype"));
         } else if (option == "--embedding-host") {
             out.embedding_host = true;
+        } else if (option == "--no-tp-p2p") {
+            tp_p2p_disabled = true;
         } else if (option == "--output") {
             out.output = std::filesystem::path(value("--output"));
         } else if (option == "--log-level") {
@@ -102,6 +111,7 @@ Options parse_options(int argc, char** argv) {
     }
     ninfer::product::resolve_tensor_parallel_devices(out.tp, out.devices, out.device,
                                                      device_explicit);
+    if (tp_p2p_disabled && out.tp == 2) { out.allow_peer_access = false; }
     return out;
 }
 

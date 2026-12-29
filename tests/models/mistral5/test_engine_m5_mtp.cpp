@@ -29,6 +29,10 @@
 //   7. the output head's screen: a run at temperature 1 has the tokens of the same run with a round
 //      log, whose rounds compute every logit. At temperature 0 this is 1: its controls compute
 //      every logit, the MTP run those that can win.
+//   8. the experts of the Text layers on the GPUs alone (RoutedExpertOptions::exclusive_layers):
+//      MTP rounds give the no-draft tokens of the resident backend, which runs every expert there
+//      too, and their banks leave the RAM. With the K/V in RAM, whose elastic slots those layers
+//      do not use, the first layer alone: MTP == no-draft.
 //
 // Usage: ninfer_mistral5_mtp_engine_test [--artifact ART] [--tp 1|2] [--kv-ram 0|1]
 // (--kv-ram 1: the K/V in RAM, EngineOptions::kv_ram_active).
@@ -365,6 +369,48 @@ void sampled_tokens(const char* artifact) {
           "sampling: the screened head's tokens equal the whole head's");
 }
 
+void device_layers(const char* artifact) {
+    constexpr std::uint64_t kLayerBytes = 512ULL * 3'342'336ULL; // one expert layer's banks
+    ninfer::LoadSummary loaded;
+    const auto run = [&](ninfer::RoutedExpertBackend backend, std::uint32_t layers, bool drafts) {
+        ninfer::EngineOptions o            = options(artifact, 1, false);
+        o.validation.mtp_no_drafts         = !drafts;
+        o.routed_experts.backend           = backend;
+        o.routed_experts.exclusive_layers  = layers;
+        o.routed_experts.stream_min_tokens = 0; // the ring needs more layers than these models have
+        ninfer::Engine engine(o);
+        loaded = engine.load_summary();
+        return generate(engine, prompt(0, 33), kOutput);
+    };
+    using enum ninfer::RoutedExpertBackend;
+    std::printf("experts on the GPUs alone, tp %d:\n", g_tp);
+    const ninfer::GenerationResult first = run(Offload, 1, true);
+    print("first layer: MTP", first);
+    // The banks of the Text layers and of the MTP layer. The resident backend holds them whole:
+    // the oracle of the small models only.
+    const std::uint64_t layers =
+        (loaded.host_mapped_bytes + loaded.host_released_bytes) / kLayerBytes;
+    if (g_kv_ram || layers < 2 || layers > 4) {
+        const ninfer::GenerationResult no_draft = run(Offload, 1, false);
+        print("first layer: no drafts", no_draft);
+        check(first.generated_token_ids == no_draft.generated_token_ids,
+              "device layers: MTP tokens equal the no-draft tokens");
+        return;
+    }
+    const auto text                         = static_cast<std::uint32_t>(layers - 1);
+    const ninfer::GenerationResult mtp      = run(Offload, text, true);
+    const std::uint64_t mapped              = loaded.host_mapped_bytes;
+    const std::uint64_t released            = loaded.host_released_bytes;
+    const ninfer::GenerationResult resident = run(Resident, 0, false);
+    print("resident: no drafts", resident);
+    print("device layers: MTP", mtp);
+    check(mtp.generated_token_ids == resident.generated_token_ids,
+          "device layers: MTP tokens equal the resident backend's no-draft tokens");
+    check(released / kLayerBytes == text && mapped / kLayerBytes == 1,
+          "device layers: the RAM keeps the MTP layer's bank alone (" + std::to_string(mapped) +
+              " bytes, " + std::to_string(released) + " released)");
+}
+
 void prompt_copies(const char* artifact) {
     if (g_tp != 2) { return; }
     int forward = 0, reverse = 0;
@@ -426,6 +472,7 @@ int main(int argc, char** argv) {
         continuation(artifact);
         lookup_windows(artifact);
         sampled_tokens(artifact);
+        device_layers(artifact);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

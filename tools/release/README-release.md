@@ -21,9 +21,10 @@ Source and documentation: https://github.com/ValerioDolci/capy-flash.
 | `serve-27b-16gb.sh` | launcher for the 3-bit Qwen3.8-27B on one 16 GB board (`--profile 27b-16gb`) |
 | `serve-qwen4-35b.sh` | launcher for Qwen4-35B-A3B on two 16 GB boards (`--profile 35b-a3b`: every routed expert resident on the GPUs) |
 | `capy-serve-inkling2-mini.sh` | launcher for Inkling 2 Mini on two 16 GB boards (one request at a time, 253,952-token context with 4096-token prefill blocks, both of its drafters (`--spec auto`); `NINFER_DRAFTER=1` uses the DSpark drafter alone; `NINFER_LOOPCD=1` adds LoopCD; `--vision --vision-device 1` after an artifact with its tower serves images and reserves less context, 221,184 tokens with both drafters) |
-| `serve-nemochonk-nano.sh` | launcher for NemoChonk Nano (Mistral 5 Nano) on two 16 GB boards, or one with `NINFER_DEVICES=0` (64 GB of RAM) (one request at a time, 131,072-token context, MTP with one to three drafts per round over the draft shortlist beside the artifact, one on one board; the MXFP4 routed experts in page-locked RAM, about 60 GiB free needed; `NINFER_MAX_CONCURRENCY=3` with `--spec off` for three requests; `--kv-capacity 1048576 --kv-ram-active` with `NINFER_MAX_CONTEXT=1048576` for the whole context) |
+| `serve-nemochonk-nano.sh` | launcher for NemoChonk Nano (Mistral 5 Nano) on two 16 GB boards, or one with `NINFER_DEVICES=0` (64 GB of RAM) (one request at a time, 131,072-token context, MTP with one to three drafts per round over the draft shortlist beside the artifact; the MXFP4 routed experts in page-locked RAM, fitted to the RAM that is free at startup: below 55 GiB free (one board: 55) it keeps the experts of some layers in VRAM alone, and it starts with 38 GiB free on two boards, 52 on one; `NINFER_MAX_CONCURRENCY=3` with `--spec off` for three requests; `--kv-capacity 1048576 --kv-ram-active` with `NINFER_MAX_CONTEXT=1048576` for the whole context) |
 | `serve-muse-glimmer.sh` | launcher for Muse Glimmer 1.5 on two 16 GB boards (`--profile muse-glimmer`: BF16 KV, one request at a time, the token embedding in pinned host memory, and with the artifact's DFlash2 drafter a round of 7 drafts or an ordinary step, chosen for every step (`--spec auto`); `--spec off` decodes without it, `--spec dflash2` drafts in every step; `NINFER_MAX_CONTEXT=1048576` for the model's whole context on two GPUs that run nothing else; `--max-concurrency N` for several requests) |
 | `chat_templates/` | `qwen3_8.jinja` (NInfer's Qwen3.8 chat template, which the launchers pass with `--chat-template`; it accepts the `developer` role and Responses `instructions`, needed by Codex CLI) and its `LICENSE` |
+| `LICENSE`, `NOTICE`, `third_party/` | the licences of this software (Apache 2.0), of the projects it takes code from and of the libraries inside the binaries |
 | `SHA256SUMS` | digests of every file above; check with `sha256sum -c SHA256SUMS` |
 
 ## Requirements
@@ -41,8 +42,10 @@ Source and documentation: https://github.com/ValerioDolci/capy-flash.
   the experts plus a reserve (`NINFER_RAM_GUARD=0` skips the check) or for the RAM caches plus a reserve
   (`NINFER_HOST_TIER_RAM_GUARD=0`); `install.sh` warns below 75 GiB free. In practice a 96 GB machine; the 64 GB edition (GSQ-RCO
   experts, 48 GiB) needs about 56 GiB and fits a 64 GB machine.
-- **NemoChonk Nano** needs a CPU with AVX-512 (F/BW/VL, BF16) or AVX2 + FMA and about **60 GiB of free RAM**: its
-  MXFP4 routed experts are one 46 GiB page-locked allocation (a 96 GB machine).
+- **NemoChonk Nano** needs a CPU with AVX-512 (F/BW/VL, BF16) or AVX2 + FMA and, for its full speed on two boards,
+  **55 GiB of free RAM**: its MXFP4 routed experts are one 46 GiB page-locked allocation. With less the launcher keeps
+  the experts of some layers in VRAM alone, a little slower: two boards start with 38 GiB free (a 48 GB machine), one
+  board with 52 (a 64 GB machine).
 
 ## Run
 

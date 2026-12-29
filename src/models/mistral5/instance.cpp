@@ -81,6 +81,19 @@ void validate_artifact(const EngineOptions& options, const Config& config) {
                                         std::to_string(config.text.mtp_depth));
         }
     }
+    const std::uint32_t exclusive = options.routed_experts.exclusive_layers.value_or(0);
+    if (exclusive > 0 && options.routed_experts.backend != RoutedExpertBackend::Offload) {
+        throw std::invalid_argument("--expert-exclusive-layers needs --experts offload");
+    }
+    if (options.routed_experts.host_layers > 0) {
+        throw std::invalid_argument("--expert-host-layers is for Qwen4-35B-A3B: --experts offload "
+                                    "keeps this model's experts in RAM");
+    }
+    if (exclusive > config.text.count(Ffn::Moe)) {
+        throw std::invalid_argument(
+            "--expert-exclusive-layers " + std::to_string(exclusive) + ": the model has " +
+            std::to_string(config.text.count(Ffn::Moe)) + " Text layers with routed experts");
+    }
 }
 
 } // namespace
@@ -160,6 +173,11 @@ ConstructedModel construct_model(const EngineOptions& options, ExecutionContext&
         instance->program->install_number_tokens(instance->frontend.number_tokens());
     }
     runtime::synchronize_ranks(execution);
+    // The device expert layers are on the GPUs since the Program was built: nothing reads their
+    // banks any more.
+    const std::uint64_t host_released = device_expert_layers(instance->model->options()) > 0
+                                            ? instance->model->release_pageable_host_weights()
+                                            : 0;
     program.complete();
     const auto after = runtime::rank_free_bytes(execution);
     instance->kv_capacity_resolution.available_after_startup_bytes =
@@ -175,6 +193,9 @@ ConstructedModel construct_model(const EngineOptions& options, ExecutionContext&
     summary.prefill_signature = signature;
     const auto formats        = runtime::resident_weight_formats(loaded);
     summary.weight_formats.assign(formats.begin(), formats.end());
+    summary.host_released_bytes = host_released;
+    summary.host_released_mapped_bytes =
+        host_released != 0 ? loaded.storage_stats().host_pageable_mapped_bytes : 0;
     summary.context_cost       = std::move(context_cost.summary);
     summary.tp_transport       = instance->program->tp_transport().transport;
     summary.tp_eager_transport = instance->program->tp_transport().eager_transport;

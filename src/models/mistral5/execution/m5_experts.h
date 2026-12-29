@@ -22,7 +22,8 @@
 //     each layer's routing from the mailbox's routing log while the GPU works, decides insertions
 //     (LRU, optional decayed-frequency admission, insertion cap per layer per window) and issues
 //     their copies on a separate stream as soon as the GPU has left the layer; a copied expert is
-//     published at the first window that begins after its copy.
+//     published at the first window that begins after its copy. The first device_layers layers
+//     hold every expert in their slots for good: neither the CPU nor the policy has a part in them.
 //   * M5MappedExperts - every expert read in place from its host-mapped bank over PCIe
 //     (zero-copy, slot table = identity): the reference route, slow.
 // An expert gives the same value wherever it runs up to the order of the FP32 sums (GPU Ops and
@@ -42,6 +43,7 @@
 #include "ninfer/ops/peer_mailbox.h"
 #include "core/expert_cache.h"
 #include "models/mistral5/execution/m5_expert_stream.h"
+#include "models/mistral5/execution/prompt_pass.h"
 #include "core/tensor.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/moe_relu2.h"
@@ -70,7 +72,7 @@ namespace ninfer::models::mistral5::execution {
 // in column groups (the TP2 prefill streaming path) calls `ready(first, count)` after enqueuing
 // the work that makes columns [first, first + count) of the partial final, in order, and
 // advances `done`; columns it never reported ([done, T)) are final when run() returns. The groups
-// are multiples of ops::kMoeGroupedChunkColumns, so the bits equal one whole call's.
+// are whole pieces of ops::moe_grouped_relu2, so the bits equal one whole call's.
 struct M5ColumnGroups {
     std::int32_t group_columns = 0;
     std::int32_t done          = 0;
@@ -161,11 +163,11 @@ public:
 
     // Several prompt chunks run as one pass (Forward::run_pass): one window, every layer called
     // once per chunk in the chunks' order before the next layer, so the layer's experts are copied
-    // once. prompt_pass_chunks: how many chunks of up to `columns` columns one pass can hold now;
-    // prepare_pass replaces prepare_prompt and takes the width of each chunk.
-    [[nodiscard]] virtual std::int32_t prompt_pass_chunks(std::int32_t columns) const noexcept {
-        (void)columns;
-        return 1;
+    // once. prompt_pass_widths: the widest chunks of a pass of each length the backend can run now
+    // (the first is prompt_chunk_columns); prepare_pass replaces prepare_prompt and takes the width
+    // of each chunk.
+    [[nodiscard]] virtual PassWidths prompt_pass_widths() const noexcept {
+        return {prompt_chunk_columns()};
     }
 
     virtual void prepare_pass(std::span<const std::int32_t> columns, std::int64_t begin,
@@ -260,10 +262,7 @@ inline constexpr std::int32_t kM5StreamCopyGroups = 2;
 // unchanged. The groups of a layer planned ahead hold other experts than those of its routed
 // plan: the expert kernels' FP32 partials are summed in another order.
 inline constexpr std::int32_t kM5StreamAheadColumns = 4096;
-
-// Columns of one pass of prompt chunks at most (M5RoutedExperts::prepare_pass): the widest prefill
-// step, so a pass keeps the steps of progress and cancellation.
-inline constexpr std::int32_t kM5PassColumns = 32768;
+static_assert(kPassChunkColumns >= kM5StreamAheadColumns);
 
 class M5ResidentExperts final : public M5RoutedExperts {
 public:
@@ -324,12 +323,17 @@ struct M5OffloadOptions {
     double admit_threshold;  // > 0: decayed-frequency admission into a full layer
     double half_life_tokens;
     double evict_tau_windows;       // > 0: frequency x recency victim, 0 = LRU
-    std::int32_t prompt_tokens = 8; // largest prefill chunk (routing log length)
+    std::int32_t prompt_tokens = 8; // largest prefill chunk
     // Layers [0, text_layers) are run once per window, in order (the Text layers); the layers
     // after them (the MTP layer) may run several times per window (an MTP round's alignment and
     // draft calls): their calls append to the layer's routing log and the policy observes the
     // whole log once the window has completed. 0 = every layer is a Text layer.
     std::int32_t text_layers = 0;
+    // The first Text layers whose every expert lives in the device slots (RoutedExpertOptions::
+    // exclusive_layers): the constructor copies them from their banks (W2 by rows, any host
+    // memory), which nothing reads afterwards. The other layers share the slots left; a device
+    // layer's slots of the elastic columns stay empty.
+    std::int32_t device_layers = 0;
     // Split of every decode call's missing experts (<= 8 columns) between the CPU and the GPU,
     // which copies its share of the expert weights from the host bank over PCIe into VRAM scratch
     // slots (DeviceMemory::staging) on a second stream and computes it there while the CPU
@@ -369,13 +373,11 @@ struct M5OffloadOptions {
     // are summed in FP32: another order of the sums than one kernel over the layer).
     std::int32_t stream_copy_blocks = 16;
     std::int32_t stream_copy_groups = kM5StreamCopyGroups;
-    // Borrowed prompt workspace: prompt chunks of more than `base_chunk` columns run on
-    // `prompt_workspace_bytes` per GPU lent from the gate/up code plane of the cache layers just
-    // below the streaming ring (the last Text layers when the ring holds elastic columns,
-    // M5OffloadExperts::ring_columns), for the duration of the prompt
+    // Borrowed prompt workspace: prompt chunks of more than `base_chunk` columns run on the slots
+    // of the cache layers just below the streaming ring (the last Text layers when the ring holds
+    // elastic columns, M5OffloadExperts::ring_columns), lent for the duration of the prompt
     // (reclaimed and refilled before the first decode window, as the ring). 0 = off.
-    std::int32_t base_chunk             = 0;
-    std::int64_t prompt_workspace_bytes = 0;
+    std::int32_t base_chunk = 0;
 
     // Per planned chunk width (ascending, last = the widest) the workspace it needs, and what each
     // further chunk of a pass adds to it; a chunk borrows the layers of the narrowest planned width
@@ -387,10 +389,8 @@ struct M5OffloadOptions {
     };
 
     std::vector<PromptWorkspaceStep> prompt_workspace_steps;
-    // Chunks of one pass at most (1 = every chunk alone; at tp 2 kPassOverlapChunks), and their
-    // columns together (the routing log of a layer holds them, 40 bytes a column).
+    // Chunks of one pass at most (1 = every chunk alone; at tp 2 kPassOverlapChunks).
     std::int32_t prompt_pass_chunks;
-    std::int32_t prompt_pass_columns = kM5PassColumns;
     // The first `boost_windows` decode windows after a prompt insert up to `boost_cap`
     // experts per layer per GPU instead of insert_cap: the prompt's residency predicts the
     // decode's routing poorly (agentic turns: 10-30 % hits at the first window), and the
@@ -558,7 +558,7 @@ public:
 
     void prepare_prompt(std::int32_t columns, std::int64_t begin,
                         std::int64_t prompt_tokens) override;
-    [[nodiscard]] std::int32_t prompt_pass_chunks(std::int32_t columns) const noexcept override;
+    [[nodiscard]] PassWidths prompt_pass_widths() const noexcept override;
     void prepare_pass(std::span<const std::int32_t> columns, std::int64_t begin,
                       std::int64_t prompt_tokens) override;
     void exchanged(std::int32_t layer, cudaStream_t stream) override;
@@ -667,11 +667,32 @@ public:
     // most the partition's experts minus the elastic columns. The pool size is the same either
     // way (the elastic columns stay one per layer). The curves are read at base + all elastic
     // columns; with elastic KV the KV takes columns back on long contexts, where the allocation
-    // was chosen for more columns than the layers hold.
+    // was chosen for more columns than the layers hold. The first `device_layers` layers take the
+    // partition's experts each and the others divide the rest of the pool (throws when that leaves
+    // them less than kM5MinBaseSlots on average).
     [[nodiscard]] static std::vector<std::int32_t>
     layer_slot_profile(std::int32_t layers, std::int32_t text_layers, std::int32_t slots_per_layer,
                        std::int32_t elastic_columns, std::int32_t partitions,
-                       std::int32_t exclusive_layers);
+                       std::int32_t device_layers);
+    // Whether this pool holds `device_layers` device layers: layer_slot_profile takes them and,
+    // with prefill streaming (`ring_slots` = stream_ring_slots, 0 = none), the ring fits in the
+    // last half of the Text layers above them.
+    [[nodiscard]] static bool holds_device_layers(std::int32_t device_layers, std::int32_t layers,
+                                                  std::int32_t text_layers,
+                                                  std::int32_t slots_per_layer,
+                                                  std::int32_t elastic_columns,
+                                                  std::int32_t partitions, std::int32_t ring_slots);
+    // The most of them it holds.
+    [[nodiscard]] static std::int32_t
+    most_device_layers(std::int32_t layers, std::int32_t text_layers, std::int32_t slots_per_layer,
+                       std::int32_t elastic_columns, std::int32_t partitions,
+                       std::int32_t ring_slots);
+    // The least slots per layer, at most `slots_per_layer`, with which it holds `device_layers`.
+    [[nodiscard]] static std::int32_t least_slots(std::int32_t device_layers, std::int32_t layers,
+                                                  std::int32_t text_layers,
+                                                  std::int32_t slots_per_layer,
+                                                  std::int32_t elastic_columns,
+                                                  std::int32_t partitions, std::int32_t ring_slots);
     // Slots of the prefill streaming ring of one GPU: `ring_slots` (stream_ring_slots), halved at
     // tp 2 (`partitions` 2), where a GPU streams only its expert partition. The startup
     // planner sizes the prompt chunk with the same count, so the workspace it plans always fits
@@ -704,12 +725,18 @@ public:
     // lend plane: the layers just below the ring's `ring_layers` Text layers, where may_lend
     // must allow both, or with `column_ring` (the ring in elastic columns, ring_columns) the last
     // Text layers, any number of them (every layer keeps the residents of the cache's elastic
-    // columns). 0 when the workspace does not fit. The startup planner and the backend size the
-    // prompt chunks with this one rule.
+    // columns). Never the first `device_layers` layers. 0 when the workspace does not fit. The
+    // startup planner and the backend size the prompt chunks with this one rule.
     [[nodiscard]] static std::int32_t workspace_layers(std::span<const std::int32_t> layer_base,
                                                        std::int32_t text_layers,
                                                        std::int32_t ring_layers, std::int64_t slots,
-                                                       std::int32_t partitions, bool column_ring);
+                                                       std::int32_t partitions, bool column_ring,
+                                                       std::int32_t device_layers = 0);
+
+    // Whether every expert of `layer` lives in the device slots (M5OffloadOptions::device_layers).
+    [[nodiscard]] bool on_device(std::int32_t layer) const noexcept {
+        return layer < options_.device_layers;
+    }
 
 private:
     [[nodiscard]] Tensor layer_table(std::int32_t layer) const;
@@ -726,6 +753,8 @@ private:
         return options_.split.mode != ops::host::HostMoeSplit::Mode::Off;
     }
 
+    // The constructor's copy of the device layers' experts into their slots on every GPU.
+    void load_device_layers(std::span<const M5ExpertBank> banks);
     void observe_layer(std::int32_t layer);
     // Throws when the host expert executor has failed (HostMoeMailbox::failed).
     void require_executor() const;
@@ -740,6 +769,9 @@ private:
     void stream_call(int rank, std::int32_t layer, const M5ExpertBank& bank, const Tensor& x,
                      const Tensor& ids, const Tensor& weights, Tensor& partial,
                      WorkspaceArena& work, cudaStream_t stream);
+    // After `rank`'s streamed call of `layer`, the last of its pass, over `columns` columns: the
+    // next layer's copies ahead (kM5StreamAheadColumns).
+    void stream_ahead(int rank, std::int32_t layer, std::int32_t columns, cudaStream_t stream);
     // Lends layers [first, text_layers_) (ring + borrowed workspace) for a prompt, growing an
     // existing smaller lending; between windows only.
     void lend_prompt_layers(std::int32_t first);
@@ -774,10 +806,9 @@ private:
     // the ring in elastic columns (`column_ring`) or in the last Text layers.
     [[nodiscard]] std::int32_t workspace_layers_for(std::int32_t columns, std::int32_t chunks,
                                                     bool column_ring) const noexcept;
-    // Chunks of up to `columns` columns the lent slots hold in one pass, with the ring there
-    // (1: every chunk alone).
-    [[nodiscard]] std::int32_t pass_chunks_for(std::int32_t columns,
-                                               bool column_ring) const noexcept;
+    // The widest planned chunks of a pass of each length that the slots can lend a workspace for,
+    // with the ring there.
+    [[nodiscard]] PassWidths planned_pass_widths(bool column_ring) const noexcept;
     // Whether the open window's calls of Text layer `layer` have all logged their routing.
     [[nodiscard]] bool layer_logged(std::int32_t layer) const;
     // Routing-log offset of a publish of `tokens` columns of `layer` (0 for the Text layers;
@@ -799,7 +830,7 @@ private:
     std::array<cudaStream_t, 2> streams_{};
     cudaStream_t peer_stream_ = nullptr;
     std::int32_t text_layers_ = 0;
-    std::int32_t log_tokens_  = 0;           // routing log length per layer
+    std::int32_t log_tokens_  = 0;           // routing log length per layer (a pass of chunks)
     std::vector<std::int32_t> extra_offset_; // [layers_ - text_layers_] next log offset
     M5OffloadOptions options_;
     DeviceMemory memory_;
@@ -848,13 +879,10 @@ private:
     bool lent_for_column_ring_   = false;
     bool column_residency_saved_ = false;
     bool streaming_              = false; // the open window streams
-    // Borrowed prompt workspace: the layers below the ring that hold the widest chunk planned
-    // next to a ring in the last Text layers (0 = none), the widest planned chunk whose
-    // workspace fits with the ring in the last Text layers (of those, the one whose pass holds the
-    // most columns) / in elastic columns (0 = none), the prepared width of the next prompt chunk,
-    // and whether each GPU's compute stream has waited for the current lending.
-    std::int32_t workspace_layers_ = 0;
-    std::array<std::int32_t, 2> wide_columns_{};
+    // Borrowed prompt workspace: planned_pass_widths with the ring in the last Text layers / in
+    // elastic columns (0: nothing to lend there), the prepared width of the next prompt chunk, and
+    // whether each GPU's compute stream has waited for the current lending.
+    std::array<PassWidths, 2> pass_widths_{};
     std::int32_t prompt_columns_ = 0;
 
     // The prepared or open window's pass: its chunks, their columns together, and on each GPU the

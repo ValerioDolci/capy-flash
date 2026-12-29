@@ -46,7 +46,8 @@ private:
 };
 
 // options.tp == 2 plans one backing per device from the placement in load/sharding.h. The routed
-// expert banks are always one mapped page-locked host copy (ShardAxis::HostMapped).
+// expert banks are always one mapped host copy (ShardAxis::HostMapped): page-locked, or load-only
+// for the layers that live on the GPUs alone (device_expert_layers).
 [[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options = {});
 // Requires a plan for one device.
 [[nodiscard]] std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,

@@ -46,7 +46,7 @@ bool ram_guard_enabled() {
     return guard == nullptr || guard[0] != '0';
 }
 
-void require_host_memory(std::uint64_t bytes) {
+void require_host_memory(std::uint64_t bytes, const std::string& hint) {
 #if defined(__linux__)
     if (!ram_guard_enabled()) { return; }
     const HostMemInfo memory = read_host_meminfo();
@@ -62,9 +62,10 @@ void require_host_memory(std::uint64_t bytes) {
                         gib_text(bytes) + " of page-locked memory plus a " + gib_text(reserve) +
                         " reserve, and " + gib_text(available) +
                         " is available (MemAvailable). Free memory (another model "
-                        "still loaded?) or set NINFER_RAM_GUARD=0 to start anyway");
+                        "still loaded?)" +
+                        hint + " or set NINFER_RAM_GUARD=0 to start anyway");
 #else
-    (void)bytes;
+    (void)bytes, (void)hint;
 #endif
 }
 
@@ -845,7 +846,8 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         // What is read into host memory or page-locked; mapped parents stay in the page cache.
         if (!adopt) {
             require_host_memory(ranked_pageable ? ranked.pinned_bytes + ranked.pageable_bytes
-                                                : host_mapped_total);
+                                                : host_mapped_total,
+                                plan.host_memory_hint);
         }
         const std::uint64_t pinned_weights =
             ranked_pageable ? ranked.pinned_bytes : host_mapped_total;

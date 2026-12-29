@@ -195,7 +195,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--kv-ram-region-tokens N] [--kv-ram-cache-blocks N] "
            "[--experts offload|resident] [--miss-split auto|calibrate|off] "
            "[--stream-min-tokens N] [--expert-cpu-threads N] [--expert-cpus LIST] "
-           "[--expert-exclusive-layers N] [--gguf-hybrid-cost A,B,C] [--expert-half-life N] "
+           "[--expert-exclusive-layers N] [--expert-host-layers N] [--gguf-hybrid-cost A,B,C] "
+           "[--expert-half-life N] "
            "[--request-log-jsonl FILE] [--log-speculation-detail] "
            "[--log-speculation-detail-max-steps N] "
            "[--prefill-miss-dump DIR [--prefill-miss-min-tokens N] [--prefill-miss-min-match F]] "
@@ -210,7 +211,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--answer-reserve N|--no-answer-reserve] [--default-reasoning-effort E] "
            "[--vision|--no-vision] [--vision-device N] [--max-vision-tokens N] "
            "[--max-prompt-vision-tokens N] [--no-cuda-graph] "
-           "[--no-tp-mailbox] [--embedding-host] [--host-pinned-max-gib G] [--no-prefix-reuse] "
+           "[--no-tp-mailbox] [--no-tp-p2p] [--embedding-host] [--host-pinned-max-gib G] "
+           "[--no-prefix-reuse] "
            "[--q8-a8 32|128] [--attn-pv-f16acc] [--tp-ar-payload fp16|int8] "
            "[--reasoning-close-retry|--no-reasoning-close-retry] "
            "[--reasoning-eos-guard|--no-reasoning-eos-guard] "
@@ -438,6 +440,16 @@ std::string serve_usage_text(const char* argv0) {
            "    ggml block expert banks (64 GB edition): the first N layers keep the experts the "
            "GPUs hold at startup in VRAM only, without a page-locked RAM copy (less RAM; "
            "NINFER_QWEN4_EXCLUSIVE_LAYERS also sets it).\n"
+           "    NemoChonk Nano: the first N layers keep every expert in VRAM and none in RAM, 1.6 "
+           "GiB "
+           "of RAM less per layer; the other layers share the expert slots left.\n"
+           "    default: 0 (off)\n"
+           "  --expert-host-layers <N>\n"
+           "    Qwen4-35B-A3B: the experts of N layers (2 to 40) stay in page-locked "
+           "RAM, and "
+           "the GPUs copy the ones they need over PCIe into the room of one layer: on two cards "
+           "216 MiB of VRAM less per card for each layer after the first, 432 MiB of RAM more per "
+           "layer, the same tokens, slower.\n"
            "    default: 0 (off)\n"
            "  --gguf-hybrid-cost <A,B,C>\n"
            "    ggml block expert banks on one GPU: cost model in microseconds of the prompt "
@@ -473,6 +485,12 @@ std::string serve_usage_text(const char* argv0) {
            "8) and the host tiers to 0 unless set (--profile 27b: 8 slots, 8192 MiB).\n"
            "  --no-tp-mailbox\n"
            "    Keep the captured --tp 2 all-reduces on cross-device copies.\n"
+           "  --no-tp-p2p\n"
+           "    Disable direct peer access at --tp 2 (automatic driver-gated detection "
+           "otherwise); ignored at --tp 1 and fixed for the Engine lifetime (restart to change). "
+           "The Engine skips enabling peer access, which keeps direct P2P off in a fresh process; "
+           "mappings already enabled in the process remain. On Qwen4-35B-A3B, disabling P2P can "
+           "change the prefill exchange payload from FP32 to FP16, so outputs can differ.\n"
            "  --embedding-host\n"
            "    Use a single copy of the token embedding table in pinned host memory that every "
            "GPU reads in place over PCIe, instead of one copy per GPU: frees the table's VRAM "
@@ -743,6 +761,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     bool kv_capacity_explicit      = false;
     bool context_capacity_explicit = false;
     bool device_explicit           = false;
+    bool tp_p2p_disabled           = false;
     bool host_state_explicit       = false;
     bool host_kv_explicit          = false;
     bool detail_steps_explicit     = false;
@@ -1050,6 +1069,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--expert-exclusive-layers") {
             options.expert_exclusive_layers = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--expert-exclusive-layers"), "expert-exclusive-layers"));
+        } else if (arg == "--expert-host-layers") {
+            options.expert_host_layers = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--expert-host-layers"), "expert-host-layers"));
         } else if (arg == "--gguf-hybrid-cost") {
             const std::string value = require_value("--gguf-hybrid-cost");
             std::array<double, 3> cost{};
@@ -1268,6 +1290,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.use_cuda_graph = false;
         } else if (arg == "--no-tp-mailbox") {
             options.tp_mailbox = false;
+        } else if (arg == "--no-tp-p2p") {
+            tp_p2p_disabled = true;
         } else if (arg == "--embedding-host") {
             options.embedding_host = true;
         } else if (arg == "--host-pinned-max-gib") {
@@ -1383,6 +1407,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     product::resolve_tensor_parallel_devices(options.tp, options.devices, options.device,
                                              device_explicit);
+    if (tp_p2p_disabled && options.tp == 2) { options.allow_peer_access = false; }
     product::validate_vision_options(options.enable_vision, options.vision_device,
                                      options.max_vision_tokens, options.max_prompt_vision_tokens,
                                      options.devices);

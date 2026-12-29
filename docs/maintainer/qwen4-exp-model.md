@@ -448,7 +448,11 @@ Program-owned inputs and taps in `execution/forward_runtime.h`), entry points in
     soon as it is enqueued (its staging overlaps the later groups' compute); a chunk whose tail
     falls inside the op's 47-column narrow route stays one whole call, since a narrow piece would
     compute different bits. The W4A4 layers (an A16 artifact's MTP layer) keep the planar pool; the
-    offload and mapped backends refuse A16 banks.
+    offload and mapped backends refuse A16 banks. With `--expert-host-layers N` the banks of N Text
+    layers (`qwen4_host_layers`: from layer 24 on, where a round's tokens share more experts) stay
+    page-locked (`pageable_rank` 0) and share one device copy of a layer's experts: before each call
+    `moe_bank_copy_routed` copies the experts its ids name into it, each once however many tokens it
+    serves, so `moe_bank_capped_swiglu` reads the same words and gives the same bits.
   - **Offload** (default): a device slot cache per layer (`ExpertCache`, slot table read by
     `moe_slots_nvfp4`, W4A4) for the hot experts, and the CPU for the routed experts the table does
     not hold (`ops/host_moe`: `HostMoeMailbox` + `HostMoeExecutor`, NVFP4 W4A8 in AVX-512

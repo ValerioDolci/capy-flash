@@ -14,6 +14,9 @@
 // and last MoE layer (routed_expert_spans: codes and scales of each bank, 3 342 336 B for the
 // released geometry) equal to the artifact's bytes; each rank's Parameters (its GDP and query
 // heads, its half of the expert ids).
+// Device expert layers (--expert-exclusive-layers 1 with the offload backend): the banks of the
+// first MoE layer mapped from the artifact with its bytes, out of the page-locked allocation and
+// gone after release_pageable_host_weights(); the later layers' W2 by neurons.
 
 #include "artifact/fixture.h"
 #include "artifact/formats.h"
@@ -166,6 +169,89 @@ int check_expert_spans(const m5::Model& model, const artifact::Reader& reader, i
     return failures;
 }
 
+// The banks of the first MoE layer when it lives on the GPUs alone.
+int check_device_layer(const artifact::Reader& reader, int tp, bool plan_only) {
+    int failures        = 0;
+    const auto expected = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::cerr << "device expert layer: " << what << '\n';
+            ++failures;
+        }
+    };
+    LoadOptions options;
+    options.tp               = tp;
+    options.offload_experts  = true;
+    options.exclusive_layers = 1;
+    auto plan                = m5::plan_load(reader, options);
+    const auto layers        = plan.config().text.count(m5::Ffn::Moe);
+    std::set<std::size_t> device_banks, down_banks;
+    for (const auto& block : plan.weights().text.blocks) {
+        if (!block.moe) { continue; }
+        for (const auto& expert : block.moe->experts) {
+            for (const auto id : {expert.up, expert.down}) {
+                const auto index = plan.parameter(id).binding.parts.front().object.index;
+                if (device_banks.size() < 2 || device_banks.contains(index)) {
+                    device_banks.insert(index);
+                } else if (id == expert.down) {
+                    down_banks.insert(index);
+                }
+            }
+        }
+    }
+    const std::uint64_t host_bytes = plan.materialization().host_mapped_bytes;
+    std::uint64_t bytes            = 0;
+    bool ranks = true, orders = true;
+    for (const auto& item : plan.materialization().host_mapped_objects) {
+        const bool device = device_banks.contains(item.object.index);
+        if (device) { bytes += item.bytes; }
+        ranks  = ranks && item.pageable_rank == (device ? 1U : 0U);
+        orders = orders && item.rearranged.empty() != down_banks.contains(item.object.index);
+    }
+    expected(plan.materialization().host_pageable_ranked && ranks,
+             "its two banks are the load-only copies");
+    expected(orders, "the later layers' down banks alone are rearranged by neurons");
+    options.exclusive_layers = static_cast<std::uint32_t>(layers) + 1;
+    try {
+        (void)m5::plan_load(reader, options);
+        expected(false, "more layers than the model has are refused");
+    } catch (const artifact::ArtifactError&) {}
+    int devices = 0;
+    if (plan_only || cudaGetDeviceCount(&devices) != cudaSuccess || devices < tp) {
+        return failures;
+    }
+    std::vector<int> ids;
+    for (int device = 0; device < tp; ++device) { ids.push_back(device); }
+    ExecutionContext execution(ids);
+    auto model                    = m5::materialize_model(std::move(plan), execution);
+    const auto& stats             = model->storage_stats();
+    const std::uint64_t load_only = stats.host_pageable_bytes + stats.host_pageable_mapped_bytes;
+    std::printf("device expert layer: %llu B load-only (%llu mapped), %llu B page-locked\n",
+                static_cast<unsigned long long>(load_only),
+                static_cast<unsigned long long>(stats.host_pageable_mapped_bytes),
+                static_cast<unsigned long long>(stats.host_mapped_bytes));
+    expected(load_only >= bytes && stats.host_mapped_bytes + bytes <= host_bytes,
+             "its banks are not page-locked");
+    expected(model->expert_down_layout(0) == ops::Relu2DownLayout::RowMajor &&
+                 model->expert_down_layout(1) == ops::Relu2DownLayout::NeuronMajor,
+             "its W2 stays by rows");
+    for (const auto& block : model->weights().text.blocks) {
+        if (!block.moe) { continue; }
+        for (const auto id : {block.moe->experts.front().up, block.moe->experts.front().down}) {
+            const auto weight = model->weight(id, 0);
+            const auto stored =
+                reader.read_object(reader.directory().object_index.at(weight.source_objects.at(0)));
+            const WeightParent& parent = *weight.view.parts.front().parent;
+            expected(std::memcmp(parent.data, stored.data(), stored.size()) == 0,
+                     "its banks hold the artifact's bytes");
+        }
+        break;
+    }
+    expected(model->release_pageable_host_weights() == load_only &&
+                 model->release_pageable_host_weights() == 0,
+             "its banks go once");
+    return failures;
+}
+
 int check_parameters(const m5::Model& model, int device, int tp) {
     const auto p        = m5::execution::make_parameters(model, device);
     const auto& config  = model.config().text;
@@ -292,6 +378,7 @@ int run(const std::filesystem::path& path, int tp, bool plan_only, bool embeddin
     std::printf("  %-22s rank0 %13llu B  rank1 %13llu B\n", "total",
                 static_cast<unsigned long long>(total[0]),
                 static_cast<unsigned long long>(total[1]));
+    failures += check_device_layer(reader, tp, plan_only);
     if (failures != 0 || plan_only) { return failures; }
 
     int devices = 0;

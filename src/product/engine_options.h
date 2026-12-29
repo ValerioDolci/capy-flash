@@ -81,4 +81,9 @@ inline void apply_vram_headroom(KvCapacityPolicy& capacity, std::optional<std::s
     capacity = KvCapacityPolicy::automatic(*mib << 20);
 }
 
+// Applies `--no-tp-p2p`: nullopt when absent or ignored, explicit false when disabled.
+inline void apply_allow_peer_access(EngineOptions& options, std::optional<bool> allow_peer_access) {
+    options.allow_peer_access = allow_peer_access;
+}
+
 } // namespace ninfer::product

@@ -47,6 +47,7 @@
 #include "models/qwen3_5/execution/qwen4_expert_stream.h"
 #include "core/tensor.h"
 #include "models/qwen3_5/execution/parameters.h"
+#include "models/qwen3_5/qwen4_layer_profile.h"
 #include "ninfer/ops/moe_slots.h"
 #include "ninfer/ops/moe_slots_gguf.h"
 #include "ninfer/types.h"
@@ -63,6 +64,7 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -240,7 +242,8 @@ public:
     // pool[q] + s * the plane's bytes per expert) holding the W4A4 layers' slots one after the
     // other (the i-th W4A4 layer at slots [i * slots_per_layer, (i + 1) * slots_per_layer)); the
     // FP32 weight divisors, per layer gate|up [2E] then down [E]; the I32 [E] expert -> slot table
-    // of every W4A4 layer; and one region of a16_bytes() per A16 layer, in layer order.
+    // of every W4A4 layer; and one region of a16_bytes() per A16 layer, in layer order, the host
+    // layers together one.
     struct DeviceMemory {
         std::array<std::byte*, 4> pool{};
         float* divisors = nullptr;
@@ -263,10 +266,12 @@ public:
     // the experts with e % ranks == rank, expert e in slot e / ranks; in an A16 layer the
     // contiguous experts [rank * E / ranks, (rank + 1) * E / ranks) (E divisible by ranks). Copies
     // them and their divisors from the stored banks into `memory` and writes the table, on
-    // `stream`, and synchronizes it: nothing reads the stored banks afterwards.
+    // `stream`, and synchronizes it: nothing reads the stored banks afterwards. But for
+    // `host_layers`, all A16: their stored banks are page-locked, and run() copies the experts it
+    // routes to from there into the region these layers share.
     Qwen4ResidentExperts(const ops::MoeGeometry& geometry, std::span<const Qwen4ExpertBank> banks,
-                         DeviceMemory memory, std::int32_t rank, std::int32_t ranks,
-                         cudaStream_t stream);
+                         DeviceMemory memory, Qwen4HostLayers host_layers, std::int32_t rank,
+                         std::int32_t ranks, cudaStream_t stream);
 
     void run(std::int32_t layer, const Qwen4ExpertBank& bank, const Tensor& x, const Tensor& ids,
              const Tensor& weights, Tensor& partial, WorkspaceArena& work,
@@ -275,10 +280,17 @@ public:
     [[nodiscard]] bool graph_capturable() const noexcept override { return true; }
 
 private:
-    // The device copy of one A16 layer and the views moe_bank_capped_swiglu reads.
-    struct A16Layer {
+    // The parents of an A16 bank and the views of this rank's experts in them.
+    struct A16Bank {
         WeightParent gate_up, down;
         WeightView gate_up_view, down_view;
+    };
+
+    // One A16 layer: this rank's experts in device memory (of a host layer those of the last run,
+    // until another host layer's) and, of a host layer, the stored bank.
+    struct A16Layer {
+        A16Bank device;
+        std::optional<A16Bank> host;
         std::int32_t first_expert = 0;
     };
 

@@ -14,13 +14,15 @@
 // positions in an open-addressing table, and so does every kLongOrder-gram in a second one: a
 // common trigram's few entries fill with recent repeats, the longer key still finds an old source
 // of the text being quoted. The tables double with the history up to its nominal capacity, and a
-// reset clears the entries in use only. A proposal checks the candidates of both, extends each
-// match backwards up to `max_match`, and takes the longest (most recent on ties). Matches shorter
-// than `min_match` propose nothing.
+// reset clears the entries in use only. A proposal checks the candidates of both and extends each
+// match backwards up to `max_match`; matches shorter than `min_match` propose nothing. A quote
+// (kQuote tokens or more) comes first, then a match of kEnough or more, then the longest, and the
+// most recent on ties: the row of a table just written predicts the next one better than an old
+// row that happens to share a few digits more.
 //
 // Output that quotes its input follows one source for hundreds of tokens, so the drafter keeps the
-// position its last proposal read from and reads on from there while the history reproduces it: no
-// search, and no jump to another occurrence of the same suffix.
+// position its last proposal read from and, once that is a quote, reads on from there while the
+// history reproduces it: no search, and no jump to another occurrence of the same suffix.
 #pragma once
 
 #include <array>
@@ -34,6 +36,8 @@ class SuffixDrafter {
 public:
     static constexpr int kWays      = 8;
     static constexpr int kLongOrder = 8;
+    static constexpr int kEnough    = 4;  // tokens in common: more of them say little more ...
+    static constexpr int kQuote     = 16; // ... until the text is a quote of its source
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32,
                            std::size_t capacity_tokens = std::size_t{1} << 19);
@@ -81,6 +85,13 @@ private:
     void widen(std::size_t slots);
     void push(Slot* s, std::size_t end);
     void advance(std::int32_t token); // the cursor over a token that joins the history
+
+    // How well a match of `len` tokens recommends its source.
+    [[nodiscard]] static constexpr int rank(int len) {
+        if (len >= kQuote) { return kEnough + 1; }
+        return len < kEnough ? len : kEnough;
+    }
+
     [[nodiscard]] std::uint64_t key_at(std::size_t end) const;
     [[nodiscard]] std::uint64_t long_key_at(std::size_t end) const;
     // The tokens from `next` on; past the history's end the text repeats when its period is no

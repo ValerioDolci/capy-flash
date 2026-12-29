@@ -3,6 +3,7 @@
 target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/measurement.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/text_context.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/prompt_pass.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/draft_shortlist.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/head_screen.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/planning/startup.cpp"

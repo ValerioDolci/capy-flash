@@ -36,6 +36,7 @@ struct Options {
     bool use_cuda_graph = true;
     bool tp_mailbox     = true;
     bool embedding_host = false;
+    std::optional<bool> allow_peer_access;
 
     bool raw_output      = false;
     bool print_token_ids = false;

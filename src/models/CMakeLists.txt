@@ -30,6 +30,7 @@ target_link_libraries(ninfer_model_runtime
 include(vision/program_sources.cmake)
 include(context/sources.cmake)
 include(drafters/sources.cmake)
+include(lora/sources.cmake)
 
 # The table of the families the Engine can load, what the lane families' startups share, and each
 # family's own sources.cmake.

@@ -784,7 +784,7 @@ First token: through the server with the profile and `--vision --vision-device 1
 |---|---|
 | Config and component recognition | `src/models/glimmer/config.{h,cpp}`, `draft/config.{h,cpp}` |
 | Logical names, bindings, sharding, loading | `src/models/glimmer/weights.h`, `load/` |
-| LoRA adapter: file checks, scaling, sharding | `src/models/glimmer/load/lora.{h,cpp}`; converter `tools/convert/glimmer_lora.py` |
+| LoRA adapter: file checks, scaling, sharding | `src/models/glimmer/load/lora.{h,cpp}` over the shared `src/models/lora/`; converter `tools/convert/glimmer_lora.py` over `tools/convert/lora_core.py` |
 | Per-rank state | `src/models/glimmer/state/` |
 | Forward | `src/models/glimmer/execution/` |
 | Program, lanes, rounds | `src/models/glimmer/program/` |

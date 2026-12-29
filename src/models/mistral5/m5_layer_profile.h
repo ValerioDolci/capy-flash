@@ -3,7 +3,7 @@
 // Per-layer routed-expert usage profile of Mistral 5 Nano (28 Text MoE layers + the MTP layer),
 // shared by the offload backend's slot profile and the load plan's pinned-fallback order. Adapted
 // from src/models/qwen3_5/qwen4_layer_profile.h; the weights are flat until routing
-// dumps of the real model exist (no exclusive tier: that is a GGUF-bank feature).
+// dumps of the real model exist.
 
 #include <algorithm>
 #include <array>

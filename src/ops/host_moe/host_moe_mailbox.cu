@@ -510,8 +510,9 @@ HostMoeMailbox::HostMoeMailbox(HostMoeMailboxConfig config, HostExpertService ex
         }
     }
     const auto& c = config_;
-    if (c.layers <= 0 || c.layers != experts_.layers || c.max_tokens < 1 || c.top_k < 1 ||
-        c.top_k > 16 || c.hidden <= 0 || c.hidden % 8 || c.cpus.empty()) {
+    if (c.layers <= 0 || c.layers != experts_.layers || c.first_layer < 0 ||
+        c.first_layer >= c.layers || c.max_tokens < 1 || c.top_k < 1 || c.top_k > 16 ||
+        c.hidden <= 0 || c.hidden % 8 || c.cpus.empty()) {
         throw std::invalid_argument("host MoE mailbox: invalid configuration");
     }
     const auto T = static_cast<std::size_t>(c.max_tokens);
@@ -1154,7 +1155,7 @@ void HostMoeMailbox::dump_fill_echo() noexcept {
 }
 
 void HostMoeMailbox::service() {
-    std::int32_t layer = 0;
+    std::int32_t layer = config_.first_layer;
     try {
         HostCpuPool pool(config_.cpus);
         const HostExpertService::Run run = experts_.start(pool, config_);
@@ -1199,7 +1200,7 @@ void HostMoeMailbox::service() {
             }
             serve(run, found);
             served   = found;
-            layer    = (found + 1) % config_.layers;
+            layer    = found + 1 < config_.layers ? found + 1 : config_.first_layer;
             last     = clock::now();
             sleeping = false;
             deep     = false;

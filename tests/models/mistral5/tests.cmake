@@ -19,6 +19,12 @@ ninfer_add_test(ninfer_mistral5_decoder_state_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_runtime)
 
+# The passes and chunks of a prompt (CPU only): divisions, and random prompts against the steps the
+# scheduler counts.
+ninfer_add_test(ninfer_mistral5_prompt_pass_plan_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prompt_pass_plan.cpp"
+  LIBRARIES ninfer_model_runtime)
+
 # The BF16 matrices the loader keeps as split planes: every word back, one allocation of their size.
 ninfer_add_test(ninfer_mistral5_split_parents_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_split_parents.cpp"

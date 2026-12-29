@@ -459,14 +459,14 @@ int main() {
             }
         }
 
-        // Grouped over pieces: T = 2049 reports [0, 2048) then [2048, 1).
+        // Grouped over pieces: T = 4097 reports [0, 4096) then [4096, 1).
         {
             // moe_grouped_relu2 takes a slot table of E entries.
             const int entries = ops::kMoeM5Nano.experts;
             const auto pool   = make_pool(bank_ids, entries, true, 78U);
             const ops::Relu2SlotsLayer layer{
                 ops::kMoeM5Nano, Tensor(pool->table_device->data(), DType::I32, {entries})};
-            for (const int tokens : {9, 2049}) {
+            for (const int tokens : {9, 4097}) {
                 const Routing r = make_routing(bank_ids, kExperts, tokens, 300U + tokens);
                 const Inputs in = upload(r, tokens);
                 std::vector<std::pair<int, int>> pieces;
@@ -487,10 +487,10 @@ int main() {
                 const auto got = from_device<float>(grouped.data(), count);
                 const auto ref = from_device<float>(banked.data(), count);
                 const std::vector<std::pair<int, int>> want =
-                    tokens > ops::kMoeGroupedChunkColumns
-                        ? std::vector<std::pair<int, int>>{{0, ops::kMoeGroupedChunkColumns},
-                                                           {ops::kMoeGroupedChunkColumns,
-                                                            tokens - ops::kMoeGroupedChunkColumns}}
+                    tokens > ops::kMoeGroupedRelu2Columns
+                        ? std::vector<std::pair<int, int>>{{0, ops::kMoeGroupedRelu2Columns},
+                                                           {ops::kMoeGroupedRelu2Columns,
+                                                            tokens - ops::kMoeGroupedRelu2Columns}}
                         : std::vector<std::pair<int, int>>{{0, tokens}};
                 const bool same     = std::memcmp(got.data(), ref.data(), count * 4) == 0;
                 const bool reported = pieces == want;
@@ -499,9 +499,9 @@ int main() {
                           << '\n';
                 failures += (same && reported) ? 0 : 1;
                 std::vector<int> checked = checked_tokens(tokens, 1);
-                if (tokens > ops::kMoeGroupedChunkColumns) {
-                    checked.push_back(ops::kMoeGroupedChunkColumns - 1);
-                    checked.push_back(ops::kMoeGroupedChunkColumns);
+                if (tokens > ops::kMoeGroupedRelu2Columns) {
+                    checked.push_back(ops::kMoeGroupedRelu2Columns - 1);
+                    checked.push_back(ops::kMoeGroupedRelu2Columns);
                 }
                 failures += verify("grouped", r, got, tokens, checked, in_bank);
             }

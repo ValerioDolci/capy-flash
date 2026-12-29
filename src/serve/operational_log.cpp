@@ -186,10 +186,9 @@ void log_tensor_parallel(spdlog::logger& logger, const GenerationService& servic
     // flash-next) set them.
     const bool host =
         cache.enabled && (cache.host_state_slots != 0 || cache.host_kv_capacity_bytes != 0);
-    logger.info("tensor parallel | tp 2 on devices {},{} | p2p {} | KV, StateImages and "
+    logger.info("tensor parallel | tp 2 on devices {},{} | KV, StateImages and "
                 "runtime reserved per rank | {} Device checkpoint StateImages | {}",
                 engine.devices.at(0), engine.devices.at(1),
-                service.load_summary().peer_access ? "on" : "off (host-staged copies)",
                 cache.enabled ? memory.device_state_slots.value_or(*cache.device_state_slots) : 0U,
                 host ? "Host cache backed on both ranks: " +
                            std::to_string(cache.host_state_slots) + " Host StateImages, " +

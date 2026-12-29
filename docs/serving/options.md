@@ -67,7 +67,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--lora-scale S` | multiplies the adapter's own scaling (`0..4`); needs `--lora` | `1` |
 | `--default-max-tokens N` | output limit when omitted by a request | the context left after the prompt |
 | `--default-thinking-budget N` | positive thinking cap inherited by thinking-enabled requests | unset |
-| `--answer-reserve N`, `--no-answer-reserve` | a thinking request with no budget closes its thinking N tokens before its output limit (max tokens or the context left, whichever is smaller; at most half the limit, none under 256), so the answer fits; N ≥ 128 | 8000 |
+| `--answer-reserve N`, `--no-answer-reserve` | a reply that may think (on NemoChonk Nano and Muse Glimmer also with thinking off) and has no budget closes its thinking N tokens before its output limit (max tokens or the context left, whichever is smaller; at most half the limit, none under 256), so the answer fits; N ≥ 128 | 8000 |
 | `--default-reasoning-effort E` | effort of a thinking request that names none: a name (`minimal` … `max`) resolved per model as a request's, or a number in (0, 0.99] for Inkling 2 (another model stops the start); does not turn thinking on | the template's |
 | `--vision` | enable media input and load Vision GPU allocations | off |
 | `--no-vision` | turn Vision off, also dropping a profile's `--vision-device`, `--max-vision-tokens` and `--max-prompt-vision-tokens` (the 27B profiles turn Vision on) | Vision off unless `--vision` |
@@ -76,6 +76,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--max-prompt-vision-tokens N` | merged Vision tokens of all images and videos in one prompt, at least `--max-vision-tokens`; a prompt over it gets HTTP 400 `media_budget_exceeded` (an agent that resends a screenshot every turn reaches the default in a long session). One prompt at `N` holds `N` x 12 KiB of prepared patches (Inkling 2: `N` x 9,600 bytes, Muse Glimmer: `N` x 9,408), which `--media-live-mib` must fit (checked at startup; the default 2,048 MiB holds 174,762, for Inkling 2 223,696, for Muse Glimmer 228,261), and a higher `N` lets fewer prompts prepare media at the same time | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-tp-mailbox` | keep the captured `--tp 2` all-reduces on cross-device copies; see [Two GPUs](#two-gpus) | mailbox on |
+| `--no-tp-p2p` | disable direct peer access at `--tp 2` (automatic driver-gated detection otherwise); ignored at `--tp 1`; see [Two GPUs](#two-gpus) | auto (P2P detected by driver) |
 | `--embedding-host` | keep the token embedding table in one copy in pinned host memory that every GPU reads in place over PCIe, instead of one copy per GPU: frees its VRAM (1.18 GiB per GPU for Qwen3.8-27B, 0.86 GiB for Inkling 2 Mini, and 0.19 GiB more for the codebooks of Inkling's DFlash2 drafter, which go there too) for the KV pool, identical results; see [Two GPUs](#two-gpus) | off |
 | `--host-pinned-max-gib G` | keep at most `G` GiB of the host-mapped weights (Flash-Next expert banks) page-locked; the banks of the least used layers beyond it stay in pageable RAM (CPU reads them in place, GPU copies go through a pinned staging ring, no prefill streaming for them); slower where pageable, and on long prompts the tokens can differ from a fully pinned run (the CPU computes those layers' experts instead of streaming them). Unset: the whole page-locked allocation is tried first and the fallback starts only if the driver refuses it (Windows WDDM / WSL2). With `--kv-ram-active` its Host KV planes count in the limit (the weights keep the rest page-locked). `NINFER_HOST_PINNED_MAX_GIB` also sets it | no limit |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
@@ -108,7 +109,8 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--stream-min-tokens N` | Qwen3.8-Flash-Next: prompt chunks of at least `N` tokens stream the non-resident experts to the GPU over PCIe, shorter chunks compute them on the CPU; `0` never streams. With GGUF expert banks it is the threshold from which the prefill reads them in place from host RAM | `256` |
 | `--expert-cpu-threads N` | Qwen3.8-Flash-Next: CPU threads of the experts that miss the VRAM cache (`1..64`, at most the allowed physical cores, otherwise startup fails); see [CPU expert threads](capy-flash.md#cpu-expert-threads) | automatic, logged at startup |
 | `--expert-cpus LIST` | Qwen3.8-Flash-Next: the CPUs of the missing experts as `taskset` writes them (`0-7,16`): one thread per listed CPU, pinned in that order, SMT siblings allowed; replaces the automatic list and `--expert-cpu-threads` (the startup line still prints the automatic or requested count). A CPU the process may not run on stops the start. Same results; see [CPU expert threads](capy-flash.md#cpu-expert-threads). `NINFER_HOST_MOE_CPUS` sets it too (the flag wins) | automatic |
-| `--expert-exclusive-layers N` | 64 GB edition (ggml block expert banks): the first `N` layers keep the experts the GPUs hold at startup in VRAM only, without a page-locked RAM copy, for a machine with 64 GB of RAM and a desktop beside the server (`20`: 7.7 GiB less RAM on two GPUs; the tokens change and decode is about 2-3 % slower). `NINFER_QWEN4_EXCLUSIVE_LAYERS` sets it too (the flag wins) | `0` (off) |
+| `--expert-exclusive-layers N` | 64 GB edition (ggml block expert banks): the first `N` layers keep the experts the GPUs hold at startup in VRAM only, without a page-locked RAM copy, for a machine with 64 GB of RAM and a desktop beside the server (`20`: 7.7 GiB less RAM on two GPUs; the tokens change and decode is about 2-3 % slower). `NINFER_QWEN4_EXCLUSIVE_LAYERS` sets it too (the flag wins). NemoChonk Nano: the first `N` layers keep every expert in VRAM and none in RAM, 1.6 GiB of RAM less per layer (`7`: 11.2 GiB); the other layers share the VRAM slots left, so decode loses 3.5 % with 7 layers on two 16 GB GPUs, which hold at most 11 (one GPU: 2). More than fit are refused at startup, and `POST /load` after an unload reads the artifact again. The cache counters of `/stats` leave those layers out | `0` (off; `serve-nemochonk-nano.sh` picks it from the free RAM) |
+| `--expert-host-layers N` | Qwen4-35B-A3B (`--experts resident`), for GPUs shared with other models: the experts of `N` layers (2 to 40) stay in page-locked RAM and the GPUs copy the routed ones over PCIe into the room of one layer. On two GPUs each layer after the first leaves 216 MiB of VRAM free per card (432 MiB on one GPU), and each takes 432 MiB of RAM; the tokens are the same, decode and prompts slower. With 16 the model runs on one 16 GB card: [numbers](../../README.md#qwen4-35b-a3b) | `0` (off) |
 | `--expert-half-life N` | Qwen3.8-Flash-Next: the expert cache's memory, as the half-life in routed tokens of the routing frequency that admits experts into a full layer and picks the one to evict. Shorter follows a change of topic sooner. It changes which experts the GPUs hold, so the tokens | `128` |
 | `--gguf-hybrid-cost A,B,C` | ggml block expert banks on one GPU: the cost model, in microseconds, that decides how much of each prompt chunk's non-resident experts the CPU computes while the GPU copies the others (`A` per CPU expert, `B` per routed token of a CPU expert, `C` per expert copied over PCIe), measured on a Ryzen 9 9900X with DDR5 and PCIe 5.0 x8; slower RAM or a faster link want a smaller CPU share. Changes the CPU/GPU split, so the numerics. `NINFER_GGUF_HYBRID_COST` sets it too (the flag wins) | `35,3.6,100` |
 | `--prefill-miss-dump DIR` | diagnostic for prefix-reuse misses: Serve keeps the token contexts of its last 16 requests (prompt plus committed output, cancelled requests included); a request that recomputes at least `--prefill-miss-min-tokens` prompt tokens and shares at least `--prefill-miss-min-match` of its prompt with the closest of them is dumped when the server recomputed that many tokens identical to it, or when that many of its tokens follow the divergence point (the client changed or dropped earlier text). Each dump is a new directory under `DIR` with `new_prompt.txt`, `old_context.txt`, both token-ID lists and `summary.json` (token counts, divergence point with the text on both sides, and the reading); the request also logs a `prefill miss` warning. At most 64 dumps per process. The files contain conversation text verbatim | off |
@@ -324,6 +326,17 @@ tokens. The log records it as an
 `[engine] warning: a tensor-parallel exchange timed out while serving` line. Only when nothing is
 left to step down to, or the graphs cannot be captured again, is it an Engine-wide failure.
 
+By default the Engine enables direct peer access between the two GPUs at `--tp 2` when the driver
+reports it available in both directions, and otherwise stages cross-device copies through host
+memory (automatic driver-gated detection). `--no-tp-p2p` disables direct peer access at `--tp 2`;
+it is accepted by `ninfer`, `ninfer-serve` and `ninfer-perplexity`, has no `on` or `force` form, and
+is accepted and ignored at `--tp 1`. It maps to `EngineOptions::allow_peer_access = false` only at
+final `--tp 2`. The decision is made at Engine startup and fixed for its lifetime: restart the
+process to change it. With the flag the Engine skips enabling peer access, which keeps direct P2P
+off in a fresh process; CUDA peer mappings are context-wide, so the flag does not revoke mappings
+already enabled in that process. On Qwen4-35B-A3B, disabling P2P can change the prefill exchange
+payload from FP32 to FP16, so outputs can differ; decode exchanges remain FP32.
+
 At `--tp 2` the Host tiers hold both ranks' halves of a checkpoint: each pinned Host record keeps
 rank 0's half followed by rank 1's, and each GPU copies its own half on its own transfer stream, so
 the RAM cost per token is the same as on one GPU. They are off unless asked for: an omitted
@@ -364,10 +377,14 @@ Each extra slot costs one StateImage per rank (about 73 MiB for Qwen3.8-27B); ag
 multi-conversation servers should set `--device-state-slots 12` to `16` when memory allows (on two
 16 GB boards at 196,608 tokens with Vision, 8 fit with the official NVFP4 artifact: 13.1 GiB peak per
 board on the agentic replay plus an image request). The startup log prints one
-line per rank and a `tensor parallel` capacity line with the Device checkpoint pool and the
-transfer path: `p2p on` when the driver grants direct peer access, `p2p off (host-staged copies)`
-otherwise (GeForce boards). When the driver advertises peer access but cannot map the peer's
-memory, the server prints why and starts with `p2p off` (#41). Under VFIO passthrough this happens
+line per rank and a `tensor parallel` capacity line with the Device checkpoint pool. A separate
+`tensor parallel | p2p …` status line reports the transfer path: `p2p on` when direct peer access
+is active, `p2p off (disabled by configuration; host-staged copies)` when configuration disabled
+it, or `p2p off (host-staged copies)` when the driver denies it or cannot map the peer's memory
+(GeForce boards). When the driver advertises peer access but cannot map the peer's memory, the
+server prints `tensor parallel: peer access between devices %d and %d failed (%s); using the
+host-staged path (p2p off). Under VFIO, grow the GPUs' BAR1 on the host (see docs/serving.md)` and
+starts with `p2p off (host-staged copies)`. Under VFIO passthrough this happens
 with the default 256 MiB BAR1 (`cudaErrorMapBufferObjectFailed`): QEMU exposes the size the host BAR
 has, so grow it on the hypervisor with the VM off (for example
 `echo 14 > /sys/bus/pci/devices/<gpu>/resource1_resize`, 16 GiB, with Above 4G Decoding and Resizable

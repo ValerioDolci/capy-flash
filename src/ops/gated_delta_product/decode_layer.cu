@@ -34,8 +34,8 @@ template <bool Wide>
 __global__ void __cluster_dims__(kTiles, 1, 1) __launch_bounds__(kThreads)
     decode_layer_kernel(DecodeLayerArgs a) {
     namespace cg = cooperative_groups;
-    __shared__ float s_q[kMaxColumns][kKeyDim];
-    __shared__ float s_k[kMaxColumns][kHouseholder][kKeyDim];
+    __shared__ __align__(16) float s_q[kMaxColumns][kKeyDim];
+    __shared__ __align__(16) float s_k[kMaxColumns][kHouseholder][kKeyDim];
     __shared__ float s_v[kMaxColumns][kHouseholder][kRowsPerTile];
     __shared__ float s_gate[kMaxColumns][1 + kHouseholder];
     __shared__ float s_m[kMaxColumns][kRowsPerTile];

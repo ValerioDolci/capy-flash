@@ -211,14 +211,14 @@ void ProgramImpl::construct_tensor_parallel(const SequencePlanImpl& plan,
             // So with P2P the direct copy stays, except with elastic KV, whose
             // lent workspace is VMM memory the peer pull cannot read (startup.cpp keeps
             // the lending on that assumption). NINFER_TP_HOST_EXCHANGE=1 forces it on.
-            // enable_peer_access() only reports here: the Engine enabled it already, idempotently.
+            // The Engine publishes the effective peer-access fact on ExecutionContext.
             // With peer access and no HostExchange, the 27B prefill overlap's split-phase sums take
             // ops::PeerLanes (the direct copy on a side stream per rank);
             // NINFER_TP_PEER_OVERLAP=force attaches the lanes without P2P too (correctness test).
             // The decision table is eager_transport.h (unit-tested on the host).
             const char* host_exchange_env = std::getenv("NINFER_TP_HOST_EXCHANGE");
             const char* peer_overlap_env  = std::getenv("NINFER_TP_PEER_OVERLAP");
-            const bool peer_access        = ops::enable_peer_access(*execution_context);
+            const bool peer_access        = execution_context->peer_access;
             const Tp2EagerTransport eager =
                 tp2_eager_transport(peer_access, plan.inputs.elastic_kv.enabled,
                                     host_exchange_env ? host_exchange_env : "",

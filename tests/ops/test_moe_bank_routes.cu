@@ -5,6 +5,7 @@
 // real geometry, nvfp4 and bf16 banks, decode and prefill widths. The mathematical acceptance is
 // test_moe_bank.cpp (FP64 oracle); this suite pins the arithmetic so a faster route cannot drift
 // silently.
+// moe_bank_copy_routed: the bytes it writes, and the same bits from its copy as from the bank.
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/weight_view.h"
@@ -743,6 +744,172 @@ int run_mxfp8(const std::string& label, int H, int F, int experts, int first_exp
     return failures;
 }
 
+// moe_bank_copy_routed from banks in page-locked host memory into one complete bank on the device:
+// the experts the ids name arrive whole and no other byte changes, and moe_bank_capped_swiglu gives
+// on the copy the bits it gives on the bank. Three rounds from two banks go over the same copy, all
+// enqueued before the first has run: a kernel that read the copy before its round's bytes arrived
+// would take the other bank's.
+int run_copy(const Config& c, const std::vector<int>& widths, std::uint32_t seed) {
+    const int H = c.hidden, F = c.intermediate, K = 8;
+    constexpr int kRounds = 3;
+
+    struct Matrix { // gate_up or down, stored and copied
+        std::array<std::unique_ptr<Parent>, 2> stored;
+        std::array<std::unique_ptr<PinnedHostBuffer>, 2> pages;
+        std::array<WeightParent, 2> pinned;
+        Parent copy;
+        std::uint64_t expert_rows = 0;
+        std::vector<std::uint8_t> want; // the copy's bytes
+    };
+
+    std::array<Matrix, 2> matrices;
+    for (int m = 0; m < 2; ++m) {
+        Matrix& x              = matrices[static_cast<std::size_t>(m)];
+        x.expert_rows          = static_cast<std::uint64_t>(m == 0 ? 2 * F : H);
+        const auto columns     = static_cast<std::uint64_t>(m == 0 ? H : F);
+        const auto divisors    = static_cast<std::uint64_t>(m == 0 ? c.gate_up_sources : 1);
+        const auto parent_rows = static_cast<std::uint64_t>(c.parent_experts) * x.expert_rows;
+        for (std::size_t bank = 0; bank < 2; ++bank) {
+            x.stored[bank] = make_parent(
+                true, parent_rows, columns, static_cast<std::uint64_t>(c.parent_experts) * divisors,
+                seed + 2 * static_cast<std::uint32_t>(bank) + static_cast<std::uint32_t>(m));
+            const auto& g    = x.stored[bank]->parent.geometry;
+            const auto bytes = from_device<std::uint8_t>(x.stored[bank]->data.p, g.bytes);
+            x.pages[bank]    = std::make_unique<PinnedHostBuffer>(g.bytes, HostMapping::Yes);
+            std::memcpy(x.pages[bank]->data(), bytes.data(), g.bytes);
+            x.pinned[bank] = {.geometry = g,
+                              .data = static_cast<const std::byte*>(x.pages[bank]->device_data())};
+        }
+        const std::array<std::uint64_t, 2> shape{
+            static_cast<std::uint64_t>(c.bank_experts) * x.expert_rows, columns};
+        x.copy.parent.geometry =
+            weight_geometry(QType::NVFP4, QuantLayout::BlockScaleK16M128x4, shape,
+                            static_cast<std::uint64_t>(c.bank_experts) * divisors);
+        x.copy.data = DeviceBuffer(x.copy.parent.geometry.bytes);
+        x.copy.data.fill(0xA5);
+        x.copy.parent.data = static_cast<const std::byte*>(x.copy.data.p);
+        x.want.assign(x.copy.parent.geometry.bytes, 0xA5);
+    }
+    // The bank's rows in a parent that holds it from expert `first`.
+    const auto view = [&](const WeightParent& parent, std::uint64_t expert_rows, int first) {
+        const std::uint64_t cols  = parent.geometry.shape[1];
+        const std::uint64_t begin = static_cast<std::uint64_t>(first) * expert_rows,
+                            rows  = static_cast<std::uint64_t>(c.bank_experts) * expert_rows;
+        return WeightView{{rows, cols}, {{&parent, begin * cols, (begin + rows) * cols}}};
+    };
+    std::array<std::array<WeightView, 2>, 2> stored, pinned; // [bank][matrix]
+    std::array<WeightView, 2> copied;
+    for (std::size_t m = 0; m < 2; ++m) {
+        const Matrix& x = matrices[m];
+        for (std::size_t bank = 0; bank < 2; ++bank) {
+            stored[bank][m] = view(x.stored[bank]->parent, x.expert_rows, c.view_first);
+            pinned[bank][m] = view(x.pinned[bank], x.expert_rows, c.view_first);
+        }
+        copied[m] = view(x.copy.parent, x.expert_rows, 0);
+    }
+    const ops::MoeBank copy{copied[0], copied[1], c.first_expert};
+
+    int failures = 0;
+    std::mt19937 rng(seed + 4);
+    for (const int T : widths) {
+        const std::size_t n     = static_cast<std::size_t>(T) * H,
+                          picks = static_cast<std::size_t>(T) * K;
+        std::vector<float> x(n), w(picks);
+        fill_uniform(x, seed + 5 + T, -1.7F, 1.7F);
+        fill_uniform(w, seed + 6 + T, 0.1F, 2.0F);
+        std::vector<std::uint16_t> xb(n);
+        for (std::size_t i = 0; i < n; ++i) xb[i] = f32_to_bf16(x[i]);
+        DeviceBuffer dx(n * 2), dw(picks * 4), dids(kRounds * picks * 4), dcopy(kRounds * n * 4),
+            dbank(kRounds * n * 4);
+        dx.copy_from_host(xb.data(), dx.bytes);
+        dw.copy_from_host(w.data(), dw.bytes);
+        std::vector<std::int32_t> ids(kRounds * picks);
+        std::vector<int> all(static_cast<std::size_t>(c.total));
+        for (int e = 0; e < c.total; ++e) all[static_cast<std::size_t>(e)] = e;
+        int routed = 0; // experts copied in the three rounds
+        for (int round = 0; round < kRounds; ++round) {
+            std::int32_t* const id = ids.data() + static_cast<std::size_t>(round) * picks;
+            for (int t = 0; t < T; ++t) {
+                std::shuffle(all.begin(), all.end(), rng);
+                for (int j = 0; j < K; ++j) id[t * K + j] = all[static_cast<std::size_t>(j)];
+                if (t % 5 == 2) id[t * K + 3] = -1;
+                if (t % 7 == 3) id[t * K + 1] = id[t * K];
+            }
+            std::vector<bool> named(static_cast<std::size_t>(c.bank_experts));
+            for (std::size_t i = 0; i < picks; ++i) {
+                const int b = id[i] - c.first_expert;
+                if (id[i] >= 0 && b >= 0 && b < c.bank_experts)
+                    named[static_cast<std::size_t>(b)] = true;
+            }
+            for (Matrix& matrix : matrices) {
+                const std::size_t bank = static_cast<std::size_t>(round % 2);
+                const auto* from = static_cast<const std::uint8_t*>(matrix.pages[bank]->data());
+                const WeightGeometry &a = matrix.pinned[bank].geometry,
+                                     &b = matrix.copy.parent.geometry;
+                for (int e = 0; e < c.bank_experts; ++e) {
+                    if (!named[static_cast<std::size_t>(e)]) continue;
+                    ++routed;
+                    const std::uint64_t to_row = static_cast<std::uint64_t>(e) * matrix.expert_rows,
+                                        from_row =
+                                            to_row + static_cast<std::uint64_t>(c.view_first) *
+                                                         matrix.expert_rows,
+                                        words = matrix.expert_rows / a.rows_per_divisor();
+                    std::memcpy(matrix.want.data() + to_row * b.code_bytes_per_row,
+                                from + from_row * a.code_bytes_per_row,
+                                matrix.expert_rows * a.code_bytes_per_row);
+                    std::memcpy(matrix.want.data() + b.scale_offset +
+                                    to_row * b.scale_bytes_per_row,
+                                from + a.scale_offset + from_row * a.scale_bytes_per_row,
+                                matrix.expert_rows * a.scale_bytes_per_row);
+                    std::memcpy(
+                        matrix.want.data() + b.divisor_offset + to_row / b.rows_per_divisor() * 4,
+                        from + a.divisor_offset + from_row / a.rows_per_divisor() * 4, words * 4);
+                }
+            }
+        }
+        dids.copy_from_host(ids.data(), dids.bytes);
+        Tensor tx(dx.p, DType::BF16, {H, T});
+        Tensor tw(dw.p, DType::FP32, {K, T});
+        Tensor tids(dids.p, DType::I32, {K, kRounds * T});
+        Tensor from_copy(dcopy.p, DType::FP32, {H, kRounds * T});
+        Tensor from_bank(dbank.p, DType::FP32, {H, kRounds * T});
+        WorkspaceArena work(ops::moe_bank_capped_swiglu_workspace_bytes(K, F, H, T));
+        const auto swiglu = [&](const ops::MoeBank& bank, const Tensor& id, Tensor out) {
+            ops::moe_bank_capped_swiglu(tx, id, tw, bank, {4.0F, 25.0F}, ops::MoeBankOutput::Store,
+                                        out, work, nullptr);
+        };
+        for (int round = 0; round < kRounds; ++round) {
+            const auto& bank = pinned[static_cast<std::size_t>(round % 2)];
+            const Tensor id  = tids.slice(1, round * T, T);
+            ops::moe_bank_copy_routed(id, {bank[0], bank[1], c.first_expert}, copy, nullptr);
+            swiglu(copy, id, from_copy.slice(1, round * T, T));
+        }
+        for (int round = 0; round < kRounds; ++round) {
+            const auto& bank = stored[static_cast<std::size_t>(round % 2)];
+            swiglu({bank[0], bank[1], c.first_expert}, tids.slice(1, round * T, T),
+                   from_bank.slice(1, round * T, T));
+        }
+        cuda_synchronize();
+        const auto a     = from_device<std::uint32_t>(dcopy.p, kRounds * n),
+                   b     = from_device<std::uint32_t>(dbank.p, kRounds * n);
+        std::size_t diff = 0, nonzero = 0, bytes_differ = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            diff += a[i] != b[i];
+            nonzero += (b[i] & 0x7FFFFFFFU) != 0U;
+        }
+        for (const Matrix& matrix : matrices) {
+            const auto got = from_device<std::uint8_t>(matrix.copy.data.p, matrix.want.size());
+            for (std::size_t i = 0; i < got.size(); ++i) bytes_differ += got[i] != matrix.want[i];
+        }
+        const bool ok = diff == 0 && nonzero > 0 && bytes_differ == 0;
+        std::cout << "CASE copy " << c.label << " T=" << T << " experts=" << routed / 2
+                  << " bytes_differ=" << bytes_differ << " bits_differ=" << diff
+                  << (ok ? " ok" : " FAIL") << '\n';
+        failures += ok ? 0 : 1;
+    }
+    return failures;
+}
+
 int run_router(int hidden, int experts, int top_k, int tokens, std::uint32_t seed) {
     std::vector<float> x(static_cast<std::size_t>(tokens) * hidden),
         router(static_cast<std::size_t>(experts) * hidden), bias(static_cast<std::size_t>(experts));
@@ -818,6 +985,15 @@ int main() {
                       {{2 * P + 952}}, 47);
         failures += run_mxfp8("syn", 512, 256, 8, 8, 16, {1, 8, 47, 48, 512}, 39);
         failures += run_mxfp8("real 16 experts", 2304, 1152, 16, 0, 32, {1, 8, 64}, 40);
+        // The Qwen4-35B-A3B experts (decode kernels of their own), and planes that are not whole
+        // bands of the copy.
+        failures +=
+            run_copy({"real nvfp4 H=2048 view 16-31", true, 2048, 512, 32, 16, 16, 16, 32, 2},
+                     {1, 2, 4, 5, 8, 16, 24, 47, 48, 512}, 48);
+        failures += run_copy({"syn nvfp4 view 8-15", true, 512, 256, 16, 8, 8, 8, 16, 2},
+                             {1, 8, 47, 48, 512}, 49);
+        failures += run_copy({"real nvfp4 H=2304 off 8", true, 2304, 1152, 8, 0, 8, 8, 16, 1},
+                             {1, 3, 64}, 50);
         for (const int t : {1, 4, 16, 63, 64, 127, 128, 131, 512, 1024}) {
             failures += run_router(2304, 128, 8, t, 40U + static_cast<std::uint32_t>(t));
         }

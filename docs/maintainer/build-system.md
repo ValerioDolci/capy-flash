@@ -127,8 +127,12 @@ resolved. The product executables keep linking the archives.
 `ninfer_nvfp4_non_rdc` disables separable compilation and device-symbol resolution. It contains
 the warp-specialized Linear, LinearSwiGLU and causal-attention NVFP4 sources that depend on
 `setmaxnreg` register transfer. Their owning family manifests register these sources into the
-non-RDC target; host launchers connect them to the normal Ops. All three CUDA archive targets
-retain `-lineinfo`.
+non-RDC target; host launchers connect them to the normal Ops.
+
+The kernels carry no source lines: the device link gathers them in one module, and the driver
+expands that module in host memory when the engine starts, 915 MiB with the line tables against
+223 without. For the source view of Nsight Compute configure with `-DNINFER_CUDA_LINEINFO=ON`;
+the kernels' code is the same.
 
 Source-list maintenance must preserve language, architecture, RDC mode, device-link ownership
 and numerical compiler options. Splitting a manifest does not reduce kernel instantiation work

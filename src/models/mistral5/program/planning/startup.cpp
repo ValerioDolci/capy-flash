@@ -607,13 +607,12 @@ void validate_target_options(const execution::ProgramParameters& parameters,
 }
 
 // Prompt chunks wider than the Program's prefill chunk on the workspace the offload expert backend
-// lends for the prompt (RoutedExpertOptions::prompt_chunk): every width prompt_chunk,
-// prompt_chunk / 2, ... above the base chunk, with the bytes one GPU's lent span needs (the routed
+// lends for the prompt (RoutedExpertOptions::prompt_chunk): every multiple of kPromptWidthStep
+// above the base chunk up to prompt_chunk, with the bytes one GPU's lent span needs (the routed
 // arena, then the main arena of the prefill phase and the chunk's x_final, plus slack). The expert
-// slots are sized after the Program, so the backend lends the widest of these whose workspace fits
-// beside its streaming ring (M5OffloadExperts::workspace_layers) and the chunks are capped there.
-// None without prefill streaming, for causal scoring (it reads every column's x_final from
-// prefill_hidden) and for a dense FFN.
+// slots are sized after the Program, so the backend chooses among those whose workspace fits beside
+// its streaming ring (M5OffloadExperts::planned_pass_widths). None without prefill streaming, for
+// causal scoring (it reads every column's x_final from prefill_hidden) and for a dense FFN.
 execution::PromptWorkspacePlan prompt_workspace_plan(const SequencePlanImpl& plan) {
     execution::PromptWorkspacePlan out;
     const SequencePlanningInputs& inputs = plan.inputs;
@@ -624,13 +623,12 @@ execution::PromptWorkspacePlan prompt_workspace_plan(const SequencePlanImpl& pla
         inputs.causal_scoring || config.count(Ffn::Moe) == 0 || experts.prompt_chunk <= base) {
         return out;
     }
-    const auto H = static_cast<std::size_t>(config.hidden_size);
-    for (std::uint32_t chunk = experts.prompt_chunk; chunk > base; chunk /= 2) {
-        const std::uint32_t width = std::min(chunk, inputs.capacity);
-        if (width <= base || width % kPrefillChunkAlignment != 0 ||
-            (!out.steps.empty() && out.steps.back().columns == static_cast<std::int32_t>(width))) {
-            continue;
-        }
+    constexpr std::uint32_t kPromptWidthStep = 1024;
+    static_assert(kPromptWidthStep % kPrefillChunkAlignment == 0);
+    const auto H               = static_cast<std::size_t>(config.hidden_size);
+    const std::uint32_t widest = std::min(experts.prompt_chunk, inputs.capacity);
+    for (std::uint32_t width = (base / kPromptWidthStep + 1) * kPromptWidthStep; width <= widest;
+         width += kPromptWidthStep) {
         SequencePlanImpl wide    = plan;
         wide.prefill_chunk       = width;
         wide.base_chunk          = 0;
@@ -643,9 +641,7 @@ execution::PromptWorkspacePlan prompt_workspace_plan(const SequencePlanImpl& pla
                              .pass_chunk_bytes = execution::prompt_pass_chunk_bytes(
                                  config, static_cast<std::int32_t>(width), inputs.tp)});
     }
-    if (out.steps.empty()) { return out; }
-    std::reverse(out.steps.begin(), out.steps.end());
-    out.base_chunk = static_cast<std::int32_t>(base);
+    if (!out.steps.empty()) { out.base_chunk = static_cast<std::int32_t>(base); }
     return out;
 }
 

@@ -35,7 +35,8 @@ struct SplitBf16 {
     std::int32_t n = 0;
     std::int32_t k = 0;
 
-    // Rows [first, first + count).
+    // Rows [first, first + count). They share the whole matrix's list and the kernels' word before
+    // it: no two calls at a time on slices of one matrix, nor on a slice and the matrix.
     [[nodiscard]] SplitBf16 slice(std::int32_t first, std::int32_t count) const {
         const std::ptrdiff_t weights = static_cast<std::ptrdiff_t>(first) * k;
         return {high + weights, low + weights / 2, rows + first, exceptions, count, k};

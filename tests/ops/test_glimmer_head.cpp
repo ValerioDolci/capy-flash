@@ -10,8 +10,9 @@
 // are -inf at every column; every column of a call with C <= 16 has the bits of the same column
 // computed alone; graph replay gives the eager bits.
 // Screen: the 16 best rows of states aligned with a few rows of the head, padded ones among them,
-// are glimmer_head's (RawBf16) with its logits; a column has the same bits at every width, replayed
-// too; the other rank's slot is zero; states of zeros and of NaN give rows of the head.
+// are glimmer_head's (RawBf16) with its logits; when they stand out little more than the screen
+// errs, nearly all of them are found; a column has the same bits at every width, replayed too; the
+// other rank's slot is zero; states of zeros and of NaN give rows of the head.
 //
 // Usage: ninfer_glimmer_head_test [embedding|head|columns|screen]   (all without an argument)
 #include "ninfer/ops/glimmer_head.h"
@@ -716,9 +717,9 @@ int test_columns() {
 constexpr std::int32_t kTop = 16;
 
 // Column c leans on kTop + 8 real rows, the first kTop clearly the most, and most of all on a
-// padded one, over noise.
+// padded one, over noise of norm 47. With `strength` 400 the rows are most of the state.
 std::vector<std::uint16_t> screen_states(const HeadWeight& weight, std::int32_t valid,
-                                         std::int32_t columns) {
+                                         std::int32_t columns, double strength = 400.0) {
     std::vector<std::uint16_t> x(static_cast<std::size_t>(kHidden) * columns);
     for (std::int32_t col = 0; col < columns; ++col) {
         std::vector<double> state(kHidden);
@@ -735,7 +736,7 @@ std::vector<std::uint16_t> screen_states(const HeadWeight& weight, std::int32_t 
                 norm += w[k] * w[k];
             }
             for (std::int32_t k = 0; k < kHidden; ++k)
-                state[k] += 400.0 * weight_of_row * w[k] / std::sqrt(norm);
+                state[k] += strength * weight_of_row * w[k] / std::sqrt(norm);
         };
         for (std::int32_t j = 0; j < kTop + 8; ++j)
             lean(static_cast<std::int32_t>(mix(static_cast<std::uint32_t>(j) + seed + 7U) % valid),
@@ -826,6 +827,18 @@ best_rows(const std::vector<std::uint32_t>& logits, std::int32_t rows, std::int3
     return all;
 }
 
+// How many of the rows `want` are among the ones the screen gives.
+std::int32_t rows_found(const std::vector<float>& got, std::int32_t first,
+                        const std::vector<std::pair<std::uint16_t, std::int32_t>>& want) {
+    std::int32_t found = 0;
+    for (std::int32_t i = 0; i < kTop; ++i) {
+        const auto row = static_cast<std::int32_t>(got[2 * i + 1]) - first;
+        found += std::any_of(want.begin(), want.end(),
+                             [&](const auto& entry) { return entry.second == row; });
+    }
+    return found;
+}
+
 // The same rows with the same logits, up to one BF16 ulp (another summation order), in order.
 bool same_rows(const std::vector<float>& got, std::int32_t first,
                const std::vector<std::pair<std::uint16_t, std::int32_t>>& want) {
@@ -868,6 +881,19 @@ int test_screen() {
                              best_rows(logits, rows, col)),
                    rows, "column " + std::to_string(col) + " has not the head's 16 best rows");
         }
+        // The best rows at 0.10 to 0.15 of the state's norm, where a cut at 0.055 and an error of
+        // 0.014 (these weights' screen) leave out one in a hundred or fewer.
+        const auto faint        = screen_states(weight, valid, 16, 7.4);
+        const auto faint_logits = head.run(raw(valid), faint, 16);
+        const auto faint_pairs  = screen.run(faint, 16);
+        std::int32_t found      = 0;
+        for (std::int32_t col = 0; col < 16; ++col) {
+            found += rows_found(screen.column(faint_pairs, 16, col), screen.first(),
+                                best_rows(faint_logits, rows, col));
+        }
+        std::cout << "screen [" << rows << ",6656]: " << found << " of " << 16 * kTop
+                  << " faint rows found\n";
+        expect(found >= 16 * kTop * 97 / 100, rows, "too few of the head's faint best rows");
         if (slots == 2) {
             expect(std::all_of(pairs.begin(), pairs.begin() + 2 * kTop * 16,
                                [](float v) { return bits_of(v) == 0; }),

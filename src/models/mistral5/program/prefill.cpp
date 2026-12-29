@@ -1,6 +1,7 @@
 #include "models/mistral5/program/program_impl.h"
 #include "models/context/planning/context_work.h"
 #include "models/mistral5/program/context.h"
+#include "models/mistral5/execution/prompt_pass.h"
 #include "core/device.h"
 #include "ninfer/ops/gated_delta_product.h"
 #include "ninfer/ops/gdn_replay.h"
@@ -543,31 +544,29 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             staged.mtp_bridge = MtpBridgeMode::None;
         }
 
-        // The prompt tokens before the next capture frontier, or before the end of the prompt: the
-        // segment whose chunks the request's service projection counts (a step stops at a capture).
-        const auto step_segment = [&staged]() -> std::uint32_t {
-            std::uint32_t end = staged.prompt_tokens;
-            if (staged.next_capture < staged.capture_groups.size()) {
-                const std::uint32_t frontier = staged.capture_groups[staged.next_capture].frontier;
-                if (frontier > staged.cursor) { end = std::min(end, frontier); }
-            }
-            return end - staged.cursor;
-        };
+        // The step runs prompt tokens before the next capture frontier, or before the end of the
+        // prompt.
+        std::uint32_t segment_end = staged.prompt_tokens;
+        if (staged.next_capture < staged.capture_groups.size()) {
+            const std::uint32_t frontier = staged.capture_groups[staged.next_capture].frontier;
+            if (frontier > staged.cursor) { segment_end = std::min(segment_end, frontier); }
+        }
+        const execution::PrefillStep step = execution::prefill_step(
+            staged.cursor, segment_end - staged.cursor, prefill_chunk,
+            staged.prompt.identity.rewrite_execution_frontiers, prefills_in_passes());
 
         // Structured output: the call that samples the first token binds the lane's mask into the
         // lane's sampling config (the matcher does not move during the prompt).
-        if (grammar_masks.constrained(0) &&
-            staged.cursor + prompt_step_tokens(step_segment()) >= staged.prompt_tokens) {
+        if (grammar_masks.constrained(0) && staged.cursor + step.tokens >= staged.prompt_tokens) {
             grammar_masks.bind_prefill(
                 sequence.lane, request.sampling_host,
                 sampling_config.slice(1, static_cast<std::int32_t>(sequence.lane), 1));
         }
 
         if (staged.cursor < staged.prompt_tokens) {
-            const std::uint32_t nominal = prompt_step_tokens(step_segment());
             mark_workspace_usage(staged.prepare_mtp ? workspace_plan.mtp_prefill
                                                     : workspace_plan.text_prefill);
-            std::uint32_t remaining          = nominal;
+            std::uint32_t remaining          = step.tokens;
             std::uint32_t final_chunk_tokens = 0;
             bool finalized                   = false;
             while (remaining != 0) {
@@ -639,16 +638,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 }
 
                 finalized = result.finalized;
-                if (finalized) { break; }
-                if (remaining == 0) { break; }
-                // A chunk that ended on a rewrite frontier before the step's tokens ends the
-                // step: the next one starts a full chunk there (the passes a request resumed at
-                // that frontier runs), and the Engine sees the progress of each chunk.
-                if (std::binary_search(staged.prompt.identity.rewrite_execution_frontiers.begin(),
-                                       staged.prompt.identity.rewrite_execution_frontiers.end(),
-                                       staged.cursor)) {
-                    break;
-                }
+                // Past a rewrite frontier a step ends early: the next one starts a full chunk where
+                // this one's stopped, and the Engine sees the progress of each.
+                if (finalized || step.ends_at(staged.cursor)) { break; }
             }
 
             if (!finalized) {

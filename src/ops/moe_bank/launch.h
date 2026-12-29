@@ -1,6 +1,7 @@
 #pragma once
 
-// ninfer::ops::detail - private launch of moe_bank_capped_swiglu and moe_partial_to_bf16.
+// ninfer::ops::detail - private launch of moe_bank_capped_swiglu, moe_bank_copy_routed and
+// moe_partial_to_bf16.
 
 #include "core/tensor.h"
 #include "ninfer/ops/moe_bank.h"
@@ -53,6 +54,15 @@ void moe_bank_capped_swiglu_launch(const Tensor& x, const Tensor& ids, const Ten
                                    const MoeBankShape& shape, CappedSwiglu activation,
                                    bool accumulate, Tensor& partial, const MoeBankWorkspace& work,
                                    cudaStream_t stream);
+
+// Most experts of a bank that moe_bank_copy_routed takes, and divisor words per expert of a plane.
+inline constexpr std::int32_t kMoeBankCopyMaxExperts  = 4096;
+inline constexpr std::int32_t kMoeBankCopyMaxDivisors = 128;
+
+// `from` and `to`: gate_up, down. Of `shape`: hidden, intermediate, experts, first_expert.
+void moe_bank_copy_routed_launch(const Tensor& ids, const MoeBankPlane (&from)[2],
+                                 const MoeBankPlane (&to)[2], const MoeBankShape& shape,
+                                 cudaStream_t stream);
 
 void moe_partial_to_bf16_launch(const Tensor& partial, Tensor& y, cudaStream_t stream);
 

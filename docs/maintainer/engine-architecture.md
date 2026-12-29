@@ -684,9 +684,13 @@ For the complete design (weight partitioning, transfers, two-device CUDA Graph, 
 and known limitations) see [Two-GPU tensor parallelism](tensor-parallel.md).
 
 With `EngineOptions.tp = 2`, Engine creates one `DeviceContext` for each rank in `devices`, forms
-an `ExecutionContext` from them, and enables peer access when the driver allows it (otherwise
-collectives copy via host staging; in CUDA Graphs, the all-reduce with a single active request is
-exchanged through a pinned host mailbox).
+an `ExecutionContext` from them, and at startup calls `ops::enable_peer_access` only when
+`EngineOptions::allow_peer_access.value_or(true)` is true (otherwise collectives copy via host
+staging; in CUDA Graphs, the all-reduce with a single active request is exchanged through a pinned
+host mailbox). The result is published on `ExecutionContext::peer_access` and
+`LoadSummary::peer_access`, and `LoadSummary::peer_access_disabled` reports an explicit
+configuration disable (`--no-tp-p2p`); the effective fact is read by `HostExchange` and the model
+families.
 Loading yields one two-device Model; `ModelInstance` holds the `execution::Parameters` of rank 0 and
 rank 1.
 Scheduler, ResourceManager, admission, sampling and request output still exist only on rank 0, and

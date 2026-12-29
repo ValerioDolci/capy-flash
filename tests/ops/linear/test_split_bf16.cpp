@@ -2,7 +2,8 @@
 // its words, bit for bit: the shapes of Mistral 5 Nano's GDP input parent, GDP output and latent
 // MoE projections, every width of a verification round, the widths around the routes' cutoffs and a
 // prompt chunk's, also replayed from a captured graph. The matrix has rows of every kind of word
-// the planes do not hold.
+// the planes do not hold. Every call leaves the word that deals the matrix's rows at 0, as the next
+// one takes it.
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/tensor.h"
@@ -195,6 +196,11 @@ int run_case(const DeviceWeight& words, const SplitWeight& split, std::int32_t t
     cuda_check(cudaStreamSynchronize(stream), "sync");
     failures += out.verify_guards(label) + expected.verify_guards(label + " BF16") +
                 scratch.verify_guards(label + " workspace");
+    const std::uint32_t dealt = from_device<std::uint32_t>(split.planes.exceptions - 1, 1).front();
+    if (dealt != 0) {
+        std::cerr << label << ": the word that deals the rows is left at " << dealt << '\n';
+        ++failures;
+    }
     const auto got   = from_device<std::uint16_t>(out.data(), count);
     const auto want  = from_device<std::uint16_t>(expected.data(), count);
     std::size_t bad  = 0;

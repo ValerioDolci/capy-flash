@@ -47,6 +47,7 @@
 #include "models/mistral5/execution/m5_tfdump.h"
 #include "models/mistral5/execution/parameters.h"
 #include "models/mistral5/execution/program_parameters.h"
+#include "models/mistral5/execution/prompt_pass.h"
 #include "models/mistral5/execution/text_context.h"
 #include "models/mistral5/execution/tp.h"
 #include "models/mistral5/load.h"
@@ -222,9 +223,9 @@ private:
 // workspace: a chunk wider than `base` columns runs on `spans`, up to `chunks` chunks in one pass.
 class LendingExperts final : public exec::M5RoutedExperts {
 public:
-    LendingExperts(const exec::Parameters& parameters, std::int32_t base, std::int32_t chunks,
-                   std::array<DeviceSpan, 2> spans)
-        : base_(base), chunks_(chunks), spans_(spans) {
+    LendingExperts(const exec::Parameters& parameters, std::int32_t base,
+                   const exec::PassWidths& widths, std::array<DeviceSpan, 2> spans)
+        : base_(base), widths_(widths), spans_(spans) {
         for (const auto& block : parameters.text.blocks) {
             if (!block.moe) { continue; }
             const auto layer = static_cast<std::size_t>(block.moe->moe_layer);
@@ -246,9 +247,7 @@ public:
 
     [[nodiscard]] bool graph_capturable() const noexcept override { return false; }
 
-    [[nodiscard]] std::int32_t prompt_pass_chunks(std::int32_t) const noexcept override {
-        return chunks_;
-    }
+    [[nodiscard]] exec::PassWidths prompt_pass_widths() const noexcept override { return widths_; }
 
     [[nodiscard]] std::int32_t prompt_arena_columns() const noexcept override { return base_; }
 
@@ -261,7 +260,8 @@ public:
     [[nodiscard]] std::span<const exec::M5ExpertBank> banks() const { return unused_; }
 
 private:
-    std::int32_t base_, chunks_;
+    std::int32_t base_;
+    exec::PassWidths widths_;
     std::array<DeviceSpan, 2> spans_;
     std::vector<const exec::RoutedBankParameters*> banks_;
     std::vector<exec::M5ExpertBank> unused_;
@@ -300,7 +300,7 @@ public:
         config_             = model_->config().text;
         rank_config_        = options.tp == 2 ? exec::shard_text_config(config_, 2) : config_;
         if (options.tp == 2) {
-            (void)ops::enable_peer_access(execution_);
+            execution_.peer_access = ops::enable_peer_access(execution_);
             events_.emplace(execution_);
             if (options.chunks > 1) {
                 const auto columns = static_cast<std::size_t>(options.block);
@@ -547,18 +547,18 @@ public:
     }
 
     struct PromptTail {
-        std::vector<std::uint32_t> calls; // columns of each call
-        std::uint32_t last_chunk = 0;     // columns of the last chunk
+        std::uint32_t last_chunk = 0; // columns of the last chunk
         // Per rank, BF16 [H]: the column the tail copy reads, and the last of the carried ones.
         std::vector<std::vector<std::uint16_t>> read, end;
     };
 
-    // The prompt `ids` from position 0 through TextContext::prefill_chunk, chunks of up to --block
-    // columns and up to `chunks` of them per pass, wider ones than `base` on a lent workspace (the
-    // session's own, which the calls leave unused then). The carried hidden columns are `base` wide
-    // and start as NaN.
+    // The prompt `ids` from position 0 through TextContext::prefill_chunk, `calls` of so many
+    // columns, each a pass of chunks of up to `widths` columns, wider ones than `base` on a lent
+    // workspace (the session's own, which the calls leave unused then). The carried hidden columns
+    // are `base` wide and start as NaN.
     PromptTail prompt_tail(const std::vector<std::int32_t>& ids, std::int32_t base,
-                           std::int32_t chunks) {
+                           const exec::PassWidths& widths,
+                           const std::vector<std::uint32_t>& calls) {
         reset();
         const int tp         = options_.tp;
         const std::int32_t H = dimension(config_.hidden_size);
@@ -582,7 +582,7 @@ public:
         std::array<std::optional<LendingExperts>, 2> experts;
         std::array<exec::RankExperts, 2> rank_experts;
         for (int r = 0; r < tp; ++r) {
-            experts[at(r)].emplace(*parameters[at(r)], base, chunks, lent);
+            experts[at(r)].emplace(*parameters[at(r)], base, widths, lent);
             rank_experts[at(r)] = {&*experts[at(r)], experts[at(r)]->banks(),
                                    r == 0 ? &plan : nullptr};
         }
@@ -604,7 +604,8 @@ public:
         }
         PromptTail out;
         const std::vector<int> prompt(ids.begin(), ids.end());
-        for (std::uint32_t begin = 0; begin < prompt.size();) {
+        std::uint32_t begin = 0;
+        for (const std::uint32_t columns : calls) {
             auto& s = ranks_[0];
             exec::TextContext context(*execution_.dev[0], *parameters[0], *s.work,
                                       {s.kv->text_kv, s.row.row_index()}, *s.gdp, io, carried[0],
@@ -612,12 +613,13 @@ public:
                                       s.kv.get(), peer ? &*peer : nullptr);
             context.set_experts(&rank_experts[0]);
             context.set_linear_state_slots(slot_, 1 - slot_);
-            const auto result = context.prefill_chunk(
-                prompt, begin, static_cast<std::uint32_t>(prompt.size()) - begin, false);
-            if (result.processed_tokens == 0) { throw std::runtime_error("a call ran no column"); }
+            const auto result = context.prefill_chunk(prompt, begin, columns, false);
+            if (result.processed_tokens != columns) {
+                throw std::runtime_error("a call ran " + std::to_string(result.processed_tokens) +
+                                         " columns of " + std::to_string(columns));
+            }
             slot_ = 1 - slot_;
-            begin += result.processed_tokens;
-            out.calls.push_back(result.processed_tokens);
+            begin += columns;
             out.last_chunk = result.last_chunk_tokens;
         }
         for (int r = 0; r < tp; ++r) {
@@ -847,24 +849,20 @@ int pass(const Options& options) {
     return failed == 0 ? 0 : 1;
 }
 
-// A prompt whose last chunk is narrower than the first (--block columns), its chunks one per call
-// and in one pass: the carried hidden columns hold the same last column where the tail copy reads.
+// A prompt of two chunks (at most --block columns) in one pass and one per call: the carried hidden
+// columns hold the same last column where the tail copy reads.
 int tail(const Options& options) {
-    constexpr std::int32_t kLast = 4100;                        // wide enough to join a pass
-    constexpr std::array<std::int32_t, 2> kCarried{4224, 4096}; // wider and narrower than kLast
-    static_assert(kLast >= exec::kM5StreamAheadColumns && kCarried[0] > kLast &&
-                  kCarried[1] < kLast);
+    constexpr std::int32_t kPrompt = 8330;
+    constexpr std::array<std::int32_t, 2> kCarried{4224, 4096}; // around the last chunk's width
     if (options.chunks != 2 || options.block <= kCarried[0]) {
         throw std::invalid_argument("tail needs --chunks 2 and --block above 4224");
     }
     const auto ids = scored_tokens(options);
     if (ids.empty()) { throw std::invalid_argument("tail needs ids"); }
-    std::vector<std::int32_t> prompt(static_cast<std::size_t>(options.block + kLast));
+    std::vector<std::int32_t> prompt(static_cast<std::size_t>(kPrompt));
     for (std::size_t i = 0; i < prompt.size(); ++i) { prompt[i] = ids[i % ids.size()]; }
     Session session(options, static_cast<std::uint32_t>(prompt.size()));
     if (session.has_exchange()) { session.use_exchange(true); }
-    const std::vector<std::uint32_t> one_by_one{static_cast<std::uint32_t>(options.block), kLast};
-    const std::vector<std::uint32_t> together{static_cast<std::uint32_t>(options.block + kLast)};
     // Whether every rank's column still holds the NaN the carried columns start with, or none does.
     const auto untouched = [](const std::vector<std::vector<std::uint16_t>>& ranks, bool every) {
         return std::all_of(ranks.begin(), ranks.end(), [&](const auto& column) {
@@ -874,24 +872,34 @@ int tail(const Options& options) {
     };
     int failed = 0;
     for (const std::int32_t base : kCarried) {
-        const auto chunks = session.prompt_tail(prompt, base, 1);
-        const auto pass   = session.prompt_tail(prompt, base, 2);
-        // One call of all the columns is one pass: a chunk has at most --block of them.
-        const bool shape = chunks.calls == one_by_one && pass.calls == together &&
-                           chunks.last_chunk == kLast && pass.last_chunk == kLast;
+        const exec::PassWidths pair{options.block, options.block};
+        const auto planned =
+            exec::next_pass({.widths = pair, .arena = base, .ranks = options.tp},
+                            {.begin = 0, .end = kPrompt, .rewrite_frontiers = {}}, kPrompt);
+        std::vector<std::uint32_t> one_by_one;
+        for (const auto& chunk : planned) {
+            one_by_one.push_back(static_cast<std::uint32_t>(chunk.columns));
+        }
+        const auto last   = static_cast<std::int32_t>(one_by_one.back());
+        const auto pass   = session.prompt_tail(prompt, base, pair, {kPrompt});
+        const auto chunks = session.prompt_tail(prompt, base, {kPrompt}, one_by_one);
+        const bool shape  = planned.size() == 2 && (last < base) == (base == kCarried[0]) &&
+                           chunks.last_chunk == one_by_one.back() &&
+                           pass.last_chunk == one_by_one.back();
         const bool written   = untouched(chunks.read, false);
         const bool same      = chunks.read == pass.read;
         const bool misplaced = untouched(pass.read, true) && chunks.read == pass.end;
-        const bool expected  = options.misplaced && base > kLast ? misplaced : same;
-        std::printf("last column of a %d + %d prompt at tp %d, %d carried columns, %zu calls "
-                    "against %zu: %s%s\n",
-                    options.block, kLast, options.tp, base, chunks.calls.size(), pass.calls.size(),
-                    !shape      ? "not the expected chunks"
-                    : !written  ? "not written"
-                    : same      ? "identical"
-                    : misplaced ? "left at the end by the pass, not where the tail copy reads"
-                                : "different",
-                    shape && written && expected ? "" : " FAIL");
+        const bool expected  = options.misplaced && base > last ? misplaced : same;
+        std::printf(
+            "last column of a %d + %d prompt at tp %d, %d carried columns, one pass against "
+            "its chunks: %s%s\n",
+            kPrompt - last, last, options.tp, base,
+            !shape      ? "not the expected chunks"
+            : !written  ? "not written"
+            : same      ? "identical"
+            : misplaced ? "left at the end by the pass, not where the tail copy reads"
+                        : "different",
+            shape && written && expected ? "" : " FAIL");
         failed += shape && written && expected ? 0 : 1;
     }
     return failed == 0 ? 0 : 1;

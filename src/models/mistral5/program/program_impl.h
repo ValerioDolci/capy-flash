@@ -24,7 +24,6 @@
 #include "models/mistral5/program/prompt_types.h"
 
 #include "models/mistral5/program/planning/startup.h"
-#include "models/context/planning/prompt_steps.h"
 #include "models/mistral5/execution/text_context.h"
 #include "models/mistral5/program/validation_hooks.h"
 
@@ -387,10 +386,13 @@ private:
                      std::span<const runtime::RoundBudget> budgets,
                      runtime::ExecutionTiming* failed_timing);
 
-    // The tokens of the next prefill step, `segment` tokens before the next capture frontier or
-    // the end of the prompt (context::prompt_step_tokens).
-    [[nodiscard]] std::uint32_t prompt_step_tokens(std::uint32_t segment) const noexcept {
-        return context::prompt_step_tokens(segment, prefill_chunk, false);
+    // The widest prompt chunk this Program can run now: the widest the offload backend lends a
+    // workspace for, or the base chunk when it lends none.
+    [[nodiscard]] std::uint32_t widest_prefill_chunk() const noexcept;
+
+    // Whether a prefill call now runs a pass of chunks on that workspace.
+    [[nodiscard]] bool prefills_in_passes() const noexcept {
+        return base_prefill_chunk > 0 && widest_prefill_chunk() > base_prefill_chunk;
     }
 
     // The MTP KV under MTP, null without it.
@@ -409,6 +411,9 @@ private:
     // rank 0's round state exists).
     void construct_tensor_parallel(const SequencePlanImpl& plan, ExecutionContext* execution_in,
                                    const execution::ProgramParameters* peer_parameters_in);
+    // Last, once the routed experts have chosen the prompt's chunks: the eager all-reduces'
+    // HostExchange, where the pair needs one.
+    void construct_host_exchange(const SequencePlanImpl& plan);
     void bind_tensor_parallel_execution();
     // Rank 1's copy of an I32 control scalar, uploaded on rank 1's stream.
     void set_peer_i32(Tensor& tensor, std::int32_t value);

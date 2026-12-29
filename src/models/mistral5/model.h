@@ -25,13 +25,23 @@ struct InstanceInfo {
 
 class LoadPlan;
 
-// NeuronMajor when the CPU computes the experts the device slots miss (LoadOptions::
-// offload_experts), RowMajor, the artifact's bytes, for every other reader of the banks: the
-// kernels that read them in place, the resident backend's copy to the GPUs, the forward drivers.
-[[nodiscard]] constexpr ops::Relu2DownLayout
-expert_down_layout(const LoadOptions& options) noexcept {
-    return options.offload_experts ? ops::Relu2DownLayout::NeuronMajor
-                                   : ops::Relu2DownLayout::RowMajor;
+// The first expert layers whose every expert lives on the GPUs alone (RoutedExpertOptions::
+// exclusive_layers, offload backend). Their banks are mapped from the artifact, copied to the GPUs
+// while the Program is built and released: no RAM holds them.
+[[nodiscard]] constexpr std::int32_t device_expert_layers(const LoadOptions& options) noexcept {
+    return options.offload_experts ? static_cast<std::int32_t>(options.exclusive_layers.value_or(0))
+                                   : 0;
+}
+
+// How expert layer `layer`'s bank holds W2: NeuronMajor when the CPU computes the experts the
+// device slots miss (LoadOptions::offload_experts), RowMajor, the artifact's bytes, for every other
+// reader: the kernels that read a bank in place, the copies of whole layers to the GPUs (the
+// resident backend, device_expert_layers), the forward drivers.
+[[nodiscard]] constexpr ops::Relu2DownLayout expert_down_layout(const LoadOptions& options,
+                                                                std::int32_t layer) noexcept {
+    return options.offload_experts && layer >= device_expert_layers(options)
+               ? ops::Relu2DownLayout::NeuronMajor
+               : ops::Relu2DownLayout::RowMajor;
 }
 
 // Where one routed expert lives in its layer's MXFP4 banks: the parent, the expert's rows and the
@@ -83,9 +93,10 @@ public:
         return bound_.at(checked_device(device));
     }
 
-    // The order in which the host banks hold the experts' W2 planes: the one place that decides it.
-    [[nodiscard]] ops::Relu2DownLayout expert_down_layout() const noexcept {
-        return mistral5::expert_down_layout(options_);
+    // The order in which the host bank of expert layer `layer` (the MoE blocks, then the MTP
+    // layer) holds the experts' W2 planes: the one place that decides it.
+    [[nodiscard]] ops::Relu2DownLayout expert_down_layout(std::int32_t layer) const noexcept {
+        return mistral5::expert_down_layout(options_, layer);
     }
 
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
@@ -101,8 +112,8 @@ public:
         return backing_.release_host_weights();
     }
 
-    // Resident experts, once every rank holds its device copy: frees the host copy of the
-    // routed-expert banks; their bytes.
+    // Resident experts or device_expert_layers, once every rank holds its device copy: frees the
+    // host copy of those routed-expert banks; their bytes.
     std::uint64_t release_pageable_host_weights() {
         return backing_.release_pageable_host_weights();
     }

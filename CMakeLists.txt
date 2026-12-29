@@ -18,6 +18,9 @@ project(ninfer LANGUAGES C CXX CUDA)
 option(NINFER_BUILD_APPS "Build the NInfer CLI, server and perplexity evaluator" ON)
 option(BUILD_TESTING "Build NInfer tests" OFF)
 option(NINFER_BUILD_BENCHMARKS "Build NInfer benchmarks" OFF)
+# Source lines for Nsight Compute. The device link gathers the kernels in one module, which the
+# driver expands in host memory: 915 MiB with the line tables, 223 without them.
+option(NINFER_CUDA_LINEINFO "Compile the kernels with -lineinfo" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

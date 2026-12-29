@@ -72,12 +72,24 @@ set_tests_properties(
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # The drafter replayed over a reference's rounds (drafter_replay.cpp; tools/ref_gl/dflash2_ref.py
-# writes them from the reference checkpoints): candidates and drafts against the reference's, by
-# hand.
+# writes them from the reference checkpoints), from the whole output head and through its screen:
+# the reference's target accepts nearly as many of its drafts as of the reference's. Without the
+# artifact or the reference they skip (77).
+set(NINFER_TEST_GLIMMER_DRAFTER_REFERENCE "" CACHE PATH
+  "Reference rounds of the DFlash2 drafter (tools/ref_gl/dflash2_ref.py) for its replay tests")
+set(glimmer_replay_args)
+if(glimmer_real_args AND NINFER_TEST_GLIMMER_DRAFTER_REFERENCE)
+  set(glimmer_replay_args ${glimmer_real_args}
+    --reference "${NINFER_TEST_GLIMMER_DRAFTER_REFERENCE}" --tp 2 --least-accepted 0.9)
+endif()
 ninfer_add_test(ninfer_glimmer_drafter_replay
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/drafter_replay.cpp"
-  LIBRARIES ninfer_model_runtime)
-set_tests_properties(ninfer_glimmer_drafter_replay PROPERTIES DISABLED TRUE)
+  LIBRARIES ninfer_model_runtime
+  ARGS ${glimmer_replay_args})
+add_test(NAME ninfer_glimmer_drafter_replay_screen
+  COMMAND ninfer_glimmer_drafter_replay ${glimmer_replay_args} --screen)
+set_tests_properties(ninfer_glimmer_drafter_replay ninfer_glimmer_drafter_replay_screen
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # --spec auto's choice between a round and an ordinary step and its step costs
 # (program/drafter_choice.h, drafter_costs.h): the table and its calibration, rounds at short

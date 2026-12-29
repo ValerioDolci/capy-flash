@@ -333,9 +333,9 @@ __global__ void __launch_bounds__(kScanThreads, F == 1 ? 2 : 1)
 // ---- Selection ----------------------------------------------------------------------------------
 
 // One block per column: the cut, which the maxima of at least kCutTiles tiles reach, and the rows
-// that reach it. Their set does not depend on the order in which the threads find them. When more
-// than kListTiles tiles reach the cut (equal maxima, or many within the last step of the bisection)
-// the first by index are kept, whatever their maxima.
+// that reach it. Their set does not depend on the order in which the threads find them. A bisection
+// that leaves more than kListTiles tiles after 12 steps goes on, for 24 at most; of the equal
+// maxima that are still too many the first by index are kept.
 __global__ void __launch_bounds__(1024)
     cut_kernel(const float* __restrict__ tile_max, const __nv_bfloat16* __restrict__ approx,
                int* __restrict__ count, int* __restrict__ list, int tiles, int rows) {
@@ -368,7 +368,8 @@ __global__ void __launch_bounds__(1024)
         hi = fmaxf(hi, extremes[j][1]);
     }
     __syncthreads();
-    for (int step = 0; step < 12; ++step) {
+    int reached = tiles; // tiles whose maxima reach lo
+    for (int step = 0; step < 12 || (reached > kListTiles && step < 24); ++step) {
         const float middle = 0.5F * (lo + hi);
         int n              = 0;
         for (int i = tid; i < tiles; i += 1024) { n += vals[i] >= middle; }
@@ -378,7 +379,8 @@ __global__ void __launch_bounds__(1024)
         n = 0;
         for (int j = 0; j < 32; ++j) { n += counts[j]; }
         if (n >= kCutTiles) {
-            lo = middle;
+            lo      = middle;
+            reached = n;
         } else {
             hi = middle;
         }

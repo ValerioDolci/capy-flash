@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -121,6 +122,8 @@ struct MaterializationPlan {
     // Mandatory pinned parents must fit the remaining budget after host_pinned_reserved_bytes;
     // otherwise materialization fails, even when no parent can move to pageable memory.
     std::uint64_t host_pinned_limit_bytes = 0;
+    // Ends the refusal when the RAM does not hold the host-mapped parents: how to need less of it.
+    std::string host_memory_hint;
     // Page-locked bytes the Engine allocates after the weights within the same limit (active KV
     // in RAM's Host planes): the host-mapped parents keep at most the limit minus them
     // page-locked, and a failed whole allocation leaves room for them.

@@ -1,5 +1,5 @@
-// ninfer::ops - moe_bank_capped_swiglu / moe_partial_to_bf16: validate the public contract,
-// resolve the bank's weight planes, carve workspace, launch.
+// ninfer::ops - moe_bank_capped_swiglu / moe_bank_copy_routed / moe_partial_to_bf16: validate the
+// public contract, resolve the bank's weight planes, carve workspace, launch.
 #include "ninfer/ops/moe_bank.h"
 
 #include "ops/moe_bank/launch.h"
@@ -65,6 +65,37 @@ detail::MoeBankPlane resolve_plane(const WeightView& view, const char* op, const
     return plane;
 }
 
+// The planes of a bank and, of its shape, H, F, E' and the first expert.
+struct Bank {
+    detail::MoeBankPlane gate_up, down;
+    detail::MoeBankShape shape;
+};
+
+Bank resolve_bank(const MoeBank& bank, const char* op) {
+    require(bank.first_expert >= 0, op, "first_expert must be non-negative");
+    Bank out;
+    out.gate_up = resolve_plane(bank.gate_up, op, "gate_up");
+    out.down    = resolve_plane(bank.down, op, "down");
+    require(out.gate_up.nvfp4 == out.down.nvfp4 && out.gate_up.mxfp8 == out.down.mxfp8, op,
+            "gate_up and down must share one format");
+    const std::int32_t hidden = out.gate_up.columns, intermediate = out.down.columns;
+    require(hidden % 64 == 0 && intermediate % 64 == 0, op, "H and F must be multiples of 64");
+    const std::uint64_t down_rows = bank.down.shape[0];
+    require(down_rows % static_cast<std::uint64_t>(hidden) == 0, op, "down rows must be E' * H");
+    const std::uint64_t experts = down_rows / static_cast<std::uint64_t>(hidden);
+    require(experts >= 1 &&
+                experts <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max() -
+                                                      bank.first_expert),
+            op, "E' outside the id range");
+    require(bank.gate_up.shape[0] == experts * 2 * static_cast<std::uint64_t>(intermediate), op,
+            "gate_up rows must be E' * 2F");
+    out.shape.hidden       = hidden;
+    out.shape.intermediate = intermediate;
+    out.shape.experts      = static_cast<std::int32_t>(experts);
+    out.shape.first_expert = bank.first_expert;
+    return out;
+}
+
 // Bank experts the four-argument workspace size plans for in one pass (more run in passes).
 constexpr std::size_t kPlanExperts = 4096;
 
@@ -113,35 +144,17 @@ void moe_bank_capped_swiglu(const Tensor& x, const Tensor& ids, const Tensor& we
             "ids and weights must be [k,T]");
     require(matrix(partial, hidden, tokens), op, "partial must be [H,T]");
     require(reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0, op, "x must be 16-byte aligned");
-    require(bank.first_expert >= 0, op, "first_expert must be non-negative");
     require(std::isfinite(activation.gate_cap) && activation.gate_cap > 0.0F &&
                 std::isfinite(activation.up_cap) && activation.up_cap > 0.0F,
             op, "caps must be finite and positive");
 
-    const auto gate_up = resolve_plane(bank.gate_up, op, "gate_up");
-    const auto down    = resolve_plane(bank.down, op, "down");
-    require(gate_up.nvfp4 == down.nvfp4 && gate_up.mxfp8 == down.mxfp8, op,
-            "gate_up and down must share one format");
-    const std::int32_t intermediate = down.columns;
+    const auto [gate_up, down, bank_shape] = resolve_bank(bank, op);
     require(gate_up.columns == hidden, op, "gate_up must have H columns");
-    require(hidden % 64 == 0 && intermediate % 64 == 0, op, "H and F must be multiples of 64");
-    const std::uint64_t down_rows = bank.down.shape[0];
-    require(down_rows % static_cast<std::uint64_t>(hidden) == 0, op, "down rows must be E' * H");
-    const std::uint64_t experts = down_rows / static_cast<std::uint64_t>(hidden);
-    require(experts >= 1 &&
-                experts <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max() -
-                                                      bank.first_expert),
-            op, "E' outside the id range");
-    require(bank.gate_up.shape[0] == experts * 2 * static_cast<std::uint64_t>(intermediate), op,
-            "gate_up rows must be E' * 2F");
-
-    detail::MoeBankShape shape;
-    shape.hidden       = hidden;
-    shape.intermediate = intermediate;
-    shape.experts      = static_cast<std::int32_t>(experts);
-    shape.first_expert = bank.first_expert;
-    shape.top_k        = top_k;
-    shape.tokens       = tokens;
+    const std::int32_t intermediate = bank_shape.intermediate;
+    const auto experts              = static_cast<std::size_t>(bank_shape.experts);
+    detail::MoeBankShape shape      = bank_shape;
+    shape.top_k                     = top_k;
+    shape.tokens                    = tokens;
 
     auto scope = workspace.scope();
     detail::MoeBankWorkspace work;
@@ -184,6 +197,35 @@ void moe_bank_capped_swiglu(const Tensor& x, const Tensor& ids, const Tensor& we
     }
     detail::moe_bank_capped_swiglu_launch(x, ids, weights, gate_up, down, shape, activation,
                                           mode == MoeBankOutput::Accumulate, partial, work, stream);
+}
+
+void moe_bank_copy_routed(const Tensor& ids, const MoeBank& from, const MoeBank& to,
+                          cudaStream_t stream) {
+    constexpr const char* op = "moe_bank_copy_routed";
+    require_dense(ids, DType::I32, op, "ids");
+    const Bank a = resolve_bank(from, op), b = resolve_bank(to, op);
+    require(a.shape.hidden == b.shape.hidden && a.shape.intermediate == b.shape.intermediate &&
+                a.shape.experts == b.shape.experts && a.shape.first_expert == b.shape.first_expert,
+            op, "both banks must have the same experts");
+    require(a.gate_up.nvfp4 && b.gate_up.nvfp4, op, "both banks must be nvfp4");
+    require(a.shape.hidden % 128 == 0 && a.shape.experts <= detail::kMoeBankCopyMaxExperts, op,
+            "H must be a multiple of 128 and E' at most " +
+                std::to_string(detail::kMoeBankCopyMaxExperts));
+    const detail::MoeBankPlane source[2] = {a.gate_up, a.down}, copy[2] = {b.gate_up, b.down};
+    for (int m = 0; m < 2; ++m) {
+        const std::int64_t rows    = m == 0 ? 2 * a.shape.intermediate : a.shape.hidden;
+        const std::int64_t divided = source[m].rows_per_divisor;
+        require(divided == copy[m].rows_per_divisor && rows % divided == 0 &&
+                    rows / divided <= detail::kMoeBankCopyMaxDivisors,
+                op, "both banks must have the same divisors, whole ones per expert");
+        for (const detail::MoeBankPlane* plane : {&source[m], &copy[m]}) {
+            require(plane->row_begin % 128 == 0 && plane->row_begin % divided == 0 &&
+                        reinterpret_cast<std::uintptr_t>(plane->data) % 16 == 0 &&
+                        plane->scale_offset % 16 == 0,
+                    op, "the experts must start at a block of scales of a 16-byte aligned parent");
+        }
+    }
+    detail::moe_bank_copy_routed_launch(ids, source, copy, a.shape, stream);
 }
 
 void moe_partial_to_bf16(const Tensor& partial, Tensor& y, cudaStream_t stream) {

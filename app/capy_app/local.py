@@ -134,7 +134,7 @@ class Local:
                     "edition": m["edition"],
                     "size_gb": m["size_gb"],
                     "need_gpus": m["need_gpus"],
-                    "need_ram_gib": m["need_ram_gib"],
+                    "need_ram_gib": machine.need_ram_gib(m, facts),
                     "need_disk_gb": m["need_disk_gb"],
                     "context": m["context"],
                     "vision": m["vision"],

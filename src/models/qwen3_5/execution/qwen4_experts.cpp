@@ -445,8 +445,9 @@ std::array<std::int64_t, 4> Qwen4ResidentExperts::pool_plane_bytes(const ops::Mo
 
 Qwen4ResidentExperts::Qwen4ResidentExperts(const ops::MoeGeometry& geometry,
                                            std::span<const Qwen4ExpertBank> banks,
-                                           DeviceMemory memory, std::int32_t rank,
-                                           std::int32_t ranks, cudaStream_t stream)
+                                           DeviceMemory memory, Qwen4HostLayers host_layers,
+                                           std::int32_t rank, std::int32_t ranks,
+                                           cudaStream_t stream)
     : geometry_(geometry), memory_(memory), layers_(static_cast<std::int32_t>(banks.size())),
       slots_(slots_per_layer(geometry, ranks)) {
     if (!ops::moe_geometry_registered(geometry)) {
@@ -464,14 +465,21 @@ Qwen4ResidentExperts::Qwen4ResidentExperts(const ops::MoeGeometry& geometry,
     // This rank's experts e = rank, rank + ranks, ...: one strided copy per plane and layer.
     const auto held          = static_cast<std::size_t>((E - rank + ranks - 1) / ranks);
     std::int32_t pool_layers = 0;
+    std::size_t a16_regions  = 0;
     pool_index_.assign(static_cast<std::size_t>(layers_), -1);
     a16_.resize(static_cast<std::size_t>(layers_));
     for (std::int32_t l = 0; l < layers_; ++l) {
         const Qwen4ExpertBank& bank = banks[static_cast<std::size_t>(l)];
+        const bool host             = host_layers.contains(l);
+        if (host && !bank.a16) {
+            throw std::invalid_argument("Qwen4Exp resident experts: host layer " +
+                                        std::to_string(l) + " is not an A16 bank");
+        }
         if (bank.a16) {
-            // This rank's contiguous experts as two complete parents in the layer's region.
-            const std::size_t index = static_cast<std::size_t>(std::count_if(
-                banks.begin(), banks.begin() + l, [](const Qwen4ExpertBank& b) { return b.a16; }));
+            // This rank's contiguous experts: two complete parents in the layer's region, which the
+            // host layers share.
+            if (!host || l == host_layers.first) { ++a16_regions; }
+            const std::size_t index = a16_regions - 1;
             if (bank.gguf || bank.gate_up_parent == nullptr || bank.down_parent == nullptr ||
                 index >= memory_.a16.size() || memory_.a16[index] == nullptr) {
                 throw std::invalid_argument("Qwen4Exp resident experts: A16 layer " +
@@ -481,22 +489,43 @@ Qwen4ResidentExperts::Qwen4ResidentExperts(const ops::MoeGeometry& geometry,
             (void)a16_bytes(geometry, ranks); // E divisible by ranks
             const auto parents  = a16_geometries(geometry, share);
             auto layer          = std::make_unique<A16Layer>();
-            layer->gate_up      = WeightParent{.geometry = parents[0], .data = memory_.a16[index]};
-            layer->down         = WeightParent{.geometry = parents[1],
-                                               .data     = memory_.a16[index] + align256(parents[0].bytes)};
             layer->first_expert = rank * (E / ranks);
-            const auto first    = static_cast<std::uint64_t>(layer->first_expert);
-            copy_row_block(*bank.gate_up_parent,
-                           first * 2 * static_cast<std::uint64_t>(geometry.intermediate),
-                           layer->gate_up, stream);
-            copy_row_block(*bank.down_parent, first * static_cast<std::uint64_t>(geometry.hidden),
-                           layer->down, stream);
-            const auto view = [](const WeightParent& parent) {
-                const auto& shape = parent.geometry.shape;
-                return WeightView{shape, {WeightRegion{&parent, 0, shape[0] * shape[1]}}};
+            // The first rows of this rank's experts in the stored parents.
+            const auto first = static_cast<std::uint64_t>(layer->first_expert);
+            const std::uint64_t gate_up_at =
+                first * 2 * static_cast<std::uint64_t>(geometry.intermediate);
+            const std::uint64_t down_at = first * static_cast<std::uint64_t>(geometry.hidden);
+            // Views this rank's experts from these rows of the bank's parents.
+            const auto view = [&](A16Bank& b, std::uint64_t gate_up_row, std::uint64_t down_row) {
+                const auto rows = [](const WeightParent& parent, const auto& shape,
+                                     std::uint64_t row) {
+                    return WeightView{
+                        shape,
+                        {WeightRegion{&parent, row * shape[1], (row + shape[0]) * shape[1]}}};
+                };
+                b.gate_up_view = rows(b.gate_up, parents[0].shape, gate_up_row);
+                b.down_view    = rows(b.down, parents[1].shape, down_row);
             };
-            layer->gate_up_view               = view(layer->gate_up);
-            layer->down_view                  = view(layer->down);
+            A16Bank& device = layer->device;
+            device.gate_up  = WeightParent{.geometry = parents[0], .data = memory_.a16[index]};
+            device.down     = WeightParent{.geometry = parents[1],
+                                           .data     = memory_.a16[index] + align256(parents[0].bytes)};
+            view(device, 0, 0);
+            if (host) {
+                A16Bank& stored = layer->host.emplace();
+                stored.gate_up  = *bank.gate_up_parent;
+                stored.down     = *bank.down_parent;
+                if (!expert_cache::pinned_host_memory(stored.gate_up.data) ||
+                    !expert_cache::pinned_host_memory(stored.down.data)) {
+                    throw std::invalid_argument(
+                        "Qwen4Exp resident experts: the bank of host layer " + std::to_string(l) +
+                        " is not page-locked");
+                }
+                view(stored, gate_up_at, down_at);
+            } else {
+                copy_row_block(*bank.gate_up_parent, gate_up_at, device.gate_up, stream);
+                copy_row_block(*bank.down_parent, down_at, device.down, stream);
+            }
             a16_[static_cast<std::size_t>(l)] = std::move(layer);
             continue;
         }
@@ -558,7 +587,12 @@ void Qwen4ResidentExperts::run(std::int32_t layer, const Qwen4ExpertBank& bank, 
         auto scope = work.scope();
         WorkspaceArena scratch(work.alloc_bytes(
             ops::moe_bank_capped_swiglu_workspace_bytes(g.top_k, g.intermediate, g.hidden, T)));
-        const ops::MoeBank bank{a16->gate_up_view, a16->down_view, a16->first_expert};
+        const ops::MoeBank bank{a16->device.gate_up_view, a16->device.down_view, a16->first_expert};
+        if (a16->host) {
+            ops::moe_bank_copy_routed(
+                ids, {a16->host->gate_up_view, a16->host->down_view, a16->first_expert}, bank,
+                stream);
+        }
         Qwen4ColumnGroups* groups = qwen4_column_groups;
         const std::int32_t G      = groups != nullptr ? groups->group_columns : 0;
         if (G >= kA16WideMinColumns && T > G && groups->done == 0 &&

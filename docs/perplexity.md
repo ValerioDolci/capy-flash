@@ -67,6 +67,14 @@ metric and report are unchanged; the report's `execution` block adds `tp` and `d
 copy on each GPU, with identical scores ([serving guide](serving/options.md#two-gpus)); the report's
 `execution` block then adds `"embedding_host": true`.
 
+`--no-tp-p2p` disables direct peer access at `--tp 2` (automatic driver-gated detection otherwise);
+there is no `on` or `force` form, and the flag is accepted and ignored at `--tp 1`. The decision is
+made at Engine startup and fixed for its lifetime: restart the process to change it. With the flag
+the Engine skips enabling peer access, which keeps direct P2P off in a fresh process; CUDA peer
+mappings are context-wide, so the flag does not revoke mappings already enabled in that process.
+On Qwen4-35B-A3B, disabling P2P can change the prefill exchange payload from FP32 to FP16, so
+outputs can differ; decode exchanges remain FP32.
+
 As for every `--tp 2` run, the Main KV types are `bf16` and `int8` only, so the default `fp8` is
 rejected at startup. The split projections sum their halves in a different order and round each
 partial to BF16, so a tp 2 perplexity is close to a single-GPU one of the same artifact but not

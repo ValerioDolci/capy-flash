@@ -9,7 +9,7 @@
 #                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
 #                      qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images),
 #                      inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
-#                      nemochonk-nano (Mistral 5 Nano, one or two GPUs and 60 GiB of RAM, 58.7 GB, text only)
+#                      nemochonk-nano (Mistral 5 Nano, two GPUs and 48 GB of RAM or one and 64 GB, 58.7 GB, text only)
 #                      or muse-glimmer (Muse Glimmer 1.5, two GPUs, 17.6 GB, text only)
 #   --version vX.Y.Z   release tag (default: the latest release)
 #   --check            only check the machine, download nothing
@@ -25,7 +25,7 @@ usage: install.sh [--dir DIR] [--model flash-next|flash-next-64gb|27b|27b-16gb|q
                      108.9 GB), 27b (Qwen3.8-27B, two GPUs, 19.2 GB), 27b-16gb (one GPU, 3-bit, 12.5 GB),
                      qwen4-35b (Qwen4-35B-A3B, two GPUs, 42.8 GB, text and images),
                      inkling2-mini (Inkling 2 Mini, two GPUs, 20.3 GB, text only)
-                     nemochonk-nano (Mistral 5 Nano, one or two GPUs and 60 GiB of RAM, 58.7 GB, text only)
+                     nemochonk-nano (Mistral 5 Nano, two GPUs and 48 GB of RAM or one and 64 GB, 58.7 GB, text only)
                      or muse-glimmer (Muse Glimmer 1.5, two GPUs, 17.6 GB, text only)
   --version vX.Y.Z   release tag (default: the latest release)
   --check            only check the machine, download nothing
@@ -101,12 +101,13 @@ case $model in
     need_ram_gib=8 need_disk_gb=23 need_simd=0 need_gpus=2 ;;
   nemochonk-nano)
     # Mistral 5 Nano, text only: the release's MXFP4 routed experts stay page-locked in RAM (46 GiB) with a VRAM cache
-    # of the hot ones, and the CPU computes the others (AVX-512 BF16 or AVX2 + FMA).
+    # of the hot ones, and the CPU computes the others (AVX-512 BF16 or AVX2 + FMA). With less free RAM the launcher
+    # keeps the experts of some layers in VRAM alone: these are the least it starts with, on one GPU and on two.
     hf_repo=Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash
     artifact=nemochonk_nano_95b_a7b_mxfp4_a16.ninfer
     launcher=serve-nemochonk-nano.sh
     model_id=nemochonk-nano
-    need_ram_gib=60 need_disk_gb=62 need_simd=2 need_gpus=1 ;;
+    need_ram_gib=52 need_ram_gib_2gpu=38 need_disk_gb=62 need_simd=2 need_gpus=1 ;;
   muse-glimmer)
     # Muse Glimmer 1.5, text only, on two GPUs: the release's NVFP4 weights and its NVFP4 DFlash2 drafter, copied
     # without requantizing; everything runs on the GPUs.
@@ -168,6 +169,7 @@ fi
 
 total_gib=$(awk '/^MemTotal:/ {printf "%d", $2 / 1048576}' /proc/meminfo)
 avail_gib=$(awk '/^MemAvailable:/ {printf "%d", $2 / 1048576}' /proc/meminfo)
+if [ "${usable:-0}" -ge 2 ]; then need_ram_gib=${need_ram_gib_2gpu:-$need_ram_gib}; fi
 if [ "$total_gib" -lt "$need_ram_gib" ]; then
   fail "about $need_ram_gib GiB of free RAM are needed, the machine has $total_gib GiB in total"
 elif [ "$avail_gib" -lt "$need_ram_gib" ]; then

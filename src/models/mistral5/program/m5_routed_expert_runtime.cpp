@@ -61,9 +61,9 @@ std::vector<execution::M5ExpertBank> expert_banks(const Model& model, bool mtp, 
         if (moe == nullptr) {
             throw std::logic_error("Mistral 5 expert layers are not contiguous");
         }
-        out.push_back(execution::m5_expert_bank(whole_bank(model, *moe, true, device),
-                                                whole_bank(model, *moe, false, device),
-                                                model.expert_down_layout()));
+        out.push_back(execution::m5_expert_bank(
+            whole_bank(model, *moe, true, device), whole_bank(model, *moe, false, device),
+            model.expert_down_layout(static_cast<std::int32_t>(out.size()))));
     }
     return out;
 }
@@ -129,6 +129,7 @@ void M5RoutedExpertRuntime::construct(ProgramImpl& program, const RoutedExpertOp
                    stderr);
         offload.prompt_tokens = static_cast<std::int32_t>(program.prefill_chunk);
         offload.text_layers   = layers - (mtp ? 1 : 0);
+        offload.device_layers = device_expert_layers(parameters.model.options());
         if (ranks == 2) { // the chunks whose exchanges have lanes
             offload.prompt_pass_chunks =
                 std::min(offload.prompt_pass_chunks,
@@ -136,10 +137,10 @@ void M5RoutedExpertRuntime::construct(ProgramImpl& program, const RoutedExpertOp
         }
         if (prompt.base_chunk > 0) {
             // Chunks wider than the base chunk run on slot-pool memory lent for the prompt.
-            prompt_                        = prompt;
-            offload.base_chunk             = prompt.base_chunk;
-            offload.prompt_workspace_bytes = static_cast<std::int64_t>(prompt.steps.back().bytes);
+            prompt_            = prompt;
+            offload.base_chunk = prompt.base_chunk;
             for (const execution::PromptWorkspacePlan::Step& step : prompt.steps) {
+                if (ranks == 2 && step.columns > execution::kPassOverlapColumns) { break; }
                 offload.prompt_workspace_steps.push_back(
                     {.columns          = step.columns,
                      .bytes            = static_cast<std::int64_t>(step.bytes),
@@ -193,7 +194,25 @@ void M5RoutedExpertRuntime::construct(ProgramImpl& program, const RoutedExpertOp
         }
         offload.slots_per_layer = slots;
         offload.elastic_columns = columns;
-        const auto pool_bytes   = static_cast<std::size_t>(slot) * (slots + columns);
+        if (offload.device_layers > 0) {
+            using Experts           = execution::M5OffloadExperts;
+            const std::int32_t ring = offload.stream_min_tokens > 0 ? offload.stream_ring_slots : 0;
+            const std::int32_t held = Experts::most_device_layers(layers, offload.text_layers,
+                                                                  slots, columns, ranks, ring);
+            if (offload.device_layers > held) {
+                throw std::invalid_argument(
+                    "--expert-exclusive-layers " + std::to_string(offload.device_layers) +
+                    ": with " + std::to_string(slots) + " expert slots per layer on each GPU at " +
+                    "most " + std::to_string(held) +
+                    " layers can live on the GPUs alone (lower --max-context for more slots)");
+            }
+            expert_least_bytes = static_cast<std::size_t>(slot) *
+                                 static_cast<std::size_t>(
+                                     columns + Experts::least_slots(offload.device_layers, layers,
+                                                                    offload.text_layers, slots,
+                                                                    columns, ranks, ring));
+        }
+        const auto pool_bytes = static_cast<std::size_t>(slot) * (slots + columns);
         // The base slots, then the elastic columns, all of them backed at startup.
         const auto make_slots = [&](int device_id) {
             const std::size_t base = static_cast<std::size_t>(slot) * slots;
@@ -267,6 +286,13 @@ void M5RoutedExpertRuntime::construct(ProgramImpl& program, const RoutedExpertOp
                                   program.peer->decoder.get(), program.peer->device.stream});
             }
             elastic = std::make_unique<ElasticIndexVram>(std::move(owners), decoder, *backend);
+        }
+        // The device layers' banks go once the Program is built (construct_model): no reader may
+        // find their addresses.
+        for (auto* banks : {&banks_, &peer_banks_}) {
+            const auto first =
+                std::min(banks->size(), static_cast<std::size_t>(offload.device_layers));
+            std::fill_n(banks->begin(), first, execution::M5ExpertBank{});
         }
         experts           = std::move(backend);
         expert_slots      = static_cast<std::uint32_t>(slots);

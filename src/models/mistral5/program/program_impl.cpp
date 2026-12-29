@@ -261,6 +261,7 @@ ProgramImpl::ProgramImpl(const execution::ProgramParameters& parameters_in,
                                  plan.inputs.validation.expert_freeze, plan.persistent.decoder);
         if (tp_execution) { tp_execution->experts = routed_experts.rank(1); }
     }
+    if (peer) { construct_host_exchange(plan); }
 
     host_tokens = round_host ? static_cast<TokenId*>(round_host->data()) : nullptr;
     if (ordinary_host) {
@@ -482,6 +483,16 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
     }
 }
 
+std::uint32_t ProgramImpl::widest_prefill_chunk() const noexcept {
+    if (base_prefill_chunk == 0) { return prefill_chunk; }
+    const execution::M5RoutedExperts* backend = routed_experts.experts.get();
+    if (backend == nullptr ||
+        backend->prompt_arena_columns() > static_cast<std::int32_t>(base_prefill_chunk)) {
+        return base_prefill_chunk;
+    }
+    return std::min(prefill_chunk, static_cast<std::uint32_t>(backend->prompt_chunk_columns()));
+}
+
 MemorySummary ProgramImpl::memory_summary() const noexcept {
     MemorySummary out;
     out.device          = device.device;
@@ -502,20 +513,8 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     out.cuda_graph_allowance_bytes   = graph_allowance_bytes;
     out.cuda_graph_observed_bytes    = graph_observed_bytes;
     out.kv_payload_bytes             = kv_payload_bytes;
-    out.prefill_chunk                = prefill_chunk;
-    out.base_prefill_chunk           = prefill_chunk;
-    if (base_prefill_chunk > 0) {
-        // The widest chunk the offload backend lends a workspace for now (the planned base chunk
-        // when it lends none).
-        out.base_prefill_chunk                    = base_prefill_chunk;
-        out.prefill_chunk                         = base_prefill_chunk;
-        const execution::M5RoutedExperts* backend = routed_experts.experts.get();
-        if (backend != nullptr &&
-            backend->prompt_arena_columns() <= static_cast<std::int32_t>(base_prefill_chunk)) {
-            out.prefill_chunk = std::min(
-                prefill_chunk, static_cast<std::uint32_t>(backend->prompt_chunk_columns()));
-        }
-    }
+    out.prefill_chunk                = widest_prefill_chunk();
+    out.base_prefill_chunk           = base_prefill_chunk > 0 ? base_prefill_chunk : prefill_chunk;
     if (host_state_images) {
         out.host_state_capacity_slots = host_state_images->capacity();
         out.host_state_occupied_slots = host_state_images->occupied();
@@ -526,6 +525,7 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     }
     out.routed_expert_slots       = routed_experts.expert_slots;
     out.routed_expert_pool_bytes  = routed_experts.expert_pool_bytes;
+    out.routed_expert_least_bytes = routed_experts.expert_least_bytes;
     out.routed_expert_publish_lag = routed_experts.expert_publish_lag;
     return out;
 }

@@ -36,6 +36,26 @@ inline constexpr std::array<std::int16_t, 49> kQwen4LayerSlotWeights = {
 // layers, Qwen4OffloadExperts::ring_layers / layers_below), kept page-locked first.
 inline constexpr std::int32_t kQwen4PinnedTopLayers = 12;
 
+// Text layers whose experts the resident backend keeps in RAM (RoutedExpertOptions::host_layers).
+struct Qwen4HostLayers {
+    std::int32_t first = 0;
+    std::int32_t count = 0;
+
+    [[nodiscard]] constexpr bool contains(std::int32_t layer) const noexcept {
+        return layer >= first && layer < first + count;
+    }
+};
+
+// `count` of `text_layers` layers from layer 24 on, or the last ones: in Qwen4-35B-A3B (40 layers)
+// the tokens of a decode round share more experts there than in the first and in the last layers,
+// so fewer are copied to the GPUs.
+[[nodiscard]] constexpr Qwen4HostLayers qwen4_host_layers(std::int32_t text_layers,
+                                                          std::uint32_t count) noexcept {
+    const auto layers = static_cast<std::int32_t>(
+        std::min(count, static_cast<std::uint32_t>(std::max(text_layers, 0))));
+    return {std::min(24, text_layers - layers), layers};
+}
+
 // Exclusive tier (GGUF banks): the first N expert layers keep the experts the GPUs hold at
 // start-up in VRAM only, without a page-locked host copy. 0 = off. N is `option`
 // (RoutedExpertOptions::exclusive_layers) when set, else NINFER_QWEN4_EXCLUSIVE_LAYERS, read once

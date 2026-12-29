@@ -1148,8 +1148,9 @@ __global__ void __launch_bounds__(kThreads)
 // this bank. A block owns kDownRows rows and runs kDownPassSlots of the token's positions in the
 // bank per pass, one group of kDownLanes lanes per (row, position); the terms meet in shared memory
 // and are summed by position, those outside the bank as the +0 they are. The first pass's weights
-// are requested before the dependency wait, while the gate|up kernel drains: the ids were written
-// before that kernel, which waited for them before it released this one.
+// are requested before the dependency wait, while the gate|up kernel drains: the ids, and the
+// weights where moe_bank_copy_routed copied them, were written before that kernel, which waited for
+// them before it released this one.
 constexpr int kDownGroups    = 8;
 constexpr int kDownRows      = 32;
 constexpr int kDownPassSlots = kThreads / (kDownLanes * kDownRows);

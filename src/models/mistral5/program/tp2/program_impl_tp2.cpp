@@ -1,7 +1,7 @@
 // The two-device (tp 2) parts of ProgramImpl (program_impl.h): its construction, rank 1's runtime,
 // the KV/StateImage mirrors, the mailbox probe and step-down, and the vocabulary-split scoring
-// head. The constructor (program_impl.cpp) calls construct_tensor_parallel() and
-// bind_tensor_parallel_execution() at its tp 2 steps.
+// head. The constructor (program_impl.cpp) calls construct_tensor_parallel(),
+// bind_tensor_parallel_execution() and construct_host_exchange() at its tp 2 steps.
 
 #include "models/mistral5/program/program_impl.h"
 
@@ -117,63 +117,12 @@ void ProgramImpl::construct_tensor_parallel(
             // faster than two host hops (more than twice the prefill throughput on a P2P board).
             // So with P2P the direct copy stays, except with elastic indexer keys
             // (eager_transport.h).
-            // enable_peer_access() only reports here: the Engine enabled it already, idempotently.
+            // The Engine publishes the effective peer-access fact on ExecutionContext.
             // With peer access and no HostExchange the split-phase sums take ops::PeerLanes (the
             // direct copy on a side stream per rank), as eager_transport.h decides.
-            const bool peer_access = ops::enable_peer_access(*execution_context);
+            const bool peer_access = execution_context->peer_access;
             const Tp2EagerTransport eager =
                 tp2_eager_transport(peer_access, plan.persistent.index_bytes != 0);
-            if (eager.host_exchange) {
-                // All of its page-locked memory now, for the widest prompt chunk, round and
-                // logits the plan runs: serving allocates none, and a budget too small for it
-                // stops the startup here instead of a prompt later.
-                const std::uint32_t prompt = std::min(plan.prefill_chunk, plan.inputs.capacity);
-                const std::uint32_t round  = max_concurrency * (draft_window + 1U);
-                const std::uint32_t logits =
-                    std::max(round, causal_scoring ? kCausalScoreTile : 1U);
-                const TextConfig& text   = parameters.model.config().text;
-                const std::int32_t rows1 = peer_parameters->text.output_head.weight.n;
-                // Prefill streaming uploads each layer's experts beside the exchanges.
-                const RoutedExpertOptions& experts = plan.inputs.experts;
-                const bool streaming = experts.backend == RoutedExpertBackend::Offload &&
-                                       experts.stream_min_tokens != 0;
-                const std::uint32_t pass_chunks =
-                    plan.base_chunk > 0 ? experts.prompt_pass_chunks : 1U;
-                try {
-                    host_exchange.emplace(*execution_context,
-                                          execution::host_exchange_capacity(
-                                              text, prompt, round, logits, rows1, pass_chunks),
-                                          ops::HostExchange::kChunkBytes, streaming);
-                } catch (const std::runtime_error& error) {
-                    // Name what sizes the buffers most, and a flag only where one lowers it.
-                    std::string cause;
-                    switch (execution::host_exchange_bound(text, prompt, round, logits, rows1)) {
-                    case execution::HostExchangeBound::PromptChunk:
-                        cause = plan.base_chunk > 0
-                                    ? "the routed experts' prompt chunk of " +
-                                          std::to_string(prompt) + " columns, which no flag sets"
-                                    : "--prefill-chunk (" + std::to_string(prompt) +
-                                          " here); a smaller one lowers it";
-                        break;
-                    case execution::HostExchangeBound::Logits:
-                        if (causal_scoring) {
-                            cause = "the scoring tile of " + std::to_string(logits) +
-                                    " logit columns, which no flag sets";
-                            break;
-                        }
-                        [[fallthrough]];
-                    case execution::HostExchangeBound::Round:
-                        cause = (draft_window > kMaximumMtpDraftTokens
-                                     ? "the widest lookup window of --prompt-lookup ("
-                                     : "--max-concurrency x (--draft-tokens + 1) (") +
-                                std::to_string(round) + " columns here); fewer lower it";
-                        break;
-                    }
-                    throw std::runtime_error(std::string(error.what()) + ". Mostly sized by " +
-                                             cause);
-                }
-                peer_events->attach_host_exchange(&*host_exchange);
-            }
             if (eager.peer_lanes) {
                 peer_lanes.emplace(*execution_context, eager.peer_lanes_direct);
                 peer_events->attach_peer_lanes(&*peer_lanes);
@@ -211,6 +160,60 @@ void ProgramImpl::construct_tensor_parallel(
             }
         }
     }
+}
+
+void ProgramImpl::construct_host_exchange(const SequencePlanImpl& plan) {
+    if (!tp2_eager_transport(ops::enable_peer_access(*execution_context),
+                             plan.persistent.index_bytes != 0)
+             .host_exchange) {
+        return;
+    }
+    // All of its page-locked memory now, for the widest prompt chunk, pass, round and logits this
+    // Program runs: serving allocates none, and a budget too small for it stops the startup here
+    // instead of a prompt later.
+    const std::uint32_t prompt = std::min(widest_prefill_chunk(), plan.inputs.capacity);
+    const std::uint32_t round  = max_concurrency * (draft_window + 1U);
+    const std::uint32_t logits = std::max(round, causal_scoring ? kCausalScoreTile : 1U);
+    const TextConfig& text     = parameters.model.config().text;
+    const std::int32_t rows1   = peer_parameters->text.output_head.weight.n;
+    // Prefill streaming uploads each layer's experts beside the exchanges.
+    const RoutedExpertOptions& experts = plan.inputs.experts;
+    const bool streaming =
+        experts.backend == RoutedExpertBackend::Offload && experts.stream_min_tokens != 0;
+    const bool pairs = plan.base_chunk > 0 && routed_experts.experts->prompt_pass_widths()[1] > 0;
+    try {
+        host_exchange.emplace(
+            *execution_context,
+            execution::host_exchange_capacity(text, prompt, round, logits, rows1, pairs ? 2U : 1U),
+            ops::HostExchange::kChunkBytes, streaming);
+    } catch (const std::runtime_error& error) {
+        // Name what sizes the buffers most, and a flag only where one lowers it.
+        std::string cause;
+        switch (execution::host_exchange_bound(text, prompt, round, logits, rows1)) {
+        case execution::HostExchangeBound::PromptChunk:
+            cause = plan.base_chunk > 0
+                        ? "the routed experts' prompt chunk of " + std::to_string(prompt) +
+                              " columns, which no flag sets"
+                        : "--prefill-chunk (" + std::to_string(prompt) +
+                              " here); a smaller one lowers it";
+            break;
+        case execution::HostExchangeBound::Logits:
+            if (causal_scoring) {
+                cause = "the scoring tile of " + std::to_string(logits) +
+                        " logit columns, which no flag sets";
+                break;
+            }
+            [[fallthrough]];
+        case execution::HostExchangeBound::Round:
+            cause = (draft_window > kMaximumMtpDraftTokens
+                         ? "the widest lookup window of --prompt-lookup ("
+                         : "--max-concurrency x (--draft-tokens + 1) (") +
+                    std::to_string(round) + " columns here); fewer lower it";
+            break;
+        }
+        throw std::runtime_error(std::string(error.what()) + ". Mostly sized by " + cause);
+    }
+    peer_events->attach_host_exchange(&*host_exchange);
 }
 
 void ProgramImpl::bind_tensor_parallel_execution() {

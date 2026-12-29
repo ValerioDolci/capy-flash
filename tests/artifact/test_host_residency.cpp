@@ -175,6 +175,23 @@ void test_order() {
     check(no_mtp.size() == 48 && no_mtp[12] == 0, "without MTP");
 }
 
+// The layers whose experts the resident backend keeps in RAM: from layer 24 on, or the last ones.
+void test_host_layers() {
+    const auto layers = [](std::uint32_t count) {
+        const auto host = models::qwen3_5::qwen4_host_layers(40, count);
+        std::vector<std::int32_t> out;
+        for (std::int32_t l = 0; l < 41; ++l) {
+            if (host.contains(l)) { out.push_back(l); }
+        }
+        return out;
+    };
+    check(layers(0).empty(), "no host layers");
+    check(layers(3) == std::vector<std::int32_t>{24, 25, 26}, "three host layers from layer 24");
+    check(layers(16).size() == 16 && layers(16).front() == 24, "sixteen up to the last layer");
+    check(layers(20).size() == 20 && layers(20).front() == 20, "twenty: the last ones");
+    check(layers(40).size() == 40, "every Text layer and not the MTP layer");
+}
+
 // Free CMA memory caps the page-locked limit; no CMA or enough RAM outside it = no limit.
 void test_cma_limit() {
     const auto mib           = [](std::uint64_t v) { return v << 20; };
@@ -207,6 +224,7 @@ int main() {
     test_split();
     test_skip_rank_that_does_not_fit();
     test_order();
+    test_host_layers();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";
         return 1;

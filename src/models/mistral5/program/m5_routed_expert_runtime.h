@@ -56,6 +56,7 @@ public:
     std::unique_ptr<ElasticIndexVram> elastic;                // null without elastic indexer keys
     std::uint32_t expert_slots      = 0;
     std::size_t expert_pool_bytes   = 0;
+    std::size_t expert_least_bytes  = 0; // the least pool that holds the device layers
     std::int32_t expert_publish_lag = 0;
 
 private:

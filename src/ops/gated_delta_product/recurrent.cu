@@ -53,8 +53,8 @@ __device__ __forceinline__ void write_records(const RecurrentArgs& a, std::int64
 template <bool Staged>
 __global__ void __launch_bounds__(kThreads) recurrent_kernel(RecurrentArgs a) {
     constexpr int kStage = Staged ? kMaxStaged : 1;
-    __shared__ float s_key[kStage][kHouseholder][kKeyDim];
-    __shared__ float s_query[kStage][kKeyDim];
+    __shared__ __align__(16) float s_key[kStage][kHouseholder][kKeyDim];
+    __shared__ __align__(16) float s_query[kStage][kKeyDim];
     __shared__ float s_value[kStage][kHouseholder][kRowsPerTile];
     __shared__ float s_gate[kStage][1 + kHouseholder];
 

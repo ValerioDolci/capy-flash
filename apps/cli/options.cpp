@@ -79,7 +79,7 @@ std::string usage_text(const char* argv0) {
            "       [--reasoning-effort none|minimal|low|medium|high|xhigh|max]\n"
            "       [--vision] [--vision-device N] [--max-vision-tokens N]\n"
            "       [--max-prompt-vision-tokens N]\n"
-           "       [--no-cuda-graph] [--no-tp-mailbox] [--embedding-host]\n"
+           "       [--no-cuda-graph] [--no-tp-mailbox] [--no-tp-p2p] [--embedding-host]\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n"
            "\n"
            "Streams answer content to stdout and reasoning plus diagnostics to stderr.\n"
@@ -97,6 +97,12 @@ std::string usage_text(const char* argv0) {
            "tensor parallelism supports ordinary, --spec mtp and --spec dflash2 --lm-head-draft "
            "decoding, with or without --vision, with bf16, int8 or nvfp4 KV only.\n"
            "--no-tp-mailbox keeps the captured --tp 2 all-reduces on cross-device copies.\n"
+           "--no-tp-p2p disables direct peer access at --tp 2 (automatic driver-gated detection "
+           "otherwise); it is ignored at --tp 1 and fixed for the Engine lifetime (restart to "
+           "change). The Engine skips enabling peer access, which keeps direct P2P off in a fresh "
+           "process; mappings already enabled in the process remain. On Qwen4-35B-A3B, disabling "
+           "P2P can change the prefill exchange payload from FP32 to FP16, so outputs can "
+           "differ.\n"
            "--embedding-host reads the token embedding table in place from pinned host memory, "
            "one copy for every GPU, instead of a copy in each GPU's memory.\n"
            "--thinking-budget caps model-origin thinking tokens; inserted control tokens count "
@@ -118,6 +124,7 @@ Options parse_options(int argc, char** argv) {
     options.artifact_path     = argv[1];
     bool kv_capacity_explicit = false;
     bool device_explicit      = false;
+    bool tp_p2p_disabled      = false;
     std::optional<std::size_t> vram_headroom_mib;
 
     for (int i = 2; i < argc; ++i) {
@@ -181,6 +188,8 @@ Options parse_options(int argc, char** argv) {
             options.use_cuda_graph = false;
         } else if (arg == "--no-tp-mailbox") {
             options.tp_mailbox = false;
+        } else if (arg == "--no-tp-p2p") {
+            tp_p2p_disabled = true;
         } else if (arg == "--embedding-host") {
             options.embedding_host = true;
         } else if (arg == "--stop-token-id") {
@@ -234,6 +243,7 @@ Options parse_options(int argc, char** argv) {
     product::apply_vram_headroom(options.kv_capacity, vram_headroom_mib);
     product::resolve_tensor_parallel_devices(options.tp, options.devices, options.device,
                                              device_explicit);
+    if (tp_p2p_disabled && options.tp == 2) { options.allow_peer_access = false; }
     product::validate_vision_options(options.enable_vision, options.vision_device,
                                      options.max_vision_tokens, options.max_prompt_vision_tokens,
                                      options.devices);

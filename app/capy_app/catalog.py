@@ -14,7 +14,8 @@ ENGINE_BINARY = "bin/ninfer-serve"
 DEFAULT_PORT = 8080  # NINFER_PORT's default
 
 # Requirements as install.sh checks them (need_*), sizes as the Hugging Face repositories report them.
-# gpus: the GPU counts the launcher supports; flags_2gpu / flags: what install.sh prints after the artifact path.
+# gpus: the GPU counts the launcher supports; flags_2gpu / flags: what install.sh prints after the artifact path;
+# need_ram_gib_2gpu: need_ram_gib on two GPUs, where it differs.
 MODELS: List[Dict[str, Any]] = [
     {
         "key": "flash-next",
@@ -153,10 +154,11 @@ MODELS: List[Dict[str, Any]] = [
     },
     {
         # NemoChonk Nano (Mistral 5 Nano), preview: text only, one request at a time on one or two 16 GB GPUs (one
-        # GPU: 64 GB of RAM), MTP with one to three drafts (one GPU: one) over the draft token shortlist shipped next
+        # GPU: 64 GB of RAM), MTP with one to three drafts over the draft token shortlist shipped next
         # to the artifact. The MXFP4 routed experts stay in RAM (page-locked, about 48 GiB) with a VRAM cache of the
-        # hot ones; the CPU computes the others, so the expert CPU threads are this model's setting to tune. Its
-        # launcher ships only in the releases that serve it.
+        # hot ones; the CPU computes the others, so the expert CPU threads are this model's setting to tune. On two
+        # GPUs or one the launcher keeps the experts of some layers in VRAM alone when they do not fit the free RAM.
+        # Its launcher ships only in the releases that serve it.
         "key": "nemochonk-nano",
         "family": "mistral5",
         "title": "NemoChonk Nano",
@@ -168,7 +170,8 @@ MODELS: List[Dict[str, Any]] = [
         "experts": "mxfp4",
         "need_gpus": 1,
         "gpus": [1, 2],
-        "need_ram_gib": 60,
+        "need_ram_gib": 52,
+        "need_ram_gib_2gpu": 38,
         "need_disk_gb": 62,
         "need_simd": True,
         "size_gb": 58.7,

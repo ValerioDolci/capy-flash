@@ -247,7 +247,7 @@ def check(model: Dict[str, Any], facts: Dict[str, Any], installed: bool = False)
                 missing=cpu["missing"],
             )
 
-    total, available, ram = facts["ram_total_gib"], facts["ram_available_gib"], model["need_ram_gib"]
+    total, available, ram = facts["ram_total_gib"], facts["ram_available_gib"], need_ram_gib(model, facts)
     if total < ram:
         add(
             "fail",
@@ -296,6 +296,12 @@ def recommend(facts: Dict[str, Any], installed: Optional[List[str]] = None) -> O
 def gpus_for(model: Dict[str, Any], facts: Dict[str, Any]) -> int:
     """How many GPUs the model runs on here by default: the most the launcher supports and the machine has."""
     return max([n for n in model["gpus"] if n <= max(facts["usable_gpus"], 1)] or [model["need_gpus"]])
+
+
+def need_ram_gib(model: Dict[str, Any], facts: Dict[str, Any]) -> int:
+    """The free RAM the model needs on the GPUs it would run on here."""
+    one = model["need_ram_gib"]
+    return model.get("need_ram_gib_2gpu", one) if gpus_for(model, facts) == 2 else one
 
 
 def busy_gpus(processes: List[Dict[str, Any]], ignore_pids: Tuple[int, ...] = ()) -> List[Dict[str, Any]]:

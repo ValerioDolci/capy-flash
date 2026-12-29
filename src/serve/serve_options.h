@@ -73,7 +73,8 @@ struct ServeOptions {
     std::optional<std::uint32_t> max_prompt_vision_tokens; // ... of all media of one prompt
     bool use_cuda_graph = true;
     bool tp_mailbox     = true;
-    bool embedding_host = false; // token embedding table in mapped pinned host memory
+    std::optional<bool> allow_peer_access; // --no-tp-p2p at tp 2; unset otherwise
+    bool embedding_host = false;           // token embedding table in mapped pinned host memory
     // Page-locked limit of the host-mapped weights (--host-pinned-max-gib); 0 = none.
     std::uint64_t host_pinned_max_bytes = 0;
     // --q8-a8, --attn-pv-f16acc, --tp-ar-payload int8: prefill speed for a small change in the
@@ -122,6 +123,7 @@ struct ServeOptions {
     // (RoutedExpertOptions::gguf_hybrid_cost); unset leaves the engine's environment and defaults.
     std::vector<int> expert_cpus;
     std::optional<std::uint32_t> expert_exclusive_layers;
+    std::uint32_t expert_host_layers = 0; // --expert-host-layers (RoutedExpertOptions::host_layers)
     std::optional<std::array<double, 3>> gguf_hybrid_cost;
     // --expert-half-life (RoutedExpertOptions::half_life_tokens); unset keeps the default.
     std::optional<float> expert_half_life;

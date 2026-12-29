@@ -808,7 +808,8 @@ void cost_fit() {
 // Deep idle: after a quiet second the service polls every 10 ms (so the CPU package reaches its
 // idle states). The first graph after it must still be served at once, also when the window before
 // it was aborted: the expected slot is then idle and layer 0 must be found by a rescan, not after
-// the 1024-poll resync (~10 s at 10 ms polls, ~60 ms at 50 us polls).
+// the 1024-poll resync (~10 s at 10 ms polls, ~60 ms at 50 us polls). Where the layers before
+// `first_layer` never publish, that layer is the one expected after the last.
 void idle_wake(const HostMoeMailboxConfig& cfg, const std::vector<HostExpertLayer>& layers,
                const std::vector<std::uint16_t>& x, std::mt19937_64& rng) {
     constexpr int T = 4, K = 10, H = 2560;
@@ -829,15 +830,17 @@ void idle_wake(const HostMoeMailboxConfig& cfg, const std::vector<HostExpertLaye
     CK(ninfer::try_copy_to_device(dslot, r.slot.data(), nr * 4));
     CK(ninfer::try_copy_to_device(dalpha, r.alpha.data(), nr * 4));
     CK(cudaDeviceSynchronize());
-    {
-        HostMoeMailbox mailbox(cfg, host_moe_service(layers));
+    for (const int first : {0, L / 2}) {
+        HostMoeMailboxConfig c = cfg;
+        c.first_layer          = first;
+        HostMoeMailbox mailbox(c, host_moe_service(layers));
         cudaStream_t s;
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-        auto capture = [&](int n_layers) {
+        auto capture = [&](int end) {
             cudaGraph_t g;
             cudaGraphExec_t e;
             CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
-            for (int l = 0; l < n_layers; ++l) {
+            for (int l = first; l < end; ++l) {
                 const std::size_t ox  = static_cast<std::size_t>(l) * T * H,
                                   orr = static_cast<std::size_t>(l) * T * K;
                 mailbox.publish(s, l, T, dx + ox, dids + orr, dalpha + orr, dslot + orr);
@@ -848,7 +851,7 @@ void idle_wake(const HostMoeMailboxConfig& cfg, const std::vector<HostExpertLaye
             CK(cudaGraphDestroy(g));
             return e;
         };
-        const cudaGraphExec_t full = capture(L), partial = capture(L / 2);
+        const cudaGraphExec_t full = capture(L), partial = capture((first + L) / 2);
         auto run_ms = [&](cudaGraphExec_t e) {
             const auto t0 = std::chrono::steady_clock::now();
             CK(cudaGraphLaunch(e, s));
@@ -859,12 +862,20 @@ void idle_wake(const HostMoeMailboxConfig& cfg, const std::vector<HostExpertLaye
         run_ms(full);
         double hot = 1e9;
         for (int i = 0; i < 5; ++i) hot = std::min(hot, run_ms(full));
+        double quiet = 0.0; // past idle_ms, before the deep idle
+        for (int i = 0; i < 4; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            quiet = std::max(quiet, run_ms(full));
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1500));
         const double cold = run_ms(full);
-        run_ms(partial); // an aborted window: the service now expects layer L / 2
+        run_ms(partial); // an aborted window: the service now expects the layer after it
         std::this_thread::sleep_for(std::chrono::milliseconds(1500));
         const double aborted = run_ms(full);
         expect(!mailbox.failed(), "idle: mailbox failed: " + mailbox.error());
+        expect(quiet - hot < 15.0, "idle: a graph after 0.4 quiet seconds took " +
+                                       std::to_string(quiet) + " ms (hot " + std::to_string(hot) +
+                                       " ms)");
         expect(cold - hot < 15.0, "idle: the first graph after a quiet second took " +
                                       std::to_string(cold) + " ms (hot " + std::to_string(hot) +
                                       " ms)");
@@ -872,9 +883,9 @@ void idle_wake(const HostMoeMailboxConfig& cfg, const std::vector<HostExpertLaye
                                      "second took " +
                                          std::to_string(aborted) + " ms (hot " +
                                          std::to_string(hot) + " ms)");
-        std::printf("idle wake: hot %.2f ms, after 1.5 s quiet %.2f ms, after an aborted window "
-                    "and 1.5 s quiet %.2f ms\n",
-                    hot, cold, aborted);
+        std::printf("idle wake from layer %d: hot %.2f ms, after 0.4 s quiet %.2f ms, after 1.5 s "
+                    "quiet %.2f ms, after an aborted window and 1.5 s quiet %.2f ms\n",
+                    first, hot, quiet, cold, aborted);
         CK(cudaGraphExecDestroy(full));
         CK(cudaGraphExecDestroy(partial));
         CK(cudaStreamDestroy(s));

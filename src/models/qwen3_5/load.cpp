@@ -91,10 +91,11 @@ std::int32_t qwen4_expert_layer(std::string_view name, std::uint32_t text_layers
 
 // Pinned fallback: ranks the routed-expert banks (models/qwen3_5/qwen4_layer_profile.h) so the
 // materializer may move the least important layers' banks to pageable memory when the page-locked
-// allocation cannot hold them all; every other HostMapped parent (--embedding-host) keeps rank 0.
+// allocation cannot hold them all; every other HostMapped parent (--embedding-host) and the banks
+// of the layers of LoadOptions::host_expert_layers keep rank 0.
 void rank_host_mapped(artifact::MaterializationPlan& plan,
                       std::span<const loading::PendingWeight> weights, const TextConfig& text,
-                      std::optional<std::uint32_t> exclusive_layers) {
+                      const LoadOptions& options) {
     std::unordered_map<std::size_t, std::int32_t> layer_of;
     std::int32_t layers = static_cast<std::int32_t>(text.num_hidden_layers);
     for (const auto& weight : weights) {
@@ -112,10 +113,12 @@ void rank_host_mapped(artifact::MaterializationPlan& plan,
         rank[static_cast<std::size_t>(order[i])] = static_cast<std::uint32_t>(i + 1);
     }
     const std::uint64_t experts  = std::get<MoeConfig>(text.ffn).num_experts;
-    const std::int32_t exclusive = qwen4_exclusive_layers(exclusive_layers);
+    const std::int32_t exclusive = qwen4_exclusive_layers(options.exclusive_layers);
+    const Qwen4HostLayers host   = qwen4_host_layers(
+        static_cast<std::int32_t>(text.num_hidden_layers), options.host_expert_layers);
     for (auto& placement : plan.host_mapped_objects) {
         const auto found = layer_of.find(placement.object.index);
-        if (found != layer_of.end()) {
+        if (found != layer_of.end() && !host.contains(found->second)) {
             placement.pageable_rank = rank[static_cast<std::size_t>(found->second)];
             // Exclusive tier: the bank keeps no page-locked copy of its highest `tail` experts.
             const std::int32_t tail = qwen4_exclusive_tail(found->second, exclusive);
@@ -192,8 +195,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->materialization                         = std::move(binder).finish();
     out->materialization.host_pinned_limit_bytes = options.host_pinned_max_bytes;
     if (text.qwen4_routed_experts()) {
-        rank_host_mapped(out->materialization, out->pending, text, options.exclusive_layers);
-        // Resident experts: the banks are only the source of the startup copy to the GPUs.
+        rank_host_mapped(out->materialization, out->pending, text, options);
+        // Resident experts: the ranked banks are only the source of the startup copy to the GPUs.
         out->materialization.host_pageable_ranked = options.resident_experts;
     }
     out->info.name = reader.directory().metadata.value(

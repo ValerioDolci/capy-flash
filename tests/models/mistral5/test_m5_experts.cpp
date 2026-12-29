@@ -26,6 +26,10 @@
 //   - the routing log of the MTP layer: every window observes exactly its own calls;
 //   - the expert trace keeps every publish of a window whose MTP layer runs several times;
 //   - columns that route nothing (ids -1) are not counted as tokens by the cache policy;
+//   - a device layer (device_layers = 1): its experts, copied from a pageable bank by rows that is
+//     then freed, give the oracle's bits at every width without the CPU, on one GPU or on two (each
+//     holds its half); the layer above keeps the window protocol, the policy never sees it; the
+//     same below layers whose prompt calls stream their experts into the ring;
 //   - elastic columns that share their memory with the indexer keys (ElasticIndexVram): every
 //     resize keeps the budget, the pages in use and right partials, a failed mapping included;
 //   - the resident backend gives the oracle's bits (decode and prompt widths, TP2 partitions).
@@ -34,6 +38,7 @@
 #include "core/settled_copy.h"
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/device_scope.h"
 #include "core/elastic_arena.h"
 #include "core/layout.h"
 #include "models/mistral5/execution/m5_experts.h"
@@ -181,21 +186,24 @@ struct Bank {
     Bank& operator=(const Bank&) = delete;
 };
 
-// Program-owned device memory of the backend (sized for kLayers x kSlots).
+// Program-owned device memory of the backend (sized for `layers` x `slots`).
 struct Memory {
     std::vector<void*> owned;
     M5OffloadExperts::DeviceMemory view;
     Tensor identity;
 
-    Memory() {
+    explicit Memory(std::int32_t slots = kSlots, std::int32_t layers = kLayers) {
         // The slot-major pool, as the Program binds it (the persistent layout's bind_pool).
         auto* pool = static_cast<std::byte*>(
-            alloc(static_cast<std::size_t>(M5OffloadExperts::slot_bytes(kLayers) * kSlots)));
+            alloc(static_cast<std::size_t>(M5OffloadExperts::slot_bytes(layers) * slots)));
         const auto offsets = M5OffloadExperts::slot_plane_offsets();
         for (std::size_t q = 0; q < 4; ++q) { view.pool[q] = pool + offsets[q]; }
-        view.table  = static_cast<std::int32_t*>(alloc(sizeof(std::int32_t) * kLayers * kExperts));
-        view.reads  = static_cast<std::int32_t*>(alloc(sizeof(std::int32_t) * kTopK * 8));
-        auto* table = static_cast<std::int32_t*>(alloc(sizeof(std::int32_t) * kExperts));
+        const std::size_t entries = static_cast<std::size_t>(layers) * kExperts;
+        view.table         = static_cast<std::int32_t*>(alloc(sizeof(std::int32_t) * entries));
+        view.mirror        = static_cast<std::int32_t*>(alloc(sizeof(std::int32_t) * entries));
+        view.stream_tables = static_cast<std::int32_t*>(alloc(sizeof(std::int32_t) * entries));
+        view.reads         = static_cast<std::int32_t*>(alloc(sizeof(std::int32_t) * kTopK * 8));
+        auto* table        = static_cast<std::int32_t*>(alloc(sizeof(std::int32_t) * kExperts));
         std::vector<std::int32_t> ids(kExperts);
         for (std::int32_t e = 0; e < kExperts; ++e) { ids[e] = e; }
         CUDA_CHECK(ninfer::try_copy_to_device(table, ids.data(), ids.size() * 4));
@@ -273,13 +281,46 @@ Call make_call(std::int32_t layer, std::int32_t columns, std::int32_t first, std
     return call;
 }
 
+// One forward call of a layer (routed() then run(), as TextForward::moe) with `bank`, on the
+// current device; returns the FP32 partial on the host once `stream` is synchronized.
+std::vector<float> forward_call(M5RoutedExperts& backend, const M5ExpertBank& bank, const Call& c,
+                                std::uint64_t seed, WorkspaceArena& work, cudaStream_t stream) {
+    auto scope       = work.scope();
+    const Operands o = upload(work, c, seed, stream);
+    const auto T     = static_cast<std::int32_t>(c.columns.size());
+    Tensor partial   = work.alloc(DType::FP32, {kHidden, T});
+    backend.routed(c.layer, bank, o.x, o.ids, o.weights, work, stream);
+    backend.run(c.layer, bank, o.x, o.ids, o.weights, partial, work, stream);
+    std::vector<float> out(static_cast<std::size_t>(kHidden) * T);
+    CUDA_CHECK(
+        cudaMemcpyAsync(out.data(), partial.data, out.size() * 4, cudaMemcpyDeviceToHost, stream));
+    return out;
+}
+
+double column_distance(const std::vector<float>& a, const std::vector<float>& b, std::int32_t t) {
+    double d = 0.0, n = 0.0;
+    for (std::int32_t h = 0; h < kHidden; ++h) {
+        const std::size_t i = static_cast<std::size_t>(t) * kHidden + h;
+        d += (static_cast<double>(a[i]) - b[i]) * (static_cast<double>(a[i]) - b[i]);
+        n += static_cast<double>(b[i]) * b[i];
+    }
+    return n > 0.0 ? std::sqrt(d / n) : (d > 0.0 ? INFINITY : 0.0);
+}
+
+bool column_equal(const std::vector<float>& a, const std::vector<float>& b, std::int32_t t) {
+    return std::memcmp(a.data() + static_cast<std::size_t>(t) * kHidden,
+                       b.data() + static_cast<std::size_t>(t) * kHidden,
+                       kHidden * sizeof(float)) == 0;
+}
+
 struct Fixture {
     cudaStream_t stream = nullptr;
     std::vector<std::unique_ptr<Bank>> banks;
     std::vector<M5ExpertBank> by_rows;    // the oracle's and the resident backend's
     std::vector<M5ExpertBank> by_neurons; // the offload backend's
     Memory memory;
-    WorkspaceArena work{std::size_t(256) << 20};
+    // A streamed call of kM5StreamAheadColumns columns takes 440 MiB (moe_grouped_relu2).
+    WorkspaceArena work{std::size_t(512) << 20};
 
     Fixture() {
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -308,21 +349,11 @@ struct Fixture {
         return std::make_unique<M5OffloadExperts>(by_neurons, o, memory.view, 0, stream);
     }
 
-    // One forward call of a layer (routed() then run(), as TextForward::moe) with the backend's
-    // banks; returns the FP32 partial on the host.
+    // One forward_call with the backend's banks.
     std::vector<float> call(M5RoutedExperts& backend, const std::vector<M5ExpertBank>& views,
                             const Call& c, std::uint64_t seed) {
-        auto scope       = work.scope();
-        const Operands o = upload(work, c, seed, stream);
-        const auto T     = static_cast<std::int32_t>(c.columns.size());
-        Tensor partial   = work.alloc(DType::FP32, {kHidden, T});
-        const auto& bank = views[static_cast<std::size_t>(c.layer)];
-        backend.routed(c.layer, bank, o.x, o.ids, o.weights, work, stream);
-        backend.run(c.layer, bank, o.x, o.ids, o.weights, partial, work, stream);
-        std::vector<float> out(static_cast<std::size_t>(kHidden) * T);
-        CUDA_CHECK(cudaMemcpyAsync(out.data(), partial.data, out.size() * 4, cudaMemcpyDeviceToHost,
-                                   stream));
-        return out;
+        return forward_call(backend, views[static_cast<std::size_t>(c.layer)], c, seed, work,
+                            stream);
     }
 
     // The oracle partial of the same call.
@@ -333,14 +364,35 @@ struct Fixture {
         return out;
     }
 
+    // The worst column distance of `out` from the oracle's partial of the same call (0: its bits),
+    // whose layers alternate the two banks.
+    double distance(const std::vector<float>& out, const Call& c, std::uint64_t seed) {
+        Call reference  = c;
+        reference.layer = c.layer % kLayers;
+        const auto ref  = mapped(reference, seed);
+        double worst    = 0.0;
+        for (std::size_t t = 0; t < c.columns.size(); ++t) {
+            const auto column = static_cast<std::int32_t>(t);
+            if (column_equal(out, ref, column)) { continue; }
+            worst = std::max(worst, column_distance(out, ref, column));
+        }
+        return worst;
+    }
+
     // One window of `calls` (in order); returns each call's partial.
     std::vector<std::vector<float>> window(M5OffloadExperts& backend, M5Window kind,
                                            const std::vector<Call>& calls, std::uint64_t seed) {
+        return window(backend, kind, calls, seed, by_neurons);
+    }
+
+    std::vector<std::vector<float>> window(M5OffloadExperts& backend, M5Window kind,
+                                           const std::vector<Call>& calls, std::uint64_t seed,
+                                           const std::vector<M5ExpertBank>& views) {
         backend.begin_window(stream, kind);
         std::vector<std::vector<float>> out;
         try {
             for (std::size_t i = 0; i < calls.size(); ++i) {
-                out.push_back(call(backend, by_neurons, calls[i], seed + i));
+                out.push_back(call(backend, views, calls[i], seed + i));
             }
             backend.observe_window(stream);
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -354,21 +406,65 @@ struct Fixture {
     }
 };
 
-double column_distance(const std::vector<float>& a, const std::vector<float>& b, std::int32_t t) {
-    double d = 0.0, n = 0.0;
-    for (std::int32_t h = 0; h < kHidden; ++h) {
-        const std::size_t i = static_cast<std::size_t>(t) * kHidden + h;
-        d += (static_cast<double>(a[i]) - b[i]) * (static_cast<double>(a[i]) - b[i]);
-        n += static_cast<double>(b[i]) * b[i];
-    }
-    return n > 0.0 ? std::sqrt(d / n) : (d > 0.0 ? INFINITY : 0.0);
-}
+// The offload backend over two GPUs: rank 1 holds the odd experts.
+struct Pair {
+    Fixture& f;
+    std::unique_ptr<Memory> memory0, memory1;
+    std::unique_ptr<WorkspaceArena> work1;
+    M5OffloadExperts::Peer peer;
+    std::unique_ptr<M5OffloadExperts> rank0;
+    std::unique_ptr<M5OffloadPeerExperts> rank1;
 
-bool column_equal(const std::vector<float>& a, const std::vector<float>& b, std::int32_t t) {
-    return std::memcmp(a.data() + static_cast<std::size_t>(t) * kHidden,
-                       b.data() + static_cast<std::size_t>(t) * kHidden,
-                       kHidden * sizeof(float)) == 0;
-}
+    Pair(Fixture& fixture, const std::vector<M5ExpertBank>& banks, const M5OffloadOptions& o,
+         std::int32_t layers = kLayers)
+        : f(fixture), memory0(std::make_unique<Memory>(o.slots_per_layer, layers)) {
+        {
+            const ScopedCurrentDevice second(1);
+            memory1            = std::make_unique<Memory>(o.slots_per_layer, layers);
+            work1              = std::make_unique<WorkspaceArena>(std::size_t(512) << 20);
+            peer.device        = 1;
+            peer.pool          = memory1->view.pool;
+            peer.table         = memory1->view.table;
+            peer.stream_tables = memory1->view.stream_tables;
+            CUDA_CHECK(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
+        }
+        rank0 = std::make_unique<M5OffloadExperts>(banks, o, memory0->view, 0, f.stream, &peer);
+        rank1 =
+            std::make_unique<M5OffloadPeerExperts>(layers, o.slots_per_layer, peer, rank0.get());
+    }
+
+    ~Pair() {
+        rank1.reset();
+        rank0.reset();
+        const ScopedCurrentDevice second(1);
+        (void)cudaStreamDestroy(peer.stream);
+        work1.reset();
+        memory1.reset();
+    }
+
+    Pair(const Pair&)            = delete;
+    Pair& operator=(const Pair&) = delete;
+
+    // One window of `calls` (in order); returns the sum of the two partials of each.
+    std::vector<std::vector<float>> window(M5Window kind, const std::vector<Call>& calls,
+                                           std::uint64_t seed,
+                                           const std::vector<M5ExpertBank>& views) {
+        rank0->begin_window(f.stream, kind);
+        std::vector<std::vector<float>> sums;
+        for (std::size_t i = 0; i < calls.size(); ++i) {
+            sums.push_back(f.call(*rank0, views, calls[i], seed + i));
+            const ScopedCurrentDevice second(1);
+            const auto other = forward_call(*rank1, views[static_cast<std::size_t>(calls[i].layer)],
+                                            calls[i], seed + i, *work1, peer.stream);
+            CUDA_CHECK(cudaStreamSynchronize(peer.stream));
+            CUDA_CHECK(cudaStreamSynchronize(f.stream));
+            for (std::size_t k = 0; k < other.size(); ++k) { sums.back()[k] += other[k]; }
+        }
+        rank0->observe_window(f.stream);
+        rank0->end_window(f.stream);
+        return sums;
+    }
+};
 
 template <class E, class Body>
 bool throws(Body&& body) {
@@ -1307,10 +1403,271 @@ void resident(Fixture& f) {
     }
 }
 
+// The first Text layers that hold every expert (device_layers): the others divide the rest of the
+// same pool, and neither the prefill ring nor the prompt workspace reaches a device layer.
+void test_device_layer_slots() {
+    using E = M5OffloadExperts;
+
+    struct Pool {
+        std::int32_t slots, columns, partitions, ring, most;
+    };
+
+    // Two GPUs with 113 slots a layer, the same with an elastic share, one GPU; then with the ring.
+    for (const Pool& pool :
+         {Pool{113, 0, 2, 0, 11}, Pool{92, 21, 2, 0, 9}, Pool{86, 0, 1, 0, 4},
+          Pool{113, 0, 2, 576, 11}, Pool{92, 21, 2, 576, 8}, Pool{86, 0, 1, 576, 2}}) {
+        const std::string when = std::to_string(pool.partitions) + " GPU(s), " +
+                                 std::to_string(pool.slots) + " + " + std::to_string(pool.columns) +
+                                 " slots, ring " + std::to_string(pool.ring) + ": ";
+        const std::int32_t whole = kExperts / pool.partitions;
+        const std::int32_t most =
+            E::most_device_layers(29, 28, pool.slots, pool.columns, pool.partitions, pool.ring);
+        check(most == pool.most, when + "at most " + std::to_string(most) + " device layers");
+        const auto most_with = [&](std::int32_t slots) {
+            return E::most_device_layers(29, 28, slots, pool.columns, pool.partitions, pool.ring);
+        };
+        for (std::int32_t n = 1; n <= most; ++n) {
+            const std::int32_t least =
+                E::least_slots(n, 29, 28, pool.slots, pool.columns, pool.partitions, pool.ring);
+            check(least <= pool.slots && most_with(least) >= n && most_with(least - 1) < n,
+                  when + std::to_string(n) + " device layers from " + std::to_string(least) +
+                      " slots a layer");
+        }
+        for (std::int32_t n = 0; n <= most; ++n) {
+            const auto b =
+                E::layer_slot_profile(29, 28, pool.slots, pool.columns, pool.partitions, n);
+            std::int64_t sum = 0;
+            bool right       = b.size() == 29;
+            for (std::int32_t l = 0; l < static_cast<std::int32_t>(b.size()); ++l) {
+                const std::int32_t slots = b[static_cast<std::size_t>(l)];
+                sum += slots;
+                right = right &&
+                        (l < n ? slots == whole : slots >= 16 && slots + pool.columns <= whole);
+            }
+            check(right && sum == std::int64_t(29) * pool.slots,
+                  when + std::to_string(n) + " device layers keep the pool");
+            if (pool.ring > 0) {
+                const std::int32_t ring = E::ring_layers(pool.ring, b, 28, pool.partitions);
+                check(ring <= 14 && ring <= 28 - n, when + "the ring stays above them");
+            }
+        }
+    }
+    check(throws<std::invalid_argument>([] { (void)E::layer_slot_profile(29, 28, 113, 0, 2, 12); }),
+          "device layers: more than the pool holds are refused");
+    const std::vector<std::int32_t> base(49, 38);
+    check(E::workspace_layers(base, 48, 16, 920, 1, false, 7) == 25 &&
+              E::workspace_layers(base, 48, 16, 920, 1, false, 8) == 0 &&
+              E::workspace_layers(base, 48, 16, 1712, 1, true, 2) == 46 &&
+              E::workspace_layers(base, 48, 16, 1712, 1, true, 3) == 0,
+          "device layers: no workspace in their slots");
+}
+
+// Layer 0 lives on the GPUs alone, layer 1 (the MTP layer) keeps kSlots slots.
+void device_layer(Fixture& f) {
+    M5OffloadOptions o    = f.options();
+    o.device_layers       = 1;
+    o.freeze_after_prompt = false; // the engine's policy: decode windows are observed too
+    // The bank as the loader holds it: the artifact's bytes in pageable memory, gone after the
+    // copy.
+    const auto banks_of = [&](std::array<std::vector<std::byte>, 4>& copy) {
+        const auto& g                       = ops::kMoeM5Nano;
+        const std::array<std::int64_t, 4> n = {g.up_code_bytes(), g.up_scale_bytes(),
+                                               g.down_code_bytes(), g.down_scale_bytes()};
+        std::vector<M5ExpertBank> banks{f.by_rows[0], f.by_neurons[1]};
+        ops::Relu2SlotPool& b = banks[0].bank;
+        std::size_t q         = 0;
+        for (auto* plane : {&b.up_codes, &b.up_scales, &b.down_codes, &b.down_scales}) {
+            const std::byte* const from = f.banks[0]->plane[q];
+            copy[q].assign(from, from + n[q] * kExperts);
+            plane->base = copy[q].data();
+            ++q;
+        }
+        return banks;
+    };
+    const std::vector<M5ExpertBank> views{M5ExpertBank{}, f.by_neurons[1]};
+    const std::vector<Call> prompt = {make_call(0, kPrompt, 0, kResidentSet, 41),
+                                      make_call(1, kPrompt, 0, kResidentSet, 42)};
+    const std::vector<Call> decode = {make_call(0, 3, kMissFirst, kMissCount, 43),
+                                      make_call(1, 1, kMissFirst, kMissCount, 44)};
+    const std::vector<Call> wide   = {make_call(0, 70, kMissFirst, kMissCount, 45)};
+    {
+        constexpr std::int32_t kPerLayer = (kExperts + kSlots) / kLayers;
+        Memory memory(kPerLayer);
+        o.slots_per_layer = kPerLayer;
+        std::unique_ptr<M5OffloadExperts> backend;
+        {
+            std::array<std::vector<std::byte>, 4> copy;
+            backend =
+                std::make_unique<M5OffloadExperts>(banks_of(copy), o, memory.view, 0, f.stream);
+        }
+        M5OffloadExperts& b = *backend;
+        const auto exact    = [&](const std::vector<float>& out, const Call& c, std::uint64_t s) {
+            const auto ref = f.mapped(c, s);
+            bool same      = true;
+            for (std::size_t t = 0; t < c.columns.size(); ++t) {
+                same = same && column_equal(out, ref, static_cast<std::int32_t>(t));
+            }
+            return same;
+        };
+        const auto p                 = f.window(b, M5Window::Prompt, prompt, 1000, views);
+        const M5OffloadWindowStats w = b.last_window();
+        check(exact(p[0], prompt[0], 1000), "device layer: a prompt call gives the oracle's bits");
+        const auto ref = f.mapped(prompt[1], 1001);
+        double worst   = 0.0;
+        for (std::int32_t t = 0; t < kPrompt; ++t) {
+            worst = std::max(worst, column_distance(p[1], ref, t));
+        }
+        check(worst < kCpuRelativeBound, "device layer: the CPU computes the layer above");
+        check(w.layers == 1 && w.accesses == kPrompt * kTopK && w.missing == kResidentSet &&
+                  w.host_experts == kResidentSet,
+              "device layer: the window observes the layer above alone");
+        const auto d                  = f.window(b, M5Window::Decode, decode, 1010, views);
+        const M5OffloadWindowStats dw = b.last_window();
+        check(exact(d[0], decode[0], 1010), "device layer: a decode call gives the oracle's bits");
+        check(dw.accesses == kTopK && dw.missing == kTopK && dw.host_experts == kTopK,
+              "device layer: decode hands the CPU the layer above alone");
+        const auto x = f.window(b, M5Window::Prompt, wide, 1020, views);
+        check(exact(x[0], wide[0], 1020), "device layer: a wide call gives the oracle's bits");
+        std::printf("  one GPU: prompt layers %d, host experts %lld + %lld\n", w.layers,
+                    static_cast<long long>(w.host_experts),
+                    static_cast<long long>(dw.host_experts));
+
+        const auto refused = [&](const std::vector<M5ExpertBank>& banks,
+                                 const M5OffloadOptions& options) {
+            return throws<std::invalid_argument>(
+                [&] { M5OffloadExperts(banks, options, memory.view, 0, f.stream); });
+        };
+        M5OffloadOptions two = o;
+        two.device_layers    = 2;
+        check(refused(f.by_rows, two), "device layers: never the MTP layer");
+        M5OffloadOptions few = o;
+        few.slots_per_layer  = kPerLayer - 1;
+        check(refused({f.by_rows[0], f.by_neurons[1]}, few), "device layers: too few slots");
+        check(refused(f.by_neurons, o), "device layer: a bank by neurons is refused");
+    }
+
+    int devices = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&devices));
+    if (devices < 2) {
+        std::printf("  (one GPU: the pair did not run)\n");
+        return;
+    }
+    o.slots_per_layer = (kExperts / 2 + kSlots) / kLayers;
+    std::array<std::vector<std::byte>, 4> copy;
+    Pair pair(f, banks_of(copy), o);
+    for (auto& plane : copy) { plane = {}; }
+    double device = 0.0, host = 0.0;
+    std::uint64_t seed = 1100;
+    for (const auto& [kind, calls] :
+         {std::pair{M5Window::Prompt, prompt}, std::pair{M5Window::Decode, decode},
+          std::pair{M5Window::Prompt, wide}}) {
+        const auto sums = pair.window(kind, calls, seed, views);
+        for (std::size_t i = 0; i < calls.size(); ++i) {
+            double& worst = calls[i].layer == 0 ? device : host;
+            worst         = std::max(worst, f.distance(sums[i], calls[i], seed + i));
+        }
+        seed += 10;
+    }
+    std::printf("  two GPUs: worst column distance of the sum %.2e (layer above %.2e)\n", device,
+                host);
+    check(device < 1e-6, "device layer: the two GPUs' halves sum to the call");
+    check(host < kCpuRelativeBound, "device layer: the layer above over two GPUs");
+}
+
+// A device layer below streamed ones: four Text layers over the fixture's two banks, the ring on
+// the base slots of the last two. Prompt windows narrower and wider than the width whose layers
+// are planned ahead, twice, so that every ring has overwritten what it may before the next window
+// and the decode read the device layer again.
+void device_layer_streaming(Fixture& f) {
+    constexpr std::int32_t kText   = 4;
+    constexpr std::int32_t kNarrow = 40;
+    M5OffloadOptions o             = f.options();
+    o.text_layers                  = kText;
+    o.device_layers                = 1;
+    o.prompt_tokens                = kM5StreamAheadColumns;
+    o.stream_min_tokens            = 16;
+    o.stream_ring_slots            = kExperts;
+    o.freeze_after_prompt          = false;
+    const std::vector<M5ExpertBank> banks{f.by_rows[0], f.by_neurons[1], f.by_neurons[0],
+                                          f.by_neurons[1]};
+    std::vector<M5ExpertBank> views = banks;
+    views[0]                        = M5ExpertBank{};
+    const auto calls_of             = [&](std::int32_t columns, std::uint64_t seed) {
+        std::vector<Call> calls;
+        for (std::int32_t l = 0; l < kText; ++l) {
+            calls.push_back(l % 2 == 0 ? make_call(l, columns, 0, kResidentSet, seed + l)
+                                                   : make_call(l, columns, kMissFirst, kMissCount, seed + l));
+        }
+        return calls;
+    };
+
+    // The worst column distance to the oracle of the calls of each kind.
+    struct Worst {
+        double device_prompt = 0.0, streamed = 0.0, device_decode = 0.0, decode = 0.0;
+    };
+
+    const auto distances = [&](auto&& window, const M5OffloadExperts& backend, const char* gpus) {
+        Worst worst;
+        std::uint64_t seed = 2000;
+        for (const std::int32_t columns :
+             {kNarrow, kM5StreamAheadColumns, 2, kM5StreamAheadColumns, kNarrow, 2}) {
+            const bool prompt = columns >= kNarrow;
+            const auto calls  = calls_of(columns, seed);
+            const auto out    = window(prompt ? M5Window::Prompt : M5Window::Decode, calls, seed);
+            const M5OffloadWindowStats w = backend.last_window();
+            for (std::size_t i = 0; i < calls.size(); ++i) {
+                double& d = i == 0 ? (prompt ? worst.device_prompt : worst.device_decode)
+                                   : (prompt ? worst.streamed : worst.decode);
+                d         = std::max(d, f.distance(out[i], calls[i], seed + i));
+            }
+            check(w.layers == kText - 1 && w.accesses == std::int64_t{kText - 1} * columns * kTopK,
+                  std::string("device layer, streaming: the window observes the layers above, ") +
+                      gpus);
+            check(!prompt || w.host_experts == 0,
+                  std::string("device layer, streaming: no prompt expert on the CPU, ") + gpus);
+            seed += 10;
+        }
+        std::printf("  %s: worst column distance %.2e, decode %.2e (layers above %.2e, %.2e)\n",
+                    gpus, worst.device_prompt, worst.device_decode, worst.streamed, worst.decode);
+        return worst;
+    };
+    {
+        o.slots_per_layer = 320; // 512 of the device layer, 256 of each other one
+        Memory memory(o.slots_per_layer, kText);
+        M5OffloadExperts backend(banks, o, memory.view, 0, f.stream);
+        const auto worst = distances(
+            [&](M5Window kind, const std::vector<Call>& calls, std::uint64_t seed) {
+                return f.window(backend, kind, calls, seed, views);
+            },
+            backend, "one GPU");
+        check(worst.device_prompt == 0.0 && worst.device_decode == 0.0,
+              "device layer, streaming: the oracle's bits on one GPU");
+        // A streamed layer adds the partials of its copy groups.
+        check(worst.streamed < 1e-6, "device layer, streaming: streamed layers on one GPU");
+        check(worst.decode < kCpuRelativeBound, "device layer, streaming: decode on one GPU");
+    }
+    int devices = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&devices));
+    if (devices < 2) {
+        std::printf("  (one GPU: the pair did not run)\n");
+        return;
+    }
+    o.slots_per_layer = 160; // 256 of the device layer, 128 of each other one
+    Pair pair(f, banks, o, kText);
+    const auto worst =
+        distances([&](M5Window kind, const std::vector<Call>& calls,
+                      std::uint64_t seed) { return pair.window(kind, calls, seed, views); },
+                  *pair.rank0, "two GPUs");
+    check(std::max({worst.device_prompt, worst.streamed, worst.device_decode}) < 1e-6,
+          "device layer, streaming: the two GPUs' halves sum to the call");
+    check(worst.decode < kCpuRelativeBound, "device layer, streaming: decode over two GPUs");
+}
+
 int main() {
     test_ring_layers();
     test_column_ring();
     test_slot_profile();
+    test_device_layer_slots();
     int count             = 0;
     const cudaError_t err = cudaGetDeviceCount(&count);
     if (err != cudaSuccess || count == 0) {
@@ -1334,11 +1691,14 @@ int main() {
             {"MTP routing log", mtp_routing_log},
             {"MTP trace", mtp_trace},
             {"unrouted columns", unrouted_columns},
+            {"device layer", device_layer},
+            {"device layer, streaming", device_layer_streaming},
             {"elastic index", elastic_index},
             {"resident", resident},
         };
         for (const auto& [name, body] : cases) {
             std::printf("%s:\n", name);
+            CUDA_CHECK(cudaSetDevice(0)); // a cache over two GPUs leaves the second one current
             try {
                 body(f);
             } catch (const std::exception& e) {

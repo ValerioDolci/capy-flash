@@ -273,12 +273,11 @@ public:
     // expert window, the Program opens the others.
     void set_experts(const RankExperts* experts) noexcept { experts_ = experts; }
 
-    // One prompt chunk from `begin` (the sequence's KV base): at most prefill_chunk tokens, cut at
-    // the split frontier. With `finalize_at_end` and the chunk reaching the end, the first token
-    // is sampled into RoundState::token and, with MTP, the prompt's proposal is drafted.
-    // Chunks on the workspace the expert backend lends run as one pass with the ones after them in
-    // the nominal length (Forward::run_pass), as many as the backend can hold: the chunks, and so
-    // the results, are those of one call per chunk.
+    // One prompt chunk from `begin` (the sequence's KV base): at most prefill_chunk tokens of the
+    // nominal length, cut at the split frontier. On the workspace the expert backend lends, one
+    // pass of chunks instead (prompt_pass.h): the results are those of one call per chunk. With
+    // `finalize_at_end` and the nominal length's end reached, the first token is sampled into
+    // RoundState::token and, with MTP, the prompt's proposal is drafted.
     [[nodiscard]] PrefillChunkResult
     prefill_chunk(std::span<const int> full_ids, std::uint32_t begin, std::uint32_t nominal_length,
                   bool finalize_at_end, vision::PrefillSession* vision = nullptr);

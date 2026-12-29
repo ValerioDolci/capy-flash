@@ -88,6 +88,37 @@ void basic() {
         d.append(91);
         check(d.propose(4, out) == 4 && out[0] == 1 && out[3] == 4, "source left");
     }
+    { // rows of a table: the last one that fits, not an old one with more digits in common
+        SuffixDrafter d;
+        const std::int32_t doc[] = {1, 9, 5, 6, 7, 8, 40, 41, 2, 3, 5, 6, 7, 8, 50, 51, 1, 9, 5, 6};
+        d.append(doc, sizeof(doc) / sizeof(doc[0]));
+        std::int32_t out[2];
+        check(d.propose(2, out) == 2 && out[0] == 7 && d.last_match() == 4,
+              "only the old row fits");
+        const std::int32_t follow[] = {7, 8};
+        d.append(follow, 2);
+        check(d.propose(2, out) == 2 && out[0] == 50 && out[1] == 51, "last row that fits");
+        check(d.last_match() == 4, "last row match length");
+    }
+    { // a quote wins over later repeats, short ones and, once it is followed, long ones
+        SuffixDrafter d;
+        std::vector<std::int32_t> doc;
+        const auto lines = [&doc](int from, int to) {
+            for (int t = from; t <= to; ++t) { doc.push_back(1000 + t); }
+        };
+        lines(0, 39);
+        lines(5, 30);
+        doc.push_back(77);
+        lines(0, 15);
+        d.append(doc.data(), doc.size());
+        std::int32_t out[2];
+        check(d.propose(2, out) == 2 && out[0] == 1016 && d.last_match() == 16, "quote found");
+        doc.clear();
+        lines(16, 30);
+        d.append(doc.data(), doc.size());
+        check(d.propose(2, out) == 2 && out[0] == 1031 && out[1] == 1032, "quote followed");
+        check(d.last_match() == 31, "quote match length");
+    }
     { // bounded memory: appending beyond the nominal capacity does not crash and still works
         SuffixDrafter d(3, 32, 1024);
         std::vector<std::int32_t> doc;

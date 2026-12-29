@@ -127,6 +127,29 @@ void moe_bank_capped_swiglu(const Tensor& x, const Tensor& ids, const Tensor& we
                             Tensor& partial, WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
+ * Op: copy of the routed experts of a bank
+ *
+ *   for every expert b in [0, E') with b + first_expert in ids: the rows of expert b of `to` (their
+ *   codes, scales and divisor words) = those of expert b of `from`
+ *
+ * With `from` in page-locked host memory and `to` on the device, a call of moe_bank_capped_swiglu
+ * for the same ids reads `to` instead of `from`: every routed expert crosses the link once, however
+ * many tokens it serves, in reads of 512 bytes.
+ * Logical shapes: ids I32 [k,T], as in moe_bank_capped_swiglu; from and to as MoeBank, with the
+ *   same H, F, E' and first_expert.
+ * Supported domain: both banks nvfp4 / block_scale_k16_m128x4_v1 with the same rows per divisor, a
+ *   whole number of divisors (at most 128) per expert of each parent, H % 128 == 0, E' <= 4096;
+ *   parents 16-byte aligned; `from` readable by the stream's device (page-locked host memory or
+ *   its own), `to` on it.
+ * Numeric: exact, a copy of bytes. Effects: writes the named experts of `to` only; `to` must not
+ *   overlap `from` or ids. Workspace: none.
+ * Execution: stream ordered, no host synchronization, CUDA Graph capturable (ids and the rows are
+ *   read at execution).
+ */
+void moe_bank_copy_routed(const Tensor& ids, const MoeBank& from, const MoeBank& to,
+                          cudaStream_t stream);
+
+/**
  * Op: FP32 MoE partial rounded to BF16
  *
  *   y[i] = BF16_RNE(partial[i])

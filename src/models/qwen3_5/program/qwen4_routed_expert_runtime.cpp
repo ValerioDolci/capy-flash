@@ -1,5 +1,6 @@
 #include "models/qwen3_5/program/qwen4_routed_expert_runtime.h"
 #include "models/qwen3_5/program/program_impl.h"
+#include "models/qwen3_5/qwen4_layer_profile.h"
 #include "core/device.h"
 #include "core/device_scope.h"
 #include "core/expert_cache.h"
@@ -89,6 +90,9 @@ void Qwen4RoutedExpertRuntime::construct(ProgramImpl& program, const SequencePla
         CUDA_CHECK(cudaStreamSynchronize(stream));
     };
     const int ranks = peer ? execution::kTensorParallelWidth : 1;
+    const Qwen4HostLayers host_layers =
+        qwen4_host_layers(static_cast<std::int32_t>(parameters.qwen4->layers.size()),
+                          plan.inputs.qwen4_experts.host_layers);
     // MTP layer: its bank, with a bank-wide weight divisor (ninfer-ext's artifact)
     // expanded into the per-expert planes moe_slots indexes (device copy for the zero-copy
     // backend, host copy for the offload backend's CPU path and its device divisor table).
@@ -224,7 +228,8 @@ void Qwen4RoutedExpertRuntime::construct(ProgramImpl& program, const SequencePla
         expert_slots       = static_cast<std::uint32_t>(q.expert_slots);
         expert_pool_bytes  = q.cache_pool_bytes;
     } else if (plan.inputs.qwen4_experts.backend == RoutedExpertBackend::Resident) {
-        // Every expert of this rank's partition copied once into its planned pool.
+        // Every expert of this rank's partition copied once into its planned pool; the host
+        // layers' as they are routed to.
         if (q.resident_layers !=
             static_cast<std::int32_t>(parameters.qwen4->layers.size()) + (mtp ? 1 : 0)) {
             throw std::logic_error("Qwen4Exp resident experts are not planned");
@@ -242,7 +247,8 @@ void Qwen4RoutedExpertRuntime::construct(ProgramImpl& program, const SequencePla
         }
         memory.table = table;
         experts      = std::make_unique<execution::Qwen4ResidentExperts>(
-            execution::routed_expert_geometry(config), banks, memory, 0, ranks, device.stream);
+            execution::routed_expert_geometry(config), banks, memory, host_layers, 0, ranks,
+            device.stream);
         resident_banks = std::move(banks);
     } else {
         // The mapped backend has every expert kernel read its bank in place: the pageable
@@ -304,8 +310,8 @@ void Qwen4RoutedExpertRuntime::construct(ProgramImpl& program, const SequencePla
             memory.a16      = peer->qwen4_resident_a16;
             memory.table    = peer->qwen4_expert_table;
             peer_experts    = std::make_unique<execution::Qwen4ResidentExperts>(
-                execution::routed_expert_geometry(config), resident_banks, memory, 1, ranks,
-                peer->device.stream);
+                execution::routed_expert_geometry(config), resident_banks, memory, host_layers, 1,
+                ranks, peer->device.stream);
         } else {
             peer_experts =
                 std::make_unique<execution::Qwen4MappedExperts>(peer->qwen4_expert_table);

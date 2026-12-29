@@ -23,6 +23,9 @@
 //   - lending of the base slots only (keep_elastic): the lent layers' elastic residents stay
 //     published and intact, prompts fill those slots only, a shrink while lent respects the lent
 //     base slots, the reclaim tops up in rank order; final state holds;
+//   - device layers (ExpertLayout::device_layers): without a bank, every expert keeps slot
+//     e / GPUs from initialize() on, through prompt windows, a restore and refused lendings, while
+//     the other layers fill as ever; the cache writes none of their slots;
 //   - banks laid out unlike the slots (ExpertLayout::fill_copy): every word of the bank is masked
 //     and the layout's kernel takes the mask off, so an expert copied in any other way reads as
 //     wrong bytes, from page-locked banks and through the staging ring; without a block to run
@@ -889,6 +892,120 @@ void lend_scenario(int device, const Banks& banks4) {
     (void)cudaStreamDestroy(ring);
 }
 
+// Layer 0 of 4 is a device layer: all its 64 experts have a slot and no bank, the other layers 4
+// slots per GPU.
+void device_layer_scenario(const std::vector<int>& devices, const Banks& banks4) {
+    const auto P = static_cast<std::int32_t>(devices.size());
+    PolicyConfig pc;
+    pc.layers          = 4;
+    pc.experts         = 64;
+    pc.partitions      = P;
+    pc.slots_per_layer = 16 + 3 * P;
+    pc.layer_slots     = {64, 4 * P, 4 * P, 4 * P};
+    std::vector<std::unique_ptr<GpuPool>> pools;
+    std::vector<GpuBinding> bindings;
+    std::vector<cudaStream_t> streams;
+    for (std::int32_t p = 0; p < P; ++p) {
+        pools.push_back(std::make_unique<GpuPool>(devices[static_cast<std::size_t>(p)],
+                                                  ExpertCache::pool_slots(pc, p),
+                                                  ExpertCache::table_entries(pc), false));
+        bindings.push_back(pools.back()->binding);
+        streams.push_back(nullptr);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&streams.back(), cudaStreamNonBlocking));
+    }
+    ExpertLayout layout  = make_layout(banks4, false);
+    layout.device_layers = 1;
+    std::fill_n(layout.bank_base.begin(), kPlanes, nullptr);
+    ExpertCache cache(pc, layout, bindings, ExpertCache::kDefaultInFlightBytes);
+    std::vector<std::vector<std::int32_t>> profile(4);
+    for (std::int32_t l = 0; l < 4; ++l) {
+        for (std::int32_t e = 0; e < 64; ++e) {
+            profile[static_cast<std::size_t>(l)].push_back((e * 7 + l) % 64);
+        }
+    }
+    // The tables on the GPUs, and what they say of layer 0.
+    const auto in_place = [&](const std::string& when) {
+        std::int64_t wrong = 0;
+        for (std::int32_t p = 0; p < P; ++p) {
+            std::vector<std::int32_t> row(64);
+            CUDA_CHECK(cudaMemcpy(row.data(), bindings[static_cast<std::size_t>(p)].table,
+                                  row.size() * 4, cudaMemcpyDeviceToHost));
+            for (std::int32_t e = 0; e < 64; ++e) {
+                wrong += row[static_cast<std::size_t>(e)] != (e % P == p ? e / P : -1);
+                wrong += cache.published_slot(0, e) != e / P;
+            }
+        }
+        check(wrong == 0, "device layer: every expert in its slot " + when);
+    };
+    cache.initialize(profile);
+    in_place("before the first window");
+    // Prompt windows replace the residents of the layers above; layer 0 has nothing to observe.
+    for (std::int32_t w = 0; w < 3; ++w) {
+        cache.begin_window(streams);
+        cache.end_window(streams);
+        for (std::int32_t l = 1; l < 4; ++l) {
+            std::vector<Routed> routed;
+            for (std::int32_t e = 20 * w; e < 20 * w + 10; ++e) { routed.push_back(Routed{e, 5}); }
+            (void)cache.observe_prompt(l, routed, 8);
+        }
+        cache.submit_fills();
+        cache.flush();
+    }
+    cache.begin_window(streams);
+    cache.end_window(streams);
+    in_place("after three prompts");
+    bool refused = false;
+    try {
+        (void)cache.lend_layers(0, 2);
+    } catch (const std::out_of_range&) { refused = true; }
+    check(refused, "device layer: it is not lent");
+    (void)cache.lend_layers(1, 3);
+    cache.reclaim_layers(std::span(profile).subspan(1));
+    cache.flush();
+    cache.restore(profile);
+    cache.flush();
+    cache.begin_window(streams);
+    cache.end_window(streams);
+    in_place("after a lending and a restore");
+    // The slots: layer 0's untouched, the residents of the layers above exact.
+    std::int64_t written = 0, bad = 0, residents = 0;
+    for (std::int32_t p = 0; p < P; ++p) {
+        const GpuPool& pool = *pools[static_cast<std::size_t>(p)];
+        CUDA_CHECK(cudaStreamSynchronize(streams[static_cast<std::size_t>(p)]));
+        std::vector<unsigned char> held(static_cast<std::size_t>(pool.mem_bytes[0]));
+        CUDA_CHECK(cudaMemcpy(held.data(), pool.mem[0], held.size(), cudaMemcpyDeviceToHost));
+        const auto at = [&](std::int64_t slot) {
+            return held.data() + slot * (kPlaneBytes[0] + kPoolGap);
+        };
+        for (std::int64_t s = 0; s < 64 / P; ++s) {
+            written += std::any_of(at(s), at(s) + kPlaneBytes[0],
+                                   [](unsigned char b) { return b != kGuard; });
+        }
+        for (std::int32_t l = 1; l < 4; ++l) {
+            for (std::int32_t e = p; e < 64; e += P) {
+                const std::int32_t slot = cache.published_slot(l, e);
+                if (slot < 0) { continue; }
+                ++residents;
+                bad += std::memcmp(at(slot), banks4.base(l, 0) + e * (kPlaneBytes[0] + kBankPad),
+                                   static_cast<std::size_t>(kPlaneBytes[0])) != 0;
+            }
+        }
+    }
+    check(written == 0, "device layer: the cache writes none of its slots");
+    check(bad == 0 && residents == 3 * 4 * P, "device layer: the layers above fill as ever");
+    // A layer without a slot for every expert.
+    pc.layer_slots.clear();
+    pc.slots_per_layer = 16 + 3 * P;
+    refused            = false;
+    try {
+        ExpertCache(pc, layout, bindings, ExpertCache::kDefaultInFlightBytes).initialize({});
+    } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "device layer: a slot for every expert is required");
+    std::printf("  device layer over %d GPU(s): %lld residents above it\n", P,
+                static_cast<long long>(residents));
+    for (cudaStream_t s : streams) { (void)cudaStreamDestroy(s); }
+}
+
 // Lending of the base slots only (lend_layers keep_elastic): 4 layers x 64 experts, base 8
 // slots per layer + 2 elastic columns (per GPU), on 1 or 2 GPUs. Layers 2..3 are lent while a
 // backlog is pending; the ring user overwrites every lent BASE slot; the lent layers' elastic
@@ -1427,6 +1544,8 @@ int main(int argc, char** argv) {
             lend_scenario(0, banks4);
             lend_keep_scenario({0}, banks4);
             column_ring_scenario(0, banks4);
+            device_layer_scenario({0}, banks4);
+            if (count >= 2) { device_layer_scenario({0, 1}, banks4); }
             if (count >= 2) { lend_keep_scenario({0, 1}, banks4); }
         }
     } catch (const std::exception& e) {

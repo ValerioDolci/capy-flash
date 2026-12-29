@@ -169,6 +169,17 @@ class TestRules(unittest.TestCase):
         self.assertEqual(machine.gpus_for(catalog.model("flash-next-64gb"), f1), 1)
         self.assertEqual(machine.gpus_for(catalog.model("27b-16gb"), f2), 1)
 
+    def test_need_ram(self):
+        nemo, one = catalog.model("nemochonk-nano"), facts(gpus=GPUS_1X5060)
+        # the least its launcher starts with: two GPUs hold more layers' experts, and RAM keeps fewer
+        self.assertEqual(machine.need_ram_gib(nemo, facts()), 38)
+        self.assertEqual(machine.need_ram_gib(nemo, one), 52)
+        self.assertEqual(machine.need_ram_gib(catalog.model("flash-next-64gb"), facts()), 56)
+        self.assertEqual(levels(machine.check(nemo, facts(ram=(46, 42))))["ram"], "ok")
+        self.assertEqual(levels(machine.check(nemo, facts(ram=(46, 36))))["ram"], "warn")
+        self.assertEqual(levels(machine.check(nemo, facts(gpus=GPUS_1X5060, ram=(62, 48))))["ram"], "warn")
+        self.assertEqual(levels(machine.check(nemo, facts(gpus=GPUS_1X5060, ram=(46, 44))))["ram"], "fail")
+
     def test_catalog_matches_install_sh(self):
         want = {
             "flash-next": (75, 135, True, 2),

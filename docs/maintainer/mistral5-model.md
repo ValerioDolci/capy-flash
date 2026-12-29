@@ -274,7 +274,7 @@ parameter; the MTP layer's block parameters follow the Text block rules.
 | Rows / columns, halves | `moe/shared/up`, `ffn/up` / `moe/shared/down`, `ffn/down` |
 | Rows by vocabulary (131,072 per rank) | `text/output_head` |
 | Replicated | `token_embedding`, `final_norm`, `readout`, connections and norms, `attention/{key,value}`, `indexer/*`, `moe/{shortcut_read,shortcut_norm,router,router_bias,down,latent_norm,up}`, `mtp/{embedding,hidden,final}_norm`, `mtp/stem` |
-| HostMapped, at every tp | `moe/experts/*` (Text and MTP): one mapped host copy both ranks read, its down banks by neurons with the offload backend ([Routed experts](#routed-experts)), planned pageable with the resident backend, which copies from it at startup; `text/token_embedding` with `--embedding-host` |
+| HostMapped, at every tp | `moe/experts/*` (Text and MTP): one mapped host copy both ranks read, its down banks by neurons with the offload backend ([Routed experts](#routed-experts)), planned pageable with the resident backend, which copies from it at startup; with the offload backend's device layers their banks mapped from the artifact by rows, and dropped once copied; `text/token_embedding` with `--embedding-host` |
 
 `shard_text_config` ([`execution/tp.cpp`](../../src/models/mistral5/execution/tp.cpp)) halves
 the GDP heads, query heads, dense and shared widths, and checks that the vocabulary and the expert
@@ -446,28 +446,44 @@ from `RoutedExpertOptions` (`--experts offload|resident`; the mapped backend thr
   which bounds the reads in flight to 30 KiB (small reads of the exchange and of the CPU's partials
   do not wait behind a fill), and the prompt's copies below in 16. No fill of this cache goes
   through the copy engine (`ExpertLayout::fill_copy`).
+- **Device layers** (offload, `--expert-exclusive-layers N`: less RAM). The first N Text layers hold
+  every expert of the rank's parity in their base slots, for good, and the other layers divide the
+  slots left along the demand curves (`layer_slot_profile`; the first layers want the most slots, so
+  the first seven cost little). No RAM holds their experts: the load plan makes their banks load-only
+  (`MaterializationPlan::host_pageable_ranked`), the loader maps them from the artifact beside the
+  page-locked allocation, the backend copies them to the slots and `construct_model` drops them
+  (`release_pageable_host_weights`), 1.6 GiB a layer. A call of such a layer is the GPU's alone: no
+  mailbox (its thread waits for the first layer above them, `HostMoeMailboxConfig::first_layer`), no
+  partial of the CPU, no fill, no copy in a prompt pass. Their slots are never lent, so
+  the prompt's ring and workspace must fit in the layers above (`most_device_layers` bounds N), and
+  the policy never sees them: the cache counters of `/stats` cover the other layers. An unload
+  retains no host weights then, and the next load reads the artifact again.
 - **Prefill streaming** (offload, chunks of at least `--stream-min-tokens`, 256 by default): per
   layer `moe_relu2_stream_plan` leaves out the experts no token routes to and runs the rest on the
   GPU, from their slot or copied from the pinned bank into a ring of lent slots, in two copy
   groups. Chunks wider than the Program's arenas run on workspace the cache lends for the prompt
-  (`RoutedExpertOptions::prompt_chunk`: of 32768, 16384, ... the ones that fit, and of those the one
-  whose pass, below, holds the most columns; the widest of equals, but at tp 2 two chunks of 16384
-  rather than one of 32768, since only the chunks of a pass overlap their exchanges).
-- **Prompt passes** (prefill streaming, chunks of at least 4,096 columns on the lent workspace):
-  consecutive chunks run as one pass, block by block, every chunk of a block before the next block
-  (`Forward::run_pass`), so a layer's experts are copied once for all of them. The chunks are
-  those of one call each (but for a narrow rest, below), with the same widths and the same cuts at
-  the capture frontiers, and so are the kernels; from the second chunk on the GDP state advances in
-  place in the destination slot. Each further chunk keeps S and its pending write on the lent
-  workspace: a pass takes as many chunks as the slots can lend, at most
-  `RoutedExpertOptions::prompt_pass_chunks` (4; 2 at tp 2) and the 32,768 columns of a prefill step,
-  so progress and cancellation keep their steps.
-  Chunks of a prompt with images run one by one, and so does every chunk when `--stream-min-tokens`
-  is above 4,096: a later chunk of the pass could then be too narrow to stream.
-  A rest of fewer than 4,096 columns could not join either and would copy every layer's experts once
-  more for itself. Where the prompt (or its split frontier) ends in the prefill step and the pass has
-  room for one more chunk, the chunk before the rest hands it the columns it lacks
-  (17,215 tokens: 13,056 and 4,159 instead of 16,384 and 831).
+  (`RoutedExpertOptions::prompt_chunk`): the planner sizes it for every 1,024 columns up to 32,768,
+  and the backend keeps the widest chunks whose workspace the slots can lend beside the ring, for
+  one chunk and for a pass of two, three and four (`planned_pass_widths`; one 16 GB GPU: 19,456,
+  15,360, 12,288 and 11,264 columns; two: 16,384 each, 10,240 with seven device layers). The
+  page-locked memory follows the choice: the routing log holds the widest pass, the mailbox's
+  operands the widest call that does not stream, and tp 2's exchange buffers, made after the backend
+  (`construct_host_exchange`), one chunk or the lanes of a pass.
+- **Prompt passes** (prefill streaming on the lent workspace): a prefill call runs one pass, block by
+  block, every chunk of a block before the next block (`Forward::run_pass`), so a layer's experts are
+  copied once for all its chunks. [`prompt_pass.h`](../../src/models/mistral5/execution/prompt_pass.h)
+  divides the prompt. A pass and a chunk have a price whatever their columns (one GPU: about 1 s and
+  0.5 s, besides 0.1 ms a column), so a prompt takes as few passes as hold it, of equal length, and a
+  pass the fewest chunks that fit, at most `RoutedExpertOptions::prompt_pass_chunks` (4; 2 at tp 2)
+  and 32,768 columns. At tp 2 a pass of 8,192 columns or more takes two, whose exchanges overlap:
+  16,263 tokens take 2.21 s this way and 2.45 s in one chunk. The chunks of a pass of several have
+  at least 4,096 columns; they end at the capture and rewrite frontiers as the chunks of one call
+  each do, and run the same kernels. From the second on the GDP state advances in place in the
+  destination slot, and each keeps S and its pending write on the lent workspace. A prefill step,
+  the unit of progress and cancellation, is one pass, or more where the scheduler counted fewer
+  steps for the prompt (`prefill_step`). Chunks of a prompt with images run one by one, and so does
+  every chunk when `--stream-min-tokens` is above 4,096: a later chunk of the pass could then be too
+  narrow to stream.
 - **Resident**: every expert of the rank's parity copied once to the device at startup.
 - **Mapped**: every expert read in place from the host bank over PCIe.
 

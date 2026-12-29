@@ -24,7 +24,8 @@ namespace ninfer::models::mistral5::loading {
 //            moe/{shortcut_read,shortcut_norm,router,router_bias,down,latent_norm,up}, the MTP
 //            norms and stem, text/token_embedding (HostMapped with options.embedding_host).
 //   HostMapped  routed experts ({text,mtp}/layers/<b>/moe/experts/*), at every tp: each layer's
-//            up and down banks stay in one mapped page-locked host copy.
+//            up and down banks are one mapped host copy, page-locked but for the layers that live
+//            on the GPUs alone (device_expert_layers).
 //
 // Throws std::invalid_argument for a parameter without a rule or a width tp does not divide.
 [[nodiscard]] artifact::LogicalShard logical_shard(std::string_view name,

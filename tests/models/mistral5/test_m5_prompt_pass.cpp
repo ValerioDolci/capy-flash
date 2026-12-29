@@ -1,33 +1,33 @@
-// Long prompts of the Mistral 5 Program through the public Engine, with the wide prompt chunks
-// running one by one and as passes (RoutedExpertOptions::prompt_pass_chunks; Forward::run_pass).
+// Long prompts of the Mistral 5 Program through the public Engine, whose wide prompt chunks run as
+// passes (models/mistral5/execution/prompt_pass.h; Forward::run_pass).
 // NINFER_TEST_M5_ARTIFACT or --artifact (with the mtp component); skips (77) without it or with
 // fewer CUDA devices than --tp.
 //
-// Each scenario runs on two Engines that differ in the pass alone (and with it in the cut before a
-// narrow rest) and must generate the same tokens, with the same reuse of cached prefixes:
-//   root      a prompt of four wide chunks and a rest.
-//   endpoint  the next turn of that conversation, one more wide chunk and a half long.
+// Each scenario runs on three Engines and must generate the same tokens, with the same reuse of
+// cached prefixes: chunks of up to --wide columns one by one, the same chunks as passes of 4 (2 at
+// tp 2), and the chunks the backend chooses by itself.
+//   root      a prompt of one pass.
+//   endpoint  the next turn of that conversation, one more pass.
 //   shared    two chats with one long system message: the first one's prefill is split at its end,
 //             the second resumes there, and a fresh Engine generates the second one's tokens.
-//   cancel    a prompt cancelled after its first prefill step; the same prompt again from the root.
+//   cancel    a prompt of several passes cancelled after its first prefill step; the same prompt
+//             again from the root.
 //   lanes     two long prompts submitted together.
-//   rest      a chunk as wide as the slots lend and a rest too narrow to join its pass: one prefill
-//             call, because the wide chunk hands the rest the columns it lacks. Then the next
-//             turn of that conversation, whose new tokens leave the same rest.
+//   rest      a prompt a little longer than a chunk: one prefill call, not two. Then the next turn
+//             of that conversation, as many new tokens.
 //
 // A pass needs the slots of several expert layers beside the streaming ring: the released artifact
 // has them, the synthetic one's two routed Text layers hold the ring alone and the test skips (77)
-// after its first prompt. --wide is the chunk of the prompts' lengths and of the prefill step (4 at
-// tp 1, 2 at tp 2), --capacity the KV pool in wide chunks. `rest` needs slots that lend at least
-// 8192 columns and a step of two such chunks: without them the test skips (77) after its other
-// scenarios.
+// after its first prompt. Where the slots lend less than --wide columns the chunks are that wide.
+// --capacity is the KV pool in chunks of --wide.
 //
 // Usage: ninfer_mistral5_prompt_pass_engine_test [--artifact ART] [--tp 1|2] [--spec K]
-//        [--chat 0|1] [--wide N] [--capacity N]
+//        [--chat 0|1] [--wide N] [--capacity N] [--exclusive-layers N]
 #include "ninfer/engine.h"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -50,10 +50,10 @@ const std::vector<TokenId> kIds = {
     4444,  3620,   1284,   1919,  1309,   1784,  1309,   1453,   1032,
 };
 constexpr std::uint32_t kOutput = 24;
-constexpr std::uint32_t kPass   = 4;
 
-std::uint32_t wide = 4096; // the prompt chunk on lent workspace
-int failures       = 0;
+std::uint32_t wide   = 4096; // the widest prompt chunk
+std::uint32_t chunks = 4;    // of one pass
+int failures         = 0;
 
 void check(bool condition, const std::string& what) {
     std::printf("%s %s\n", condition ? "ok  " : "FAIL", what.c_str());
@@ -141,13 +141,12 @@ std::uint64_t prefill_calls(Engine& engine, const std::vector<TokenId>& ids) {
     return engine.runtime_stats().expert_cache.windows - before;
 }
 
-// The columns of the chunks the slots lend when a prompt of four wide chunks and a rest runs in
-// fewer prefill calls than chunks, 0 otherwise.
+// The widest chunk the slots lend a workspace for, 0 where they hold no pass of several.
 std::uint32_t lent_by_passes(const EngineOptions& options) {
     Engine engine(options);
     const std::uint64_t calls = prefill_calls(engine, prompt(4 * wide + 700, 0));
     const std::uint32_t lent  = engine.memory_summary().prefill_chunk;
-    std::printf("five prompt chunks in %llu prefill calls, the slots lend %u columns\n",
+    std::printf("a prompt of five chunks in %llu prefill calls, the slots lend %u columns\n",
                 static_cast<unsigned long long>(calls), lent);
     return calls < 5 ? lent : 0;
 }
@@ -187,15 +186,17 @@ struct Scenario {
     std::uint64_t rest_calls = 0;
 };
 
-Scenario run_scenario(const EngineOptions& options, std::uint32_t lent, bool chat) {
-    std::printf("pass chunks %u, tp %d:\n", options.routed_experts.prompt_pass_chunks, options.tp);
+Scenario run_scenario(const EngineOptions& options, bool chat) {
+    std::printf("chunks of up to %u columns, %u a pass, tp %d:\n",
+                options.routed_experts.prompt_chunk, options.routed_experts.prompt_pass_chunks,
+                options.tp);
     Scenario out;
     Engine engine(options);
-    const std::vector<TokenId> first = prompt(4 * wide + 700, 0);
+    const std::vector<TokenId> first = prompt((chunks - 1) * wide + 700, 0);
     out.root                         = run(engine, first, "root");
     std::vector<TokenId> second      = first;
     second.insert(second.end(), out.root.generated.begin(), out.root.generated.end());
-    const std::vector<TokenId> more = prompt(2 * wide + wide / 2, 1);
+    const std::vector<TokenId> more = prompt((chunks + 1) * wide / 2, 1);
     second.insert(second.end(), more.begin() + 1, more.end());
     out.endpoint = run(engine, second, "endpoint");
     if (chat) {
@@ -212,13 +213,13 @@ Scenario run_scenario(const EngineOptions& options, std::uint32_t lent, bool cha
     out.lane_a         = wait(std::move(a), "lane a");
     out.lane_b         = wait(std::move(b), "lane b");
 
-    std::vector<TokenId> narrow = prompt(lent + 700, 5);
+    std::vector<TokenId> narrow = prompt(wide + 700, 5);
     out.rest                    = run(engine, narrow, "rest");
     narrow.insert(narrow.end(), out.rest.generated.begin(), out.rest.generated.end());
-    const std::vector<TokenId> turn = prompt(lent + 700, 6);
+    const std::vector<TokenId> turn = prompt(wide + 700, 6);
     narrow.insert(narrow.end(), turn.begin() + 1, turn.end());
     out.rest_turn  = run(engine, narrow, "rest, next turn");
-    out.rest_calls = prefill_calls(engine, prompt(lent + 700, 7));
+    out.rest_calls = prefill_calls(engine, prompt(wide + 700, 7));
     return out;
 }
 
@@ -237,6 +238,8 @@ int main(int argc, char** argv) {
     std::uint32_t draft_tokens = 3;
     bool chat                  = true;
     std::uint32_t capacity     = 16;
+    // Expert layers on the GPUs alone (RoutedExpertOptions::exclusive_layers).
+    std::uint32_t exclusive_layers = 0;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string_view option = argv[i];
         if (option == "--artifact") {
@@ -251,6 +254,8 @@ int main(int argc, char** argv) {
             wide = static_cast<std::uint32_t>(std::atoi(argv[i + 1]));
         } else if (option == "--capacity") {
             capacity = static_cast<std::uint32_t>(std::atoi(argv[i + 1]));
+        } else if (option == "--exclusive-layers") {
+            exclusive_layers = static_cast<std::uint32_t>(std::atoi(argv[i + 1]));
         }
     }
     if (artifact.empty()) {
@@ -270,9 +275,8 @@ int main(int argc, char** argv) {
     options.kv_capacity     = KvCapacityPolicy::explicit_capacity(capacity * wide);
     options.max_concurrency = 2;
     options.prefill_chunk   = 1024;
-    // The prefill step: the columns of a whole pass.
-    options.routed_experts.prompt_chunk = (tp == 2 ? 2 : kPass) * wide;
-    options.context_cache.enabled       = true;
+    options.routed_experts.exclusive_layers = exclusive_layers;
+    options.context_cache.enabled           = true;
     // The memory of serve-nemochonk-nano.sh.
     options.embedding_host                       = true;
     options.context_cache.host_kv_capacity_bytes = std::size_t{1} << 30;
@@ -288,59 +292,58 @@ int main(int argc, char** argv) {
         options.speculative.backend      = SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = draft_tokens;
     }
-    bool rest_checked = false;
+    if (tp == 2) { chunks = 2; }
     try {
-        EngineOptions single                      = options;
-        EngineOptions several                     = options;
-        single.routed_experts.prompt_pass_chunks  = 1;
-        several.routed_experts.prompt_pass_chunks = kPass;
-        const std::uint32_t lent                  = lent_by_passes(several);
+        const EngineOptions chosen                = options;
+        options.routed_experts.prompt_chunk       = wide;
+        options.routed_experts.prompt_pass_chunks = chunks;
+        const std::uint32_t lent                  = lent_by_passes(options);
         if (lent == 0) {
             std::printf("skip: the artifact's expert layers cannot lend a pass its workspace\n");
             return 77;
         }
-        const Scenario one  = run_scenario(single, lent, chat);
-        const Scenario pass = run_scenario(several, lent, chat);
-        same(pass.root, one.root, "root");
-        same(pass.endpoint, one.endpoint, "endpoint");
+        wide                                = std::min(wide, lent);
+        options.routed_experts.prompt_chunk = wide;
+        EngineOptions single                = options;
+
+        single.routed_experts.prompt_pass_chunks = 1;
+        const Scenario one                       = run_scenario(single, chat);
+        check(one.rest_calls == 2, "chunk by chunk: two prefill calls for the prompt with a rest");
         check(one.endpoint.path == PrefixReusePath::PrivateEndpoint, "endpoint: resumed");
-        if (chat) {
-            same(pass.shared_a, one.shared_a, "shared A");
-            same(pass.shared_b, one.shared_b, "shared B");
-            check(one.shared_b.path == PrefixReusePath::SharedStablePrefix &&
-                      one.shared_b.reused > 8192,
-                  "shared B: resumed after the system message");
-            Engine fresh(several);
-            const Turn alone = wait(
-                submit(fresh, fresh.prepare(chat_prompt("What came on day three?"))), "B fresh");
-            check(alone.reused == 0 && alone.generated == pass.shared_b.generated,
-                  "shared B: the fresh Engine generates the same tokens");
-        }
-        // The cancellation may land on the first token: the prompt has two or three steps.
-        check(pass.cancelled.finish == FinishReason::Cancelled &&
-                  pass.cancelled.generated.size() <= 1,
-              "cancel: cancelled after a prefill step");
-        check(pass.again.generated == one.again.generated && !pass.again.generated.empty(),
-              "cancel: the prompt again generates the same tokens");
-        same(pass.lane_a, one.lane_a, "lane a");
-        same(pass.lane_b, one.lane_b, "lane b");
-        same(pass.rest, one.rest, "rest");
-        same(pass.rest_turn, one.rest_turn, "rest, next turn");
         check(one.rest_turn.path == PrefixReusePath::PrivateEndpoint, "rest, next turn: resumed");
-        // The shortened chunk keeps the 4096 columns of a pass, and a step holds two whole ones.
-        rest_checked =
-            lent >= 8192 && 2 * lent <= options.routed_experts.prompt_chunk && one.rest_calls == 2;
-        if (rest_checked) {
+        check(!chat || (one.shared_b.path == PrefixReusePath::SharedStablePrefix &&
+                        one.shared_b.reused > 8192),
+              "shared B: resumed after the system message");
+        for (const EngineOptions& several : {options, chosen}) {
+            const Scenario pass = run_scenario(several, chat);
+            same(pass.root, one.root, "root");
+            same(pass.endpoint, one.endpoint, "endpoint");
+            if (chat) {
+                same(pass.shared_a, one.shared_a, "shared A");
+                same(pass.shared_b, one.shared_b, "shared B");
+                Engine fresh(several);
+                const Turn alone =
+                    wait(submit(fresh, fresh.prepare(chat_prompt("What came on day three?"))),
+                         "B fresh");
+                check(alone.reused == 0 && alone.generated == pass.shared_b.generated,
+                      "shared B: the fresh Engine generates the same tokens");
+            }
+            // The cancellation may land on the first token: the prompt has two or three steps.
+            check(pass.cancelled.finish == FinishReason::Cancelled &&
+                      pass.cancelled.generated.size() <= 1,
+                  "cancel: cancelled after a prefill step");
+            check(pass.again.generated == one.again.generated && !pass.again.generated.empty(),
+                  "cancel: the prompt again generates the same tokens");
+            same(pass.lane_a, one.lane_a, "lane a");
+            same(pass.lane_b, one.lane_b, "lane b");
+            same(pass.rest, one.rest, "rest");
+            same(pass.rest_turn, one.rest_turn, "rest, next turn");
             check(pass.rest_calls == 1, "rest: one prefill call");
-        } else {
-            std::printf("skip: rest not checked, %llu prefill calls chunk by chunk\n",
-                        static_cast<unsigned long long>(one.rest_calls));
         }
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());
         return 1;
     }
     std::printf("%s: %d failure(s)\n", failures == 0 ? "PASS" : "FAIL", failures);
-    if (failures != 0) { return 1; }
-    return rest_checked ? 0 : 77;
+    return failures == 0 ? 0 : 1;
 }

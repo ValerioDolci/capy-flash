@@ -973,18 +973,21 @@ int main() {
     }
     // Hardware knobs (each also set by its NINFER_* variable when the flag is absent).
     {
-        failures +=
-            check(defaults.expert_cpus.empty() && !defaults.expert_exclusive_layers &&
-                      !defaults.gguf_hybrid_cost && !defaults.expert_half_life &&
-                      defaults.kv_ram_region_tokens == 0 && defaults.kv_ram_cache_blocks == 0,
-                  "a hardware knob is set by default");
+        failures += check(defaults.expert_cpus.empty() && !defaults.expert_exclusive_layers &&
+                              defaults.expert_host_layers == 0 && !defaults.gguf_hybrid_cost &&
+                              !defaults.expert_half_life && defaults.kv_ram_region_tokens == 0 &&
+                              defaults.kv_ram_cache_blocks == 0,
+                          "a hardware knob is set by default");
         const auto h = parse({"ninfer-serve", "model.ninfer", "--expert-cpus", "0-3,8",
-                              "--expert-exclusive-layers", "20", "--gguf-hybrid-cost", "30,2.5,80",
-                              "--kv-ram-region-tokens", "131072", "--kv-ram-cache-blocks", "8192"});
+                              "--expert-exclusive-layers", "20", "--expert-host-layers", "5",
+                              "--gguf-hybrid-cost", "30,2.5,80", "--kv-ram-region-tokens", "131072",
+                              "--kv-ram-cache-blocks", "8192"});
         failures += check(h.expert_cpus == std::vector<int>{0, 1, 2, 3, 8},
                           "--expert-cpus did not reach serving options");
         failures += check(h.expert_exclusive_layers == 20U,
                           "--expert-exclusive-layers did not reach serving options");
+        failures +=
+            check(h.expert_host_layers == 5U, "--expert-host-layers did not reach serving options");
         failures += check(h.gguf_hybrid_cost && (*h.gguf_hybrid_cost)[0] == 30.0 &&
                               (*h.gguf_hybrid_cost)[1] == 2.5 && (*h.gguf_hybrid_cost)[2] == 80.0,
                           "--gguf-hybrid-cost did not reach serving options");
@@ -1002,6 +1005,7 @@ int main() {
         for (const auto& bad : {std::vector<std::string>{"--expert-cpus", "1-"},
                                 std::vector<std::string>{"--expert-cpus", "x"},
                                 std::vector<std::string>{"--expert-exclusive-layers", "-1"},
+                                std::vector<std::string>{"--expert-host-layers", "-1"},
                                 std::vector<std::string>{"--gguf-hybrid-cost", "35,3.6"},
                                 std::vector<std::string>{"--gguf-hybrid-cost", "35,3.6,0"},
                                 std::vector<std::string>{"--gguf-hybrid-cost", "35,3.6,100,"},
@@ -1017,7 +1021,7 @@ int main() {
                 (void)parse(args);
             } catch (const std::invalid_argument&) { ++rejected; }
         }
-        failures += check(rejected == 12, "an invalid hardware knob was accepted");
+        failures += check(rejected == 13, "an invalid hardware knob was accepted");
     }
     // Lossy prefill switches: off unless asked (each also set by its NINFER_* variable).
     {
@@ -1630,6 +1634,64 @@ int main() {
         failures +=
             check(serve_usage_text("ninfer-serve").find("NINFER_API_KEY") != std::string::npos,
                   "serve help omits NINFER_API_KEY");
+    }
+
+    // --no-tp-p2p parser, help, and to_engine_options mapping contract.
+    {
+        const ServeOptions p2p_absent_tp1 = parse({"ninfer-serve", "model.ninfer"});
+        failures += check(!p2p_absent_tp1.allow_peer_access.has_value(),
+                          "absent --no-tp-p2p at default tp 1 set allow_peer_access");
+        const ServeOptions p2p_absent_tp2 =
+            parse({"ninfer-serve", "model.ninfer", "--tp", "2", "--devices", "0,1"});
+        failures += check(!p2p_absent_tp2.allow_peer_access.has_value(),
+                          "absent --no-tp-p2p at tp 2 set allow_peer_access");
+        const ServeOptions p2p_tp2_flag_after =
+            parse({"ninfer-serve", "model.ninfer", "--tp", "2", "--devices", "0,1", "--no-tp-p2p"});
+        failures += check(p2p_tp2_flag_after.allow_peer_access.has_value() &&
+                              !*p2p_tp2_flag_after.allow_peer_access,
+                          "--no-tp-p2p after --tp 2 did not disable peer access");
+        const ServeOptions p2p_tp2_flag_before =
+            parse({"ninfer-serve", "model.ninfer", "--no-tp-p2p", "--tp", "2", "--devices", "0,1"});
+        failures += check(p2p_tp2_flag_before.allow_peer_access.has_value() &&
+                              !*p2p_tp2_flag_before.allow_peer_access,
+                          "--no-tp-p2p before --tp 2 did not disable peer access");
+        const ServeOptions p2p_tp1_flag_default =
+            parse({"ninfer-serve", "model.ninfer", "--no-tp-p2p"});
+        failures += check(!p2p_tp1_flag_default.allow_peer_access.has_value(),
+                          "--no-tp-p2p at default tp 1 was recorded in allow_peer_access");
+        const ServeOptions p2p_tp1_flag =
+            parse({"ninfer-serve", "model.ninfer", "--tp", "1", "--no-tp-p2p"});
+        failures += check(!p2p_tp1_flag.allow_peer_access.has_value(),
+                          "--no-tp-p2p at explicit tp 1 was recorded in allow_peer_access");
+        failures += check(rejects({"ninfer-serve", "model.ninfer", "--tp-p2p"}),
+                          "unknown --tp-p2p was accepted");
+        failures += check(rejects({"ninfer-serve", "model.ninfer", "--tp-p2p", "off"}),
+                          "--tp-p2p off was accepted");
+        failures += check(rejects({"ninfer-serve", "model.ninfer", "--no-tp-p2p", "on"}),
+                          "--no-tp-p2p on was accepted");
+        failures += check(serve_usage_text("ninfer-serve").find("--no-tp-p2p") != std::string::npos,
+                          "serve help omits --no-tp-p2p");
+        const auto mapped_absent_tp1 = to_engine_options(p2p_absent_tp1);
+        failures += check(!mapped_absent_tp1.allow_peer_access.has_value(),
+                          "to_engine_options set allow_peer_access for an absent flag at tp 1");
+        const auto mapped_absent_tp2 = to_engine_options(p2p_absent_tp2);
+        failures += check(!mapped_absent_tp2.allow_peer_access.has_value(),
+                          "to_engine_options set allow_peer_access for an absent flag at tp 2");
+        const auto mapped_tp2_flag_after = to_engine_options(p2p_tp2_flag_after);
+        failures += check(mapped_tp2_flag_after.allow_peer_access.has_value() &&
+                              !*mapped_tp2_flag_after.allow_peer_access,
+                          "to_engine_options did not disable allow_peer_access at tp 2");
+        const auto mapped_tp2_flag_before = to_engine_options(p2p_tp2_flag_before);
+        failures += check(mapped_tp2_flag_before.allow_peer_access.has_value() &&
+                              !*mapped_tp2_flag_before.allow_peer_access,
+                          "to_engine_options did not disable allow_peer_access for the reversed "
+                          "flag order");
+        const auto mapped_tp1_flag_default = to_engine_options(p2p_tp1_flag_default);
+        failures += check(!mapped_tp1_flag_default.allow_peer_access.has_value(),
+                          "to_engine_options set allow_peer_access at default tp 1");
+        const auto mapped_tp1_flag = to_engine_options(p2p_tp1_flag);
+        failures += check(!mapped_tp1_flag.allow_peer_access.has_value(),
+                          "to_engine_options set allow_peer_access at explicit tp 1");
     }
 
     if (failures == 0) { std::cout << "ok\n"; }

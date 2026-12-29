@@ -385,9 +385,11 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     if (semantics.enable_thinking != false) {
         options.execution.thinking.budget =
             request.thinking_budget ? request.thinking_budget : server.default_thinking_budget;
-        if (server.answer_reserve != 0) {
-            options.execution.thinking.answer_reserve = server.answer_reserve;
-        }
+    }
+    // Also with thinking off, which on some models (Mistral 5, Muse Glimmer) only means less of it.
+    // The Engine keeps the reserve for the replies that may think (PromptSummary::may_reason).
+    if (server.answer_reserve != 0) {
+        options.execution.thinking.answer_reserve = server.answer_reserve;
     }
     options.execution.sampling = resolve_sampling_overrides(request.sampling, server);
     // A constrained request samples without presence penalty unless the client sets one. The

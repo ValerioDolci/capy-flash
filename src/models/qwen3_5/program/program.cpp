@@ -115,7 +115,11 @@ std::vector<std::string> resolve_routed_expert_options(const execution::Paramete
     const bool gguf_banks = gguf_routed_experts(parameters);
     if (parameters.qwen4 && parameters.model.config().text.qwen4_routed_experts() &&
         options.backend == RoutedExpertBackend::Resident) {
-        log.push_back("routed experts: resident, every expert of each GPU's partition in VRAM\n");
+        log.push_back(
+            options.host_layers == 0
+                ? "routed experts: resident, every expert of each GPU's partition in VRAM\n"
+                : "routed experts: resident, those of " + std::to_string(options.host_layers) +
+                      " layers in page-locked RAM and copied to VRAM as they are used\n");
         return log;
     }
     if (parameters.qwen4 && parameters.model.config().text.qwen4_routed_experts()) {

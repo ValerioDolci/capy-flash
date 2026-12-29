@@ -114,6 +114,12 @@ struct ExpertLayout {
     std::vector<std::int32_t> tail_first;      // [layers]
     std::vector<const std::byte*> tail_base;   // [layers * planes], null after release_tails()
 
+    // Device layers: every expert of layers [0, device_layers) stays in its GPU's base slots.
+    // initialize() gives expert e slot e / gpus of its layer and publishes it at once; the caller
+    // copies the bytes there before anything reads them. These layers have no bank (their
+    // bank_base is null): they take no fill, evict nothing and are never lent.
+    std::int32_t device_layers = 0;
+
     // Blocks of the kernel that copies the fills (SM fills, see above) when every bank is mapped
     // for its GPU; 0 = the copy engine.
     std::int32_t fill_blocks = 0;
@@ -269,7 +275,8 @@ public:
      * Initializes every table to -1 on its GPU (synchronously) and, when `profile` is not empty,
      * fills each layer from it (profile[l] = experts of layer l hottest first, see
      * ExpertCachePolicy::prefill), waits for the copies and publishes them at the next
-     * begin_window. Call once, before the first window.
+     * begin_window. Device layers (ExpertLayout::device_layers) take their slots here, whatever
+     * the profile. Call once, before the first window.
      */
     void initialize(std::span<const std::vector<std::int32_t>> profile);
 
@@ -532,6 +539,7 @@ private:
                 layout_.host_pool->slot(l, c % experts_) == ExpertHostPool::kNoSlot);
     }
 
+    void place_device_layers();
     void pump(Gpu& gpu);
     enum class Prepared : std::uint8_t { Ready, Wait, Done };
     [[nodiscard]] Prepared prepare(Gpu& gpu, PendingFill& fill);

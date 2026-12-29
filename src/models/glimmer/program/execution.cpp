@@ -146,9 +146,8 @@ public:
                        .max_context       = layout_.capacity,
                        .kv_storage        = layout_.kv_cache};
         if (tp_ == 2) {
-            const bool peer_access = ops::enable_peer_access(execution_);
             events_.emplace(execution_);
-            if (!peer_access) {
+            if (!execution_.peer_access) {
                 // Page-locked once, for the widest call (the prefill chunk, or a step of every
                 // lane) and the widest logits. Chunks of 1 MiB: each chunk's host-to-device leg
                 // overlaps the next chunk's device-to-host leg.
@@ -378,6 +377,7 @@ public:
         speculative::VerifyIngress& in  = round.ingress();
         for (std::size_t b = 0; b < B && !adaptive; ++b) { fill(in, b, rows[b]); }
         round.launch(layout_.cuda_graph);
+        written_logits_                      = round.logits();
         const speculative::VerifyEgress& out = round.egress();
         for (std::size_t b = 0; b < B; ++b) {
             pending_[rows[b].lane] = out.count[b];
@@ -591,10 +591,11 @@ public:
             CUDA_CHECK(cudaStreamSynchronize(stream(r)));
             append(backing_[at(r)]->p, backing_[at(r)]->bytes);
         }
-        const ScopedCurrentDevice scope(execution_.dev[0]->device);
-        const std::size_t Vp     = config_.padded_vocab_size;
-        const std::size_t column = std::size_t(std::max<std::int64_t>(logits_.ne[1] - 1, 0)) * Vp;
-        append(static_cast<const float*>(logits_mem_->p) + column, Vp * 4);
+        for (int r = 0; r < tp_ && written_logits_[at(r)].data != nullptr; ++r) {
+            const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
+            const Tensor& rows = written_logits_[at(r)];
+            append(rows.slice(1, rows.ne[1] - 1, 1).data, std::size_t(rows.ne[0]) * 4);
+        }
         return out;
     }
 
@@ -898,8 +899,9 @@ private:
     }
 
     void bind_logits(std::int32_t columns) {
-        logits_ = Tensor(logits_mem_->p, DType::FP32,
-                         {std::int32_t(config_.padded_vocab_size), std::max(columns, 1)});
+        logits_         = Tensor(logits_mem_->p, DType::FP32,
+                                 {std::int32_t(config_.padded_vocab_size), std::max(columns, 1)});
+        written_logits_ = {logits_, Tensor{}};
     }
 
     [[nodiscard]] std::array<exec::ForwardRank<WorkspaceArena>, 2>
@@ -1406,6 +1408,8 @@ private:
     static constexpr std::size_t kStepWords = 4;
     std::unique_ptr<PinnedHostBuffer> step_io_;
     Tensor logits_;
+    // The logits of the last call, a round's too, by rank (snapshot()).
+    std::array<Tensor, 2> written_logits_;
     // The drafter (--spec dflash2 or auto with the artifact's component), the context it holds of
     // every lane (the pending features included), and the rounds of B rows (index B - 1).
     draft::DFlash2Config dflash2_config_;

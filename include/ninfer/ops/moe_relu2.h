@@ -191,6 +191,13 @@ void moe_slots_relu2(const Tensor& x, const Tensor& routed_ids, const Tensor& ro
                      const Relu2SlotsLayer& layer, const Relu2SlotPool& pool, MoeSlotsOutput mode,
                      Tensor& out, WorkspaceArena& workspace, cudaStream_t stream);
 
+// Columns of one piece of moe_grouped_relu2, a multiple of kMoeGroupedChunkColumns. Every piece
+// reads the weights of all its experts again: on NemoChonk's prefill (512 experts, top-10) 4096
+// columns take 18 to 20 % less kernel time per column than 2048; wider pieces gain nothing more and
+// need more workspace.
+inline constexpr std::int32_t kMoeGroupedRelu2Columns = 4096;
+static_assert(kMoeGroupedRelu2Columns % kMoeGroupedChunkColumns == 0);
+
 /**
  * Workspace bytes of moe_grouped_relu2 at `geometry` for every T in [1, max_tokens].
  */
@@ -202,9 +209,9 @@ void moe_slots_relu2(const Tensor& x, const Tensor& routed_ids, const Tensor& ro
  *
  * Math / indexing: as moe_slots_relu2 with MoeSlotsOutput::Store, with N = E:
  *   out[:,t] = partial[:,t]   (0 for a token without any resident expert)
- * A call wider than kMoeGroupedChunkColumns runs the up projection once over the whole call (each
- * expert's W1 read once per call), then the down projection and the merge per piece of that
- * width; bit-identical to calling the pieces separately.
+ * A call wider than kMoeGroupedRelu2Columns runs in pieces of that width, each the up projection,
+ * the down projection and the merge; bit-identical to calling any split of the columns
+ * separately.
  *
  * Logical shapes, with (H, I, E, K) = layer.geometry: x BF16 [H,T]; routed_ids I32 [K,T];
  *   routed_weights FP32 [K,T]; out FP32 [H,T]; slot_table [E].
@@ -224,10 +231,10 @@ void moe_grouped_relu2(const Tensor& x, const Tensor& routed_ids, const Tensor& 
                        WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
- * moe_grouped_relu2 that reports each piece: a call wider than kMoeGroupedChunkColumns calls
- * `piece_done` on the host, in column order, right after enqueuing the down projection and the
- * merge of each piece, so the caller can enqueue work on the final columns while later pieces run;
- * a narrower call reports [0, T) once. Same results as moe_grouped_relu2.
+ * moe_grouped_relu2 that reports each piece: a call wider than kMoeGroupedRelu2Columns calls
+ * `piece_done` on the host, in column order, right after enqueuing the merge of each piece, so the
+ * caller can enqueue work on the final columns while later pieces run; a narrower call reports
+ * [0, T) once. Same results as moe_grouped_relu2.
  */
 void moe_grouped_relu2(const Tensor& x, const Tensor& routed_ids, const Tensor& routed_weights,
                        const Relu2SlotsLayer& layer, const Relu2SlotPool& pool, Tensor& out,

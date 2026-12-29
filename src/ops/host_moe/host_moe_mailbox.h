@@ -127,6 +127,7 @@ struct HostMoeCostFit {
 struct HostMoeMailboxConfig {
     int device                = 0;
     std::int32_t layers       = 0;
+    std::int32_t first_layer  = 0;              // the layers before it never publish
     std::int32_t max_tokens   = kHostMaxTokens; // tokens of one publish (any; buffers scale)
     std::int32_t top_k        = 0;
     std::int32_t hidden       = 0;

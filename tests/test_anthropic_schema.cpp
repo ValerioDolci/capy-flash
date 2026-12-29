@@ -572,6 +572,14 @@ int test_thinking_and_count_tokens() {
     failures += check(!to_request_options(enabled, no_reserve, semantics(enabled), true)
                            .execution.thinking.answer_reserve,
                       "--no-answer-reserve still sent a reserve to the Engine");
+    // Thinking off: no budget, and the reserve all the same (a model may think anyway).
+    Json off                       = base_request();
+    off["thinking"]                = Json{{"type", "disabled"}};
+    const GenerationRequest quiet  = parse(off).generation;
+    const ninfer::RequestOptions q = to_request_options(quiet, server, semantics(quiet), true);
+    failures += check(quiet.enable_thinking == false && !q.execution.thinking.budget &&
+                          q.execution.thinking.answer_reserve == 8000U,
+                      "a request with thinking off lost the answer reserve or got a budget");
 
     body["thinking"]["budget_tokens"] = 4096;
     failures += check(api_param([&] { (void)parse(body); }) == "thinking",

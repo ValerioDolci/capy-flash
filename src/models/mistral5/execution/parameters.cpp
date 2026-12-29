@@ -148,7 +148,7 @@ public:
         out.bank.down         = bank(w.experts, false, first, share);
         out.bank.first_expert = dimension(first);
         out.bank.experts      = dimension(share);
-        out.bank.down_layout  = model_.expert_down_layout();
+        out.bank.down_layout  = model_.expert_down_layout(moe_layer);
         return out;
     }
 

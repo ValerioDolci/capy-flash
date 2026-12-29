@@ -16,6 +16,7 @@
 #include "models/inkling2/load.h"
 #include "models/inkling2/program/execution.h"
 #include "models/inkling2/program/program_impl.h"
+#include "ninfer/ops/allreduce.h"
 
 #include <cuda_runtime.h>
 
@@ -66,6 +67,7 @@ int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uin
     std::vector<int> ids;
     for (int device = 0; device < tp; ++device) { ids.push_back(device); }
     ExecutionContext execution(ids);
+    if (tp == 2) { execution.peer_access = ops::enable_peer_access(execution); }
     auto model = ink::materialize_model(std::move(plan), execution);
     const ink::execution::Parameters parameters(*model, 0);
     std::unique_ptr<const ink::execution::Parameters> peer;

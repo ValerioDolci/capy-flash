@@ -304,6 +304,11 @@ void StartupLogRenderer::engine_ready(const LoadSummary& load) {
                 format_pretty_bytes(device.replicated_bytes),
                 format_pretty_bytes(device.local_bytes), host_mapped);
         }
+        const char* mode = load.peer_access ? "p2p on"
+                           : load.peer_access_disabled
+                               ? "p2p off (disabled by configuration; host-staged copies)"
+                               : "p2p off (host-staged copies)";
+        impl_->logger->info("tensor parallel | {}", mode);
     }
     if (load.host_mapped_bytes != 0 && load.host_pageable_bytes == 0 &&
         load.host_released_bytes == 0) {
@@ -314,8 +319,9 @@ void StartupLogRenderer::engine_ready(const LoadSummary& load) {
                             load.devices.size() == 1 ? "" : "s");
     }
     if (load.host_released_bytes != 0) {
-        // Resident experts: the banks were mapped from the artifact (or read, when one crosses a
-        // file boundary) only to be copied to the GPUs.
+        // Resident experts, or the layers whose experts live on the GPUs alone: the banks were
+        // mapped from the artifact (or read, when one crosses a file boundary) only to be copied
+        // to the GPUs.
         const std::string pinned =
             load.host_mapped_bytes != 0
                 ? " | " + format_pretty_bytes(load.host_mapped_bytes) + " pinned, read in place"

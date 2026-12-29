@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -143,6 +144,10 @@ ExpertCache::ExpertCache(const PolicyConfig& policy, ExpertLayout layout,
         throw std::invalid_argument(
             "expert cache: 1..8 planes and one bank base per layer and plane");
     }
+    if (layout_.device_layers < 0 || layout_.device_layers > layers_ ||
+        (layout_.device_layers > 0 && layout_.host_pool != nullptr)) {
+        throw std::invalid_argument("expert cache: device layers geometry");
+    }
     if (layout_.variable()) {
         const auto cells = static_cast<std::size_t>(layers_ * layout_.planes);
         if (layout_.layer_plane_bytes.size() != cells ||
@@ -182,7 +187,7 @@ ExpertCache::ExpertCache(const PolicyConfig& policy, ExpertLayout layout,
     // staging ring.
     pageable_.assign(static_cast<std::size_t>(layers_), 0);
     bool any_pageable = false;
-    for (std::int32_t l = 0; l < layers_; ++l) {
+    for (std::int32_t l = layout_.device_layers; l < layers_; ++l) {
         for (std::int32_t q = 0; q < layout_.planes; ++q) {
             const std::byte* base =
                 layout_.bank_base[static_cast<std::size_t>(l * layout_.planes + q)];
@@ -272,7 +277,8 @@ ExpertCache::ExpertCache(const PolicyConfig& policy, ExpertLayout layout,
         bool in_place = true;
         for (std::int32_t p = 0; p < gpus_ && in_place; ++p) {
             ScopedCurrentDevice scope(gpu_[static_cast<std::size_t>(p)].binding.device);
-            for (std::size_t i = 0; i < layout_.bank_base.size(); ++i) {
+            for (auto i = static_cast<std::size_t>(layout_.device_layers * layout_.planes);
+                 i < layout_.bank_base.size(); ++i) {
                 if (own_copy && pageable_[i / static_cast<std::size_t>(layout_.planes)] != 0) {
                     continue;
                 }
@@ -338,9 +344,10 @@ void ExpertCache::initialize(std::span<const std::vector<std::int32_t>> profile)
         // non-blocking streams: finish the reset here, as the contract promises.
         CUDA_CHECK(cudaDeviceSynchronize());
     }
+    place_device_layers();
     if (!profile.empty()) {
         std::vector<Insert> inserts;
-        for (std::int32_t l = 0; l < layers_; ++l) {
+        for (std::int32_t l = layout_.device_layers; l < layers_; ++l) {
             inserts.clear();
             policy_.prefill(l, profile[static_cast<std::size_t>(l)], inserts);
             for (const Insert& ins : inserts) { stage(ins, l); }
@@ -395,6 +402,44 @@ void ExpertCache::initialize(std::span<const std::vector<std::int32_t>> profile)
         }
     }
     initialized_ = true;
+}
+
+void ExpertCache::place_device_layers() {
+    // prefill() hands out the slots from the last expert of its list on: descending ids give expert
+    // e the slot e / gpus.
+    std::vector<std::int32_t> order(static_cast<std::size_t>(experts_));
+    std::iota(order.rbegin(), order.rend(), 0);
+    std::vector<Insert> inserts;
+    std::vector<std::int32_t> row(static_cast<std::size_t>(experts_));
+    for (std::int32_t l = 0; l < layout_.device_layers; ++l) {
+        inserts.clear();
+        policy_.prefill(l, order, inserts);
+        if (inserts.size() != order.size()) {
+            throw std::invalid_argument("expert cache: device layer " + std::to_string(l) +
+                                        " has no base slot for every expert");
+        }
+        for (const Insert& ins : inserts) {
+            if (ins.slot != policy_.base_offset(ins.partition, l) + ins.expert / gpus_) {
+                throw std::logic_error("expert cache: a device layer's experts out of order");
+            }
+            const std::size_t c = cell(l, ins.expert);
+            target_[c] = published_[c] = ins.slot;
+        }
+        // Published now: nothing else computes these experts, and the first window is not the first
+        // reader of the tables (graph capture and warmups read them too).
+        const std::int32_t* const slots = target_.data() + cell(l, 0);
+        for (std::int32_t p = 0; p < gpus_; ++p) {
+            const GpuBinding& to = gpu_[static_cast<std::size_t>(p)].binding;
+            for (std::int32_t e = 0; e < experts_; ++e) {
+                row[static_cast<std::size_t>(e)] = e % gpus_ == p ? slots[e] : -1;
+            }
+            const ScopedCurrentDevice scope(to.device);
+            copy_to_device(to.table + cell(l, 0), row.data(), row.size() * sizeof(std::int32_t));
+            if (to.mirror != nullptr) {
+                copy_to_device(to.mirror + cell(l, 0), slots, row.size() * sizeof(std::int32_t));
+            }
+        }
+    }
 }
 
 void ExpertCache::set_publish_lag(std::int32_t lag) {
@@ -651,7 +696,7 @@ void ExpertCache::restore(std::span<const std::vector<std::int32_t>> profile) {
     flush();
     std::vector<std::int32_t> evicted;
     std::vector<Insert> inserts;
-    for (std::int32_t l = 0; l < layers_; ++l) {
+    for (std::int32_t l = layout_.device_layers; l < layers_; ++l) {
         evicted.clear();
         policy_.clear_layer(l, evicted);
         for (std::int32_t e = 0; e < experts_; ++e) {
@@ -692,7 +737,7 @@ std::span<const cudaEvent_t> ExpertCache::lend_layers(std::int32_t first, std::i
                                                       bool keep_elastic) {
     if (!initialized_) { throw std::logic_error("expert cache: initialize before lending"); }
     if (lent_count_ > 0) { throw std::logic_error("expert cache: layers are already lent"); }
-    if (first < 0 || count <= 0 || first + count > layers_) {
+    if (first < layout_.device_layers || count <= 0 || first + count > layers_) {
         throw std::out_of_range("expert cache: lent layers out of range");
     }
     keep_elastic = keep_elastic && policy_.config().elastic_columns > 0;

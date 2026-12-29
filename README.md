@@ -39,7 +39,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU), and Inkling 2 Mini, Mistral 5 and Muse Glimmer as model families of their own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.22.0**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.22.1**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA, Thinking Machines, Mistral or Meta.
 
@@ -53,15 +53,16 @@ NVIDIA, Thinking Machines, Mistral or Meta.
 | Qwen3.8-27B, NVFP4 | two with 16 GB | nothing special (8 GiB of context cache) | 169.2 tok/s | 19.2 GB / 22 GB | `--model 27b` |
 | Flash-Next, 64 GB edition | **one** or two with 16 GB | a **64 GB** machine (~56 GiB free) | 112.2 tok/s on one, 197.5 on two | 108.9 GB / 118 GB | `--model flash-next-64gb` |
 | Flash-Next, NVIDIA NVFP4 (default) | two with 16 GB | a **96 GB** machine (~75 GiB free) | 158.8 tok/s | 126.6 GB / 135 GB | (default) |
-| Qwen4-35B-A3B, NVFP4 experts | **two** with 16 GB | ~10 GB free; the artifact on an SSD | 447 tok/s (below) | 42.8 GB / 47 GB | `--model qwen4-35b` |
+| Qwen4-35B-A3B, NVFP4 experts | two with 16 GB, or **one** with part of the experts in RAM | ~10 GB free (~13 on one GPU); the artifact on an SSD | 447 tok/s on two (below), 96 on one | 42.8 GB / 47 GB | `--model qwen4-35b` |
 | Inkling 2 Mini, NVFP4 + MXFP8 (the checkpoint's own) | **two** with 16 GB | nothing special | 255.1 tok/s (205.0 with the DSpark drafter alone) | 20.3 GB / 23 GB | `--model inkling2-mini` |
-| NemoChonk Nano, MXFP4 experts (the release's own) | **one** or two with 16 GB | a **96 GB** machine (~60 GiB free); one GPU: a **64 GB** machine | 121.0 tok/s on one, 232.4 on two | 58.7 GB / 62 GB | `--model nemochonk-nano` |
+| NemoChonk Nano, MXFP4 experts (the release's own) | **one** or two with 16 GB | two GPUs: a **48 GB** machine (38 GiB free at least), full speed from 64 GB; one GPU: a **64 GB** machine (~52 GiB free) | 121.0 tok/s on one, 232.4 on two (223.6 with 48 GB of RAM) | 58.7 GB / 62 GB | `--model nemochonk-nano` |
 | Muse Glimmer 1.5, NVFP4 (the release's own) | **two** with 16 GB | nothing special | 198.1 tok/s (97.8 without the drafter) | 17.6 GB / 21 GB | `--model muse-glimmer` |
 
 Decode on RTX 5070 Ti cards, as many as the GPUs column says, measured on v0.16.6 with the launchers' defaults
 (Inkling 2 Mini with `--spec auto`, its launcher's default since v0.16.7): 8 prose prompts, 256-token answers,
 temperature 0 ([benchmarks](#benchmarks)). Qwen4-35B-A3B, measured on v0.17.0 with its launcher's profile in another
-way: the 60 short prompts of our greedy gate, 128-token answers, temperature 0 ([its section](#qwen4-35b-a3b)).
+way: the 60 short prompts of our greedy gate, 128-token answers, temperature 0; on one card, 12 prompts of ours and
+256-token answers ([its section](#qwen4-35b-a3b)).
 NemoChonk Nano, measured on v0.22.0 with its launcher's flags as the first rows ([its section](#nemochonk-nano)).
 Muse Glimmer 1.5, measured on v0.22.0 with its launcher's flags as the first rows ([its section](#muse-glimmer-15)).
 
@@ -76,21 +77,25 @@ Muse Glimmer 1.5, measured on v0.22.0 with its launcher's flags as the first row
 - **Muse Glimmer 1.5** needs two 16 GB cards and runs only at `--tp 2`: its weights and drafter take about 7.9 GiB per
   card (the token embedding and the drafter's codebooks, 0.9 GiB, stay in pinned host memory), and the rest of the VRAM
   goes to the context. No special RAM or CPU: nothing runs on the CPU.
-- **Qwen4-35B-A3B** needs two 16 GB cards and runs only at `--tp 2`: each card holds half of the routed experts
-  (8.65 GiB). Its quantized experts and Q8 projections reduce precision against the BF16 release: KL divergence
-  0.095 ([its section](#qwen4-35b-a3b)).
+- **Qwen4-35B-A3B** needs two 16 GB cards, each with half of the routed experts (8.65 GiB), or one with the experts of
+  16 of its 40 layers in RAM, slower. Its quantized experts and Q8 projections reduce precision against the BF16
+  release: KL divergence 0.095 ([its section](#qwen4-35b-a3b)).
 
 ## What you need
 
-- Linux x86_64 (tested on Ubuntu). Users run the 27B on WSL2 and on Windows with Docker; a native Windows build exists
-  as a community port ([OmarxGx/capy-flash](https://github.com/OmarxGx/capy-flash)), not in the releases yet. The
-  Inkling 2 Mini code has not been built with MSVC or on Windows.
+- Linux x86_64 (tested on Ubuntu). The release is compiled on Ubuntu 26.04 and needs glibc 2.43 or newer and FFmpeg 8:
+  on an older distribution run it in [Docker](#docker) or [build it](#build). Users run the 27B on WSL2 and on Windows
+  with Docker; a native Windows build exists as a community port
+  ([OmarxGx/capy-flash](https://github.com/OmarxGx/capy-flash)), not in the releases yet. The Inkling 2 Mini code has
+  not been built with MSVC or on Windows.
 - An NVIDIA driver with CUDA 13.1 support (R580 or newer). The release needs no CUDA toolkit; building does (CUDA 13.1).
 - `sm_120` GPUs with 16 GB: RTX 5060 Ti 16 GB, 5070 Ti, 5080 and 5090 are reported to work; a mixed pair runs at the
-  pace of the slower card. Peer-to-peer is not needed.
-- **NemoChonk Nano:** a CPU with AVX-512 (F/BW/VL, BF16) or AVX2 + FMA, and about 60 GiB of free RAM (54 GiB on one
-  GPU, whose launcher keeps smaller RAM caches): its MXFP4 routed experts are one page-locked host allocation of
-  46 GiB.
+  pace of the slower card. Peer-to-peer is not needed; where the driver has it, it is used, and `--no-tp-p2p` turns
+  it off ([Two GPUs](docs/serving/options.md#two-gpus)).
+- **NemoChonk Nano:** a CPU with AVX-512 (F/BW/VL, BF16) or AVX2 + FMA, and free RAM for its MXFP4 routed experts, one
+  page-locked host allocation of 46 GiB: 55 GiB free for full speed on two GPUs, 55 on one. With less, the launcher
+  keeps the experts of some layers in VRAM alone, as many as the free RAM asks for: two GPUs start with 38 GiB
+  free, so a 48 GB machine is enough, one GPU with 52 ([less RAM](#nemochonk-nano)).
 - **Flash-Next only:** a CPU with AVX-512 (F/BW/VL, VNNI) or AVX2 + FMA + F16C (Zen 2/3, Intel client cores), and the
   free RAM of the table: the routed experts are one page-locked host allocation (64.6 GiB for NVFP4, 48 GiB for the
   64 GB edition), and `--profile flash-next` also keeps the token embedding and up to 4 GiB of idle conversations in
@@ -190,9 +195,9 @@ routed experts (8 routed and 1 shared expert per token, about 3B active paramete
 Qwen3.8-Flash-Next: Gated DeltaNet and Qwen Sparse Attention layers, hyper-connections, an n-gram embedding, an MTP
 layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs it on two 16 GB GPUs, images included.
 
-- **What you need:** two `sm_120` GPUs with 16 GB, as for the other models; about 10 GB of free RAM
-  (the expert banks reach the GPUs through the page cache while it starts); the artifact on an SSD (below). No expert runs on the CPU, so
-  there is no CPU requirement.
+- **What you need:** two `sm_120` GPUs with 16 GB, or one with part of the experts in RAM (One 16 GB card, below);
+  about 10 GB of free RAM (the expert banks reach the GPUs through the page cache while it starts); the artifact on an
+  SSD (below). No expert runs on the CPU, so there is no CPU requirement.
 - **Weights**, two ways (42.8 GB of artifact either way):
   - ready to serve, on Hugging Face:
     [`Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash`](https://huggingface.co/Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash);
@@ -269,6 +274,29 @@ layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs 
     --kv-capacity 1048576 --kv-ram-active
   ```
   12,749 / 12,833 MiB per card.
+- **Sharing the GPUs with other models:** a shorter context and smaller prompt chunks free VRAM, for example
+  `--max-context 16384 --kv-capacity 16384 --prefill-chunk 512 --device-state-slots 0` after the artifact.
+  `--expert-host-layers N` then keeps the experts of N layers in RAM, and the cards copy the ones they need over PCIe
+  (5.0 x8 here) as they go: 216 MiB of VRAM less per card for each layer after the first, 432 MiB of RAM more per
+  layer, the same text, slower. With those flags and nothing else on the cards (12 prompts, 256-token answers):
+
+  | layers in RAM | free per card | decode | an 11,012-token prompt |
+  |---|---|---|---|
+  | 0 | 5,148 / 5,062 MiB | 487 tok/s | 1.7 s |
+  | 3 | 5,578 / 5,492 MiB | 351 tok/s | 2.1 s |
+  | 6 | 6,224 / 6,138 MiB | 276 tok/s | 2.6 s |
+  | 10 | 7,084 / 6,998 MiB | 214 tok/s | 3.2 s |
+
+- **One 16 GB card:** the same option makes room for the model on a single card, with the experts of 16 of its 40 layers
+  in RAM:
+  ```bash
+  NINFER_DEVICES=0 ~/capy-flash/current/serve-qwen4-35b.sh ~/capy-flash/models/qwen4-35b/qwen4_35b_a3b_nvfp4_a16_vision.ninfer \
+    --tp 1 --max-context 65536 --kv-capacity 65536 --prefill-chunk 1024 --expert-host-layers 16
+  ```
+  96 tok/s and an 11,012-token prompt in 4.1 s with the card at PCIe 5.0 x8 (a wider slot copies faster), 990 MiB of
+  VRAM left and about 13 GiB of RAM in use. `install.sh` still asks for two cards for this model: get the release with
+  `--model 27b-16gb --no-model` and the model with
+  `hf download Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash --local-dir ~/capy-flash/models/qwen4-35b`.
 - **Chat format:** the artifact carries the release's tokenizer and chat template (from its `tokenizer-compat/`
   folder), and the server recognizes the Qwen4 format from that template: compact `<think>…</think>` reasoning, tool
   calls, the `developer` role. Prompts are tokenized as the release's reference encoder (`encoding_qwen4.py`) does,
@@ -490,10 +518,10 @@ experts as released, the weights Mistral stores in BF16 with an FP8 scale writte
 implementation computes from them when it loads the model, everything else in BF16. Activations stay 16-bit: the
 experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to MXFP8.
 
-- **What you need:** two `sm_120` GPUs with 16 GB, a CPU with AVX-512 (F/BW/VL, BF16) or AVX2 + FMA, and about 60 GiB
-  of free RAM (a 96 GB machine): the 46 GiB of MXFP4 routed experts stay page-locked in host RAM, each GPU keeps a
-  cache of the hot experts of its half, and the CPU computes the others. One GPU also works, on a 64 GB machine: see
-  **One GPU** below.
+- **What you need:** two `sm_120` GPUs with 16 GB, a CPU with AVX-512 (F/BW/VL, BF16) or AVX2 + FMA, and 58 GiB
+  of free RAM for the full profile, 38 at least: the 46 GiB of MXFP4 routed experts stay page-locked in host RAM, each
+  GPU keeps a cache of the hot experts of its half, and the CPU computes the others. Machines with 64 or 48 GB of RAM:
+  see **Less RAM** below. One GPU also works, on a 64 GB machine: see **One GPU** below.
 - **Weights:** `install.sh --model nemochonk-nano` downloads the release and the artifact
   [`Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash`](https://huggingface.co/Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash)
   (58.7 GB: the artifact in two files, its converter report and the MTP draft shortlist). Converting the checkpoint
@@ -512,7 +540,9 @@ experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to M
   RAM and streams through two 48 MiB slots of the encoding GPU while an image encodes (about 0.1-0.4 s per image).
   With the launcher's flags the encoding GPU's workspace grows about 170 MiB and the other GPU's about 50 MiB (the
   tower's work reuses the prefill workspace, so the growth depends on the prefill chunk); decode about 1 % slower. The
-  tower adds 3.3 GiB of page-locked RAM. Images in user messages, up to 1540 px a side (55 x 55 merged tokens),
+  tower adds 3.3 GiB of page-locked RAM, and the launcher counts them: where RAM is short it keeps two layers more in
+  VRAM alone (**Less RAM** below: nine instead of seven on a 48 GB machine, decode about 10 % slower than with 96 GB), and
+  one GPU starts with 55 GiB free instead of 52. Images in user messages, up to 1540 px a side (55 x 55 merged tokens),
   preprocessed as mistral_common does (OpenCV INTER_AREA, CLIP normalization); prompts with images stay off the disk
   tier. Checked at `--tp 1` and `--tp 2`.
 - **Launch:**
@@ -532,6 +562,21 @@ experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to M
   not which are accepted (greedy texts with and without it parted only at near-ties, within 0.13 in logit). The CPU
   threads for the experts default to one per physical core; `--expert-cpu-threads N` sets them, and the app's Tuning
   measures them.
+- **Less RAM:** the launcher fits the experts to the RAM that is free when it starts, and prints what it chose. From
+  58 GiB free it also keeps up to 4 GiB of idle conversations there, with less 1 GiB, at the same speed. Below
+  55 GiB it passes `--expert-exclusive-layers N`: every expert of the first N layers lives on the GPUs and none of
+  them in RAM, 1.6 GiB less per layer. The other layers share the VRAM slots left, so the CPU computes a few more of
+  their experts and long prompts take longer. Two 16 GB GPUs hold up to 11 such layers, one GPU 2. The flags after the
+  artifact win. Two GPUs on our machine (v0.22.1, prose prompts, one request):
+
+  | free RAM at startup | layers in VRAM alone | RAM in use | decode | a 26,005-token prompt |
+  |---|---|---|---|---|
+  | 58 GiB | none | 54.8 GiB | 231.5 tok/s | 3.3 s |
+  | 55 GiB | none | 51.8 GiB | 231.4 tok/s | 3.3 s |
+  | 44 GiB (a 48 GB machine) | 7 | 40.5 GiB | 223.6 tok/s | 3.7 s |
+  | 41 GiB | 9 | 37.0 GiB | 209.0 tok/s | 4.6 s |
+  | 38 GiB | 11 | 33.6 GiB | 180.0 tok/s | 12.1 s |
+
 - **Several requests:** `NINFER_MAX_CONCURRENCY=3` with `--spec off` after the artifact decodes three requests
   together (up to 8); they share the K/V pool of `--kv-capacity` tokens (default the context).
 - **Answers that copy:** `--prompt-lookup` after the artifact also drafts from the text already in the conversation, up
@@ -539,9 +584,10 @@ experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to M
   without it ([prompt lookup](docs/serving/options.md#prompt-lookup)).
 - **One GPU:** with one id in `NINFER_DEVICES` the launcher serves on that GPU (`--tp 1`) with smaller RAM caches
   (`--host-kv-mib 1024 --host-state-slots 8`); the CPU then computes more of the experts, so the decode is about half
-  as fast: 121.0 tok/s on one RTX 5070 Ti with v0.22.0. With v0.18.1, in a 64 GiB memory limit: 131,072 tokens of
-  context, decode 73-74 tok/s (MTP, one draft; 69 tok/s without drafts), prefill about 3,200 tok/s on a 5,600-token
-  prompt, 53.9 GiB of RAM in use.
+  as fast: 121.0 tok/s on one RTX 5070 Ti with v0.22.0, 50.8 GiB of RAM in use with v0.22.1. It starts with 52 GiB
+  free, and from 55 GiB it keeps no layer in VRAM alone. With v0.18.1, in a 64 GiB
+  memory limit: 131,072 tokens of context, decode 73-74 tok/s (MTP, one draft; 69 tok/s without drafts), prefill about
+  3,200 tok/s on a 5,600-token prompt, 53.9 GiB of RAM in use.
   ```bash
   NINFER_DEVICES=0 ~/capy-flash/current/serve-nemochonk-nano.sh \
     ~/capy-flash/models/nemochonk-nano/nemochonk_nano_95b_a7b_mxfp4_a16.ninfer
@@ -560,6 +606,8 @@ experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to M
     232.4 tok/s on two GPUs (v0.21.0: 155.9) and 121.0 on one (78.6);
   - v0.22.0, three requests sent together: 333 tok/s in all with `--spec off` (v0.21.0: 221), 315 with the
     launcher's drafts (212);
+  - v0.22.1, one GPU: on 57 turns of recorded agent sessions one to three drafts per round, the launcher's setting from
+    this version, decode 4.3 % faster than one (124.8 → 130.2 tok/s); prose the same;
   - v0.19.1, the launcher's flags: on 68 turns of recorded agent sessions one to three
     drafts per round decode 3.5 % faster than one (150.6 → 155.9 tok/s); prefill through the server, no cached prefix:
     5,390 tok/s on a 6,755-token prompt, 6,280 on a 48,463-token one (v0.19.0: 5,110 and 6,040), and 6.5 s for a tool
@@ -686,11 +734,19 @@ FP32.
   stays 786,432 tokens and text answers do not change. An image takes one token per 28 x 28 pixels, up to 4,096; the
   first token comes after 0.4 s with a chart, 1.2 s with a page of text and 1.9 s with the largest image
   ([details](docs/serving/capy-flash.md#on-muse-glimmer-15)). No video.
-- **Reasoning:** `reasoning_effort` takes `low`, `medium`, `high` and `xhigh`, the template's default; the server maps
-  `none`, `minimal` and `off` to `low` and `max` to `xhigh`. Requests that set no sampling get the checkpoint's
-  temperature 1.0, top_p 0.95 and top_k 64. The chat template is the checkpoint's own, carried in the artifact: the
-  model writes its reasoning, its answer and each tool call as messages of their own, and the server returns them as
-  reasoning, content and tool calls, streamed or not, over the OpenAI and Anthropic endpoints.
+- **Reasoning:** it starts at `xhigh`, the template's default and the longest, and cannot be switched off:
+  `reasoning_effort` takes `low`, `medium`, `high` and `xhigh`, and `none`, `off`, `minimal` and
+  `enable_thinking=false` give `low`. The server keeps half of `max_tokens`, at most 8,000 tokens, for the answer: a
+  reasoning that gets there is closed and the answer follows ([`--answer-reserve`](docs/serving/options.md)). For quick
+  answers ask for `low`:
+  ```bash
+  curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+    -d '{"model":"muse-glimmer-1.5","messages":[{"role":"user","content":"What is 17*23?"}],"reasoning_effort":"low","max_tokens":1024}'
+  ```
+  Requests that set no sampling get the checkpoint's temperature 1.0, top_p 0.95 and top_k 64. The chat template is the
+  checkpoint's own, carried in the artifact: the model writes its reasoning, its answer and each tool call as messages
+  of their own, and the server returns them as reasoning, content and tool calls, streamed or not, over the OpenAI and
+  Anthropic endpoints.
 - **Measured** on our machine (Ryzen 9 9900X, 2x RTX 5070 Ti 16 GB without P2P), v0.19.0 with the launcher's flags:
   - decode, one request, 8 prose prompts with 256-token answers at temperature 0 (the default effort, `xhigh`; the
     server's answer reserve ends the reasoning at 128 of the 256 tokens): on v0.22.0, 198.1 tok/s with `--spec auto`,
@@ -759,6 +815,13 @@ showed and its engine log. Everything else: [app/README.md](app/README.md).
 ## Run it other ways
 
 ### Build
+From source it takes CMake 3.28 or newer, Ninja, the CUDA 13.1 toolkit, GCC 12 to 15 (the release is built with 15, the
+[Dockerfile](Dockerfile) with 13) and the development packages of FFmpeg 5.1 or newer and libcurl. On Ubuntu 24.04 or
+newer:
+```
+sudo apt install build-essential cmake ninja-build pkg-config libavcodec-dev libavformat-dev libavutil-dev \
+  libswscale-dev libcurl4-openssl-dev
+```
 ```
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a \
   -DNINFER_BUILD_APPS=ON -DNINFER_BUILD_BENCHMARKS=OFF -DBUILD_TESTING=ON \
@@ -767,8 +830,8 @@ ninja -C build apps/ninfer-serve
 build/apps/ninfer-serve <dir>/qwen3_8_flash_next_nvfp4_idxgdnq8.ninfer --profile flash-next --model-id capy-flash \
   --chat-template tools/chat_templates/qwen3_8.jinja
 ```
-Or take the prebuilt tarball of a [release](https://github.com/ValerioDolci/capy-flash/releases) (Ubuntu, `sm_120a`),
-which has the launchers ([tools/release](tools/release/README-release.md)).
+Or take the prebuilt tarball of a [release](https://github.com/ValerioDolci/capy-flash/releases) (Ubuntu 26.04,
+`sm_120a`), which has the launchers ([tools/release](tools/release/README-release.md)).
 
 ### Profiles
 `--profile NAME` applies the tested configuration of a model; flags given on the command line override it, in any
@@ -801,8 +864,9 @@ indexer and MTP layer included. Off by default; experimental: it costs perplexit
 window is not measured ([docs/serving/options.md](docs/serving/options.md)).
 
 ### Docker
-[docker/Dockerfile.release](docker/Dockerfile.release) packs a release tarball (builds in about a minute; the root
-[Dockerfile](Dockerfile) compiles from source instead). It needs the NVIDIA Container Toolkit:
+[docker/Dockerfile.release](docker/Dockerfile.release) packs a release tarball on Ubuntu 26.04, whatever the
+distribution of the machine (builds in about a minute; the root [Dockerfile](Dockerfile) compiles from source instead,
+on Ubuntu 24.04). It needs the NVIDIA Container Toolkit:
 ```
 docker build -f docker/Dockerfile.release -t capy-flash .
 docker run --gpus all -p 8080:8080 -v ~/capy-flash/models:/models capy-flash \
@@ -960,7 +1024,7 @@ Claude Opus 5): [agentic coding bench](docs/reports/agentic-bench.md).
   answers about long documents (at worst 11 %); with LoopCD both drafters fit 229,376 tokens of context, not 253,952;
   the full list is in [its section](#inkling-2-mini).
 - NemoChonk Nano: images only with [the artifact that has the tower](https://huggingface.co/Feyd89/NemoChonk-Nano-95B-A7B-Preview-Vision-capy-flash), two 16 GB GPUs and
-  about 60 GiB of free RAM (one GPU: a 64 GB machine, half the decode speed), accuracy measured
+  a machine with 48 GB of RAM, 64 GB for the full speed (one GPU: a 64 GB machine, half the decode speed), accuracy measured
   on the first 330 GSM8K and 252 MMLU-Pro questions and on our agentic bench only; at temperature 0 the
   text can depend on the drafts per round at near-ties; past about 350,000 tokens a single instruction at
   the start of the prompt is followed less and less often (repeat it at the end); the full list is in
@@ -970,9 +1034,9 @@ Claude Opus 5): [agentic coding bench](docs/reports/agentic-bench.md).
   layers in reduced precision, no Host or disk tier for idle conversations, accuracy measured on the first 330 GSM8K
   and 252 MMLU-Pro questions and on our agentic bench only; with BF16 KV the whole 1,048,576 tokens of context only on
   two cards that run nothing else; the full list is in [its section](#muse-glimmer-15).
-- Qwen4-35B-A3B: two 16 GB GPUs only, one request at a time in its profile; its experts and projections are
-  quantized from the BF16 release (KL divergence 0.095); the routed experts cannot run on the CPU, so it does not
-  start on one 16 GB card.
+- Qwen4-35B-A3B: one request at a time in its profile; its experts and projections are quantized from the BF16
+  release (KL divergence 0.095); the routed experts cannot run on the CPU, so one 16 GB card copies the experts of 16
+  layers from RAM as it goes, at 96 tok/s ([its section](#qwen4-35b-a3b)).
 
 ## Tests
 `ctest --test-dir build` runs the unit tests. The Engine integration tests run when their artifacts are set:
@@ -999,6 +1063,32 @@ Working on the engine: [CONTRIBUTING.md](CONTRIBUTING.md), the
 [Adding a model](docs/maintainer/adding-a-model.md).
 
 ## What's new
+
+**v0.22.1** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.22.1)): NemoChonk Nano runs with
+48 GB of RAM, Qwen4-35B-A3B on one card or beside other models
+- NemoChonk Nano on two cards fits a machine with 48 GB of RAM
+  ([#158](https://github.com/ValerioDolci/capy-flash/issues/158)): the launcher looks at the RAM that is free and keeps
+  the experts of some layers in VRAM alone, 1.6 GiB less for each. With 44 GiB free it uses 40.5 GiB and decodes at 228
+  tok/s instead of 237 ([less RAM](#nemochonk-nano)).
+- NemoChonk Nano takes 8 to 21 % less time to read a long prompt on one card, 5 to 11 % on two: the passes over it are
+  equal and as few as possible, and its experts read their weights half as often
+  ([#193](https://github.com/ValerioDolci/capy-flash/pull/193), by [@Mici81](https://github.com/Mici81)).
+- `--expert-host-layers N` keeps the experts of N layers of Qwen4-35B-A3B in RAM and copies the ones in use to the
+  cards ([#179](https://github.com/ValerioDolci/capy-flash/issues/179)). Six layers leave 1.1 GB more on each of two
+  cards for other models, at 276 tok/s instead of 487; with sixteen the model runs on one 16 GB card, at 96 tok/s. The
+  text is the same ([numbers](#qwen4-35b-a3b)).
+- `--prompt-lookup` writes CSV tables fast again: Qwen3.8-27B 427 tok/s (v0.22.0: 399, v0.21.0: 422).
+- NemoChonk Nano on one card verifies one to three drafts per round, as on two: turns of agent sessions decode at 130
+  tok/s instead of 125, prose as before.
+- With the reasoning off, NemoChonk Nano and Muse Glimmer still think a little: the server now keeps part of
+  `max_tokens` for the answer there too, so a hard question no longer ends without one.
+- Qwen3.8-Flash-Next at temperature 0 no longer gives one of two texts depending on the start of the server: the request
+  it warms up with is not sampled any more.
+- `--no-tp-p2p` keeps two cards with peer-to-peer on the exchanges through host memory
+  ([#180](https://github.com/ValerioDolci/capy-flash/pull/180), by [@chavdarb](https://github.com/chavdarb)), and
+  capy-flash builds with FFmpeg 5.1 and 6.0 ([#196](https://github.com/ValerioDolci/capy-flash/pull/196), by
+  [@bitdolg](https://github.com/bitdolg)).
+- Every model takes 0.7 GiB less RAM per card: the kernels no longer carry the source lines a profiler reads.
 
 **v0.22.0** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.22.0)): NemoChonk Nano writes
 49 % faster, Muse Glimmer 1.5 is 8 to 9 % faster
@@ -1046,9 +1136,9 @@ same VRAM, a faster NemoChonk Nano, LoRA adapters on Muse Glimmer 1.5
   [#174](https://github.com/ValerioDolci/capy-flash/pull/174),
   [#175](https://github.com/ValerioDolci/capy-flash/pull/175)).
 - Muse Glimmer 1.5 with one million tokens of context: `--kv-dtype k8v4` keeps the full-context layers in 8-bit keys
-  and 4-bit values: 3.7 GiB free per card instead of 0.2, four requests at once, a 255k-token prompt read in 54 s
-  instead of 77, and 361 of 432 look-alike details found at 128k tokens where BF16 finds 360 (158 of 240 at one
-  million, BF16 150). Reduced precision, off by default.
+  and 4-bit values: 3.7 GiB free per card instead of 0.2, 2.0 million tokens for four requests to share instead of
+  0.8, a 255k-token prompt read in 54 s instead of 77, and 361 of 432 look-alike details found at 128k tokens where
+  BF16 finds 360 (158 of 240 at one million, BF16 150). Reduced precision, off by default.
 - Muse Glimmer 1.5 in long conversations: 64 new tokens on a 128k-token conversation start in 56 ms instead of 167.
 - Muse Glimmer 1.5 takes a LoRA adapter at start (`--lora`), converted from PEFT with `tools/convert/glimmer_lora.py`,
   by [@bitdolg](https://github.com/bitdolg) ([#173](https://github.com/ValerioDolci/capy-flash/pull/173)). A rank-16

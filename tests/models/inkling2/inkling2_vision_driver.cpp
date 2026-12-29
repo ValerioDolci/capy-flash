@@ -269,6 +269,7 @@ int session(const Options& options) {
     std::vector<int> devices;
     for (int device = 0; device < options.tp; ++device) { devices.push_back(device); }
     ExecutionContext execution(devices);
+    if (options.tp == 2) { execution.peer_access = ops::enable_peer_access(execution); }
     const auto check_same = [](const Prefilled& a, const Prefilled& b, const std::string& what) {
         if (a.snapshot != b.snapshot || a.first != b.first) { fail(what + ": state differs"); }
     };
@@ -359,7 +360,7 @@ int splice(const Options& options) {
     ExecutionContext execution(devices);
     std::optional<ops::PeerEvents> events;
     std::optional<ops::HostExchange> exchange;
-    const bool peer = tp == 2 && ops::enable_peer_access(execution);
+    const bool peer = tp == 2 && (execution.peer_access = ops::enable_peer_access(execution));
     if (tp == 2) { events.emplace(execution); }
     const auto model                  = load_model(options, execution, 0);
     const ink::TextConfig& config     = model->config().text;

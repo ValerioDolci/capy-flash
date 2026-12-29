@@ -434,6 +434,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan, int rank_index)
             const auto ranks                = static_cast<std::int32_t>(plan.inputs.tp);
             q.resident_layers               = layers + (mtp ? 1 : 0);
             q.resident_slots = execution::Qwen4ResidentExperts::slots_per_layer(geometry, ranks);
+            const Qwen4HostLayers host =
+                qwen4_host_layers(layers, plan.inputs.qwen4_experts.host_layers);
             std::int32_t pool_layers = 0;
             for (std::int32_t l = 0; l < q.resident_layers; ++l) {
                 const bool a16 = (l < layers ? parameters.qwen4->layers[static_cast<std::size_t>(l)]
@@ -443,6 +445,9 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan, int rank_index)
                 if (!a16) {
                     ++pool_layers;
                     continue;
+                }
+                if (host.contains(l) && l > host.first) {
+                    continue; // the host layers share the region of the first
                 }
                 q.resident_a16.push_back(
                     builder.add(static_cast<std::size_t>(
@@ -1437,6 +1442,22 @@ void validate_target_options(const execution::Parameters& parameters,
                                         "(--expert-exclusive-layers, "
                                         "NINFER_QWEN4_EXCLUSIVE_LAYERS) need the offload expert "
                                         "backend");
+        }
+        if (const std::size_t host_layers = options.routed_experts.host_layers; host_layers > 0) {
+            const auto& layers = parameters.qwen4->layers;
+            // One layer alone would free nothing: the copies take a layer's room.
+            if (!routed || options.routed_experts.backend != RoutedExpertBackend::Resident ||
+                host_layers < 2 || host_layers > layers.size() ||
+                std::any_of(layers.begin(), layers.end(),
+                            [](const execution::Qwen4BlockParameters& layer) {
+                                return !layer.moe().experts.a16;
+                            })) {
+                throw std::invalid_argument(
+                    "Qwen4ExpForCausalLM: --expert-host-layers " + std::to_string(host_layers) +
+                    " needs --experts resident, routed experts stored for BF16 activations (A16) "
+                    "and 2 to " +
+                    std::to_string(layers.size()) + " layers");
+            }
         }
         // MTP only: DFlash has no Qwen4Exp drafter.
         if (options.speculative.backend != SpeculativeBackend::None &&

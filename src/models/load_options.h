@@ -24,11 +24,16 @@ struct LoadOptions {
     bool embedding_host = false;
     // Most bytes of the host-mapped parents to keep page-locked (EngineOptions); 0 = no limit.
     std::uint64_t host_pinned_max_bytes = 0;
-    // RoutedExpertOptions::exclusive_layers (models/qwen3_5/qwen4_layer_profile.h).
+    // RoutedExpertOptions::exclusive_layers (models/qwen3_5/qwen4_layer_profile.h,
+    // models/mistral5/model.h).
     std::optional<std::uint32_t> exclusive_layers;
     // RoutedExpertBackend::Resident: the routed-expert banks are read into pageable host memory,
     // copied to the GPUs once and freed (MaterializationPlan::host_pageable_ranked).
     bool resident_experts = false;
+    // RoutedExpertOptions::host_layers under the resident backend: the banks of N layers stay
+    // page-locked instead, for the GPUs to copy the routed experts from
+    // (models/qwen3_5/qwen4_layer_profile.h).
+    std::uint32_t host_expert_layers = 0;
     // RoutedExpertBackend::Offload: the GPUs hold the routed experts in slots and the CPU computes
     // the ones they miss. Mistral 5 then keeps the experts' down banks in the order its CPU
     // executor reads (models/mistral5/model.h).
@@ -87,9 +92,12 @@ struct LoadOptions {
             .embedding_host        = options.embedding_host,
             .host_pinned_max_bytes = options.host_pinned_max_bytes,
             .exclusive_layers      = options.routed_experts.exclusive_layers,
-            .resident_experts = options.routed_experts.backend == RoutedExpertBackend::Resident,
-            .offload_experts  = options.routed_experts.backend == RoutedExpertBackend::Offload,
-            .loop_contrast    = options.loop_contrast};
+            .resident_experts   = options.routed_experts.backend == RoutedExpertBackend::Resident,
+            .host_expert_layers = options.routed_experts.backend == RoutedExpertBackend::Resident
+                                      ? options.routed_experts.host_layers
+                                      : 0,
+            .offload_experts    = options.routed_experts.backend == RoutedExpertBackend::Offload,
+            .loop_contrast      = options.loop_contrast};
 }
 
 } // namespace ninfer::models

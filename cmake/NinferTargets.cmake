@@ -6,12 +6,19 @@ function(ninfer_internal_includes target)
     ${PROJECT_SOURCE_DIR}/src)
 endfunction()
 
+# -lineinfo for a target's CUDA sources, with NINFER_CUDA_LINEINFO (CMakeLists.txt).
+function(ninfer_cuda_lineinfo target)
+  if(NINFER_CUDA_LINEINFO)
+    target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+  endif()
+endfunction()
+
 function(ninfer_cuda_archive target)
   set_target_properties(${target} PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON
     CUDA_RESOLVE_DEVICE_SYMBOLS ON
     NINFER_DEVICE_CODE ON)
-  target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+  ninfer_cuda_lineinfo(${target})
 endfunction()
 
 function(ninfer_cuda_non_rdc_archive target)
@@ -19,7 +26,7 @@ function(ninfer_cuda_non_rdc_archive target)
     CUDA_SEPARABLE_COMPILATION OFF
     CUDA_RESOLVE_DEVICE_SYMBOLS OFF
     NINFER_DEVICE_CODE ON)
-  target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+  ninfer_cuda_lineinfo(${target})
 endfunction()
 
 # The targets that linking the given items brings in, transitively (including the link-only

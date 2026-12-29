@@ -88,8 +88,8 @@ struct Qwen4PersistentLayout {
     std::int32_t resident_slots  = 0;
     std::array<LayoutRegion, 4> resident_pool{};
     std::optional<TensorLayout> resident_divisors;
-    // One region per A16 layer (Qwen4ResidentExperts::a16_bytes), in layer order; the planar
-    // pool then holds the W4A4 layers alone.
+    // One region per A16 layer (Qwen4ResidentExperts::a16_bytes), in layer order, the host layers
+    // (qwen4_host_layers) together one; the planar pool then holds the W4A4 layers alone.
     std::vector<LayoutRegion> resident_a16;
 
     // `backing`: the persistent arena, or the elastic arena when PersistentLayout::elastic_bytes.

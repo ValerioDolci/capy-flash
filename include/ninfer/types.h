@@ -334,8 +334,14 @@ struct RoutedExpertOptions {
     std::vector<int> cpus;
     // ggml block banks: the first N expert layers keep the experts the GPUs hold at start-up in
     // VRAM only, without a page-locked host copy; 0 = off. Unset: NINFER_QWEN4_EXCLUSIVE_LAYERS
-    // if set, else 0. ninfer-serve --expert-exclusive-layers.
+    // if set, else 0. Mistral 5 (offload backend; unset = 0): the first N expert layers keep every
+    // expert on the GPUs and none in RAM. ninfer-serve --expert-exclusive-layers.
     std::optional<std::uint32_t> exclusive_layers;
+    // Resident backend with A16 banks (Qwen4-35B-A3B): N Text layers keep their experts in
+    // page-locked RAM instead of in VRAM, and the GPUs copy the routed ones over PCIe into room for
+    // one layer, which the N share: the same tokens, slower, for GPUs shared with other models.
+    // ninfer-serve --expert-host-layers.
+    std::uint32_t host_layers = 0;
     // Cache insertions per layer per decode window; 0 = unlimited.
     std::uint32_t insert_cap = 2;
     // > 0: a missing expert enters a full layer only with a decayed routing frequency of at least
@@ -407,12 +413,13 @@ struct RoutedExpertOptions {
     // 0 or <= prefill_chunk: off (every chunk is prefill_chunk wide, on the Program's arena).
     // A wider chunk spreads the per-chunk expert copies and dequantization over more tokens and
     // does not change the bits; where 32768 does not fit, the planner falls back to 16384, 8192...
+    // Mistral 5: planned every 1024 columns; the chunks of a prompt are as wide as its length asks
+    // (prompt_pass_chunks).
     std::uint32_t prompt_chunk = 32768;
     // Mistral 5: at most this many consecutive prompt chunks on the lent workspace run as one pass,
     // layer by layer, so a layer's experts are copied once for all of them; at most two at tp 2 and
-    // 32768 columns together, fewer when the expert slots cannot lend their residual streams. The
-    // chunks do not change, except that the last full one hands columns to a rest too narrow to
-    // join the pass. 1: every chunk alone.
+    // 32768 columns together. A prompt takes as few passes as hold it, of equal length, and a pass
+    // as few chunks as the expert slots lend a workspace for, two at tp 2. 1: every chunk alone.
     std::uint32_t prompt_pass_chunks = 4;
     // Elastic expert columns per GPU (see ElasticKvOptions): resolved by the Engine when
     // ElasticKvOptions::enabled and slots_per_layer is 0; set by hand only with both explicit.
@@ -573,6 +580,10 @@ struct EngineOptions {
     // peer access; false keeps the copies. Both transports produce identical results. Unused at
     // tp 1.
     bool tp_mailbox = true;
+    // Direct peer-to-peer access between the ranks at tp 2. Unset or true uses automatic
+    // driver-gated detection (never forces it when the driver reports it unsupported); false skips
+    // enabling peer access at startup. Ignored at tp 1.
+    std::optional<bool> allow_peer_access;
     // Keep the text token embedding table in one copy in mapped page-locked host memory that the
     // gather kernels of every rank read in place over PCIe, instead of one copy in each rank's
     // device memory: frees the table's bytes (1.18 GiB for Qwen3.8-27B) on every device for the
@@ -1452,9 +1463,11 @@ struct MemorySummary {
     // observation it must cover. Zero without CUDA Graphs; entry 1 is zero at tp 1.
     std::array<std::size_t, 2> cuda_graph_observed_bytes{};
     std::size_t kv_payload_bytes = 0;
-    // Offloaded routed experts: device slots per layer and the bytes of the slot pool.
-    std::uint32_t routed_expert_slots    = 0;
-    std::size_t routed_expert_pool_bytes = 0;
+    // Offloaded routed experts: device slots per layer, the bytes of the slot pool, and the least
+    // pool the startup accepts with the layers that live on the GPUs alone (0: none does).
+    std::uint32_t routed_expert_slots     = 0;
+    std::size_t routed_expert_pool_bytes  = 0;
+    std::size_t routed_expert_least_bytes = 0;
     // When the expert cache publishes a copy: -1 at the first window after it completed, 1..3
     // at a window fixed when it was issued (residency set by the routing alone); 0 without it.
     std::int32_t routed_expert_publish_lag = 0;
@@ -1829,15 +1842,21 @@ struct LoadSummary {
     std::size_t host_mapped_objects       = 0;
     std::uint64_t host_pinned_limit_bytes = 0;
     bool host_pinned_alloc_failed         = false;
-    // RoutedExpertBackend::Resident: the pageable host copy of the expert banks (in
-    // host_pageable_bytes), freed once every rank held its device copy; 0 otherwise.
+    // RoutedExpertBackend::Resident, and Mistral 5's exclusive layers: the pageable host copy of
+    // the expert banks (in host_pageable_bytes), freed once every rank held its device copy; 0
+    // otherwise.
     std::uint64_t host_released_bytes = 0;
     // Of host_released_bytes, the banks mapped from the artifact instead of read.
     std::uint64_t host_released_mapped_bytes = 0;
     std::vector<LoadDeviceSummary> devices; // One entry per tensor-parallel rank.
-    // tp 2: the driver granted direct peer access between the two devices. When false every
-    // cross-device transfer is staged through Host memory by CUDA. Always false at tp 1.
+    // tp 2: effective direct peer access selected by the Engine. False when disabled by
+    // configuration, denied by the driver, or at tp 1; the Engine then selects host-staged
+    // transfers without revoking peer mappings already enabled in the process. Always false at
+    // tp 1.
     bool peer_access = false;
+    // tp 2 only: configuration disabled direct peer access. False for driver-denied P2P and always
+    // false at tp 1; never derived from !peer_access.
+    bool peer_access_disabled = false;
     // tp 2 with CUDA Graphs: the transport of the captured all-reduces once startup is done.
     // "mailbox" (the pinned-host mailbox passed its startup probe), "mailbox, MTP draft on copies"
     // (a full MTP round hung in its first launch), "copies"

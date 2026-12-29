@@ -2,6 +2,7 @@
 #include "serve/prompt_overlap.h"
 #include "serve/turn_anchors.h"
 
+#include "product/engine_options.h"
 #include "product/media_acquire/acquire.h"
 #include "serve/translate.h"
 
@@ -432,6 +433,7 @@ ninfer::EngineOptions to_engine_options(const ServeOptions& options) {
     }
     out.routed_experts.cpus             = options.expert_cpus;
     out.routed_experts.exclusive_layers = options.expert_exclusive_layers;
+    out.routed_experts.host_layers      = options.expert_host_layers;
     out.routed_experts.gguf_hybrid_cost = options.gguf_hybrid_cost;
     if (options.expert_half_life) {
         out.routed_experts.half_life_tokens = *options.expert_half_life;
@@ -460,6 +462,7 @@ ninfer::EngineOptions to_engine_options(const ServeOptions& options) {
     out.media_preprocess_threads   = options.media_preprocess_threads;
     out.constraint_limits          = options.constraint_limits;
     out.masked_scripts             = options.masked_scripts;
+    ninfer::product::apply_allow_peer_access(out, options.allow_peer_access);
     return out;
 }
 
@@ -494,10 +497,10 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     // --load-min-free-mib auto: what the first Engine takes on each device, measured around its
     // construction (the CUDA contexts exist before: the first query creates them), less what a
     // load can do without:
-    // - half the routed-expert slot pool. The slots are sized from the free memory at every
-    //   load, so they fill whatever the first Engine found free; a load with less memory builds
-    //   fewer slots and stays correct. Below half the pool more experts run on the CPU, and the
-    //   load waits or answers 503 instead.
+    // - half the routed-expert slot pool, less where the layers that live on the GPUs alone need
+    //   more of it. The slots are sized from the free memory at every load, so they fill whatever
+    //   the first Engine found free; a load with less memory builds fewer slots and stays correct.
+    //   Below half the pool more experts run on the CPU, and the load waits or answers 503 instead.
     // - kLoadMargin for what other programs keep after giving their memory back (an image
     //   generator's CUDA context) and for a desktop on the device.
     const std::vector<std::size_t> free_before =
@@ -511,8 +514,10 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
                                     " takes an effort name, not a number");
     }
     if (options_.load_min_free_auto) {
-        constexpr std::size_t kLoadMargin         = std::size_t(512) << 20;
-        const std::size_t elastic                 = memory_summary_.routed_expert_pool_bytes / 2;
+        constexpr std::size_t kLoadMargin = std::size_t(512) << 20;
+        const std::size_t pool            = memory_summary_.routed_expert_pool_bytes;
+        const std::size_t elastic =
+            std::min(pool / 2, pool - std::min(pool, memory_summary_.routed_expert_least_bytes));
         const std::vector<std::size_t> free_after = free_device_memory();
         for (std::size_t i = 0; i < free_before.size(); ++i) {
             const std::size_t taken =
@@ -1175,10 +1180,11 @@ void GenerationService::warmup() {
     turn.content.push_back(std::move(content));
     request.messages.push_back(std::move(turn));
     request.max_tokens = 4;
-    // Deterministic expert publication: greedy, because with sampling the drafts accepted, hence
-    // the decode rounds run, vary from start to start, and the Qwen4 expert cache learns its first
-    // residency from them.
-    if (engine_->memory_summary().routed_expert_publish_lag >= 1) {
+    // With an expert cache: greedy, because the cache learns its first residency from this request.
+    // Sampled, its drafts accepted, hence its decode rounds, vary from start to start, and so do
+    // the greedy texts after it: which experts the GPU holds decides which ones the CPU computes,
+    // with another rounding.
+    if (engine_->memory_summary().routed_expert_publish_lag != 0) {
         request.sampling.temperature = 0.0;
     }
     PreparedRequest prepared =

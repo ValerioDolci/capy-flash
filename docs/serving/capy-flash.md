@@ -2,7 +2,7 @@
 
 capy-flash serves six models with the same `ninfer-serve` binary: **Qwen3.8-Flash-Next** (MoE; the routed
 experts that do not fit in VRAM stay in host RAM and run on the CPU), the dense **Qwen3.8-27B**, on one or
-two 16 GB `sm_120` boards, **Qwen4-35B-A3B** (MoE, every routed expert resident on two 16 GB boards, Vision with `--vision`:
+two 16 GB `sm_120` boards, **Qwen4-35B-A3B** (MoE, every routed expert resident on two 16 GB boards, or part of them in RAM with one; Vision with `--vision`:
 [Qwen4-35B-A3B](../../README.md#qwen4-35b-a3b)), **Inkling 2 Mini** (MoE, entirely on two 16 GB boards; the published artifact is text only, images with its tower added:
 [On Inkling 2 Mini](#on-inkling-2-mini), [Vision](#vision)) and **NemoChonk Nano** (Mistral 5 Nano, MoE; its MXFP4
 routed experts stay in host RAM with a VRAM cache of the hot ones on two 16 GB boards, the CPU computes the others; text
@@ -26,7 +26,7 @@ the profile:
 | `27b` | `Feyd89/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer` | `serve-tp2.sh` | `27b` | 2 |
 | `27b-16gb` | `Feyd89/Qwen3.8-27B-GSQ-3bit-capy-flash` | `serve-27b-16gb.sh` | `27b-16gb` | 1 |
 | `qwen4-35b` | `Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash` | `serve-qwen4-35b.sh` (the artifact's chat template; `NINFER_CHAT_TEMPLATE` names another file) | `35b-a3b` | 2 |
-| `nemochonk-nano` | `Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash` | `serve-nemochonk-nano.sh` (one request at a time, 131,072-token context, MTP with one to three drafts per round over the draft shortlist beside the artifact, one on one GPU; [KV in RAM up to 1,048,576 tokens](#on-nemochonk-nano)) | none (flags in the launcher) | 2 (1 with `NINFER_DEVICES=0`) |
+| `nemochonk-nano` | `Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash` | `serve-nemochonk-nano.sh` (one request at a time, 131,072-token context, MTP with one to three drafts per round over the draft shortlist beside the artifact; [KV in RAM up to 1,048,576 tokens](#on-nemochonk-nano)) | none (flags in the launcher) | 2 (1 with `NINFER_DEVICES=0`) |
 | `muse-glimmer` | `Feyd89/Muse-Glimmer-1.5-30B-NVFP4-capy-flash` | `serve-muse-glimmer.sh` (one request at a time, BF16 KV, the artifact's DFlash2 drafter: a round of 7 drafts or an ordinary step, chosen for every step; `--spec off` after the artifact decodes without it, `--spec dflash2` drafts at every step; two ids in `NINFER_DEVICES`; [images](#vision) need an artifact with its tower and `--vision --vision-device 1`) | `muse-glimmer` | 2 |
 | `inkling2-mini` | `Feyd89/Inkling-2-Mini-NVFP4-capy-flash` | `capy-serve-inkling2-mini.sh` (one request at a time; [images](#vision) need an artifact with its tower and `--vision --vision-device 1`, with which the launcher reserves a smaller context; both drafters (`--spec auto`), `NINFER_DRAFTER=1` the DSpark drafter alone, `NINFER_DRAFTER=0` none; `NINFER_LOOPCD=1` turns LoopCD on; `NINFER_DEVICES=0` = one 32 GB GPU, not verified) | none (flags in the launcher) | 2 |
 
@@ -148,12 +148,18 @@ at 1024). `--prefill-chunk N` after the profile fixes the chunk.
   and the RAM check at startup counts only what is read or page-locked. A bank that crosses the boundary between the
   artifact's files, or sits at an offset that breaks its alignment, is read into pageable RAM as before (none in the
   published artifact). Four streams read the mapped banks into the page cache ahead of the copies, skipping what is
-  already there, so a start with the artifact on disk costs about what reading the banks directly did. About 10 GB once it runs. The n-gram table (20.8 GB) is never
+  already there, so a start with the artifact on disk costs about what reading the banks directly did. About 10 GB once it runs.
+  `--expert-host-layers N` keeps the banks of N layers page-locked in RAM instead, 432 MiB each, and the
+  startup check counts them. The n-gram table (20.8 GB) is never
   loaded: it stays in the artifact file, mapped read-only, and its rows are read in place (keep the artifact on an
   SSD; the page cache keeps the rows in use).
 - **NemoChonk Nano experts.** The MXFP4 routed experts (46 GiB) are page-locked in host RAM, each GPU keeping a
-  VRAM cache of the experts of its ID parity; with the launcher's Host tiers the server needs about 60 GiB free at
-  startup (`install.sh` checks for 60 GiB).
+  VRAM cache of the experts of its ID parity. The server leaves max(4 GiB, 5 % of RAM) free (below), so on two GPUs it
+  needs 58 GiB free at startup with 4 GiB of idle conversations and 55 with 1 GiB, on one GPU 55 with 1 GiB.
+  `--expert-exclusive-layers N` keeps the experts of the first N layers in VRAM alone, 1.6 GiB of RAM less per layer.
+  The launcher reads the free RAM when it starts and passes the N that fits it, up to 11 on two GPUs (38 GiB free)
+  and 2 on one (52 GiB); with `--vision` it counts 3.3 GiB more for the tower. `install.sh` checks for the least
+  it starts with.
 - **CMA memory (Ubuntu 26.04, Linux 7.0).** The kernel may hold part of the RAM as CMA (`CmaTotal` / `CmaFree` in
   `/proc/meminfo`; the kexec-handover scratch takes about 9 GiB on a 64 GiB machine). Free CMA counts in MemAvailable
   but cannot be page-locked, and pinning more than the RAM outside it stalls the load in reclaim until systemd-oomd
@@ -254,6 +260,7 @@ On Qwen3.8-Flash-Next:
 
 - Tensor parallel over PCIe on two GPUs **without peer-to-peer** (pinned-host mailbox, FP32 partial sums); with P2P
   (for example two boards behind a PCIe switch) the prefill exchanges take the direct copy automatically (v0.6).
+  `--no-tp-p2p` disables direct peer access at `--tp 2` ([Two GPUs](options.md#two-gpus)).
 - A cache of routed experts in VRAM, partitioned by expert id between the two GPUs; missing experts are computed on
   the CPU (NVFP4 kernels in AVX-512 VNNI or AVX2, chosen at startup and identical bit for bit, with the GPU's W4A4
   activation quantization), inside the captured CUDA graph.
@@ -423,11 +430,10 @@ On the Qwen models, the context cache keeps retained conversations in VRAM, in R
   misses the cache is computed by the CPU (AVX-512 BF16, or AVX2 without it) with `--expert-cpu-threads`
   ([CPU expert threads](#cpu-expert-threads)), never skipped. Long prompts copy only the experts their tokens select.
 - Speculative decoding: `--spec mtp --draft-tokens K` with the checkpoint's MTP layer (one module applied up to three
-  times, so K is 1 to 3). On two GPUs the launcher passes `--draft-tokens 1 --adaptive-draft 3`: a round verifies one
-  to three drafts, as many as their stated probabilities and the measured round times favour. Two RTX 5070 Ti, against
-  one draft per round: agent turns 150.6 -> 155.9 tok/s, prose the same; two drafts in every round lost 5 % on prose.
-  On one GPU more drafts did not pay up to v0.21.0 (77.2 and 77.1 tok/s) and the launcher keeps one; with v0.22.0
-  `--adaptive-draft 3` after the artifact gave 127.4 tok/s against 124.0, one run each. With
+  times, so K is 1 to 3). The launcher passes `--draft-tokens 1 --adaptive-draft 3`: a round verifies one to three
+  drafts, as many as their stated probabilities and the measured round times favour. On RTX 5070 Ti, against one draft
+  per round: agent turns 150.6 -> 155.9 tok/s on two GPUs (v0.19.1), 124.8 -> 130.2 on one (v0.22.1), prose the same on
+  both; two drafts in every round lost 5 % on prose. With
   `<stem>.draft_shortlist.txt` beside the artifact (the published repository ships it) the MTP layer proposes only
   tokens of that list; every draft is still verified over the whole vocabulary, so the list changes which tokens can
   be drafted, not which are accepted (greedy texts with and without it part only at near-ties). A greedy text with
