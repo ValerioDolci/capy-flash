@@ -97,7 +97,7 @@ set_tests_properties(ninfer_serve_engine_failure_real_test PROPERTIES SKIP_RETUR
 
 # Real artifact, two devices: --unload-endpoints tears the Engine down inside the server and builds
 # it again; /health states, device memory after every unload, greedy text after every load, load on
-# request, 409 while a request runs, the idle timeout.
+# request, 409 while a response is held, the idle timeout.
 ninfer_add_test(ninfer_serve_unload_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_serve_unload_real.cpp"
   LIBRARIES ninfer_serve ninfer_product_logging CUDA::cudart CUDA::nvml)

@@ -6,7 +6,8 @@
 //      level of the first unload, and greedy output after every load equals the output before the
 //      first unload.
 //   3. A request to an unloaded Engine loads it first and answers with the same text.
-//   4. /unload answers 409 while a request runs; /load and /unload answer "already" when there is
+//   4. /unload answers 409 while a response is held; /load and /unload answer "already" when there
+//   is
 //      nothing to do.
 //   5. --idle-unload-seconds unloads after the given time without requests.
 #include "product/logging/logging.h"
@@ -20,7 +21,6 @@
 #include <unistd.h>
 #include <nlohmann/json.hpp>
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -148,24 +149,16 @@ int main() {
             if (!res) { return {0, Json{}}; }
             return {res->status, res->body.empty() ? Json{} : Json::parse(res->body)};
         };
-        // httplib clients are not thread-safe: the request that holds the Engine during the 409
-        // check runs on its own client.
-        httplib::Client long_client("127.0.0.1", options.port);
-        long_client.set_read_timeout(600, 0);
-        const auto chat_on = [&](httplib::Client& on, const std::string& prompt,
-                                 int max_tokens) -> std::string {
+        const auto chat = [&](const std::string& prompt, int max_tokens) -> std::string {
             const Json body = {{"model", server.public_model_id()},
                                {"messages", Json::array({{{"role", "user"}, {"content", prompt}}})},
                                {"max_tokens", max_tokens}};
-            auto res        = on.Post("/v1/chat/completions", body.dump(), "application/json");
+            auto res        = client.Post("/v1/chat/completions", body.dump(), "application/json");
             if (!res || res->status != 200) {
                 return "<status " + std::to_string(res ? res->status : 0) + ">";
             }
             // The whole message: a thinking reply of 48 tokens may have no content yet.
             return Json::parse(res->body)["choices"][0]["message"].dump();
-        };
-        const auto chat = [&](const std::string& prompt, int max_tokens) {
-            return chat_on(client, prompt, max_tokens);
         };
         const std::string prompt = "Name three primary colors and one fact about each.";
 
@@ -212,16 +205,19 @@ int main() {
             }
         }
 
-        // 409 while a request holds the Engine.
-        std::atomic<bool> long_done{false};
-        std::thread long_request([&] {
-            (void)chat_on(long_client, "Write a long story about a lighthouse keeper.", 400);
-            long_done.store(true);
-        });
-        std::this_thread::sleep_for(std::chrono::milliseconds(800));
-        const int busy = post("/unload").first;
-        long_request.join();
-        failures += check(busy == 409 || long_done.load(), "/unload during a request was not 409");
+        // A completed generation still holds the Engine until its response is released.
+        // Keep that reservation alive across the HTTP call, independent of decode speed.
+        {
+            ninfer::serve::GenerationRequest request;
+            request.messages.push_back({.role    = ninfer::ChatRole::User,
+                                        .content = {{.text = prompt, .type_raw = "text"}}});
+            request.max_tokens = 4;
+            auto prepared =
+                service.prepare(request, ninfer::serve::GenerationConsumerMode::Aggregate);
+            (void)service.run(prepared, nullptr);
+            failures +=
+                check(post("/unload").first == 409, "/unload with a held response was not 409");
+        }
         failures += check(health().value("engine", "") == "loaded",
                           "the Engine is not loaded after the refused unload");
 
