@@ -143,6 +143,8 @@ int main() {
         }
         failures += check(healthy, "/health did not report ok before the failure");
         failures += check(service.is_available(), "engine not available before the failure");
+        const auto metrics = client.Get("/metrics");
+        failures += check(metrics && metrics->status == 404, "/metrics must be absent by default");
         failures += check(!server.engine_failed(), "engine_failed() set before the failure");
 
         g_inject_failure.store(true);

@@ -4,6 +4,7 @@
 // adapters normalize before this layer and render IDs, usage, and response events after it.
 
 #include "ninfer/engine.h"
+#include "serve/metrics.h"
 #include "serve/prefill_miss_dump.h"
 #include "serve/reasoning_retry.h"
 #include "serve/request.h"
@@ -202,6 +203,9 @@ public:
 
     [[nodiscard]] ninfer::MemorySummary memory_summary() const;
 
+    // With --metrics, totals include retired Engines and gauges describe the current one.
+    [[nodiscard]] EngineMetrics engine_metrics() const;
+
     // Counters restart with every Engine: engine_generation() changes at each unload and load, so
     // a reader taking differences starts a new baseline. Zero while unloaded.
     [[nodiscard]] ninfer::RuntimeStats runtime_stats() const;
@@ -310,6 +314,7 @@ private:
     mutable std::condition_variable lifecycle_cv_;
     std::atomic<EngineState> state_{EngineState::Loaded};
     mutable std::shared_mutex engine_mutex_;
+    EngineCounters retired_counters_;
     std::atomic<std::uint64_t> generation_{0};
     // --load-min-free-mib auto, per device: the memory the first Engine took (free before minus
     // free after) less half its expert slot pool and a margin (see the constructor).

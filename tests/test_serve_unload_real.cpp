@@ -9,6 +9,7 @@
 //   4. /unload answers 409 while a request runs; /load and /unload answer "already" when there is
 //      nothing to do.
 //   5. --idle-unload-seconds unloads after the given time without requests.
+//   6. Authenticated metrics preserve token counts across unloads without loading the Engine.
 #include "product/logging/logging.h"
 #include "serve/generation_service.h"
 #include "serve/http_server.h"
@@ -111,6 +112,9 @@ int main() {
                                      "--log-stats-interval-ms",
                                      "1000",
                                      "--greedy",
+                                     "--metrics",
+                                     "--api-key",
+                                     "metrics-test",
                                      "--unload-endpoints",
                                      "--idle-unload-seconds",
                                      std::to_string(kIdleSeconds)};
@@ -151,6 +155,7 @@ int main() {
         // httplib clients are not thread-safe: the request that holds the Engine during the 409
         // check runs on its own client.
         httplib::Client long_client("127.0.0.1", options.port);
+        long_client.set_bearer_token_auth(options.api_key);
         long_client.set_read_timeout(600, 0);
         const auto chat_on = [&](httplib::Client& on, const std::string& prompt,
                                  int max_tokens) -> std::string {
@@ -173,15 +178,45 @@ int main() {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         failures += check(health().value("engine", "") == "loaded", "/health: not loaded at start");
+        const auto denied = client.Get("/metrics");
+        failures += check(denied && denied->status == 401, "anonymous metrics access");
+        const auto keyed = client.Get("/metrics", httplib::Headers{{"x-api-key", options.api_key}});
+        failures += check(keyed && keyed->status == 200, "metrics refused x-api-key");
+        client.set_bearer_token_auth(options.api_key);
+        const auto check_metrics = [&](bool loaded, std::uint64_t decoded) {
+            const auto response = client.Get("/metrics");
+            if (!response || response->status != 200) {
+                return check(false, "metrics refused bearer token");
+            }
+            const auto has_sample = [&](const std::string& name, std::uint64_t value) {
+                return response->body.find("\ncapy_flash_" + name + " " + std::to_string(value) +
+                                           "\n") != std::string::npos;
+            };
+            int errors = 0;
+            errors += check(response->get_header_value("Content-Type") ==
+                                "text/plain; version=0.0.4; charset=utf-8",
+                            "incorrect metrics content type");
+            errors += check(response->get_header_value("Cache-Control") == "no-store",
+                            "cacheable metrics");
+            errors +=
+                check(has_sample("engine_loaded", loaded), "incorrect Engine state in metrics");
+            errors += check(has_sample("decode_tokens_total", decoded),
+                            "incorrect cumulative decode count");
+            return errors;
+        };
         const std::string reference = chat(prompt, 48);
         failures += check(!reference.empty() && reference[0] != '<', "reference request failed");
 
         std::vector<unsigned long long> unloaded_used;
+        std::uint64_t decoded = 0;
         for (int cycle = 0; cycle < 3; ++cycle) {
+            decoded += service.runtime_stats().committed_decode_tokens;
+            failures += check_metrics(true, decoded);
             const auto [unload_status, unloaded] = post("/unload");
             failures += check(unload_status == 200 && unloaded.value("engine", "") == "unloaded",
                               "/unload did not unload");
-            const Json state = health();
+            failures += check_metrics(false, decoded);
+            const auto state = health();
             failures +=
                 check(state.value("status", "") == "ok" && state.value("engine", "") == "unloaded",
                       "/health: an unloaded Engine is not a healthy, unloaded server");

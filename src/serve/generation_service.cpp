@@ -629,6 +629,23 @@ ninfer::MemorySummary GenerationService::memory_summary() const {
     return engine_ != nullptr ? engine_->memory_summary() : memory_summary_;
 }
 
+EngineMetrics GenerationService::engine_metrics() const {
+    std::shared_lock lock(engine_mutex_);
+    const EngineState state = engine_state();
+    EngineMetrics metrics{.loaded = state == EngineState::Loaded, .counters = retired_counters_};
+    // A replacement is visible during warmup, but may still fail to load.
+    if (engine_ && state != EngineState::Loading) {
+        const auto stats = engine_->runtime_stats();
+        metrics.counters.add(stats);
+        metrics.running = stats.running_requests;
+        metrics.waiting = stats.waiting_requests;
+        if (const auto capacity = memory_summary_.kv_capacity_page_groups) {
+            metrics.kv_usage = static_cast<double>(stats.device_main_kv_occupied_pages) / capacity;
+        }
+    }
+    return metrics;
+}
+
 ninfer::RuntimeStats GenerationService::runtime_stats() const {
     std::shared_lock lock(engine_mutex_);
     return engine_ != nullptr ? engine_->runtime_stats() : ninfer::RuntimeStats{};
@@ -685,6 +702,9 @@ EngineTransition GenerationService::unload(std::string_view reason) {
     std::unique_ptr<ninfer::Engine> released;
     {
         std::unique_lock lock(engine_mutex_);
+        // Retire the last published counts in the same critical section as the Engine.
+        // A scrape sees each generation exactly once, even if it missed the entire unload.
+        if (options_.metrics) { retired_counters_.add(engine_->runtime_stats()); }
         released = std::move(engine_);
         generation_.fetch_add(1, std::memory_order_acq_rel);
     }

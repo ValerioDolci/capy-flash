@@ -44,6 +44,7 @@ struct ServeOptions {
     std::uint32_t prefill_chunk          = 1024; // --prefill-chunk; 0 = auto
     std::uint32_t kv_lease_window_tokens = 4096; // --kv-lease-window; 0 = reserve max_tokens
     std::filesystem::path context_cost_presets;
+    bool metrics                         = false;
     std::uint32_t log_stats_interval_ms  = 5000; // 0 disables periodic Engine throughput logs
     std::size_t max_request_bytes        = kDefaultMaxRequestBytes;
     std::uint32_t max_request_json_depth = kDefaultMaxRequestJsonDepth; // --max-request-json-depth

@@ -23,6 +23,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--attn-pv-f16acc` | opt-in, changes the numbers: the INT8-KV prefill attention sums P x V of each 64-key tile in FP16 before adding it to the FP32 accumulator (the 27B on long prompts: prefill +6 % at 16k, +25 % at 128k; perplexity +1.1 % at 64k) ([README](../../README.md#optional-speed-switches-off-by-default)). `NINFER_ATTN_PV_F16ACC=1` also sets it | off |
 | `--tp-ar-payload fp16\|int8` | `int8` is opt-in and changes the numbers: at tp 2 Flash-Next's prefill exchange between the GPUs (MoE and mixer output) carries int8 codes with an FP16 scale per 32 rows; prefill +7-8 %, perplexity −0.22 % (NVFP4); no effect on the 27B ([README](../../README.md#optional-speed-switches-off-by-default)). `NINFER_TP_AR_PAYLOAD=int8` also sets it | `fp16` |
 | `--kv-lease-window N` | output tokens of Device KV a request reserves beyond its prompt (or the prefill chunk, if larger), extended as the answer grows; `0` reserves the whole `max_tokens` at admission | `4096` |
+| `--metrics` | expose [Prometheus metrics](endpoints.md#prometheus-metrics) at `GET /metrics` | off |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--log-level trace\|debug\|info\|warning\|error\|critical\|off` | pretty stderr verbosity | `info` |
 | `--device N` | CUDA device index | `0` |

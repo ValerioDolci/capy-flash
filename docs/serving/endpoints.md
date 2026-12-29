@@ -3,6 +3,7 @@
 | Method and path | Behavior |
 |---|---|
 | `GET /health` | Engine readiness |
+| `GET /metrics` | [Prometheus metrics](#prometheus-metrics) with `--metrics` |
 | `GET /stats` | live rates, active and finished requests, and the last hour, for a dashboard ([below](#live-statistics)) |
 | `GET /v1/models` | configured OpenAI model alias and effective `max_model_len` |
 | `GET /v1/models/{id}` | lookup of the configured alias and effective `max_model_len` |
@@ -23,6 +24,34 @@ saturation does not make the Engine unavailable. The endpoint remains unauthenti
 `--unload-endpoints` or `--idle-unload-seconds` the body also carries the Engine's state, `"engine"`:
 `loaded`, `unloading`, `unloaded` or `loading`; an unloaded Engine is a healthy server (HTTP 200),
 and the next generation or token-count request loads it.
+
+## Prometheus metrics
+
+Add `--metrics` to the server command to register `GET /metrics` on the same port. By default
+the route is absent. It uses the same API key as `/stats` (Bearer or `x-api-key`) and returns
+Prometheus text format 0.0.4. With a key configured, try
+
+```sh
+curl -fsS -H "Authorization: Bearer $NINFER_API_KEY" http://127.0.0.1:8080/metrics
+```
+
+All names start with `capy_flash_`. Only GPU gauges have a label, `device`, the CUDA device ID.
+A scrape reads published counters and the latest GPU sample from `/stats`. It never loads an
+unloaded Engine. Setting `--log-stats-interval-ms 0` leaves metrics available.
+
+| Suffix | Meaning |
+|---|---|
+| `engine_loaded` | 1 when loaded, 0 during transitions and while unloaded |
+| `requests_running`, `requests_waiting` | Current Engine requests running and queued |
+| `requests_completed_total`, `requests_failed_total`, `requests_rejected_total` | Generation outcomes counted by `/stats`, summed across failure classes and rejection codes |
+| `prefill_tokens_total`, `prefix_cache_hit_tokens_total`, `decode_tokens_total` | Computed prompt tokens, reused prompt tokens and committed decode tokens |
+| `kv_cache_usage_ratio` | Fraction of main device KV pages occupied, including leases. Omitted without capacity |
+| `decode_cpu_experts_total`, `decode_gpu_experts_total` | Decode expert misses computed on each processor, only for models reporting expert cache statistics |
+| `gpu_utilization_ratio`, `gpu_memory_used_bytes`, `gpu_temperature_celsius`, `gpu_power_watts` | Device-wide NVML readings. Unavailable fields are omitted |
+
+Counters ending in `_total` survive unload and reload and reset on server restart. Token and
+expert counters include Engine warmup work. Request counters cover client requests only.
+For decode throughput in tokens per second, use `rate(capy_flash_decode_tokens_total[1m])`.
 
 ## Live statistics
 

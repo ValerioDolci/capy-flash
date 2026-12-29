@@ -2,6 +2,7 @@
 
 #include "serve/anthropic_messages.h"
 #include "serve/http_transport.h"
+#include "serve/metrics.h"
 #include "serve/openai_common.h"
 #include "serve/request_log.h"
 #include "serve/request_validation.h"
@@ -814,6 +815,14 @@ void HttpServer::register_routes() {
                      });
         server_.Post("/load", [this, transition](const httplib::Request&, httplib::Response& res) {
             transition(res, service_->load("POST /load"));
+        });
+    }
+    if (options_.metrics) {
+        server_.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
+            res.set_header("Cache-Control", "no-store");
+            res.set_content(
+                render_prometheus(service_->engine_metrics(), live_stats_.server_metrics()),
+                "text/plain; version=0.0.4; charset=utf-8");
         });
     }
     server_.Get("/stats", [this](const httplib::Request& req, httplib::Response& res) {

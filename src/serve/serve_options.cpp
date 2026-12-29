@@ -173,7 +173,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--port N] [--api-key KEY|--api-key-file FILE] "
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--max-concurrency N] "
            "[--max-pending-requests N] [--pending-timeout-ms N] [--decode-share F] "
-           "[--prefill-chunk N|auto] [--kv-lease-window N] [--log-stats-interval-ms N] "
+           "[--prefill-chunk N|auto] [--kv-lease-window N] [--metrics] [--log-stats-interval-ms N] "
            "[--device N] [--tp 1|2 --devices A,B] "
            "[--context-cost-presets FILE] "
            "[--max-request-mib N] [--max-request-json-depth N] [--media-cache-mib N] "
@@ -239,6 +239,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --log-level <trace|debug|info|warning|error|critical|off>\n"
            "    Verbosity of the stderr log.\n"
            "    default: info\n"
+           "  --metrics\n"
+           "    Expose Prometheus metrics at GET /metrics (off by default).\n"
            "  --log-stats-interval-ms <N>\n"
            "    Periodic throughput log interval in milliseconds; 0 disables periodic throughput "
            "logs.\n"
@@ -901,6 +903,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             if (options.context_cost_presets.empty()) {
                 throw std::invalid_argument("--context-cost-presets must not be empty");
             }
+        } else if (arg == "--metrics") {
+            options.metrics = true;
         } else if (arg == "--log-stats-interval-ms") {
             options.log_stats_interval_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--log-stats-interval-ms"), "log-stats-interval-ms"));
