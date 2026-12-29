@@ -372,14 +372,6 @@ bool xin_kernel_enabled() {
     return on;
 }
 
-// The same rule as enable_peer_access(): P2P only when both directions report support.
-bool pair_can_access_peer(int a, int b) {
-    int forward = 0, reverse = 0;
-    CUDA_CHECK(cudaDeviceCanAccessPeer(&forward, a, b));
-    CUDA_CHECK(cudaDeviceCanAccessPeer(&reverse, b, a));
-    return forward != 0 && reverse != 0;
-}
-
 // Blocks of 512 threads. Alone 4 blocks already read at the link's 24 GB/s, but beside the
 // prefill's kernels more blocks win: 100k-token prefill (Qwen3.8 Flash, 8192-column groups, RTX
 // 5080 + 5070 Ti, three interleaved runs) 2 / 4 / 8 / 16 / 32 blocks: 3.90 / 4.01 / 4.30 / 4.35
@@ -464,9 +456,8 @@ HostExchange::HostExchange(const ExecutionContext& ec, const Capacity& capacity,
         lanes_[i].capacity = capacity.lane_bytes[i];
     }
     const CurrentDeviceGuard guard;
-    receive_by_kernel_ =
-        xin_kernel_enabled() && !pair_can_access_peer(ec.dev[0]->device, ec.dev[1]->device);
-    calls_by_kernel_ = read_by_kernel && receive_by_kernel_;
+    receive_by_kernel_ = xin_kernel_enabled() && !ec.peer_access;
+    calls_by_kernel_   = read_by_kernel && receive_by_kernel_;
     for (int rank = 0; rank < 2; ++rank) {
         devices_[static_cast<std::size_t>(rank)] = ec.dev[rank]->device;
         CurrentDeviceGuard::set(ec.dev[rank]->device);

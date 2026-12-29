@@ -573,6 +573,10 @@ struct EngineOptions {
     // peer access; false keeps the copies. Both transports produce identical results. Unused at
     // tp 1.
     bool tp_mailbox = true;
+    // Direct peer-to-peer access between the ranks at tp 2. Unset or true uses automatic
+    // driver-gated detection (never forces it when the driver reports it unsupported); false skips
+    // enabling peer access at startup. Ignored at tp 1.
+    std::optional<bool> allow_peer_access;
     // Keep the text token embedding table in one copy in mapped page-locked host memory that the
     // gather kernels of every rank read in place over PCIe, instead of one copy in each rank's
     // device memory: frees the table's bytes (1.18 GiB for Qwen3.8-27B) on every device for the
@@ -1835,9 +1839,14 @@ struct LoadSummary {
     // Of host_released_bytes, the banks mapped from the artifact instead of read.
     std::uint64_t host_released_mapped_bytes = 0;
     std::vector<LoadDeviceSummary> devices; // One entry per tensor-parallel rank.
-    // tp 2: the driver granted direct peer access between the two devices. When false every
-    // cross-device transfer is staged through Host memory by CUDA. Always false at tp 1.
+    // tp 2: effective direct peer access selected by the Engine. False when disabled by
+    // configuration, denied by the driver, or at tp 1; the Engine then selects host-staged
+    // transfers without revoking peer mappings already enabled in the process. Always false at
+    // tp 1.
     bool peer_access = false;
+    // tp 2 only: configuration disabled direct peer access. False for driver-denied P2P and always
+    // false at tp 1; never derived from !peer_access.
+    bool peer_access_disabled = false;
     // tp 2 with CUDA Graphs: the transport of the captured all-reduces once startup is done.
     // "mailbox" (the pinned-host mailbox passed its startup probe), "mailbox, MTP draft on copies"
     // (a full MTP round hung in its first launch), "copies"

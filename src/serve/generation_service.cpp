@@ -2,6 +2,7 @@
 #include "serve/prompt_overlap.h"
 #include "serve/turn_anchors.h"
 
+#include "product/engine_options.h"
 #include "product/media_acquire/acquire.h"
 #include "serve/translate.h"
 
@@ -460,6 +461,7 @@ ninfer::EngineOptions to_engine_options(const ServeOptions& options) {
     out.media_preprocess_threads   = options.media_preprocess_threads;
     out.constraint_limits          = options.constraint_limits;
     out.masked_scripts             = options.masked_scripts;
+    ninfer::product::apply_allow_peer_access(out, options.allow_peer_access);
     return out;
 }
 

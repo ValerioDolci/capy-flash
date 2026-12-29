@@ -1632,6 +1632,64 @@ int main() {
                   "serve help omits NINFER_API_KEY");
     }
 
+    // --no-tp-p2p parser, help, and to_engine_options mapping contract.
+    {
+        const ServeOptions p2p_absent_tp1 = parse({"ninfer-serve", "model.ninfer"});
+        failures += check(!p2p_absent_tp1.allow_peer_access.has_value(),
+                          "absent --no-tp-p2p at default tp 1 set allow_peer_access");
+        const ServeOptions p2p_absent_tp2 =
+            parse({"ninfer-serve", "model.ninfer", "--tp", "2", "--devices", "0,1"});
+        failures += check(!p2p_absent_tp2.allow_peer_access.has_value(),
+                          "absent --no-tp-p2p at tp 2 set allow_peer_access");
+        const ServeOptions p2p_tp2_flag_after =
+            parse({"ninfer-serve", "model.ninfer", "--tp", "2", "--devices", "0,1", "--no-tp-p2p"});
+        failures += check(p2p_tp2_flag_after.allow_peer_access.has_value() &&
+                              !*p2p_tp2_flag_after.allow_peer_access,
+                          "--no-tp-p2p after --tp 2 did not disable peer access");
+        const ServeOptions p2p_tp2_flag_before =
+            parse({"ninfer-serve", "model.ninfer", "--no-tp-p2p", "--tp", "2", "--devices", "0,1"});
+        failures += check(p2p_tp2_flag_before.allow_peer_access.has_value() &&
+                              !*p2p_tp2_flag_before.allow_peer_access,
+                          "--no-tp-p2p before --tp 2 did not disable peer access");
+        const ServeOptions p2p_tp1_flag_default =
+            parse({"ninfer-serve", "model.ninfer", "--no-tp-p2p"});
+        failures += check(!p2p_tp1_flag_default.allow_peer_access.has_value(),
+                          "--no-tp-p2p at default tp 1 was recorded in allow_peer_access");
+        const ServeOptions p2p_tp1_flag =
+            parse({"ninfer-serve", "model.ninfer", "--tp", "1", "--no-tp-p2p"});
+        failures += check(!p2p_tp1_flag.allow_peer_access.has_value(),
+                          "--no-tp-p2p at explicit tp 1 was recorded in allow_peer_access");
+        failures += check(rejects({"ninfer-serve", "model.ninfer", "--tp-p2p"}),
+                          "unknown --tp-p2p was accepted");
+        failures += check(rejects({"ninfer-serve", "model.ninfer", "--tp-p2p", "off"}),
+                          "--tp-p2p off was accepted");
+        failures += check(rejects({"ninfer-serve", "model.ninfer", "--no-tp-p2p", "on"}),
+                          "--no-tp-p2p on was accepted");
+        failures += check(serve_usage_text("ninfer-serve").find("--no-tp-p2p") != std::string::npos,
+                          "serve help omits --no-tp-p2p");
+        const auto mapped_absent_tp1 = to_engine_options(p2p_absent_tp1);
+        failures += check(!mapped_absent_tp1.allow_peer_access.has_value(),
+                          "to_engine_options set allow_peer_access for an absent flag at tp 1");
+        const auto mapped_absent_tp2 = to_engine_options(p2p_absent_tp2);
+        failures += check(!mapped_absent_tp2.allow_peer_access.has_value(),
+                          "to_engine_options set allow_peer_access for an absent flag at tp 2");
+        const auto mapped_tp2_flag_after = to_engine_options(p2p_tp2_flag_after);
+        failures += check(mapped_tp2_flag_after.allow_peer_access.has_value() &&
+                              !*mapped_tp2_flag_after.allow_peer_access,
+                          "to_engine_options did not disable allow_peer_access at tp 2");
+        const auto mapped_tp2_flag_before = to_engine_options(p2p_tp2_flag_before);
+        failures += check(mapped_tp2_flag_before.allow_peer_access.has_value() &&
+                              !*mapped_tp2_flag_before.allow_peer_access,
+                          "to_engine_options did not disable allow_peer_access for the reversed "
+                          "flag order");
+        const auto mapped_tp1_flag_default = to_engine_options(p2p_tp1_flag_default);
+        failures += check(!mapped_tp1_flag_default.allow_peer_access.has_value(),
+                          "to_engine_options set allow_peer_access at default tp 1");
+        const auto mapped_tp1_flag = to_engine_options(p2p_tp1_flag);
+        failures += check(!mapped_tp1_flag.allow_peer_access.has_value(),
+                          "to_engine_options set allow_peer_access at explicit tp 1");
+    }
+
     if (failures == 0) { std::cout << "ok\n"; }
     {
         // Without --default-max-tokens a request that sets no output limit gets the Engine's

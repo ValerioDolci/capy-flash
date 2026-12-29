@@ -74,6 +74,35 @@ std::size_t line_count(std::string_view value) {
     return static_cast<std::size_t>(std::count(value.begin(), value.end(), '\n'));
 }
 
+ninfer::LoadSummary two_device_summary() {
+    ninfer::LoadSummary load;
+    load.model_name           = "qwen3.6-27b";
+    load.cuda_sync_mode       = "blocking";
+    load.host_to_device_bytes = 16ULL << 30;
+    ninfer::LoadDeviceSummary rank0;
+    rank0.device         = 0;
+    rank0.capacity_bytes = 8ULL << 30;
+    ninfer::LoadDeviceSummary rank1;
+    rank1.device         = 1;
+    rank1.capacity_bytes = 8ULL << 30;
+    load.devices         = {rank0, rank1};
+    return load;
+}
+
+std::string capture_engine_ready(const ninfer::LoadSummary& load) {
+    StderrCapture capture;
+    {
+        ninfer::product::LoggingRuntime logging(
+            {.logger_name  = "ninfer-serve",
+             .color        = ninfer::product::LogColorMode::Never,
+             .presentation = ninfer::product::LogPresentation::Service});
+        ninfer::product::StartupLogRenderer startup(logging);
+        startup.engine_ready(load);
+        logging.flush();
+    }
+    return capture.finish();
+}
+
 } // namespace
 
 int main() {
@@ -152,6 +181,44 @@ int main() {
             startup_output.find("CUDA initialized") == std::string::npos,
         "normal startup pretty output is noisy or incomplete");
 
+    {
+        ninfer::LoadSummary load  = two_device_summary();
+        load.peer_access          = true;
+        load.peer_access_disabled = false;
+        const std::string output  = capture_engine_ready(load);
+        failures += check(output.find("p2p on") != std::string::npos,
+                          "active tp 2 startup missing p2p on line");
+        failures += check(output.find("disabled by configuration") == std::string::npos,
+                          "active tp 2 startup claimed configured disable");
+    }
+    {
+        ninfer::LoadSummary load  = two_device_summary();
+        load.peer_access          = false;
+        load.peer_access_disabled = true;
+        const std::string output  = capture_engine_ready(load);
+        failures += check(output.find("p2p off (disabled by configuration; host-staged copies)") !=
+                              std::string::npos,
+                          "configured-disable tp 2 startup missing exact p2p phrase");
+    }
+    {
+        ninfer::LoadSummary load  = two_device_summary();
+        load.peer_access          = false;
+        load.peer_access_disabled = false;
+        const std::string output  = capture_engine_ready(load);
+        failures += check(output.find("p2p off (host-staged copies)") != std::string::npos,
+                          "driver-denied tp 2 startup missing p2p off phrase");
+        failures += check(output.find("disabled by configuration") == std::string::npos,
+                          "driver-denied tp 2 startup claimed configured disable");
+    }
+    {
+        ninfer::LoadSummary load = two_device_summary();
+        load.devices.resize(1);
+        load.peer_access          = true;
+        load.peer_access_disabled = false;
+        const std::string output  = capture_engine_ready(load);
+        failures += check(output.find("p2p ") == std::string::npos,
+                          "tp 1 startup emitted a peer-access line");
+    }
     std::string tool_output;
     {
         StderrCapture capture;

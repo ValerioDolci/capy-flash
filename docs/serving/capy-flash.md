@@ -254,6 +254,7 @@ On Qwen3.8-Flash-Next:
 
 - Tensor parallel over PCIe on two GPUs **without peer-to-peer** (pinned-host mailbox, FP32 partial sums); with P2P
   (for example two boards behind a PCIe switch) the prefill exchanges take the direct copy automatically (v0.6).
+  `--no-tp-p2p` disables direct peer access at `--tp 2` ([Two GPUs](options.md#two-gpus)).
 - A cache of routed experts in VRAM, partitioned by expert id between the two GPUs; missing experts are computed on
   the CPU (NVFP4 kernels in AVX-512 VNNI or AVX2, chosen at startup and identical bit for bit, with the GPU's W4A4
   activation quantization), inside the captured CUDA graph.

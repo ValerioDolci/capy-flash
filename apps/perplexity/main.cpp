@@ -3,6 +3,7 @@
 #include "options.h"
 
 #include "ninfer/engine.h"
+#include "product/engine_options.h"
 #include "product/logging/logging.h"
 #include "product/logging/pretty_format.h"
 #include "product/logging/startup_log.h"
@@ -127,6 +128,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.kv_cache         = options.kv;
     engine_options.embedding_host   = options.embedding_host;
     engine_options.startup_observer = startup_log.observer();
+    ninfer::product::apply_allow_peer_access(engine_options, options.allow_peer_access);
     ninfer::Engine engine(std::move(engine_options));
     const ninfer::LoadSummary load = engine.load_summary();
     startup_log.engine_ready(load);

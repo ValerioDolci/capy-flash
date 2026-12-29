@@ -1401,9 +1401,9 @@ int main(int argc, char** argv) {
                   << device_count << '\n';
         return 77;
     }
-    const ExecutionContext ec({0, 1});
-    std::cout << "peer access: " << (ops::enable_peer_access(ec) ? "enabled" : "unavailable")
-              << '\n';
+    ExecutionContext ec({0, 1});
+    ec.peer_access = ops::enable_peer_access(ec);
+    std::cout << "peer access: " << (ec.peer_access ? "enabled" : "unavailable") << '\n';
     if (bench_only) {
         run_bench(ec);
         return 0;
@@ -1516,7 +1516,7 @@ int main(int argc, char** argv) {
         // pair: without P2P the lane copies are driver-staged and host-ordered (direct = false).
         // Alone (the Program's layout with P2P; the closing sum is the direct pull) only with
         // peer access. [5120,2048] 1024+1024 is the 27B's chunk-2048 prefill half.
-        const bool p2p = ops::enable_peer_access(ec);
+        const bool p2p = ec.peer_access;
         ops::PeerLanes lanes(ec, p2p);
         // The closing one-call sums: [5120,2048] BF16 at most; the lanes stay unused.
         ops::HostExchange exchange(ec, exchange_capacity(std::size_t{5120} * 2048 * 2));

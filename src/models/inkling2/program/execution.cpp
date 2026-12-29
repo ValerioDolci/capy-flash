@@ -142,9 +142,8 @@ public:
         lane_row_.assign(lanes_, -1);
         rows_host_.assign(lanes_, 0);
         if (tp_ == 2) {
-            const bool peer_access = ops::enable_peer_access(execution_);
             events_.emplace(execution_);
-            if (!peer_access) {
+            if (!execution_.peer_access) {
                 // Page-locked once, for the widest call (the prefill chunk, or a round of every
                 // lane) and the widest logits. Chunks of 1 MiB: each chunk's host-to-device leg
                 // overlaps the next chunk's device-to-host leg (the prefill exchanges are 4.7-9.4

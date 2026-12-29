@@ -73,7 +73,8 @@ struct ServeOptions {
     std::optional<std::uint32_t> max_prompt_vision_tokens; // ... of all media of one prompt
     bool use_cuda_graph = true;
     bool tp_mailbox     = true;
-    bool embedding_host = false; // token embedding table in mapped pinned host memory
+    std::optional<bool> allow_peer_access; // --no-tp-p2p at tp 2; unset otherwise
+    bool embedding_host = false;           // token embedding table in mapped pinned host memory
     // Page-locked limit of the host-mapped weights (--host-pinned-max-gib); 0 = none.
     std::uint64_t host_pinned_max_bytes = 0;
     // --q8-a8, --attn-pv-f16acc, --tp-ar-payload int8: prefill speed for a small change in the

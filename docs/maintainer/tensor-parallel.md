@@ -35,15 +35,25 @@ weights, its half of the KV planes and GDN state, its own workspace and a copy o
 control tensor. It decides nothing; it replays at the same indices the physical mutations rank 0
 issues (§6). The Engine and the context cache see one model, and the Program has one logical store.
 
-**Peer access is not assumed.** `initialize_execution` ([`engine.cpp`](../../src/runtime/engine/engine.cpp))
-calls `ops::enable_peer_access`, which enables P2P only when `cudaDeviceCanAccessPeer` holds in both
-directions and otherwise returns false without failing (`LoadSummary::peer_access`). Every
-cross-device transfer is a stream-ordered `cudaMemcpyAsync(..., cudaMemcpyDeviceToDevice)` over
+**Peer access is decided once at Engine startup.** `initialize_execution`
+([`engine.cpp`](../../src/runtime/engine/engine.cpp)) calls `ops::enable_peer_access` at tp 2 only
+when `EngineOptions::allow_peer_access.value_or(true)` is true. It enables P2P only when
+`cudaDeviceCanAccessPeer` holds in both directions and otherwise returns false without failing;
+the result is published on `ExecutionContext::peer_access` and `LoadSummary::peer_access`, while
+`LoadSummary::peer_access_disabled` reports an explicit configuration disable (`--no-tp-p2p`). Every
+`tp 2` family and `HostExchange` reads the effective `peer_access` fact instead of probing or
+enabling P2P. The flag is accepted and ignored at tp 1, has no `on` or `force` form, and is fixed
+for the Engine lifetime: restart the process to change it. With the flag the Engine skips enabling
+peer access, which keeps direct P2P off in a fresh process; CUDA peer mappings are context-wide,
+so the flag does not revoke mappings already enabled in that process. Every cross-device transfer
+is a stream-ordered `cudaMemcpyAsync(..., cudaMemcpyDeviceToDevice)` over
 unified virtual addresses: a direct PCIe copy with peer access, staged by the driver through host
 memory without it, as on the GeForce boards the mode was verified on. `cudaMemcpyPeerAsync` is not
 used because stream capture rejects it (`pull_peer` in
 [`allreduce.cu`](../../src/ops/common/allreduce.cu)). Peer access does not change the captured
-transport: the pinned-host mailbox (§4) is used with and without it.
+transport: the pinned-host mailbox (§4) is used with and without it. On Qwen4-35B-A3B, disabling
+P2P can change the prefill exchange payload from FP32 to FP16, so outputs can differ; decode
+exchanges remain FP32.
 
 What the mode rejects, and where the first check sits:
 
@@ -392,9 +402,12 @@ with a link-time wrapper around `PeerMailbox::hang_reported()` (no production ho
 
 `Program::tp_transport()` returns a `TpTransportStatus`, which `construct_model` copies into
 `LoadSummary::tp_transport`, `tp_mailbox_probe_ms` and `tp_mailbox_fallback` (reasons joined by
-`"; then "`; [`types.h`](../../include/ninfer/types.h)). `ninfer-serve` logs a `tensor parallel`
-line with `p2p on` or `p2p off (host-staged copies)`, a `captured all-reduces: … | mailbox probe X ms`
-line, and a warning whenever the mailbox was dropped or narrowed
+`"; then "`; [`types.h`](../../include/ninfer/types.h)). At tp 2 the startup log emits one
+`tensor parallel | p2p …` status line: `p2p on`, `p2p off (disabled by configuration; host-staged
+copies)` when configuration disabled it, or `p2p off (host-staged copies)` when the driver denies
+peer access or cannot map it; it is derived from `LoadSummary::{peer_access,peer_access_disabled}`
+and is always absent at tp 1 (`startup_log.cpp`). `ninfer-serve` also logs a `captured all-reduces:
+… | mailbox probe X ms` line, and a warning whenever the mailbox was dropped or narrowed
 ([`operational_log.cpp`](../../src/serve/operational_log.cpp)); the timeout error names the
 transport and the probe time. [`tools/tp2/mailbox_probe.cu`](../../tools/tp2/mailbox_probe.cu) runs
 the same check without the engine or a model (nvcc and the CUDA runtime only; it includes the
@@ -784,8 +797,8 @@ The `tp2/` directories below hold only two-device code; the other files keep the
 
 | Path | Role in the two-GPU mode |
 |---|---|
-| `include/ninfer/types.h` | `EngineOptions::{tp,devices,vision_device,tp_mailbox}`, `LoadSummary::{devices,peer_access,tp_transport,…}`, graph observation |
-| `src/product/tensor_parallel_options.h`, `apps/cli/options.cpp`, `apps/perplexity/options.cpp`, `src/serve/serve_options.cpp` | `--tp`, `--devices`, `--no-tp-mailbox`, Host-tier defaults at tp 2 |
+| `include/ninfer/types.h` | `EngineOptions::{tp,devices,vision_device,tp_mailbox,allow_peer_access}`, `LoadSummary::{devices,peer_access,peer_access_disabled,tp_transport,…}`, graph observation |
+| `src/product/tensor_parallel_options.h`, `apps/cli/options.cpp`, `apps/perplexity/options.cpp`, `src/serve/serve_options.cpp` | `--tp`, `--devices`, `--no-tp-mailbox`, `--no-tp-p2p`, Host-tier defaults at tp 2 |
 | `src/runtime/engine/{engine,engine_options,model_startup}.cpp`, `kv_capacity.*`, `src/models/qwen3_5/instance.cpp` | `ExecutionContext` and peer access, tp 2 checks and defaults, per-rank budgets, symmetric KV resolution, `LoadSummary` |
 | `src/runtime/engine/engine_core.h`, `context_cache/resource_manager.h` | Host-less private-capture reclaim |
 | `src/core/device.h`, `src/core/tp2/{decode_graph_peer.h,decode_graph_tp2.inc,paged_kv_cache_tp2.cpp}` | `ExecutionContext`; two-device capture bridge, launch gate, update diagnostic; KV mirrors and mirror leases |

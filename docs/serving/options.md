@@ -76,6 +76,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--max-prompt-vision-tokens N` | merged Vision tokens of all images and videos in one prompt, at least `--max-vision-tokens`; a prompt over it gets HTTP 400 `media_budget_exceeded` (an agent that resends a screenshot every turn reaches the default in a long session). One prompt at `N` holds `N` x 12 KiB of prepared patches (Inkling 2: `N` x 9,600 bytes, Muse Glimmer: `N` x 9,408), which `--media-live-mib` must fit (checked at startup; the default 2,048 MiB holds 174,762, for Inkling 2 223,696, for Muse Glimmer 228,261), and a higher `N` lets fewer prompts prepare media at the same time | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-tp-mailbox` | keep the captured `--tp 2` all-reduces on cross-device copies; see [Two GPUs](#two-gpus) | mailbox on |
+| `--no-tp-p2p` | disable direct peer access at `--tp 2` (automatic driver-gated detection otherwise); ignored at `--tp 1`; see [Two GPUs](#two-gpus) | auto (P2P detected by driver) |
 | `--embedding-host` | keep the token embedding table in one copy in pinned host memory that every GPU reads in place over PCIe, instead of one copy per GPU: frees its VRAM (1.18 GiB per GPU for Qwen3.8-27B, 0.86 GiB for Inkling 2 Mini, and 0.19 GiB more for the codebooks of Inkling's DFlash2 drafter, which go there too) for the KV pool, identical results; see [Two GPUs](#two-gpus) | off |
 | `--host-pinned-max-gib G` | keep at most `G` GiB of the host-mapped weights (Flash-Next expert banks) page-locked; the banks of the least used layers beyond it stay in pageable RAM (CPU reads them in place, GPU copies go through a pinned staging ring, no prefill streaming for them); slower where pageable, and on long prompts the tokens can differ from a fully pinned run (the CPU computes those layers' experts instead of streaming them). Unset: the whole page-locked allocation is tried first and the fallback starts only if the driver refuses it (Windows WDDM / WSL2). With `--kv-ram-active` its Host KV planes count in the limit (the weights keep the rest page-locked). `NINFER_HOST_PINNED_MAX_GIB` also sets it | no limit |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
@@ -324,6 +325,17 @@ tokens. The log records it as an
 `[engine] warning: a tensor-parallel exchange timed out while serving` line. Only when nothing is
 left to step down to, or the graphs cannot be captured again, is it an Engine-wide failure.
 
+By default the Engine enables direct peer access between the two GPUs at `--tp 2` when the driver
+reports it available in both directions, and otherwise stages cross-device copies through host
+memory (automatic driver-gated detection). `--no-tp-p2p` disables direct peer access at `--tp 2`;
+it is accepted by `ninfer`, `ninfer-serve` and `ninfer-perplexity`, has no `on` or `force` form, and
+is accepted and ignored at `--tp 1`. It maps to `EngineOptions::allow_peer_access = false` only at
+final `--tp 2`. The decision is made at Engine startup and fixed for its lifetime: restart the
+process to change it. With the flag the Engine skips enabling peer access, which keeps direct P2P
+off in a fresh process; CUDA peer mappings are context-wide, so the flag does not revoke mappings
+already enabled in that process. On Qwen4-35B-A3B, disabling P2P can change the prefill exchange
+payload from FP32 to FP16, so outputs can differ; decode exchanges remain FP32.
+
 At `--tp 2` the Host tiers hold both ranks' halves of a checkpoint: each pinned Host record keeps
 rank 0's half followed by rank 1's, and each GPU copies its own half on its own transfer stream, so
 the RAM cost per token is the same as on one GPU. They are off unless asked for: an omitted
@@ -364,10 +376,14 @@ Each extra slot costs one StateImage per rank (about 73 MiB for Qwen3.8-27B); ag
 multi-conversation servers should set `--device-state-slots 12` to `16` when memory allows (on two
 16 GB boards at 196,608 tokens with Vision, 8 fit with the official NVFP4 artifact: 13.1 GiB peak per
 board on the agentic replay plus an image request). The startup log prints one
-line per rank and a `tensor parallel` capacity line with the Device checkpoint pool and the
-transfer path: `p2p on` when the driver grants direct peer access, `p2p off (host-staged copies)`
-otherwise (GeForce boards). When the driver advertises peer access but cannot map the peer's
-memory, the server prints why and starts with `p2p off` (#41). Under VFIO passthrough this happens
+line per rank and a `tensor parallel` capacity line with the Device checkpoint pool. A separate
+`tensor parallel | p2p …` status line reports the transfer path: `p2p on` when direct peer access
+is active, `p2p off (disabled by configuration; host-staged copies)` when configuration disabled
+it, or `p2p off (host-staged copies)` when the driver denies it or cannot map the peer's memory
+(GeForce boards). When the driver advertises peer access but cannot map the peer's memory, the
+server prints `tensor parallel: peer access between devices %d and %d failed (%s); using the
+host-staged path (p2p off). Under VFIO, grow the GPUs' BAR1 on the host (see docs/serving.md)` and
+starts with `p2p off (host-staged copies)`. Under VFIO passthrough this happens
 with the default 256 MiB BAR1 (`cudaErrorMapBufferObjectFailed`): QEMU exposes the size the host BAR
 has, so grow it on the hypervisor with the VM off (for example
 `echo 14 > /sys/bus/pci/devices/<gpu>/resource1_resize`, 16 GiB, with Above 4G Decoding and Resizable

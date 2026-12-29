@@ -911,7 +911,7 @@ int parity() {
     artifact::Reader reader(path);
 
     ExecutionContext execution({0, 1});
-    (void)ops::enable_peer_access(execution);
+    execution.peer_access = ops::enable_peer_access(execution);
     const ops::PeerEvents events(execution);
 
     auto single =

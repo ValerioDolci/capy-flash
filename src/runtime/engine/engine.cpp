@@ -21,12 +21,14 @@ namespace ninfer {
 namespace {
 
 // One DeviceContext per tensor-parallel rank (normalized options.devices), rank 0 current. At tp 2
-// direct peer access is enabled when both directions support it; otherwise the collectives copy
-// through CUDA's host-staged transfer, which is equally correct. `peer_access` receives which.
-ExecutionContext initialize_execution(const EngineOptions& options, bool& peer_access) {
+// direct peer access is enabled when configuration allows it and both directions support it;
+// otherwise the collectives copy through CUDA's host-staged transfer, which is equally correct.
+ExecutionContext initialize_execution(const EngineOptions& options) {
     StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);
     ExecutionContext execution(options.devices);
-    peer_access = execution.tp == 2 && ops::enable_peer_access(execution);
+    if (execution.tp == 2 && options.allow_peer_access.value_or(true)) {
+        execution.peer_access = ops::enable_peer_access(execution);
+    }
     phase.complete();
     return execution;
 }
@@ -134,7 +136,7 @@ class Engine::Impl {
 public:
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(std::move(engine_options))),
-          execution(initialize_execution(options, peer_access)) {
+          execution(initialize_execution(options)) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
         const models::ModelFamily& model_family = models::family_of(options.artifact_path);
         if (!options.lora.path.empty() && !model_family.lora) {
@@ -145,12 +147,14 @@ public:
         family              = model_family.start(options, execution);
         load                = family->load_summary();
         load.cuda_sync_mode = execution.primary().sync_mode();
-        load.peer_access    = peer_access;
         sampling_defaults   = family->sampling_defaults();
+
+        load.peer_access          = execution.peer_access;
+        load.peer_access_disabled = execution.tp == 2 && options.allow_peer_access.has_value() &&
+                                    !*options.allow_peer_access;
     }
 
     EngineOptions options;
-    bool peer_access = false;   // Declared before `execution`, whose initializer writes it.
     ExecutionContext execution; // Rank 0 owns scheduling and sampling.
     LoadSummary load;
     ModelSamplingDefaults sampling_defaults;

@@ -41,6 +41,7 @@
 #include "models/glimmer/program/execution.h"
 #include "models/glimmer/program/program_impl.h"
 #include "models/glimmer/program/speculative/shape.h"
+#include "ninfer/ops/allreduce.h"
 
 #include <nlohmann/json.hpp>
 
@@ -493,6 +494,7 @@ int run(const Options& options) {
     std::vector<int> ids;
     for (int device = 0; device < options.tp; ++device) { ids.push_back(device); }
     ExecutionContext execution(ids);
+    if (options.tp == 2) { execution.peer_access = ops::enable_peer_access(execution); }
     auto model = gl::materialize_model(std::move(plan), execution);
     if (!model->weights().dflash2) { throw std::runtime_error("the drafter was not bound"); }
     std::optional<gl::loading::Lora> lora;

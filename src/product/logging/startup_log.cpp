@@ -304,6 +304,11 @@ void StartupLogRenderer::engine_ready(const LoadSummary& load) {
                 format_pretty_bytes(device.replicated_bytes),
                 format_pretty_bytes(device.local_bytes), host_mapped);
         }
+        const char* mode = load.peer_access ? "p2p on"
+                           : load.peer_access_disabled
+                               ? "p2p off (disabled by configuration; host-staged copies)"
+                               : "p2p off (host-staged copies)";
+        impl_->logger->info("tensor parallel | {}", mode);
     }
     if (load.host_mapped_bytes != 0 && load.host_pageable_bytes == 0 &&
         load.host_released_bytes == 0) {

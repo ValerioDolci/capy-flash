@@ -20,6 +20,7 @@
 #include "models/glimmer/program/execution.h"
 #include "models/glimmer/program/program_impl.h"
 #include "models/glimmer/program/speculative/shape.h"
+#include "ninfer/ops/allreduce.h"
 
 #include <cuda_runtime.h>
 
@@ -75,6 +76,7 @@ int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uin
     std::vector<int> ids;
     for (int device = 0; device < tp; ++device) { ids.push_back(device); }
     ExecutionContext execution(ids);
+    if (tp == 2) { execution.peer_access = ops::enable_peer_access(execution); }
     auto model = gl::materialize_model(std::move(plan), execution);
     const gl::execution::Parameters parameters(*model, 0);
     std::unique_ptr<const gl::execution::Parameters> peer;

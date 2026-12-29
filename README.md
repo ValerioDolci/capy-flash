@@ -87,7 +87,10 @@ Muse Glimmer 1.5, measured on v0.22.0 with its launcher's flags as the first row
   Inkling 2 Mini code has not been built with MSVC or on Windows.
 - An NVIDIA driver with CUDA 13.1 support (R580 or newer). The release needs no CUDA toolkit; building does (CUDA 13.1).
 - `sm_120` GPUs with 16 GB: RTX 5060 Ti 16 GB, 5070 Ti, 5080 and 5090 are reported to work; a mixed pair runs at the
-  pace of the slower card. Peer-to-peer is not needed.
+  pace of the slower card. Peer-to-peer is not needed; when present, direct P2P is enabled automatically by the
+  driver at `--tp 2` and can be disabled with `--no-tp-p2p` ([Two GPUs](docs/serving/options.md#two-gpus)). On
+  Qwen4-35B-A3B, disabling P2P can change the prefill exchange payload from FP32 to FP16, so outputs can differ;
+  decode exchanges remain FP32.
 - **NemoChonk Nano:** a CPU with AVX-512 (F/BW/VL, BF16) or AVX2 + FMA, and about 60 GiB of free RAM (54 GiB on one
   GPU, whose launcher keeps smaller RAM caches): its MXFP4 routed experts are one page-locked host allocation of
   46 GiB.

@@ -300,7 +300,7 @@ public:
         config_             = model_->config().text;
         rank_config_        = options.tp == 2 ? exec::shard_text_config(config_, 2) : config_;
         if (options.tp == 2) {
-            (void)ops::enable_peer_access(execution_);
+            execution_.peer_access = ops::enable_peer_access(execution_);
             events_.emplace(execution_);
             if (options.chunks > 1) {
                 const auto columns = static_cast<std::size_t>(options.block);
