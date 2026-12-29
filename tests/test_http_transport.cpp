@@ -1,17 +1,23 @@
 #include "serve/http_transport.h"
 #include "serve/request_validation.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <initializer_list>
 #include <iostream>
+#include <iterator>
+#include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #if defined(__linux__)
 #    include <arpa/inet.h>
+#    include <filesystem>
 #    include <netinet/in.h>
 #    include <netinet/tcp.h>
 #    include <sys/socket.h>
@@ -27,6 +33,80 @@ int check(bool condition, const char* message) {
     if (condition) { return 0; }
     std::cerr << message << '\n';
     return 1;
+}
+
+int test_http_workers() {
+    using namespace std::chrono_literals;
+    int failures = 0;
+    httplib::Server server;
+    constexpr int capacity = 17;
+    ninfer::serve::configure_http_workers(server, 1, capacity - 1);
+#if defined(__linux__)
+    const auto threads = [] {
+        return std::distance(std::filesystem::directory_iterator("/proc/self/task"),
+                             std::filesystem::directory_iterator{});
+    };
+    const auto before = threads();
+#endif
+    std::unique_ptr<httplib::TaskQueue> pool(server.new_task_queue());
+#if defined(__linux__)
+    failures += check(threads() == before + 2, "unexpected initial HTTP worker count");
+#endif
+    // Keep both bursts alive until shutdown, including when a start times out.
+    struct Burst {
+        std::promise<void> release, full, extra;
+        std::shared_future<void> gate = release.get_future().share();
+        std::atomic<int> running{0};
+    };
+
+    Burst first, second;
+    const auto fill = [&](Burst& burst) {
+        const auto hold_connection = [&burst] {
+            const int count = ++burst.running;
+            if (count == capacity) burst.full.set_value();
+            if (count == capacity + 1) burst.extra.set_value();
+            burst.gate.wait();
+        };
+        // No subsequent arrival should be needed to start the last connection.
+        for (int i = 0; i < capacity; ++i) {
+            failures +=
+                check(pool->enqueue(hold_connection), "HTTP burst rejected within capacity");
+        }
+        failures += check(burst.full.get_future().wait_for(2s) == std::future_status::ready,
+                          "HTTP burst stalled waiting for another connection");
+        failures += check(pool->enqueue(hold_connection), "extra HTTP connection rejected");
+        failures += check(burst.extra.get_future().wait_for(2s) == std::future_status::ready,
+                          "no worker for a health check at capacity");
+    };
+
+    fill(first);
+    first.release.set_value();
+#if defined(__linux__)
+    // Wait for retirement, allowing for scheduling delays beyond the three-second idle timeout.
+    const auto deadline = std::chrono::steady_clock::now() + 6s;
+    while (threads() > before + 2 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(25ms);
+    }
+    failures +=
+        check(threads() == before + 2, "idle HTTP workers did not retire to the base count");
+#endif
+    fill(second);
+    // With every worker blocked, only the bounded socket queue can absorb more work.
+    std::array<std::atomic<int>, capacity> runs{};
+    for (int i = 0; i < capacity; ++i) {
+        failures += check(pool->enqueue([&, i] { ++runs[i]; }), "bounded HTTP queue shrank");
+    }
+    failures += check(!pool->enqueue([] {}), "HTTP queue exceeded its bound");
+#if defined(__linux__)
+    failures += check(threads() == before + capacity + 1, "HTTP worker limit exceeded");
+#endif
+    second.release.set_value();
+    pool->shutdown();
+    for (const auto& count : runs) {
+        failures += check(count == 1, "queued connection did not run exactly once");
+    }
+    failures += check(!pool->enqueue([] {}), "HTTP queue accepted work after shutdown");
+    return failures;
 }
 
 int test_sse_transport() {
@@ -308,7 +388,7 @@ int test_inherited_socket_liveness() {
 } // namespace
 
 int main() {
-    int failures = test_sse_transport() + test_sse_response_headers() +
+    int failures = test_http_workers() + test_sse_transport() + test_sse_response_headers() +
                    test_prompt_json_member_order() + test_client_label() +
                    test_schema_number_spelling() + test_request_json_depth();
 #if defined(__linux__)
