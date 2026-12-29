@@ -19,6 +19,11 @@ SDKs, so the server does not give up before a client using them. Lower it for cl
 should fail fast.
 There is no admission ETA or unbounded overflow queue.
 
+The HTTP server starts `max_concurrency + 1` connection workers. It adds workers on demand up
+to `max_concurrency + max_pending_requests + 1` because queued requests can hold connections.
+Extra workers retire after three idle seconds. The extra connection beyond generation capacity
+can serve a health check or reject an excess request. It is shared by all routes.
+
 Input memory is bounded by the outstanding-request count and the per-request
 `--max-request-mib` limit. Input nesting is bounded by `--max-request-json-depth` (default 1000):
 the body, and the JSON that tool-call `arguments` carry as strings, are scanned before any parser

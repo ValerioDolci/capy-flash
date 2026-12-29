@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -17,6 +18,9 @@
 #include <vector>
 
 namespace ninfer::serve {
+
+void configure_http_workers(httplib::Server& server, std::size_t concurrency,
+                            std::size_t max_pending);
 
 class ClientDisconnected final : public std::exception {
 public:

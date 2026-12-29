@@ -29,6 +29,17 @@ void set_socket_option(socket_t socket, int level, int option, const T& value) n
 
 } // namespace
 
+void configure_http_workers(httplib::Server& server, std::size_t concurrency,
+                            std::size_t max_pending) {
+    // Capybaras love a thread pool. No need to wake the whole herd for one connection.
+    // Waiting requests can hold workers too. Keep room for one more connection at full
+    // admission capacity so a health check or an overload response can still get through.
+    const std::size_t capacity = concurrency + max_pending;
+    server.new_task_queue      = [concurrency, capacity] {
+        return new httplib::ThreadPool(concurrency + 1, capacity + 1, capacity);
+    };
+}
+
 RequestJson parse_json_body(const httplib::Request& request, const RequestLimits& limits) {
     // Before the parser: the prompt path reads client JSON recursively.
     check_request_json_nesting(request.body, {}, limits);
