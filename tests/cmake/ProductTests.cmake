@@ -73,6 +73,17 @@ ninfer_add_test(ninfer_prefill_miss_dump_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_prefill_miss_dump.cpp"
   LIBRARIES ninfer_serve)
 
+# Keep the fake driver off the loader path of every other test.
+add_library(ninfer_test_nvml SHARED "${CMAKE_CURRENT_LIST_DIR}/../fixtures/fake_nvml.cpp")
+set_target_properties(ninfer_test_nvml PROPERTIES OUTPUT_NAME nvidia-ml SOVERSION 1
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fake-nvml")
+ninfer_add_test(ninfer_gpu_telemetry_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_gpu_telemetry.cpp"
+  LIBRARIES ninfer_serve)
+add_dependencies(ninfer_gpu_telemetry_test ninfer_test_nvml)
+set_tests_properties(ninfer_gpu_telemetry_test PROPERTIES TIMEOUT 15 ENVIRONMENT_MODIFICATION
+  "LD_LIBRARY_PATH=path_list_prepend:$<TARGET_FILE_DIR:ninfer_test_nvml>")
+
 # Real NVML on the local GPUs; skips without CUDA devices or libnvidia-ml.so.1.
 ninfer_add_test(ninfer_gpu_telemetry_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_gpu_telemetry_real.cpp"

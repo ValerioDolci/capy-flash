@@ -4,9 +4,11 @@
 // event and GET /stats. The NVIDIA Management Library is loaded at run time (dlopen of
 // libnvidia-ml.so.1, installed with the driver), so the build needs no NVML headers or link
 // dependency and a host without it simply records no samples. Sampling runs on the statistics
-// threads (each with its own GpuTelemetry), never on the request path.
+// threads, never on the request path. Both readers share one handle per board.
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -45,9 +47,19 @@ struct GpuTelemetrySample {
 // by its hexadecimal value.
 [[nodiscard]] std::vector<std::string> clock_event_reason_names(std::uint64_t reasons);
 
+struct GpuLoss {
+    GpuTelemetryDevice identity;
+    std::optional<GpuTelemetrySample> last_sample;
+    std::chrono::milliseconds age{};
+};
+
 class GpuTelemetry {
 public:
-    explicit GpuTelemetry(std::vector<GpuTelemetryDevice> devices);
+    // Called once per lost device during startup or on whichever statistics thread
+    // observes the loss first. Different boards can report concurrently. Optional
+    // counters that the driver cannot read do not imply device loss.
+    using LossHandler = std::function<void(const GpuLoss&)>;
+    explicit GpuTelemetry(std::vector<GpuTelemetryDevice> devices, LossHandler on_loss = {});
     ~GpuTelemetry();
 
     GpuTelemetry(const GpuTelemetry&)            = delete;
@@ -56,18 +68,20 @@ public:
     // False when libnvidia-ml.so.1 or nvmlInit is unavailable.
     [[nodiscard]] bool available() const noexcept;
 
-    // The board's name ("NVIDIA GeForce RTX 5080"), in construction order; empty when unknown.
+    // Resolved once at startup, in construction order. Unknown names are empty.
     [[nodiscard]] std::vector<std::string> names() const;
 
-    // One sample per configured device, in construction order; nullopt when NVML is unavailable.
-    // energy_joules covers the time since the previous call, so the first call only sets the
-    // baseline. Not thread-safe: one caller (the statistics thread) owns that baseline.
-    [[nodiscard]] std::optional<std::vector<GpuTelemetrySample>> sample();
+    // Each reader has its own energy baseline. Concurrent polls of the same board are
+    // serialized so neither reader can reuse a lost handle or overwrite its last good sample.
+    // One entry per device in construction order, or nullopt when NVML is unavailable.
+    enum class Reader { Live, RequestLog };
+    [[nodiscard]] std::optional<std::vector<GpuTelemetrySample>> sample(Reader reader);
 
 private:
     struct Library;
     struct Device;
     std::unique_ptr<Library> library_;
+    LossHandler on_loss_;
     std::vector<Device> devices_;
 };
 

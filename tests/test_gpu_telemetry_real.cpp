@@ -30,7 +30,7 @@ int main() {
         return 77;
     }
     int failures        = 0;
-    const auto baseline = telemetry.sample();
+    const auto baseline = telemetry.sample(GpuTelemetry::Reader::Live);
     if (!baseline || baseline->size() != devices.size()) {
         std::puts("baseline sample does not cover every device");
         return 1;
@@ -43,7 +43,7 @@ int main() {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     const auto started = std::chrono::steady_clock::now();
-    const auto samples = telemetry.sample();
+    const auto samples = telemetry.sample(GpuTelemetry::Reader::Live);
     const double sample_us =
         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started)
             .count();
