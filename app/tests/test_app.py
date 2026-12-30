@@ -311,6 +311,33 @@ class TestImages(AppCase):
         self.assertEqual((status, b"max_tokens" in data), (400, True))
 
 
+class TestMonitor(AppCase):
+    api_key = "backend-key"
+
+    def test_stats_use_the_configured_backend_and_cursor(self):
+        self.fake.stats = {"now": {"gpus": None}, "history": {"next": 5, "t": [123]}}
+        for suffix in ("", "?since=0", "?since=4"):
+            status, headers, body = self.request("GET", "/api/stats" + suffix)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), self.fake.stats)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            method, path, sent, _ = self.fake.requests[-1]
+            self.assertEqual((method, path), ("GET", "/stats" + suffix))
+            self.assertEqual(sent.get("Authorization"), "Bearer backend-key")
+            self.assertNotIn("Cookie", sent)
+
+    def test_rejects_bad_requests_before_contacting_the_server(self):
+        self.assertEqual(self.request("GET", "/api/stats", cookie=False)[0], 401)
+        self.assertEqual(self.request("POST", "/api/stats", body={})[0], 405)
+        for query in ("since=-1", "since=a", "since=1&since=2", "since=18446744073709551616", "url=other"):
+            self.assertEqual(self.request("GET", "/api/stats?" + query)[0], 400)
+        self.assertEqual(self.fake.requests, [])
+
+    def test_missing_stats_does_not_break_chat_models(self):
+        self.assertEqual(self.request("GET", "/api/stats")[0], 404)
+        self.assertEqual(self.request("GET", "/api/models")[0], 200)
+
+
 class TestProxyWithKey(AppCase):
     api_key = "backend-key"
 
