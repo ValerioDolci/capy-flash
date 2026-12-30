@@ -101,6 +101,8 @@ class TestSecurity(AppCase):
         self.assertEqual(status, 200)
         self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
         self.assertNotIn("Access-Control-Allow-Origin", headers)
+        status, headers, image = self.request("GET", "/mascots.webp", cookie=False)
+        self.assertEqual((status, headers["Content-Type"], image[8:12]), (200, "image/webp", b"WEBP"))
         self.assertEqual(self.request("GET", "/../capy_app/server.py", cookie=False)[0], 404)
 
 

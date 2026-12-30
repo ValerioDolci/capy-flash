@@ -340,6 +340,20 @@ function trialsTable(trials) {
   return el("div", "table-wrap", el("table", "plain", el("thead", null, head), el("tbody", null, rows)));
 }
 
+export function tuningProgress(tune, cancel) {
+  const out = [], u = units();
+  const n = Math.min(tune.done + 1, tune.total);
+  const bar = el("div", { class: "bar-track", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": String(tune.total), "aria-valuenow": String(tune.done) }, el("span"));
+  bar.firstChild.style.width = Math.round((tune.done / Math.max(tune.total, 1)) * 100) + "%";
+  const what = t("step_" + (tune.step || "baseline")) + (tune.label ? ` — ${tune.label}` : "");
+  out.push(el("div", "progress", el("div", "progress-title", el("strong", null, t("tune_running", { n, m: tune.total })), el("span", null, what)), bar,
+    el("div", "progress-row", el("span", "progress-text", tune.eta != null ? t("tune_left", { t: duration(tune.eta, u) }) : ""),
+      button(t("tune_cancel"), { small: true, k: "tune-cancel", onclick: cancel }))));
+  out.push(note(t("tune_pause")));
+  if (tune.trials.length) out.push(trialsTable(tune.trials));
+  return out;
+}
+
 function tuning() {
   const e = S.eng;
   if (!e) return [note(t("conn_checking"))];
@@ -348,16 +362,7 @@ function tuning() {
   if (!m || !m.installed) return [note(t("tune_lede")), note(t("tune_need_model")), button(t("nav_models"), { onclick: () => go("models") })];
   const out = [];
   if (tune.state === "running") {
-    const n = Math.min(tune.done + 1, tune.total);
-    const bar = el("div", { class: "bar-track", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": String(tune.total), "aria-valuenow": String(tune.done) }, el("span"));
-    bar.firstChild.style.width = Math.round((tune.done / Math.max(tune.total, 1)) * 100) + "%";
-    const what = t("step_" + (tune.step || "baseline")) + (tune.label ? ` — ${tune.label}` : "");
-    out.push(el("div", "progress", el("div", "progress-title", el("strong", null, t("tune_running", { n, m: tune.total })), el("span", null, what)), bar,
-      el("div", "progress-row", el("span", "progress-text", tune.eta != null ? t("tune_left", { t: duration(tune.eta, u) }) : ""),
-        button(t("tune_cancel"), { small: true, k: "tune-cancel", onclick: run("tuning", () => act("/api/tune/cancel")) }))));
-    out.push(note(t("tune_pause")));
-    if (tune.trials.length) out.push(trialsTable(tune.trials));
-    return out;
+    return tuningProgress(tune, run("tuning", () => act("/api/tune/cancel")));
   }
   out.push(note(t("tune_lede")));
   if (tune.state === "failed") out.push(note(t("tune_failed", { e: tune.error || "" }), "bad"));

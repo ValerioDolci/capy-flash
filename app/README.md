@@ -34,7 +34,8 @@ The app looks at the computer and proposes one thing:
   as it is, and never starts an engine next to it.
 - **Linux x86_64 with RTX 50-series GPUs of 16 GB and nothing answering**: *Install locally* → pick a model (the one the
   README's "Pick a model" table gives for your GPUs, RAM, CPU and disk is preselected; the others say why they do not
-  fit) → download and verify → the engine starts → optionally *Tune now*.
+  fit) → download and verify → the engine starts → optionally *Tune now* or *Measure its speed*, depending on the model. The wizard shows the results before
+  you open the chat, tools or engine controls. You can also skip this step.
 - **A Mac, or a machine without suitable GPUs**: the engine cannot run there (it needs Linux and NVIDIA `sm_120` GPUs
   with 16 GB), so the app asks for a server's address — for a server on another machine,
   `ssh -N -L 8080:127.0.0.1:8080 user@machine` and `http://127.0.0.1:8080/v1`.

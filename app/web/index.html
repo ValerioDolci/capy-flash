@@ -26,6 +26,48 @@
     <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M18.4 5.6l-1.8 1.8M7.4 16.6l-1.8 1.8"/></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></symbol>
     <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 3L5 13.5h6L10 21l8-10.5h-6L13 3z"/></symbol>
+    <symbol id="i-welcome" viewBox="43 37 456 456">
+      <clipPath id="clip-welcome">
+        <path d="M116 371Q90 335 125 314Q119 274 159 222C126 189 169 139 209 176L225 169C178 143 208 80 265 82Q280 28 343 64Q342 85 310 96Q360 132 309 169L333 177C370 137 418 190 377 223Q442 305 397 359L400 363 L401 414H141Z"/>
+        <ellipse cx="271" cy="414" rx="207" ry="65"/>
+      </clipPath>
+      <image href="/mascots.webp" width="1536" height="1024" clip-path="url(#clip-welcome)"/>
+    </symbol>
+    <symbol id="i-machine" viewBox="539 38 456 456">
+      <clipPath id="clip-machine">
+        <path d="M630 366L637 359Q586 303 654 221C621 187 666 141 704 177L720 170C675 135 708 79 760 83Q775 30 838 65Q834 89 805 96Q852 138 805 170L828 178C864 140 908 187 877 221Q945 307 896 357L901 364 L897 414H637Z"/>
+        <ellipse cx="767" cy="414" rx="207" ry="65"/>
+      </clipPath>
+      <image href="/mascots.webp" width="1536" height="1024" clip-path="url(#clip-machine)"/>
+    </symbol>
+    <symbol id="i-model" viewBox="1036 42 456 456">
+      <clipPath id="clip-model">
+        <path d="M1119 366L1120 350Q1066 276 1130 214L1148 196C1133 151 1189 128 1212 168L1222 166Q1182 97 1277 85Q1295 29 1355 72Q1348 94 1319 99Q1362 136 1314 180L1333 190C1373 152 1426 221 1380 247Q1416 327 1383 359L1391 370 L1394 414H1134Z"/>
+        <ellipse cx="1264" cy="414" rx="207" ry="65"/>
+      </clipPath>
+      <image href="/mascots.webp" width="1536" height="1024" clip-path="url(#clip-model)"/>
+    </symbol>
+    <symbol id="i-install" viewBox="43 532 456 456">
+      <clipPath id="clip-install">
+        <path d="M142 865L146 860Q89 810 151 717C126 674 178 637 209 676L225 669C178 638 207 579 266 576Q280 520 345 558Q341 581 309 590Q360 630 311 669L333 676C368 635 419 679 382 718Q458 810 400 861L404 866 L401 913H141Z"/>
+        <ellipse cx="271" cy="913" rx="207" ry="65"/>
+      </clipPath>
+      <image href="/mascots.webp" width="1536" height="1024" clip-path="url(#clip-install)"/>
+    </symbol>
+    <symbol id="i-tune" viewBox="539 532 456 456">
+      <clipPath id="clip-tune">
+        <path d="M635 865L640 857Q584 804 652 716C621 679 668 640 704 675L720 668C674 633 708 576 761 577Q775 520 839 557Q836 581 805 590Q852 631 805 669L828 675C864 633 910 681 878 716Q948 804 895 859L900 866 L897 913H637Z"/>
+        <ellipse cx="767" cy="913" rx="207" ry="65"/>
+      </clipPath>
+      <image href="/mascots.webp" width="1536" height="1024" clip-path="url(#clip-tune)"/>
+    </symbol>
+    <symbol id="i-chat" viewBox="1037 532 456 456">
+      <clipPath id="clip-chat">
+        <path d="M1133 865L1137 858Q1085 805 1153 716C1124 677 1172 635 1205 675L1221 668C1175 634 1207 577 1261 576Q1276 520 1340 557Q1336 580 1305 590Q1354 634 1306 669L1330 675C1363 635 1412 677 1380 716Q1454 809 1392 864L1398 866 L1395 913H1135Z"/>
+        <ellipse cx="1265" cy="913" rx="207" ry="65"/>
+      </clipPath>
+      <image href="/mascots.webp" width="1536" height="1024" clip-path="url(#clip-chat)"/>
+    </symbol>
   </svg>
 
   <div class="shell" id="shell" hidden>
@@ -72,7 +114,7 @@
 
       <section class="log" id="log" tabindex="-1">
         <div class="empty" id="empty">
-          <img src="/icon.svg" alt="" width="56" height="56">
+          <svg class="mascot" aria-hidden="true"><use href="#i-chat"/></svg>
           <h1 id="empty-title"></h1>
           <p id="empty-sub"></p>
           <div class="empty-progress" id="empty-progress" hidden><span id="empty-progress-fill"></span></div>
@@ -121,6 +163,7 @@
         <img src="/icon.svg" alt="" width="36" height="36"><span>capy-flash</span>
         <select id="setup-theme" data-i18n-aria="theme"></select>
       </header>
+      <ol class="steps" id="steps" hidden></ol>
       <div class="setup-body" id="setup-body" aria-live="polite"></div>
     </div>
   </div>
