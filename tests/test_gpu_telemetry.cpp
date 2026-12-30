@@ -1,4 +1,5 @@
 #include "serve/gpu_telemetry.h"
+#include "serve/operational_log.h"
 
 #include <atomic>
 #include <barrier>
@@ -29,7 +30,9 @@ void check_interleaved_readers() {
             "expected an explicit loss during UUID lookup");
     require(telemetry.names() == std::vector<std::string>{"A", "A", "", "", "", ""},
             "names must retain CUDA order");
-    require(losses.size() == 2 && losses.back().identity.device == 7 && !losses.back().last_sample,
+    require(losses.size() == 2 && losses.back().identity.device == 7 &&
+                render_gpu_loss(losses.back()).message.find("no previous sample") !=
+                    std::string::npos,
             "loss during name lookup should have no history");
 
     const auto first = telemetry.sample(Reader::Live).value();
@@ -52,6 +55,16 @@ void check_interleaved_readers() {
                 loss.last_sample->temperature_celsius == 74 &&
                 loss.last_sample->power_watts == 122.5,
             "expected the last diagnostic sample for the matching CUDA device");
+    const auto log = render_gpu_loss(loss);
+    require(log.severity == OperationalSeverity::Error &&
+                log.message.find("NVML_ERROR_GPU_IS_LOST") != std::string::npos &&
+                log.message.find("CUDA device 3 (GPU-flaky)") != std::string::npos &&
+                log.message.find("74 C") != std::string::npos &&
+                log.message.find("122.5 W") != std::string::npos &&
+                log.message.find("sw_power_cap") != std::string::npos &&
+                log.message.find("hw_thermal_slowdown") != std::string::npos,
+            "loss diagnostic missing context");
+
     require(telemetry.names().at(0) == "A", "device loss erased the startup identity");
     const auto next = telemetry.sample(Reader::Live).value();
     require(losses.size() == 3 && !next[0].power_watts && next[1].device == 0 &&

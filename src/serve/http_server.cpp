@@ -957,7 +957,8 @@ void HttpServer::attach(GenerationService& service) {
     request_jsonl_.write_server_start(options_, engine, service.sampling_defaults(),
                                       public_model_id_, load, memory);
 
-    gpu_telemetry_ = std::make_unique<GpuTelemetry>(std::move(identities));
+    gpu_telemetry_ = std::make_unique<GpuTelemetry>(
+        std::move(identities), [this](const GpuLoss& loss) { operational_log_.gpu_loss(loss); });
     LiveServerInfo info{
         .model                  = public_model_id_,
         .max_concurrency        = engine.max_concurrency,

@@ -473,6 +473,16 @@ but Serve throughput is always a persistent record. Redirected stderr contains n
 sequences. Pretty values use readable units and rounded rates; use the independent request JSONL for
 complete fields and full precision. Operational records never contain prompts, generated text,
 request bodies, credentials, or arbitrary client error messages.
+
+If NVML reports `NVML_ERROR_GPU_IS_LOST`, Serve logs the CUDA device number and GPU UUID once
+for that board. The live and JSONL samplers share the last available diagnostic sample. The log
+includes its age and any temperature, power, clocks and clock-event reasons it contains. Neither
+sampler queries the lost board again. Other boards keep their own readings and each sampler keeps
+its own energy interval. No request log or `/stats` client is needed.
+
+These readings precede the error and cannot establish its cause. A process that aborts before
+either sampler observes the loss may leave only the CUDA error.
+
 If a tool marker is returned to text because its structure or tool identity cannot be represented,
 Serve emits one warning with only the failure classification, never the generated markup.
 
