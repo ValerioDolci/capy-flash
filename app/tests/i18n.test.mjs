@@ -8,7 +8,7 @@ test("an explicit language overrides the browser", () => {
 
 test("automatic selection respects regions and English fallback", () => {
   for (const [locale, expected] of [
-    ["it-CH", "it"], ["fr-FR", "en"],
+    ["es-MX", "es"], ["es-ES", "es"], ["it-CH", "it"], ["fr-FR", "en"],
   ]) assert.equal(resolveLanguage("auto", locale), expected, locale);
   assert.equal(resolveLanguage("unknown", "it-IT"), "it");
 });

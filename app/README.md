@@ -83,7 +83,7 @@ Everything can be changed later from the status card at the bottom left.
   never edited. OpenCode 1.x format.
 - **Tools → other tools**: ready-to-paste settings for Claude Code, the OpenAI Python SDK and curl.
 
-The app follows the browser language for English and Italian.
+The app follows the browser language for English, Italian and Spanish.
 Other languages default to English. Choose a language in
 *Settings → Appearance* to override the browser, or select *Automatic* to follow it again.
 Choose Graphite, Latte, Lake or System during setup or under *Settings → Appearance*. System follows

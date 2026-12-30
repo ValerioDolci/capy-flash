@@ -1,9 +1,11 @@
 import { setLocale } from "./util.js";
 import en from "./locale-en.js";
+import es from "./locale-es.js";
 import it from "./locale-it.js";
 
 export const languages = new Map([
   ["en", { name: "English", strings: en }],
+  ["es", { name: "Español", strings: es }],
   ["it", { name: "Italiano", strings: it }],
 ]);
 
