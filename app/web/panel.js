@@ -1,7 +1,7 @@
 // capy-flash app — the panel: engine or connection, models, tuning, tools, settings. One modal window with its
 // sections on the left; details that few people need sit under "Advanced".
 import { $, el, icon, api, copyText, num, bytes, duration, tilde } from "/util.js";
-import { t, units, applyLanguage, languages } from "/i18n.js";
+import { t, units, applyLanguage, has, languages } from "/i18n.js";
 import { S, isLocal, isMac, status, act, loadEngine, loadModels, loadState, watchEngine, chosenModel, modelName,
   jobPercent, errorText, checkText, changed, chatModels, busyNames } from "/state.js";
 
@@ -204,8 +204,15 @@ function engine() {
 }
 
 // ---- Models -------------------------------------------------------------------------------------------------------
-function modelFacts(m) {
-  return t("m_facts", { size: bytes(m.size_gb * 1e9), gpus: m.gpus, ram: m.need_ram_gib, ctx: Math.floor(m.context / 1000) }) + (m.vision ? " · " + t("m_images") : "");
+function modelSpecs(m) {
+  const tag = (name, value) => el("div", null, el("dt", null, name), el("dd", null, value));
+  return el("dl", "model-specs",
+    tag(t("m_size"), num(m.size_gb, Number.isInteger(m.size_gb) ? 0 : 1) + " GB"),
+    tag(t("m_ram"), num(m.need_ram_gib) + " GiB"),
+    tag(t("m_disk"), num(m.need_disk_gb) + " GB"),
+    tag("GPU", num(m.gpus)),
+    tag(t("m_context"), num(m.context)),
+    tag(t("m_images"), t(m.vision ? "m_yes" : "m_no")));
 }
 
 /** What is on disk for a model that the app did not verify, and what the app will (not) do about it. */
@@ -229,7 +236,7 @@ export function modelCard(m, e, opts = {}) {
   if (m.recommended && !inUse) badges.push(el("span", "badge", t("m_recommended")));
   const card = el("div", "card model" + (inUse ? " current" : "") + (m.fit.ok ? "" : " unfit"),
     el("div", "card-head", el("strong", null, m.title), el("span", "edition", m.edition), ...badges),
-    el("p", "card-note", t("m_note_" + m.key)), el("p", "card-facts", modelFacts(m)));
+    has("m_note_" + m.key) ? el("p", "card-note", t("m_note_" + m.key)) : null, modelSpecs(m));
   const problems = m.fit.lines.filter((l) => l.level !== "ok");
   if (problems.length) card.append(checkList(problems));
   const running = job && job.state === "running";
