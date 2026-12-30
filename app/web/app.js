@@ -3,6 +3,7 @@
 import { $, api } from "/util.js";
 import { t, applyLanguage } from "/i18n.js";
 import { S, onChange, changed, loadState, loadModels, loadEngine, scheduleEngine, isLocal, status } from "/state.js";
+import { openMonitor } from "/monitor.js";
 import { themeOptions } from "/themes.js";
 import { initChat, refreshChatLanguage, renderLog, renderEmpty, renderModels, loadList, newChat, closeRail } from "/chat.js";
 import { initPanel, openPanel, closePanel, render as renderPanel, setPanelHooks } from "/panel.js";
@@ -96,12 +97,14 @@ async function init() {
   onChange(refresh);
   systemLight.addEventListener("change", applyTheme);
 
+  $("open-monitor").addEventListener("click", () => { closeRail(); openMonitor(); });
   $("status").addEventListener("click", () => { closeRail(); openPanel(isLocal() ? "engine" : "connection"); });
   $("open-tools").addEventListener("click", () => { closeRail(); openPanel("tools"); });
   $("open-settings").addEventListener("click", () => { closeRail(); openPanel("settings"); });
   document.addEventListener("capy:open", (e) => openPanel(e.detail));
   document.addEventListener("keydown", (e) => {
     const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName);
+    if (document.querySelector("dialog.monitor[open]")) return;
     if (e.key === "Escape" && !$("panel").open) {
       if (S.busy) S.busy.abort();
       else closeRail();

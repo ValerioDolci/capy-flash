@@ -89,6 +89,19 @@ Other languages default to English. Choose a language in
 Choose Graphite, Latte, Lake or System during setup or under *Settings → Appearance*. System follows
 the computer’s light or dark preference. The app remembers your choice.
 
+## Monitor
+
+Open **Monitor** in the sidebar to inspect the connected capy-flash server. The first read fetches
+up to an hour of [server history](../docs/serving/endpoints.md#live-statistics). Later reads use
+`/stats?since=N`. Choose a time range and a metric, then move the pointer over the chart or focus
+it and use the arrow keys to inspect a sample. Rates use the server's 10-second window. First-token
+latency comes from the newest completed request with a measurement.
+
+The app refreshes every two seconds by default. Choose 1, 2, 5 or 10 seconds, or pause.
+Closing Monitor or hiding the page stops the app's polling. The server continues sampling.
+A dash means no reading. If the endpoint lacks `/stats`, as with Ollama, the chat still shows
+per-reply timings. The app uses the configured server key and needs no extra service.
+
 ## Where things are
 
 | | macOS | Linux |
@@ -124,7 +137,7 @@ capy_app/      Python standard library only
   engine.py      starts, watches and stops the engine
   tuning.py      the benchmark and the tuning run
   store.py, opencode.py, security.py, paths.py
-web/           ES modules, no build step: util, i18n, md, state, chat, panel, setup, themes, app
+web/           ES modules, no build step: util, i18n, md, state, chat, panel, setup, themes, monitor, app
 ```
 
 The engine goes `stopped → starting` (until `/health` answers) `→ running → stopping → stopped`. An exit with status
