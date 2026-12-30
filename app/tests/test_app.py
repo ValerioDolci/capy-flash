@@ -119,6 +119,11 @@ class TestSettingsAndModels(AppCase):
         self.assertEqual(status, 400)
         self.assertEqual(self.request("POST", "/api/settings", body={"nope": 1})[0], 400)
 
+    def test_tagged_embedding_models_are_not_chat_choices(self):
+        for model in ("embeddinggemma:latest", "org/Qwen3-Embedding:Q4_K_M", "org/embed:latest"):
+            self.assertEqual(backends.model_kind({"id": model}), "other", model)
+        self.assertEqual(backends.model_kind({"id": "gemma3:latest"}), "chat")
+
     def test_models_and_kinds(self):
         status, _, data = self.request("GET", "/api/models")
         self.assertEqual(status, 200)
