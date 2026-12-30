@@ -88,6 +88,8 @@ Other languages, including Traditional Chinese, default to English. Choose a lan
 *Settings → Appearance* to override the browser, or select *Automatic* to follow it again.
 Choose Graphite, Latte, Lake or System during setup or under *Settings → Appearance*. System follows
 the computer’s light or dark preference. The app remembers your choice.
+The grid, dots and progress highlight are bundled in [effects.css](web/effects.css).
+They work offline and the highlight follows the system’s reduced motion setting.
 
 ## Monitor
 

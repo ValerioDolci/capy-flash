@@ -13,6 +13,7 @@
 
 [data-theme="dark"], [data-theme="lake"] {
   --sky: #101314;
+  --pattern: #ddc595;
   color-scheme: dark;
   --bg: #191b1d;
   --rail-bg: #131517;
@@ -40,6 +41,7 @@
 
 [data-theme="lake"] {
   --sky: #0c2028;
+  --pattern: #70dddd;
   --bg: #10232b;
   --rail-bg: #0b1c23;
   --surface: #18313a;
@@ -59,6 +61,7 @@
 
 [data-theme="light"] {
   --sky: #fcf9f1;
+  --pattern: #886331;
   color-scheme: light;
   --bg: #faf8f3;
   --rail-bg: #efede6;

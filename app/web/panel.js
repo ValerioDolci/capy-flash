@@ -122,11 +122,20 @@ export function machineLines(facts) {
   return el("dl", "facts", rows.map(([k, v]) => [el("dt", null, k), el("dd", null, v)]));
 }
 
+function progressBar(done, total = 100) {
+  const fill = el("span");
+  fill.style.width = Math.round(done / Math.max(total, 1) * 100) + "%";
+  // Polling replaces the bar. Keep the highlight on the document clock across redraws.
+  fill.style.animationDelay = -document.timeline.currentTime + "ms";
+  return el("div", {
+    class: "bar-track", role: "progressbar", "aria-valuemin": "0",
+    "aria-valuemax": String(total), "aria-valuenow": String(done),
+  }, fill);
+}
+
 export function progressBlock(job, opts = {}) {
   const u = units();
-  const pct = jobPercent(job);
-  const bar = el("div", { class: "bar-track", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pct) }, el("span"));
-  bar.firstChild.style.width = pct + "%";
+  const bar = progressBar(jobPercent(job));
   const what = job.phase === "release" ? t("job_release", { v: job.version || "" }).trim() : t("job_model");
   const step = t("job_" + (["download", "verify", "unpack"].includes(job.step) ? job.step : "prepare"));
   const parts = [`${what} — ${step.toLowerCase()}`];
@@ -343,8 +352,7 @@ function trialsTable(trials) {
 export function tuningProgress(tune, cancel) {
   const out = [], u = units();
   const n = Math.min(tune.done + 1, tune.total);
-  const bar = el("div", { class: "bar-track", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": String(tune.total), "aria-valuenow": String(tune.done) }, el("span"));
-  bar.firstChild.style.width = Math.round((tune.done / Math.max(tune.total, 1)) * 100) + "%";
+  const bar = progressBar(tune.done, tune.total);
   const what = t("step_" + (tune.step || "baseline")) + (tune.label ? ` — ${tune.label}` : "");
   out.push(el("div", "progress", el("div", "progress-title", el("strong", null, t("tune_running", { n, m: tune.total })), el("span", null, what)), bar,
     el("div", "progress-row", el("span", "progress-text", tune.eta != null ? t("tune_left", { t: duration(tune.eta, u) }) : ""),
