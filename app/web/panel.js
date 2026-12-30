@@ -1,12 +1,12 @@
 // capy-flash app — the panel: engine or connection, models, tuning, tools, settings. One modal window with its
 // sections on the left; details that few people need sit under "Advanced".
 import { $, el, icon, api, copyText, num, bytes, duration, tilde } from "/util.js";
-import { t, units, applyLanguage } from "/i18n.js";
+import { t, units, applyLanguage, languages } from "/i18n.js";
 import { S, isLocal, isMac, status, act, loadEngine, loadModels, loadState, watchEngine, chosenModel, modelName,
   jobPercent, errorText, checkText, changed, chatModels, busyNames } from "/state.js";
 
 const P = { section: "", setup: null, plan: null, long: false, update: null, log: null, note: {}, signature: "" };
-let hooks = { startSetup: () => {}, applyTheme: () => {}, afterBackendChange: async () => {}, quit: () => {} };
+let hooks = { startSetup: () => {}, applyTheme: () => {}, refreshChatLanguage: () => {}, afterBackendChange: async () => {}, quit: () => {} };
 export const setPanelHooks = (h) => { hooks = Object.assign(hooks, h); };
 
 const sections = () => (isLocal() ? ["engine", "models", "tuning", "tools", "settings"] : ["connection", "tools", "settings"]);
@@ -117,7 +117,7 @@ export function machineLines(facts) {
   }
   if (facts.cpu.model) rows.push(["CPU", `${facts.cpu.model} · ${t("cpu_cores", { n: facts.cpu.physical_cores })}` + (facts.cpu.simd ? ` · ${facts.cpu.simd === "avx512" ? "AVX-512" : "AVX2"}` : "")]);
   if (facts.ram_total_gib) rows.push(["RAM", t("ram_line", { total: facts.ram_total_gib, free: facts.ram_available_gib })]);
-  if (facts.disk_free_gb != null) rows.push(["Disk", t("disk_line", { free: num(facts.disk_free_gb) })]);
+  if (facts.disk_free_gb != null) rows.push([t("disk_label"), t("disk_line", { free: num(facts.disk_free_gb) })]);
   return el("dl", "facts", rows.map(([k, v]) => [el("dt", null, k), el("dd", null, v)]));
 }
 
@@ -347,7 +347,7 @@ function tuning() {
     out.push(el("div", "progress", el("div", "progress-title", el("strong", null, t("tune_running", { n, m: tune.total })), el("span", null, what)), bar,
       el("div", "progress-row", el("span", "progress-text", tune.eta != null ? t("tune_left", { t: duration(tune.eta, u) }) : ""),
         button(t("tune_cancel"), { small: true, k: "tune-cancel", onclick: run("tuning", () => act("/api/tune/cancel")) }))));
-    out.push(note(t("tune_time", { t: duration(tune.eta || 0, u) }).split(". ").slice(1).join(". ")));
+    out.push(note(t("tune_pause")));
     if (tune.trials.length) out.push(trialsTable(tune.trials));
     return out;
   }
@@ -382,7 +382,7 @@ function tuning() {
     return out;
   }
   out.push(el("div", "card tune-card",
-    el("p", "card-note", t("tune_time", { t: duration(plan.seconds, u) })),
+    el("p", "card-note", t("tune_time", { t: duration(plan.seconds, u) }) + " " + t("tune_pause")),
     el("ul", "steps", plan.steps.map((s) => el("li", null, t("step_" + s.id)))),
     longOption(plan, u),
     el("div", "card-actions", button(t("tune_start"), { primary: true, k: "tune", onclick: startTuning }), el("span", "muted small", t("tune_lossless")))));
@@ -512,8 +512,11 @@ function settings() {
   const s = S.settings;
   const save = async (change) => {
     S.settings = await api("POST", "/api/settings", change);
+    if (change.language) {
+      applyLanguage(S.settings.language);
+      hooks.refreshChatLanguage();
+    }
     hooks.applyTheme();
-    applyLanguage(S.settings.language);
     changed();
     render(true);
   };
@@ -521,18 +524,23 @@ function settings() {
   temp.addEventListener("change", () => { const v = temp.value.trim().replace(",", "."); save({ temperature: v === "" || isNaN(Number(v)) ? null : Number(v) }); });
   const max = el("input", { class: "short", inputmode: "numeric", value: s.max_tokens == null ? "" : String(s.max_tokens), "data-k": "max" });
   max.addEventListener("change", () => { const v = parseInt(max.value, 10); save({ max_tokens: v > 0 ? v : null }); });
-  const seg = (current, options, onpick, key) => el("div", { class: "seg", role: "group" }, options.map(([value, label]) =>
-    el("button", { type: "button", class: "seg-item", "aria-pressed": current === value ? "true" : "false", "data-k": key + value, onclick: () => onpick(value) }, label)));
+  const language = el("select", { "data-k": "language", onchange: (e) => save({ language: e.target.value }) },
+    el("option", { value: "auto" }, t("lang_auto")),
+    Array.from(languages, ([id, lang]) => el("option", { value: id, lang: id }, lang.name)));
+  language.value = languages.has(s.language) ? s.language : "auto";
+  const themes = el("div", { class: "seg", role: "group", "aria-label": t("theme") },
+    [["system", t("theme_system")], ["dark", t("dark")], ["light", t("light")]].map(([theme, label]) => el("button", {
+      type: "button", class: "seg-item", "aria-pressed": String(s.theme === theme),
+      "data-k": "theme-" + theme, onclick: () => save({ theme }),
+    }, label)));
   const mod = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl";
   const keys = [["Enter", "sc_send"], ["Shift + Enter", "sc_newline"], ["Esc", "sc_stop"], [`${mod} + Shift + O`, "sc_new"], ["/", "sc_focus"]];
   return [
     h3(t("generation")),
     el("div", "field-row", field(t("temperature"), temp, t("default_hint")), field(t("max_tokens"), max, t("default_hint"))),
     h3(t("appearance")),
-    el("div", "field-row", el("div", "field", el("span", "field-label", t("theme")),
-      seg(s.theme, [["system", t("theme_system")], ["dark", t("dark")], ["light", t("light")]], (v) => save({ theme: v }), "theme-")),
-    el("div", "field", el("span", "field-label", t("language")),
-      seg(s.language === "en" || s.language === "it" ? s.language : "auto", [["auto", t("lang_auto")], ["en", "English"], ["it", "Italiano"]], (v) => save({ language: v }), "lang-"))),
+    el("div", "field-row", el("div", "field", el("span", "field-label", t("theme")), themes),
+      field(t("language"), language)),
     h3(t("keyboard")),
     el("dl", "keys", keys.map(([k, label]) => [el("dt", null, el("kbd", null, k)), el("dd", null, t(label))])),
     h3(t("about")),

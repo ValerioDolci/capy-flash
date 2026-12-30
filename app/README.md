@@ -32,7 +32,7 @@ The app looks at the computer and proposes one thing:
 
 - **A server already answers** (capy-flash on :8080, vramble on :8099, vLLM, LM Studio, Ollama): it uses that server
   as it is, and never starts an engine next to it.
-- **Linux x86_64 with RTX 50-series GPUs of 16 GB and nothing answering**: *Install here* → pick a model (the one the
+- **Linux x86_64 with RTX 50-series GPUs of 16 GB and nothing answering**: *Install locally* → pick a model (the one the
   README's "Pick a model" table gives for your GPUs, RAM, CPU and disk is preselected; the others say why they do not
   fit) → download and verify → the engine starts → optionally *Tune now*.
 - **A Mac, or a machine without suitable GPUs**: the engine cannot run there (it needs Linux and NVIDIA `sm_120` GPUs

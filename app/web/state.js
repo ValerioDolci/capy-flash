@@ -116,13 +116,9 @@ export function errorText(error) {
   if (error.detail && error.detail.line) return checkText(error.detail.line);  // the machine check that failed, with its numbers
   const key = (["network", "disk", "checksum", "http", "layout", "insecure", "internal", "different_version", "outside",
     "foreign_release", "foreign_current"].includes(error.code) ? "err_" : "e_") + error.code;
-  const known = t(key);
-  if (known === key) return error.message || "";
-  const busy = error.code === "gpu_busy" && error.detail && error.detail.processes;
-  if (busy && busy.length) {  // name the program that holds the GPUs
-    return known.replace(/\.\s/, ` (${busyNames(busy)}). `);
-  }
-  return known;
+  const busy = error.code === "gpu_busy" && error.detail?.processes;
+  if (busy?.length) return t("conn_local_busy", { names: busyNames(busy) });
+  return has(key) ? t(key) : error.message || "";
 }
 
 /** Where the answers come from and in what state: for the status card, the empty chat and the composer. */

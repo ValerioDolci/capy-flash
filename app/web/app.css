@@ -218,6 +218,7 @@ select {
   border: 1px solid transparent; border-radius: 10px; font: 600 14.5px/1.3 var(--font-ui); color: var(--text); text-overflow: ellipsis;
   field-sizing: content;  /* as wide as the chosen model, not the longest one */
 }
+.field select { min-width: 150px; background-color: var(--bg); border-color: var(--line); font-size: 13px; }
 select:hover:not(:disabled) { background-color: var(--surface); border-color: var(--line); }
 select:disabled { color: var(--muted); cursor: default; }
 select.single { background-image: none; padding-right: 12px; pointer-events: none; }

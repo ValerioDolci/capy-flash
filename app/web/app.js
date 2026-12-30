@@ -3,7 +3,7 @@
 import { $, api } from "/util.js";
 import { t, applyLanguage } from "/i18n.js";
 import { S, onChange, changed, loadState, loadModels, loadEngine, scheduleEngine, isLocal, status } from "/state.js";
-import { initChat, renderLog, renderEmpty, renderModels, loadList, newChat, closeRail } from "/chat.js";
+import { initChat, refreshChatLanguage, renderLog, renderEmpty, renderModels, loadList, newChat, closeRail } from "/chat.js";
 import { initPanel, openPanel, closePanel, render as renderPanel, setPanelHooks } from "/panel.js";
 import { startSetup, renderSetup, setSetupHooks, setupOpen } from "/setup.js";
 
@@ -71,7 +71,7 @@ async function init() {
   $("thinking").checked = S.settings.thinking !== false;
   initChat();
   initPanel();
-  setPanelHooks({ startSetup, applyTheme, afterBackendChange, quit });
+  setPanelHooks({ startSetup, applyTheme, refreshChatLanguage, afterBackendChange, quit });
   setSetupHooks({ onFinish: async () => { await afterBackendChange(); await loadModels(); renderLog(); $("input").focus(); } });
   onChange(refresh);
   systemLight.addEventListener("change", applyTheme);

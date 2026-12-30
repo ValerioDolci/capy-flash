@@ -40,7 +40,8 @@ function speedStrip(m) {
     if (stats.tps != null) part(el("b", null, num(stats.tps, 1)), " " + t("tok_s"));
     if (stats.tokens != null) part(num(stats.tokens) + " " + t("tokens"));
     if (stats.stopped) part(t("stopped"));
-    if (stats.prompt_tps) wrap.title = `prefill ${num(stats.prompt_n || 0)} tokens · ${num(stats.prompt_tps)} tok/s` + (stats.cache_n ? ` · cache ${num(stats.cache_n)}` : "");
+    if (stats.prompt_tps) wrap.title = `${t("met_prefill_tps")} · ${num(stats.prompt_n || 0)} ${t("tokens")} · ${num(stats.prompt_tps)} ${t("tok_s")}` +
+      (stats.cache_n ? ` · ${t("cache_label")} ${num(stats.cache_n)}` : "");
   }
   if (m.model) wrap.append(el("span", "speed-part speed-model", m.model));
   return wrap;
@@ -106,7 +107,7 @@ export function renderEmpty() {
   bar.classList.toggle("indeterminate", st.progress === -1);
   if (st.progress != null && st.progress >= 0) $("empty-progress-fill").style.width = Math.round(st.progress * 100) + "%";
   const actions = $("empty-actions");
-  const want = (st.actions || []).join(",");
+  const want = [document.documentElement.lang, ...(st.actions || [])].join(",");
   if (actions.dataset.for !== st.kind + ":" + want) {  // rebuilt only when the state changes: buttons keep focus
     actions.dataset.for = st.kind + ":" + want;
     actions.textContent = "";
@@ -498,6 +499,19 @@ export function showSystem(open) {
 }
 
 export function closeRail() { $("rail").classList.remove("open"); $("rail-scrim").hidden = true; }
+
+export function refreshChatLanguage() {
+  renderList();
+  renderAttachments();
+  updateAttach();
+  // Streaming holds references to message nodes and rebuilds the log on completion.
+  if (!S.busy) {
+    const log = $("log");
+    const scroll = log.scrollTop;
+    renderLog();
+    log.scrollTop = scroll;
+  }
+}
 
 export function initChat() {
   S.conv = newConversation();
