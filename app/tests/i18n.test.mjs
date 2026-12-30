@@ -6,9 +6,11 @@ test("an explicit language overrides the browser", () => {
   for (const id of languages.keys()) assert.equal(resolveLanguage(id, "fr-FR"), id);
 });
 
-test("automatic selection respects regions and English fallback", () => {
+test("automatic selection respects regions, Chinese scripts and English fallback", () => {
   for (const [locale, expected] of [
     ["es-MX", "es"], ["es-ES", "es"], ["it-CH", "it"], ["fr-FR", "en"],
+    ["zh", "zh-Hans"], ["zh-CN", "zh-Hans"], ["zh-SG", "zh-Hans"], ["zh-Hans-TW", "zh-Hans"],
+    ["zh-Hant-CN", "en"], ["zh-TW", "en"], ["zh-HK", "en"],
   ]) assert.equal(resolveLanguage("auto", locale), expected, locale);
   assert.equal(resolveLanguage("unknown", "it-IT"), "it");
 });
