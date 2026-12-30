@@ -448,7 +448,8 @@ struct ElasticKvOptions {
 
 // Prefill switches that trade a small change in the numbers for speed (README «Optional speed
 // switches»); all off by default. Each is also set by its environment variable (the field, when
-// set, wins). Process-wide: the engine applies them when it plans, before its first launch.
+// set, wins). The q8_a8 and attn_pv_f16acc switches are process-wide: the engine applies them
+// when it plans, before its first launch. The tp 2 exchange payload is resolved per Qwen4 Program.
 struct LossyPrefillOptions {
     // Q8 dense projections of a prompt chunk on int8 tensor cores, activations in groups of 32 or
     // 128 values; 0 = NINFER_Q8_A8 if set, else off. ninfer-serve --q8-a8.
@@ -457,8 +458,10 @@ struct LossyPrefillOptions {
     // false = NINFER_ATTN_PV_F16ACC. ninfer-serve --attn-pv-f16acc.
     bool attn_pv_f16acc = false;
     // tp 2 prefill MoE exchange (and mixer output) with an int8 payload instead of FP16;
-    // false = NINFER_TP_AR_PAYLOAD. ninfer-serve --tp-ar-payload int8.
-    bool tp_ar_payload_int8 = false;
+    // unset = NINFER_TP_AR_PAYLOAD, false = explicit fp16, true = explicit int8. Resolved per
+    // Qwen4 Program; other families ignore it (explicit fp16 is a no-op there).
+    // ninfer-serve --tp-ar-payload.
+    std::optional<bool> tp_ar_payload_int8;
 };
 
 // Script groups the sampler can be kept from writing (EngineOptions::masked_scripts, serve

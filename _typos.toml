@@ -34,6 +34,7 @@ thi = "thi"        # truncated tag in a parser test
 thw = "thw"        # temporal, height, width of a Vision grid (image_grid_thw)
 # names
 Collet = "Collet"  # Yann Collet, author of xxHash
+Eill = "Eill"      # Itanium mangled long/long suffix of columns_ready
 
 [default.extend-identifiers]
 cudaMemcpy3DParms = "cudaMemcpy3DParms"  # CUDA API

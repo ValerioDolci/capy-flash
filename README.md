@@ -924,21 +924,26 @@ How the engine runs these models, every server flag, the RAM tiers, the chat tem
 [docs/serving/capy-flash.md](docs/serving/capy-flash.md). Environment variables and diagnostics:
 [docs/capy-flash/diagnostics.md](docs/capy-flash/diagnostics.md). All documentation: [docs/README.md](docs/README.md).
 
-### Optional speed switches (off by default)
+### Optional speed switches
 
-Three server options make prefill faster at the price of a small change in the numbers: two for Flash-Next,
-one for the 27B on long prompts. All three are **off by default**. Pass them to the server, e.g.
-`ninfer-serve ... --attn-pv-f16acc`; the environment variable in each row sets the same switch.
+Three server options affect prefill speed or precision: one for Flash-Next's dense Q8 projections, one for
+the 27B's attention on long prompts, and one for the Qwen4 TP2 prefill exchange (Qwen4-35B-A3B and
+Qwen3.8-Flash-Next, on both direct-P2P and pinned-host routes). `--q8-a8` and `--attn-pv-f16acc` are
+**off by default**; `--tp-ar-payload` defaults to `fp16`, with lossy `int8` opt-in. Pass them to the
+server, e.g. `ninfer-serve ... --attn-pv-f16acc`; the environment variable in each row sets the same
+switch.
 
 | Option (variable) | Applies to | What it changes | Prefill gain (2x RTX 5070 Ti, fresh prompts) | Loss, our measurements |
 |---|---|---|---|---|
-| `--tp-ar-payload int8` (`NINFER_TP_AR_PAYLOAD=int8`) | Flash-Next (no effect on the 27B) | the prefill exchange between the GPUs carries int8 codes with an FP16 scale per 32 rows instead of FP16 | +7-8 % | perplexity −0.22 % (NVFP4), −0.26 % (GSQ-RCO): within noise |
+| `--tp-ar-payload fp16\|int8` (`NINFER_TP_AR_PAYLOAD`) | Qwen4-35B-A3B and Qwen3.8-Flash-Next TP2 prefill MoE and applicable mixer output (direct P2P or pinned host; no effect on the 27B) | `int8` (opt-in) carries int8 codes with an FP16 scale per 32 rows instead of FP16, with FP16 fallback when rows are not a multiple of 32; explicit `fp16\|int8` overrides the variable and the choice resolves per Program at planning time; decode MoE stays FP32 | historical pinned-host Flash-Next only: +7-8 % | historical pinned-host Flash-Next only: perplexity −0.22 % (NVFP4), −0.26 % (GSQ-RCO): within noise |
 | `--q8-a8 128` or `32` (`NINFER_Q8_A8`) | Flash-Next | the dense Q8 projections of the prefill run with int8 activations on the int8 tensor cores | +7-8 % | perplexity +0.21 % (NVFP4), +0.004 % (GSQ-RCO): within noise |
 | `--attn-pv-f16acc` (`NINFER_ATTN_PV_F16ACC=1`) | the 27B (Flash-Next unchanged) | the INT8-KV prefill attention sums P x V of each 64-key tile in FP16 before adding it to the FP32 accumulator (GeForce Blackwell runs FP16 accumulation at twice the rate) | +6 % at 16k, +18 % at 64k, +25 % at 128k | perplexity +1.1 % on the full 64k corpus (p 0.29, all of it from one English domain); GSM8K (1,319) 0.9629 vs 0.9666 (p 0.23); MMLU-Pro (504) 0.8095 = 0.8095; long-context retrieval at 64k and 126k unchanged |
 
-The lossy switches change individual tokens, so they stay opt-in. On Flash-Next the loss is negligible in our tests;
-`--attn-pv-f16acc` moves the 27B's perplexity more, but its answers and long-context retrieval held. The two
-Flash-Next switches together on Flash-Next NVFP4, with the lossless kernel receive of the prefill exchange (on by default
+The lossy switches change individual tokens, so they stay opt-in. The `--tp-ar-payload` figures above are
+historical pinned-host Flash-Next measurements on the documented 2x RTX 5070 Ti workload, not current direct-P2P
+route, Qwen4 or INT8 claims; the `--q8-a8` figures are unchanged. `--attn-pv-f16acc` moves the 27B's perplexity more,
+but its answers and long-context retrieval held. The two Flash-Next switches together (historical pinned-host
+Flash-Next measurement on Flash-Next NVFP4, with the lossless kernel receive of the prefill exchange, on by default
 without P2P since v0.11.1): prefill +13.8 % at 30k and +14.3 % at 100k tokens over the v0.11.0 defaults, GPU clocks locked
 at 2.1 GHz; GSM8K (1,319 questions) 0.9788, against 0.9811
 for vLLM on a GB300 (McNemar p 0.38); MMLU-Pro (504 questions) 0.8472, against 0.8492 for the default under the same

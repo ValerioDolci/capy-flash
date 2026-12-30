@@ -16,10 +16,8 @@
 #include "ninfer/ops/silu_mul.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <variant>
 
 namespace ninfer::models::qwen3_5::execution {
@@ -117,14 +115,13 @@ void TextForward<Arena>::moe_combine(std::size_t layer, const RankTensors& x, Mo
     if constexpr (kExecute) {
         const std::int32_t T   = columns();
         const auto layer_index = static_cast<std::int32_t>(layer);
-        // At tp 2 a prompt chunk's MoE exchange takes the pipelined host exchange when one is
+        // At tp 2 a prompt chunk's MoE exchange takes the packed column exchange when one is
         // attached (a narrow payload, by column groups that overlap the routed experts of the
         // later columns). Decode rounds (prefill == false) never do.
-        const PrefillMoeExchange moe_exchange = prefill_moe_exchange();
         ops::HostExchange* pipe =
-            width_ == 2 && c(0).prefill ? tp_.events->host_exchange() : nullptr;
+            width_ == 2 && c(0).prefill ? tp_.events->prefill_exchange() : nullptr;
         if (pipe != nullptr &&
-            !pipe->begin_sum_f32(b.partial, staging, &y, moe_exchange.payload, *tp_.execution)) {
+            !pipe->begin_sum_f32(b.partial, staging, &y, pipe->payload(), *tp_.execution)) {
             pipe = nullptr;
         }
         const OpenExchangeSum open_sum{pipe};
@@ -164,13 +161,13 @@ void TextForward<Arena>::moe_combine(std::size_t layer, const RankTensors& x, Mo
             }
         });
         if (width_ == 2) {
+            if (Qwen4Taps* taps = exchange_taps()) {
+                taps->capture_exchange(layer_index, 1, b.partial[0], b.partial[1],
+                                       c(0).first_position, s(0), s(1));
+            }
             if (pipe != nullptr) {
                 pipe->finish_sum_f32();
             } else {
-                if (Qwen4Taps* taps = exchange_taps()) {
-                    taps->capture_exchange(layer_index, 1, b.partial[0], b.partial[1],
-                                           c(0).first_position, s(0), s(1));
-                }
                 ops::allreduce_sum_f32(b.partial, staging, &y, *tp_.execution, *tp_.events);
             }
             each([&](int r) { routed_experts(r, layer)->exchanged(layer_index, s(r)); });
@@ -178,19 +175,6 @@ void TextForward<Arena>::moe_combine(std::size_t layer, const RankTensors& x, Mo
     } else {
         (void)layer, (void)x, (void)b, (void)y, (void)staging;
     }
-}
-
-template <class Arena>
-auto TextForward<Arena>::prefill_moe_exchange() -> PrefillMoeExchange {
-    static const bool env_int8 = [] {
-        const char* payload = std::getenv("NINFER_TP_AR_PAYLOAD");
-        return payload != nullptr && std::string_view(payload) == "int8";
-    }();
-    PrefillMoeExchange v;
-    if (env_int8 || qwen4_prefill_moe_int8_forced()) {
-        v.payload = ops::HostExchange::Payload::INT8;
-    }
-    return v;
 }
 
 template <class Arena>

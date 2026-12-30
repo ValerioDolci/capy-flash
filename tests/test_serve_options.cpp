@@ -1,6 +1,7 @@
 #include "models/inkling2/chat_format.h"
 #include "models/mistral5/chat_format.h"
 #include "models/qwen3_5/chat_format.h"
+#include "models/qwen3_5/program/tp2/tp_ar_payload.h"
 #include "serve/generation_service.h"
 #include "serve/request_json.h"
 #include "serve/serve_options.h"
@@ -1027,29 +1028,103 @@ int main() {
     {
         failures +=
             check(defaults.lossy_prefill.q8_a8 == 0 && !defaults.lossy_prefill.attn_pv_f16acc &&
-                      !defaults.lossy_prefill.tp_ar_payload_int8,
+                      !defaults.lossy_prefill.tp_ar_payload_int8.has_value(),
                   "a lossy prefill switch is on by default");
         const auto l = parse({"ninfer-serve", "model.ninfer", "--q8-a8", "128", "--attn-pv-f16acc",
                               "--tp-ar-payload", "int8"});
         failures += check(l.lossy_prefill.q8_a8 == 128 && l.lossy_prefill.attn_pv_f16acc &&
-                              l.lossy_prefill.tp_ar_payload_int8,
+                              l.lossy_prefill.tp_ar_payload_int8.has_value() &&
+                              *l.lossy_prefill.tp_ar_payload_int8,
                           "the lossy prefill switches did not reach serving options");
+        const auto fp16 = parse({"ninfer-serve", "model.ninfer", "--tp-ar-payload", "fp16"});
         failures += check(
             parse({"ninfer-serve", "model.ninfer", "--q8-a8", "32"}).lossy_prefill.q8_a8 == 32 &&
-                !parse({"ninfer-serve", "model.ninfer", "--tp-ar-payload", "fp16"})
-                     .lossy_prefill.tp_ar_payload_int8,
+                fp16.lossy_prefill.tp_ar_payload_int8.has_value() &&
+                !*fp16.lossy_prefill.tp_ar_payload_int8,
             "--q8-a8 32 / --tp-ar-payload fp16 misread");
+        // The option reaches the Engine options with its tri-state preserved.
+        {
+            const auto default_sent = to_engine_options(defaults).lossy_prefill.tp_ar_payload_int8;
+            const auto fp16_sent    = to_engine_options(fp16).lossy_prefill.tp_ar_payload_int8;
+            const auto int8_sent    = to_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                                               "--tp-ar-payload", "int8"}))
+                                       .lossy_prefill.tp_ar_payload_int8;
+            failures += check(!default_sent.has_value() && fp16_sent.has_value() && !*fp16_sent &&
+                                  int8_sent.has_value() && *int8_sent,
+                              "to_engine_options lost the tp-ar-payload tri-state");
+        }
+        // An explicit fp16 wins over the environment without consulting it.
+        ::setenv("NINFER_TP_AR_PAYLOAD", "int8", 1);
+        const auto explicit_fp16_with_env =
+            parse({"ninfer-serve", "model.ninfer", "--tp-ar-payload", "fp16"});
+        failures += check(explicit_fp16_with_env.lossy_prefill.tp_ar_payload_int8.has_value() &&
+                              !*explicit_fp16_with_env.lossy_prefill.tp_ar_payload_int8,
+                          "--tp-ar-payload fp16 did not beat NINFER_TP_AR_PAYLOAD=int8");
+        ::unsetenv("NINFER_TP_AR_PAYLOAD");
+        // Strict resolver: explicit choices skip the reader; unset consults it exactly once.
+        {
+            using ninfer::models::qwen3_5::detail::resolve_tp_ar_payload;
+            const auto fp16_sent = to_engine_options(fp16).lossy_prefill.tp_ar_payload_int8;
+            const auto int8_sent = to_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                                            "--tp-ar-payload", "int8"}))
+                                       .lossy_prefill.tp_ar_payload_int8;
+            int reads              = 0;
+            const auto int8_reader = [&reads] {
+                ++reads;
+                return static_cast<const char*>("int8");
+            };
+            failures += check(!resolve_tp_ar_payload(true, fp16_sent, int8_reader) && reads == 0,
+                              "explicit fp16 consulted NINFER_TP_AR_PAYLOAD");
+            failures += check(resolve_tp_ar_payload(true, int8_sent, int8_reader) && reads == 0,
+                              "explicit int8 consulted NINFER_TP_AR_PAYLOAD");
+            failures += check(!resolve_tp_ar_payload(true, std::nullopt,
+                                                     [&] {
+                                                         ++reads;
+                                                         return static_cast<const char*>(nullptr);
+                                                     }) &&
+                                  reads == 1,
+                              "absent NINFER_TP_AR_PAYLOAD did not resolve FP16 with one read");
+            reads = 0;
+            failures += check(resolve_tp_ar_payload(true, std::nullopt, int8_reader) && reads == 1,
+                              "NINFER_TP_AR_PAYLOAD=int8 did not resolve INT8 with one read");
+            bool exact_error = false;
+            reads            = 0;
+            try {
+                (void)resolve_tp_ar_payload(true, std::nullopt, [&] {
+                    ++reads;
+                    return "";
+                });
+            } catch (const std::invalid_argument& error) {
+                exact_error =
+                    std::string(error.what()) == "NINFER_TP_AR_PAYLOAD must be fp16 or int8";
+            }
+            failures += check(exact_error && reads == 1,
+                              "a consulted empty NINFER_TP_AR_PAYLOAD was not rejected");
+            reads = 0;
+            failures +=
+                check(!resolve_tp_ar_payload(false, std::nullopt, int8_reader) && reads == 0,
+                      "a non-Qwen4 payload resolution consulted NINFER_TP_AR_PAYLOAD");
+        }
         int rejected = 0;
         for (const auto& bad :
              {std::vector<std::string>{"--q8-a8", "1"}, std::vector<std::string>{"--q8-a8", "0"},
-              std::vector<std::string>{"--tp-ar-payload", "bf16"}}) {
+              std::vector<std::string>{"--tp-ar-payload", "bf16"},
+              std::vector<std::string>{"--tp-ar-payload", "FP16"},
+              std::vector<std::string>{"--tp-ar-payload"}}) {
             std::vector<std::string> args{"ninfer-serve", "model.ninfer"};
             args.insert(args.end(), bad.begin(), bad.end());
             try {
                 (void)parse(args);
             } catch (const std::invalid_argument&) { ++rejected; }
         }
-        failures += check(rejected == 3, "an invalid lossy prefill switch was accepted");
+        failures += check(rejected == 5, "an invalid lossy prefill switch was accepted");
+        bool message_kept = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--tp-ar-payload", "bf16"});
+        } catch (const std::invalid_argument& error) {
+            message_kept = std::string(error.what()) == "--tp-ar-payload must be fp16 or int8";
+        }
+        failures += check(message_kept, "--tp-ar-payload invalid value changed its error message");
         const std::string help = serve_usage_text("ninfer-serve");
         failures += check(help.find("--q8-a8") != std::string::npos &&
                               help.find("--attn-pv-f16acc") != std::string::npos &&

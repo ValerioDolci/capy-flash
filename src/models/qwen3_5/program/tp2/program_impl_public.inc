@@ -78,13 +78,16 @@ std::optional<CudaCompletionEvent> peer_transfer_order_;
 // attached to peer_events. Declared before peer_events, which points to it, and before the
 // graph families, whose kernels address its slab: both are destroyed first.
 std::optional<ops::PeerMailbox> peer_mailbox;
-// The eager all-reduces' pinned-host transport (prefill chunks), attached to peer_events
-// without P2P or with elastic KV (NINFER_TP_HOST_EXCHANGE=1 forces it on). Declared before
-// peer_events, which points to it.
+// The packed prefill exchange, attached to peer_events. On the Pinned route it serves ordinary
+// eager all-reduces plus packed prefill (without P2P, with elastic KV, or NINFER_TP_HOST_EXCHANGE=1).
+// On the DirectColumns route (Qwen4 with Engine-effective peer access and no pinned route) it
+// serves only packed prefill and holds no pinned payload buffers. Declared before peer_events,
+// which points to it.
 std::optional<ops::HostExchange> host_exchange;
-// The split-phase sums' direct-copy lanes, attached to peer_events with peer
-// access and no HostExchange (NINFER_TP_PEER_OVERLAP=force: also without P2P). Declared
-// before peer_events, which points to it.
+// The split-phase sums' direct-copy lanes, attached to peer_events with peer access and no Pinned
+// HostExchange (NINFER_TP_PEER_OVERLAP=force: also without P2P); PeerLanes may coexist with a
+// DirectColumns HostExchange, which serves only packed prefill. Declared before peer_events, which
+// points to it.
 std::optional<ops::PeerLanes> peer_lanes;
 std::optional<ops::PeerEvents> peer_events;
 // The side streams of the tp 2 GDN gating overlap. Declared before the graph families,

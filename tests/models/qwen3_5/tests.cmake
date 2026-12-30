@@ -157,18 +157,61 @@ set_tests_properties(
 
 # Qwen4Exp at tp 2: a prompt chunk that fails inside its MoE host exchange leaves the exchange free,
 # and the next scoring reproduces the scores before it. Link-time wrappers around
-# ops::moe_accumulate_shared and HostExchange::{begin,finish,abandon}_sum_f32 inject the failure, no
-# production hooks. Skips (77) without NINFER_TEST_QWEN4_ARTIFACT or without two devices.
+# ops::moe_accumulate_shared and HostExchange::{begin,finish,abandon}_sum_f32 (and the
+# columns_ready/combine_columns trace) inject the failure, no production hooks. Skips (77) without
+# NINFER_TEST_QWEN4_ARTIFACT or without two devices.
 ninfer_add_test(ninfer_qwen4_tp2_moe_abandon_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_qwen4_tp2_moe_abandon.cpp"
   LIBRARIES ninfer_engine ninfer_core CUDA::cudart
   WRAP _ZN6ninfer3ops21moe_accumulate_sharedERKNS_6TensorES3_RS1_P11CUstream_st
        _ZN6ninfer3ops12HostExchange13begin_sum_f32ERKSt5arrayINS_6TensorELm2EES6_PS5_NS1_7PayloadERKNS_16ExecutionContextE
        _ZN6ninfer3ops12HostExchange14finish_sum_f32Ev
-       _ZN6ninfer3ops12HostExchange15abandon_sum_f32Ev)
+       _ZN6ninfer3ops12HostExchange15abandon_sum_f32Ev
+       _ZN6ninfer3ops12HostExchange13columns_readyEill
+       _ZN6ninfer3ops12HostExchange15combine_columnsEl)
+
+# Engine-level route, payload and diagnostic witnesses on the same executable and four-layer fn4
+# fixture. Direct-route cases skip (77) without effective peer access; all skip (77) without
+# NINFER_TEST_QWEN4_ARTIFACT or without two devices.
+add_test(NAME ninfer_qwen4_tp2_payload_isolation_test
+  COMMAND ninfer_qwen4_tp2_moe_abandon_test --payload-isolation)
+add_test(NAME ninfer_qwen4_tp2_moe_abandon_direct_fp16_test
+  COMMAND ninfer_qwen4_tp2_moe_abandon_test --direct-fp16)
+add_test(NAME ninfer_qwen4_tp2_moe_abandon_direct_int8_test
+  COMMAND ninfer_qwen4_tp2_moe_abandon_test --direct-int8)
+add_test(NAME ninfer_qwen4_tp2_sliced_mixer_pinned_fp16_test
+  COMMAND ninfer_qwen4_tp2_moe_abandon_test --sliced-mixer pinned fp16)
+add_test(NAME ninfer_qwen4_tp2_sliced_mixer_pinned_int8_test
+  COMMAND ninfer_qwen4_tp2_moe_abandon_test --sliced-mixer pinned int8)
+add_test(NAME ninfer_qwen4_tp2_sliced_mixer_direct_fp16_test
+  COMMAND ninfer_qwen4_tp2_moe_abandon_test --sliced-mixer direct fp16)
+add_test(NAME ninfer_qwen4_tp2_sliced_mixer_direct_int8_test
+  COMMAND ninfer_qwen4_tp2_moe_abandon_test --sliced-mixer direct int8)
+
+# Per-route/payload XDUMP witnesses on the same executable and four-layer fn4 fixture: eager prefill
+# writes the isolated TFDUMP/XDUMP partials while the packed exchange still finishes.
+add_test(NAME ninfer_qwen4_tp2_xdump_witness_direct_fp16_test
+  COMMAND ninfer_qwen4_tp2_moe_abandon_test --xdump-witness direct fp16)
+add_test(NAME ninfer_qwen4_tp2_xdump_witness_direct_int8_test
+  COMMAND ninfer_qwen4_tp2_moe_abandon_test --xdump-witness direct int8)
+add_test(NAME ninfer_qwen4_tp2_xdump_witness_pinned_fp16_test
+  COMMAND ninfer_qwen4_tp2_moe_abandon_test --xdump-witness pinned fp16)
+add_test(NAME ninfer_qwen4_tp2_xdump_witness_pinned_int8_test
+  COMMAND ninfer_qwen4_tp2_moe_abandon_test --xdump-witness pinned int8)
 
 set_tests_properties(
   ninfer_qwen4_tp2_moe_abandon_test
+  ninfer_qwen4_tp2_payload_isolation_test
+  ninfer_qwen4_tp2_moe_abandon_direct_fp16_test
+  ninfer_qwen4_tp2_moe_abandon_direct_int8_test
+  ninfer_qwen4_tp2_sliced_mixer_pinned_fp16_test
+  ninfer_qwen4_tp2_sliced_mixer_pinned_int8_test
+  ninfer_qwen4_tp2_sliced_mixer_direct_fp16_test
+  ninfer_qwen4_tp2_sliced_mixer_direct_int8_test
+  ninfer_qwen4_tp2_xdump_witness_direct_fp16_test
+  ninfer_qwen4_tp2_xdump_witness_direct_int8_test
+  ninfer_qwen4_tp2_xdump_witness_pinned_fp16_test
+  ninfer_qwen4_tp2_xdump_witness_pinned_int8_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
 # A request whose Main KV pages are taken between its admission and its reservation (an
@@ -212,6 +255,17 @@ set_tests_properties(
 
 if(NINFER_TEST_QWEN4_ARTIFACT)
   set_tests_properties(ninfer_qwen4_tp2_engine_test ninfer_qwen4_tp2_moe_abandon_test
+    ninfer_qwen4_tp2_payload_isolation_test
+    ninfer_qwen4_tp2_moe_abandon_direct_fp16_test
+    ninfer_qwen4_tp2_moe_abandon_direct_int8_test
+    ninfer_qwen4_tp2_sliced_mixer_pinned_fp16_test
+    ninfer_qwen4_tp2_sliced_mixer_pinned_int8_test
+    ninfer_qwen4_tp2_sliced_mixer_direct_fp16_test
+    ninfer_qwen4_tp2_sliced_mixer_direct_int8_test
+    ninfer_qwen4_tp2_xdump_witness_direct_fp16_test
+    ninfer_qwen4_tp2_xdump_witness_direct_int8_test
+    ninfer_qwen4_tp2_xdump_witness_pinned_fp16_test
+    ninfer_qwen4_tp2_xdump_witness_pinned_int8_test
     ninfer_qwen4_mtp_engine_test ninfer_qwen_concurrency_ceiling_test
     ninfer_qwen3_5_kv_pool_full_test PROPERTIES
     ENVIRONMENT "NINFER_TEST_QWEN4_ARTIFACT=${NINFER_TEST_QWEN4_ARTIFACT}")

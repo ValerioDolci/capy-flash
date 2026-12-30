@@ -94,11 +94,10 @@ void TextForward<Arena>::output_projection(const RankTensors& x,
             // call). The teacher-forcing taps read whole partials and keep the one call.
             ops::HostExchange* sliced =
                 c(0).prefill && T > kPrefillOutputSliceColumns && exchange_taps() == nullptr
-                    ? tp_.events->host_exchange()
+                    ? tp_.events->prefill_exchange()
                     : nullptr;
             if (sliced != nullptr &&
-                sliced->begin_sum_f32(part, stage, &y, prefill_moe_exchange().payload,
-                                      *tp_.execution)) {
+                sliced->begin_sum_f32(part, stage, &y, sliced->payload(), *tp_.execution)) {
                 const OpenExchangeSum open_sum{sliced};
                 each([&](int r) {
                     for (std::int32_t first = 0, n = 0; first < T; first += n) {
@@ -132,14 +131,9 @@ void TextForward<Arena>::output_projection(const RankTensors& x,
                 taps->capture_exchange(layer, site, part[0], part[1], c(0).first_position, s(0),
                                        s(1));
             }
-            ops::HostExchange* pipe = c(0).prefill ? tp_.events->host_exchange() : nullptr;
+            ops::HostExchange* pipe = c(0).prefill ? tp_.events->prefill_exchange() : nullptr;
             if (pipe != nullptr &&
-                pipe->begin_sum_f32(
-                    part, stage, &y,
-                    prefill_moe_exchange().payload == ops::HostExchange::Payload::INT8
-                        ? ops::HostExchange::Payload::INT8 // same payload as the MoE exchange
-                        : ops::HostExchange::Payload::FP16,
-                    *tp_.execution)) {
+                pipe->begin_sum_f32(part, stage, &y, pipe->payload(), *tp_.execution)) {
                 const OpenExchangeSum open_sum{pipe};
                 pipe->columns_ready(0, 0, T);
                 pipe->columns_ready(1, 0, T);

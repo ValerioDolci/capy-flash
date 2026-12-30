@@ -566,11 +566,25 @@ Program-owned inputs and taps in `execution/forward_runtime.h`), entry points in
   then reads the output projection's weights into L2 (`TextForward::preload`), DRAM the recurrence
   leaves idle. Behind the routed experts the side stream prefetches the next layer's HC mixer and
   mixer input (`TextForward::prefetch_next_layer`), ahead of the exchange that would otherwise carry
-  that hint. Two exchanges per block:
-  the mixer output (row-parallel projection, BF16 all-reduce) and the MoE (`allreduce_sum_f32`,
-  rounded to BF16 once). The output head is split by vocabulary and gathered to rank 0, which
-  samples. Rank 1's PLE rows come from rank 0's host gather (uploaded to both), its PLE
-  convolution states from its StateImage mirror. The mailbox slot carries `hidden x (K+1)` FP32.
+  that hint. Two exchanges per block. For a Q8/MXFP8 mixer output projection
+  (`Q8_G32_FP16`/`MXFP8_E4M3FN_G32_UE8M0`) and the MoE, each rank's FP32 partial input is exchanged;
+  in prompt chunks (`c(0).prefill`) both use the packed TP2 prefill `HostExchange` (pinned host, or
+  `DirectColumns` on effective peer access with no pinned payload buffers), with the same FP16/INT8
+  codecs, 2048-column MoE grouping (`ops::kMoeGroupedChunkColumns`) and mixer slicing
+  (`kPrefillOutputSliceColumns` = 2048 via `prefill_output_slice`, `MixerTail` early
+  `combine_columns` for FP16 only; INT8 combines once at finish), and one BF16 output rounding
+  after the sum. The payload is resolved per Program from `--tp-ar-payload` /
+  `NINFER_TP_AR_PAYLOAD` ([Two GPUs](../serving/options.md#two-gpus),
+  [TP2 exchange variables](../capy-flash/diagnostics.md#4-numerical-paths-of-the-tp2-exchanges)),
+  and changing the transport does not change the selected precision. A BF16 mixer keeps its BF16
+  all-reduce path instead of the packed FP32 partial exchange. Ordinary decode (`prefill` false)
+  never uses the packed exchange: the MoE and applicable Q8/MXFP8 mixer use the FP32
+  `allreduce_sum_f32` path (one BF16 rounding), and the captured mailbox slot carries the FP32
+  `hidden x (K+1)` payload. Everything a rank contributes to the MoE partial is accumulated in
+  FP32 before the exchange; the shared expert's BF16 output is the one BF16-rounded term. The
+  output head is split by vocabulary and gathered to rank 0, which samples. Rank 1's PLE rows come
+  from rank 0's host gather (uploaded to both), its PLE convolution states from its StateImage
+  mirror.
   MTP at tp 2 runs the verification,
   the MTP layer (stem replicated, its QSA heads and expert partition per rank, shared expert on
   rank 0) and the proposal (replicated MTP output mixer, vocabulary-split head) over both ranks;
