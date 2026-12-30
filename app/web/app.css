@@ -1,9 +1,8 @@
-/* capy-flash app — a warm, quiet room with one instrument in it: the speed of your own machine.
-   System fonts only (the app works offline): Optima-like for titles, Avenir-like for text, a mono for numbers. */
+/* Offline system fonts, with a mono face for measurements. */
 
 :root {
-  --font-ui: "Avenir Next", Avenir, Seravek, "Segoe UI Variable Text", Ubuntu, Cantarell, "Noto Sans", sans-serif;
-  --font-display: Optima, Candara, "URW Classico", "Linux Biolinum O", "Noto Sans Display", var(--font-ui);
+  --font-ui: -apple-system, BlinkMacSystemFont, Seravek, "Segoe UI Variable Text", Ubuntu, Cantarell, "Noto Sans", sans-serif;
+  --font-display: var(--font-ui);
   --font-mono: "SF Mono", Menlo, "JetBrains Mono", "DejaVu Sans Mono", "Ubuntu Mono", monospace;
   --radius: 12px;
   --radius-small: 9px;
@@ -12,19 +11,20 @@
   --ease: cubic-bezier(.2, .7, .2, 1);
 }
 
-[data-theme="dark"] {
+[data-theme="dark"], [data-theme="lake"] {
+  --sky: #101314;
   color-scheme: dark;
-  --bg: #15120e;
-  --rail-bg: #1a1611;
-  --surface: #201b15;
-  --surface-2: #29231b;
-  --line: #3a3025;
-  --line-soft: #2b241c;
-  --text: #f1e8da;
-  --text-2: #cfc1ae;
-  --muted: #a19280;
-  --accent: #e3a73c;
-  --accent-strong: #f0bb5a;
+  --bg: #191b1d;
+  --rail-bg: #131517;
+  --surface: #222527;
+  --surface-2: #2b2e31;
+  --line: #42474a;
+  --line-soft: #343739;
+  --text: #f4efe6;
+  --text-2: #cccfce;
+  --muted: #aaaead;
+  --accent: #ffc45a;
+  --accent-strong: #ffd278;
   --accent-ink: #1c1509;
   --accent-soft: rgba(227, 167, 60, .13);
   --speed: #5fd3c4;
@@ -32,24 +32,44 @@
   --ok: #8fcf6a;
   --danger: #ee7b62;
   --danger-soft: rgba(238, 123, 98, .11);
-  --code-bg: #100d0a;
+  --code-bg: #111315;
   --veil: rgba(8, 6, 4, .62);
   --shadow: 0 24px 70px rgba(0, 0, 0, .5);
   --glow: rgba(227, 167, 60, .07);
 }
 
+[data-theme="lake"] {
+  --sky: #0c2028;
+  --bg: #10232b;
+  --rail-bg: #0b1c23;
+  --surface: #18313a;
+  --surface-2: #24424a;
+  --line: #41636c;
+  --line-soft: #305059;
+  --text: #eef6f3;
+  --text-2: #cfdddd;
+  --muted: #aac2c6;
+  --accent: #84dcd6;
+  --accent-strong: #adf5ed;
+  --accent-ink: #082326;
+  --accent-soft: #84dcd61a;
+  --glow: #27c9cf08;
+  --code-bg: #091a20;
+}
+
 [data-theme="light"] {
+  --sky: #fcf9f1;
   color-scheme: light;
-  --bg: #f7f2e8;
-  --rail-bg: #f0e9dc;
-  --surface: #fffbf4;
-  --surface-2: #f1e9db;
+  --bg: #faf8f3;
+  --rail-bg: #efede6;
+  --surface: #fffefa;
+  --surface-2: #e6e2d9;
   --line: #d6c8b1;
   --line-soft: #e6dbc9;
   --text: #2a2119;
   --text-2: #4f4337;
   --muted: #75665a;
-  --accent: #a6670a;
+  --accent: #945408;
   --accent-strong: #8a5200;
   --accent-ink: #fffaf0;
   --accent-soft: rgba(166, 103, 10, .11);
@@ -142,7 +162,7 @@ input.short:not([type="checkbox"]):not([type="radio"]) { width: 132px; font-fami
 .muted { color: var(--muted); }
 .small { font-size: 12.5px; }
 
-.seg { display: inline-flex; padding: 3px; gap: 2px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
+.seg { display: inline-flex; flex-wrap: wrap; padding: 3px; gap: 2px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
 .seg-item { border: 0; background: transparent; padding: 6px 12px; border-radius: 7px; font: 600 12.5px/1.2 var(--font-ui); color: var(--text-2); cursor: pointer; }
 .seg-item:hover { color: var(--text); }
 .seg-item[aria-pressed="true"] { background: var(--surface-2); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
@@ -168,7 +188,7 @@ input.short:not([type="checkbox"]):not([type="radio"]) { width: 132px; font-fami
 
 .brand { display: flex; align-items: center; gap: 10px; padding: 0 6px 12px; }
 .brand-mark { border-radius: 8px; }
-.brand-name { font: 600 18px/1 var(--font-display); letter-spacing: .02em; }
+.brand-name, .setup-brand { font: 700 22px/1 "DIN Alternate", Bahnschrift, var(--font-ui); letter-spacing: -.025em; }
 
 .row-btn {
   display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border: 1px solid var(--line);
@@ -213,8 +233,8 @@ input.short:not([type="checkbox"]):not([type="radio"]) { width: 132px; font-fami
 .bar-space { flex: 1; }
 .only-narrow { display: none; }
 select {
-  appearance: none; -webkit-appearance: none; max-width: min(360px, 60vw); padding: 7px 32px 7px 12px; cursor: pointer;
-  background: transparent url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6'><path d='M1 1l4 4 4-4' fill='none' stroke='%23a19280' stroke-width='1.6' stroke-linecap='round'/></svg>") no-repeat right 12px center;
+  appearance: none; -webkit-appearance: none; max-width: min(360px, 60vw); padding: 7px 36px 7px 12px; cursor: pointer;
+  background: transparent url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6'><path d='M1 1l4 4 4-4' fill='none' stroke='%23a19280' stroke-width='1.6' stroke-linecap='round'/></svg>") no-repeat right 14px center;
   border: 1px solid transparent; border-radius: 10px; font: 600 14.5px/1.3 var(--font-ui); color: var(--text); text-overflow: ellipsis;
   field-sizing: content;  /* as wide as the chosen model, not the longest one */
 }
@@ -244,8 +264,7 @@ select.single { background-image: none; padding-right: 12px; pointer-events: non
 .msg-user { display: flex; justify-content: flex-end; animation: rise .3s var(--ease) both; }
 .bubble { background: var(--surface-2); border: 1px solid var(--line-soft); border-radius: 16px 16px 5px 16px; padding: 10px 15px; max-width: 80%; white-space: pre-wrap; overflow-wrap: anywhere; }
 .bubble img { display: block; max-width: 240px; max-height: 200px; border-radius: 9px; margin-bottom: 8px; }
-.msg-assistant { border-left: 2px solid var(--accent); padding: 1px 0 1px 18px; }
-.msg-assistant.error { border-left-color: var(--danger); }
+.msg-assistant { padding: 1px 0; }
 .resend { max-width: var(--column); margin: -8px auto 24px; display: flex; justify-content: flex-end; }
 
 .think { margin: 0 0 10px; }
@@ -336,7 +355,7 @@ dialog.panel::backdrop { background: var(--veil); }
 .panel-nav { display: flex; flex-direction: column; gap: 2px; padding: 18px 10px; background: var(--rail-bg); border-right: 1px solid var(--line-soft); }
 .nav-item { padding: 9px 12px; border: 0; border-radius: 9px; background: none; text-align: left; font: 600 13.5px/1.2 var(--font-ui); color: var(--text-2); cursor: pointer; }
 .nav-item:hover { background: var(--surface); color: var(--text); }
-.nav-item[aria-current="page"] { background: var(--surface-2); color: var(--text); box-shadow: inset 2px 0 0 var(--accent); }
+.nav-item[aria-current="page"] { background: var(--surface-2); color: var(--text); font-weight: 700; }
 .nav-sep { height: 1px; background: var(--line-soft); margin: 8px 6px; }
 .panel-main { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .panel-head { display: flex; align-items: center; justify-content: space-between; padding: 18px 16px 6px 28px; }
@@ -462,6 +481,7 @@ button.chip:hover { border-color: var(--accent); color: var(--text); }
 .setup { position: fixed; inset: 0; overflow-y: auto; padding: clamp(28px, 9vh, 96px) 24px 48px; }
 .setup-card { max-width: 600px; margin: 0 auto; display: flex; flex-direction: column; gap: 30px; }
 .setup-brand { display: flex; align-items: center; gap: 10px; font: 600 18px/1 var(--font-display); letter-spacing: .02em; color: var(--text-2); }
+#setup-theme { margin-left: auto; width: auto; font: 500 14px var(--font-ui); color: var(--text-2); cursor: pointer; }
 .setup-brand img { border-radius: 9px; }
 .setup-body { display: flex; flex-direction: column; gap: 16px; animation: rise .3s var(--ease) both; }
 .setup-body h1 { font: 500 34px/1.15 var(--font-display); letter-spacing: .005em; margin-bottom: 2px; }
@@ -515,7 +535,6 @@ button.chip:hover { border-color: var(--accent); color: var(--text); }
   dialog.panel[open] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .panel-nav { flex-direction: row; overflow-x: auto; padding: 10px 12px; border-right: 0; border-bottom: 1px solid var(--line-soft); }
   .nav-item { white-space: nowrap; }
-  .nav-item[aria-current="page"] { box-shadow: inset 0 -2px 0 var(--accent); }
   .nav-sep { width: 1px; height: auto; margin: 4px 6px; }
   .panel-head { padding-left: 18px; }
   .panel-body { padding: 10px 18px 26px; }

@@ -1,5 +1,6 @@
 // capy-flash app — the panel: engine or connection, models, tuning, tools, settings. One modal window with its
 // sections on the left; details that few people need sit under "Advanced".
+import { themeOptions } from "/themes.js";
 import { $, el, icon, api, copyText, num, bytes, duration, tilde } from "/util.js";
 import { t, units, applyLanguage, has, languages } from "/i18n.js";
 import { S, isLocal, isMac, status, act, loadEngine, loadModels, loadState, watchEngine, chosenModel, modelName,
@@ -536,7 +537,7 @@ function settings() {
     Array.from(languages, ([id, lang]) => el("option", { value: id, lang: id }, lang.name)));
   language.value = languages.has(s.language) ? s.language : "auto";
   const themes = el("div", { class: "seg", role: "group", "aria-label": t("theme") },
-    [["system", t("theme_system")], ["dark", t("dark")], ["light", t("light")]].map(([theme, label]) => el("button", {
+    themeOptions().map(([theme, label]) => el("button", {
       type: "button", class: "seg-item", "aria-pressed": String(s.theme === theme),
       "data-k": "theme-" + theme, onclick: () => save({ theme }),
     }, label)));

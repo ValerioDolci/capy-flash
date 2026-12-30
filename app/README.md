@@ -85,7 +85,8 @@ Everything can be changed later from the status card at the bottom left.
 The app follows the browser language for English and Italian.
 Other languages default to English. Choose a language in
 *Settings → Appearance* to override the browser, or select *Automatic* to follow it again.
-Choose a dark, light or system theme under *Settings*.
+Choose Graphite, Latte, Lake or System during setup or under *Settings → Appearance*. System follows
+the computer’s light or dark preference. The app remembers your choice.
 
 ## Where things are
 
@@ -122,7 +123,7 @@ capy_app/      Python standard library only
   engine.py      starts, watches and stops the engine
   tuning.py      the benchmark and the tuning run
   store.py, opencode.py, security.py, paths.py
-web/           ES modules, no build step: util, i18n, md, state, chat, panel, setup, app
+web/           ES modules, no build step: util, i18n, md, state, chat, panel, setup, themes, app
 ```
 
 The engine goes `stopped → starting` (until `/health` answers) `→ running → stopping → stopped`. An exit with status

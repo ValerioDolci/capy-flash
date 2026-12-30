@@ -323,6 +323,7 @@ export default {
   "theme_system": "System",
   "dark": "Graphite",
   "light": "Latte",
+  "lake": "Lake",
   "language": "Language",
   "lang_auto": "Automatic",
   "keyboard": "Keyboard",
