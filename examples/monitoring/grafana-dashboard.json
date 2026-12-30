@@ -1,0 +1,1471 @@
+{
+  "uid": "capy-flash",
+  "title": "capy-flash · Inference monitor",
+  "description": "Live serving metrics for one capy-flash instance.",
+  "schemaVersion": 39,
+  "version": 1,
+  "tags": [
+    "capy-flash",
+    "inference"
+  ],
+  "timezone": "browser",
+  "refresh": "10s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "5s",
+      "10s",
+      "30s",
+      "1m",
+      "5m"
+    ]
+  },
+  "graphTooltip": 1,
+  "templating": {
+    "list": [
+      {
+        "type": "datasource",
+        "name": "source",
+        "label": "Source",
+        "query": "prometheus",
+        "current": {},
+        "options": [],
+        "refresh": 1
+      },
+      {
+        "type": "query",
+        "name": "job",
+        "label": "Job",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${source}"
+        },
+        "query": "label_values(capy_flash_engine_loaded, job)",
+        "refresh": 1,
+        "sort": 1,
+        "options": [],
+        "current": {}
+      },
+      {
+        "type": "query",
+        "name": "instance",
+        "label": "Instance",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${source}"
+        },
+        "query": "label_values(capy_flash_engine_loaded{job=\"$job\"}, instance)",
+        "refresh": 1,
+        "sort": 1,
+        "options": [],
+        "current": {}
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 6
+      },
+      "type": "text",
+      "title": "",
+      "transparent": true,
+      "options": {
+        "mode": "html",
+        "content": "<div style=\"background-color:#0B0E10;background-image:linear-gradient(rgba(140,175,190,.05) 1px,transparent 1px),linear-gradient(90deg,rgba(140,175,190,.05) 1px,transparent 1px);background-size:24px 24px;padding:0 20px 8px;\"><div style=\"font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;letter-spacing:1px;border-top:1px solid #283036;border-bottom:1px solid #283036;color:#A9B1B4;padding:6px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;\"><b style=\"color:#E8EBE7\">CAPY-FLASH</b>　 ──　 ${instance:text}</div><div style=\"display:flex;align-items:center;justify-content:flex-start;min-height:142px;\"><img width=\"112\" style=\"max-width:24%;margin-right:clamp(12px,2vw,28px)\" src=\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA1MTIgNTEyIj4KPGRlZnM+PGNsaXBQYXRoIGlkPSJjIj48Y2lyY2xlIGN4PSIyNTYiIGN5PSIyNTYiIHI9IjI0NCIvPjwvY2xpcFBhdGg+PGNsaXBQYXRoIGlkPSJoIj48cGF0aCBkPSJNMjU2IDE2MCBDMzE4IDE2MCAzNTAgMTcyIDM1NCAyMjAgQzM1OCAyNjggMzYwIDMyNiAzNDggMzYyIEMzMzYgMzk4IDMwMiA0MDggMjU2IDQwOCBDMjEwIDQwOCAxNzYgMzk4IDE2NCAzNjIgQzE1MiAzMjYgMTU0IDI2OCAxNTggMjIwIEMxNjIgMTcyIDE5NCAxNjAgMjU2IDE2MCBaIi8+PC9jbGlwUGF0aD48L2RlZnM+CjxjaXJjbGUgY3g9IjI1NiIgY3k9IjI1NiIgcj0iMjQ0IiBmaWxsPSIjRkZGMUQ2Ii8+CjwhLS0gc3RlYW0gLS0+CjxwYXRoIGQ9Ik05NiAzMDAgQzgwIDI4MCAxMTIgMjY2IDk2IDI0NCBNNDIwIDMwMCBDNDA0IDI4MCA0MzYgMjY2IDQyMCAyNDQiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI0YyRDlCMCIgc3Ryb2tlLXdpZHRoPSIxMCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CjxnIGNsaXAtcGF0aD0idXJsKCNjKSI+CjxwYXRoIGQ9Ik05MCA1NDAgQzkwIDQzMCAxNTAgMzY4IDI1NiAzNjggQzM2MiAzNjggNDIyIDQzMCA0MjIgNTQwIFoiIGZpbGw9IiM4QjVBMzMiIHN0cm9rZT0iIzNBMjQxNCIgc3Ryb2tlLXdpZHRoPSIxMSIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CjxwYXRoIGQ9Ik0wIDQzMiBDNDAgNDE2IDgwIDQxNiAxMjAgNDMyIEMxNjAgNDQ4IDIwMCA0NDggMjQwIDQzMiBDMjgwIDQxNiAzMjAgNDE2IDM2MCA0MzIgQzQwMCA0NDggNDQwIDQ0OCA0ODAgNDMyIEM1MDAgNDI0IDUxMiA0MjIgNTIwIDQyNCBMNTIwIDUyMCBMMCA1MjAgWiIgZmlsbD0iIzVEQjhDOSIvPgo8cGF0aCBkPSJNMTUwIDQ2MiBDMTgwIDQ1NCAyMTAgNDU0IDI0MCA0NjIgTTI5NiA0ODQgQzMyNiA0NzYgMzU2IDQ3NiAzODYgNDg0IiBmaWxsPSJub25lIiBzdHJva2U9IiM5QUQ4RTIiIHN0cm9rZS13aWR0aD0iOSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CjwvZz4KPCEtLSBlYXJzIC0tPgo8cGF0aCBkPSJNMTc2IDE5MCBDMTYwIDE4NiAxNTYgMTY2IDE2OCAxNjAgQzE4MCAxNTQgMTk0IDE2NCAxOTQgMTc4IFoiIGZpbGw9IiM4QjVBMzMiIHN0cm9rZT0iIzNBMjQxNCIgc3Ryb2tlLXdpZHRoPSIxMSIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CjxwYXRoIGQ9Ik0zMzYgMTkwIEMzNTIgMTg2IDM1NiAxNjYgMzQ0IDE2MCBDMzMyIDE1NCAzMTggMTY0IDMxOCAxNzggWiIgZmlsbD0iIzhCNUEzMyIgc3Ryb2tlPSIjM0EyNDE0IiBzdHJva2Utd2lkdGg9IjExIiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBzdHJva2UtbGluZWNhcD0icm91bmQiLz4KPCEtLSBoZWFkIC0tPgo8cGF0aCBkPSJNMjU2IDE2MCBDMzE4IDE2MCAzNTAgMTcyIDM1NCAyMjAgQzM1OCAyNjggMzYwIDMyNiAzNDggMzYyIEMzMzYgMzk4IDMwMiA0MDggMjU2IDQwOCBDMjEwIDQwOCAxNzYgMzk4IDE2NCAzNjIgQzE1MiAzMjYgMTU0IDI2OCAxNTggMjIwIEMxNjIgMTcyIDE5NCAxNjAgMjU2IDE2MCBaIiBmaWxsPSIjQTg2QjNDIi8+CjxnIGNsaXAtcGF0aD0idXJsKCNoKSI+CiA8cGF0aCBkPSJNMjAwIDI2MiBDMjAwIDI0OCAyMjIgMjQyIDI1NiAyNDIgQzI5MCAyNDIgMzEyIDI0OCAzMTIgMjYyIEwzMTggNDIwIEwxOTQgNDIwIFoiIGZpbGw9IiM4QjVBMzMiLz4KPC9nPgo8cGF0aCBkPSJNMjU2IDE2MCBDMzE4IDE2MCAzNTAgMTcyIDM1NCAyMjAgQzM1OCAyNjggMzYwIDMyNiAzNDggMzYyIEMzMzYgMzk4IDMwMiA0MDggMjU2IDQwOCBDMjEwIDQwOCAxNzYgMzk4IDE2NCAzNjIgQzE1MiAzMjYgMTU0IDI2OCAxNTggMjIwIEMxNjIgMTcyIDE5NCAxNjAgMjU2IDE2MCBaIiBmaWxsPSJub25lIiBzdHJva2U9IiMzQTI0MTQiIHN0cm9rZS13aWR0aD0iMTEiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KPCEtLSBleWVzIC0tPgo8cGF0aCBkPSJNMTgwIDIyMiBDMTg1IDIxOSAxOTkgMjE5IDIwNCAyMjIgQzIwNCAyMzEgMTk5IDIzNiAxOTIgMjM2IEMxODUgMjM2IDE4MCAyMzEgMTgwIDIyMiBaIiBmaWxsPSIjM0EyNDE0Ii8+CjxwYXRoIGQ9Ik0xNzggMjIxIFExOTIgMjE1IDIwNiAyMjEiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzNBMjQxNCIgc3Ryb2tlLXdpZHRoPSI3IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz4KPHBhdGggZD0iTTMwOCAyMjIgQzMxMyAyMTkgMzI3IDIxOSAzMzIgMjIyIEMzMzIgMjMxIDMyNyAyMzYgMzIwIDIzNiBDMzEzIDIzNiAzMDggMjMxIDMwOCAyMjIgWiIgZmlsbD0iIzNBMjQxNCIvPgo8cGF0aCBkPSJNMzA2IDIyMSBRMzIwIDIxNSAzMzQgMjIxIiBmaWxsPSJub25lIiBzdHJva2U9IiMzQTI0MTQiIHN0cm9rZS13aWR0aD0iNyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CjwhLS0gY2hlZWtzIC0tPgo8ZWxsaXBzZSBjeD0iMTg0IiBjeT0iMjc2IiByeD0iMTQiIHJ5PSI5IiBmaWxsPSIjRTA4NzZBIiBvcGFjaXR5PSIwLjYiLz4KPGVsbGlwc2UgY3g9IjMyOCIgY3k9IjI3NiIgcng9IjE0IiByeT0iOSIgZmlsbD0iI0UwODc2QSIgb3BhY2l0eT0iMC42Ii8+CjwhLS0gbm9zdHJpbHMgLS0+CjxwYXRoIGQ9Ik0yMzQgMjY2IFEyMjIgMjcyIDIyMCAyODYiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzNBMjQxNCIgc3Ryb2tlLXdpZHRoPSIxMCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CjxwYXRoIGQ9Ik0yNzggMjY2IFEyOTAgMjcyIDI5MiAyODYiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzNBMjQxNCIgc3Ryb2tlLXdpZHRoPSIxMCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CjwhLS0gbW91dGggLS0+CjxwYXRoIGQ9Ik0yNTYgMzIyIEwyNTYgMzQ2IE0yMzQgMzUyIFEyNDYgMzYwIDI1NiAzNDYgUTI2NiAzNjAgMjc4IDM1MiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjM0EyNDE0IiBzdHJva2Utd2lkdGg9IjgiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPgo8IS0tIGdsb3cgLS0+CjxwYXRoIGQ9Ik0xOTYgNzAgTDE3OCA2MiBNMTg4IDEwNCBMMTcwIDEwNiBNMzE2IDcwIEwzMzQgNjIgTTMyNCAxMDQgTDM0MiAxMDYiIHN0cm9rZT0iI0ZGQzIxQSIgc3Ryb2tlLXdpZHRoPSI5IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz4KPCEtLSB5dXp1LWJvbHQgLS0+CjxnIHRyYW5zZm9ybT0icm90YXRlKC04IDI1NiAxMTIpIj4KPGVsbGlwc2UgY3g9IjI1NiIgY3k9IjExMiIgcng9IjU2IiByeT0iNTIiIGZpbGw9IiNGRkMyMUEiIHN0cm9rZT0iIzNBMjQxNCIgc3Ryb2tlLXdpZHRoPSIxMCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CjxwYXRoIGQ9Ik0yMjYgOTIgQzIzMiA4MCAyNDQgNzIgMjU2IDcwIiBmaWxsPSJub25lIiBzdHJva2U9IiNGRkU1OEEiIHN0cm9rZS13aWR0aD0iOSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CjxwYXRoIGQ9Ik0yNjYgNzYgTDIzMCAxMjAgTDI1NCAxMjAgTDI0NCAxNTIgTDI4NiAxMDQgTDI2MiAxMDQgTDI3NCA3NiBaIiBmaWxsPSIjM0EyNDE0IiBzdHJva2U9IiMzQTI0MTQiIHN0cm9rZS13aWR0aD0iMyIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPgo8L2c+Cjwvc3ZnPg==\" alt=\"capy-flash\"><div><div style=\"font-family:DIN Condensed,Bahnschrift SemiCondensed,Bahnschrift,Roboto Condensed,Arial Narrow,sans-serif;font-weight:700;font-size:clamp(32px,7vw,92px);letter-spacing:-1px;color:#E8EBE7;\">CAPY-FLASH</div><div style=\"font-family:DIN Condensed,Bahnschrift SemiCondensed,Bahnschrift,Roboto Condensed,Arial Narrow,sans-serif;font-weight:700;font-size:clamp(17px,1.9vw,26px);letter-spacing:1.5px;color:#1AA1C9;margin-top:clamp(-25px,-1.7vw,-4px);\">INFERENCE MONITOR</div></div></div></div>"
+      }
+    },
+    {
+      "id": 2,
+      "gridPos": {
+        "x": 0,
+        "y": 6,
+        "w": 5,
+        "h": 3
+      },
+      "type": "stat",
+      "title": "ENGINE",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capy_flash_engine_loaded{job=\"$job\",instance=\"$instance\"} or ((up{job=\"$job\",instance=\"$instance\"} == 0) - 1)",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "green"
+          },
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "—",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "-1": {
+                  "text": "Offline",
+                  "color": "red"
+                },
+                "0": {
+                  "text": "Inactive",
+                  "color": "orange"
+                },
+                "1": {
+                  "text": "Loaded",
+                  "color": "green"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "start",
+        "text": {
+          "valueSize": 24
+        }
+      }
+    },
+    {
+      "id": 3,
+      "gridPos": {
+        "x": 5,
+        "y": 6,
+        "w": 4,
+        "h": 3
+      },
+      "type": "stat",
+      "title": "RUNNING",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capy_flash_requests_running{job=\"$job\",instance=\"$instance\"}",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "start",
+        "text": {
+          "valueSize": 24
+        }
+      }
+    },
+    {
+      "id": 4,
+      "gridPos": {
+        "x": 9,
+        "y": 6,
+        "w": 5,
+        "h": 3
+      },
+      "type": "stat",
+      "title": "QUEUED",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capy_flash_requests_waiting{job=\"$job\",instance=\"$instance\"}",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "—",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "text"
+              },
+              {
+                "value": 1,
+                "color": "orange"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "start",
+        "text": {
+          "valueSize": 24
+        }
+      }
+    },
+    {
+      "id": 5,
+      "gridPos": {
+        "x": 14,
+        "y": 6,
+        "w": 5,
+        "h": 3
+      },
+      "type": "stat",
+      "title": "KV CACHE",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capy_flash_kv_cache_usage_ratio{job=\"$job\",instance=\"$instance\"}",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "purple"
+          },
+          "unit": "percentunit",
+          "decimals": 0,
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "start",
+        "text": {
+          "valueSize": 24
+        }
+      }
+    },
+    {
+      "id": 6,
+      "gridPos": {
+        "x": 19,
+        "y": 6,
+        "w": 5,
+        "h": 3
+      },
+      "type": "stat",
+      "title": "REUSE",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(capy_flash_prefix_cache_hit_tokens_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) / ((rate(capy_flash_prefix_cache_hit_tokens_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval]) + rate(capy_flash_prefill_tokens_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])) > 0)",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "green"
+          },
+          "unit": "percentunit",
+          "decimals": 0,
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "start",
+        "text": {
+          "valueSize": 24
+        }
+      },
+      "description": "Reused tokens divided by all prompt tokens in the rate window. Empty when idle."
+    },
+    {
+      "id": 7,
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 4,
+        "h": 7
+      },
+      "type": "text",
+      "title": "",
+      "transparent": true,
+      "options": {
+        "mode": "html",
+        "content": "<div style=\"border-top:1px solid #394349;padding:10px 0 0;\"><img width=\"55\" alt=\"01\" src=\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2MiA2NiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjODI5MTk4Ij48cGF0aCBkPSJNMTUgMiBRMyAyIDMgMTYgVjUwIFEzIDY0IDE1IDY0IFEyNyA2NCAyNyA1MCBWMTYgUTI3IDIgMTUgMiBaIE0xNSAxMCBRMTggMTAgMTggMTUgVjUxIFExOCA1NiAxNSA1NiBRMTIgNTYgMTIgNTEgVjE1IFExMiAxMCAxNSAxMCBaIi8+PHBhdGggdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMzIgMCkiIGQ9Ik00IDEwIEwxNCAzIEgyMSBWNjMgSDEyIFYxNCBMNCAyMCBaIi8+PC9zdmc+\"><div style=\"font-family:DIN Condensed,Bahnschrift SemiCondensed,Bahnschrift,Roboto Condensed,Arial Narrow,sans-serif;font-weight:700;font-size:clamp(18px,2.2vw,29px);letter-spacing:0.4px;margin-top:5px;\">TOKEN FLOW</div><div style=\"font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;letter-spacing:1px;font-size:10px;color:#1AA1C9;margin:2px 0 10px;\">TOKENS / SEC</div><div style=\"font-size:13px;line-height:1.45;opacity:0.84;\">How much prefill did the prefix cache save?</div></div>"
+      }
+    },
+    {
+      "id": 8,
+      "gridPos": {
+        "x": 4,
+        "y": 9,
+        "w": 10,
+        "h": 7
+      },
+      "type": "timeseries",
+      "title": "Decode",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "transparent": true,
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(capy_flash_decode_tokens_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "Committed",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: tok/s",
+          "decimals": 1,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#1BA9CF"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 28,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Committed decode tokens per second, including warmup."
+    },
+    {
+      "id": 9,
+      "gridPos": {
+        "x": 14,
+        "y": 9,
+        "w": 10,
+        "h": 7
+      },
+      "type": "timeseries",
+      "title": "Prefill",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "transparent": true,
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(capy_flash_prefill_tokens_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "Computed",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(capy_flash_prefix_cache_hit_tokens_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "Reused",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: tok/s",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#D1A12D"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Reused"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#98CC62"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Prompt tokens computed and served from cache per second."
+    },
+    {
+      "id": 10,
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 4,
+        "h": 7
+      },
+      "type": "text",
+      "title": "",
+      "transparent": true,
+      "options": {
+        "mode": "html",
+        "content": "<div style=\"border-top:1px solid #394349;padding:10px 0 0;\"><img width=\"55\" alt=\"02\" src=\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2MiA2NiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjODI5MTk4Ij48cGF0aCBkPSJNMTUgMiBRMyAyIDMgMTYgVjUwIFEzIDY0IDE1IDY0IFEyNyA2NCAyNyA1MCBWMTYgUTI3IDIgMTUgMiBaIE0xNSAxMCBRMTggMTAgMTggMTUgVjUxIFExOCA1NiAxNSA1NiBRMTIgNTYgMTIgNTEgVjE1IFExMiAxMCAxNSAxMCBaIi8+PHBhdGggdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMzIgMCkiIGQ9Ik0zIDIyIFYxNSBRMyAyIDE1IDIgUTI3IDIgMjcgMTUgVjE5IFEyNyAyNSAyMiAzMyBMMTIgNTAgVjU1IEgyNyBWNjMgSDMgVjUyIFEzIDQ4IDcgNDEgTDE1IDI4IFExOCAyMyAxOCAxOCBWMTQgUTE4IDEwIDE1IDEwIFExMiAxMCAxMiAxNSBWMjIgWiIvPjwvc3ZnPg==\"><div style=\"font-family:DIN Condensed,Bahnschrift SemiCondensed,Bahnschrift,Roboto Condensed,Arial Narrow,sans-serif;font-weight:700;font-size:clamp(18px,2.2vw,29px);letter-spacing:0.4px;margin-top:5px;\">THE MACHINE</div><div style=\"font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;letter-spacing:1px;font-size:10px;color:#1AA1C9;margin:2px 0 10px;\">CUDA DEVICES</div><div style=\"font-size:13px;line-height:1.45;opacity:0.84;\">How does power change with GPU load?</div></div>"
+      }
+    },
+    {
+      "id": 11,
+      "gridPos": {
+        "x": 4,
+        "y": 16,
+        "w": 10,
+        "h": 7
+      },
+      "type": "timeseries",
+      "title": "GPU utilization",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "transparent": true,
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capy_flash_gpu_utilization_ratio{job=\"$job\",instance=\"$instance\"}",
+          "legendFormat": "GPU {{device}}",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 1,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU 0"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#1BA9CF"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU 1"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#D1A12D"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    7,
+                    3
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Device-wide NVML readings. Missing fields are omitted."
+    },
+    {
+      "id": 12,
+      "gridPos": {
+        "x": 14,
+        "y": 16,
+        "w": 10,
+        "h": 7
+      },
+      "type": "timeseries",
+      "title": "Device memory",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "transparent": true,
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capy_flash_gpu_memory_used_bytes{job=\"$job\",instance=\"$instance\"}",
+          "legendFormat": "GPU {{device}}",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "decimals": 1,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU 0"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#1BA9CF"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU 1"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#D1A12D"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    7,
+                    3
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Device-wide NVML readings. Missing fields are omitted."
+    },
+    {
+      "id": 13,
+      "gridPos": {
+        "x": 4,
+        "y": 23,
+        "w": 10,
+        "h": 7
+      },
+      "type": "timeseries",
+      "title": "Board power",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "transparent": true,
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capy_flash_gpu_power_watts{job=\"$job\",instance=\"$instance\"}",
+          "legendFormat": "GPU {{device}}",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "watt",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU 0"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#1BA9CF"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU 1"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#D1A12D"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    7,
+                    3
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Device-wide NVML readings. Missing fields are omitted."
+    },
+    {
+      "id": 14,
+      "gridPos": {
+        "x": 14,
+        "y": 23,
+        "w": 10,
+        "h": 7
+      },
+      "type": "timeseries",
+      "title": "Temperature",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "transparent": true,
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capy_flash_gpu_temperature_celsius{job=\"$job\",instance=\"$instance\"}",
+          "legendFormat": "GPU {{device}}",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "decimals": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU 0"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#1BA9CF"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU 1"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#D1A12D"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    7,
+                    3
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Device-wide NVML readings. Missing fields are omitted."
+    },
+    {
+      "id": 15,
+      "gridPos": {
+        "x": 0,
+        "y": 23,
+        "w": 4,
+        "h": 7
+      },
+      "type": "bargauge",
+      "title": "Load",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "transparent": true,
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capy_flash_gpu_utilization_ratio{job=\"$job\",instance=\"$instance\"}",
+          "legendFormat": "GPU {{device}}",
+          "instant": true,
+          "range": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "decimals": 1,
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU 0"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#38B8D7"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU 1"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#F4BC43"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "minVizHeight": 8,
+        "sizing": "manual",
+        "maxVizHeight": 38,
+        "minVizWidth": 0,
+        "namePlacement": "top",
+        "text": {
+          "titleSize": 12,
+          "valueSize": 18
+        }
+      }
+    },
+    {
+      "id": 16,
+      "gridPos": {
+        "x": 0,
+        "y": 30,
+        "w": 4,
+        "h": 7
+      },
+      "type": "text",
+      "title": "",
+      "transparent": true,
+      "options": {
+        "mode": "html",
+        "content": "<div style=\"border-top:1px solid #394349;padding:10px 0 0;\"><img width=\"55\" alt=\"03\" src=\"data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2MiA2NiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjODI5MTk4Ij48cGF0aCBkPSJNMTUgMiBRMyAyIDMgMTYgVjUwIFEzIDY0IDE1IDY0IFEyNyA2NCAyNyA1MCBWMTYgUTI3IDIgMTUgMiBaIE0xNSAxMCBRMTggMTAgMTggMTUgVjUxIFExOCA1NiAxNSA1NiBRMTIgNTYgMTIgNTEgVjE1IFExMiAxMCAxNSAxMCBaIi8+PHBhdGggdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMzIgMCkiIGQ9Ik0zIDE5IFYxNSBRMyAyIDE1IDIgUTI3IDIgMjcgMTUgVjIxIFEyNyAyOCAyMiAzMiBRMjcgMzUgMjcgNDIgVjUxIFEyNyA2NCAxNSA2NCBRMyA2NCAzIDUxIFY0NSBIMTIgVjUxIFExMiA1NiAxNSA1NiBRMTggNTYgMTggNTEgVjQyIFExOCAzNiAxMyAzNiBIMTAgVjI4IEgxMyBRMTggMjggMTggMjIgVjE1IFExOCAxMCAxNSAxMCBRMTIgMTAgMTIgMTUgVjE5IFoiLz48L3N2Zz4=\"><div style=\"font-family:DIN Condensed,Bahnschrift SemiCondensed,Bahnschrift,Roboto Condensed,Arial Narrow,sans-serif;font-weight:700;font-size:clamp(18px,2.2vw,29px);letter-spacing:0.4px;margin-top:5px;\">REQUESTS</div><div style=\"font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;letter-spacing:1px;font-size:10px;color:#1AA1C9;margin:2px 0 10px;\">ADMISSION</div><div style=\"font-size:13px;line-height:1.45;opacity:0.84;\">When did requests queue? Where did expert misses run?</div></div>"
+      }
+    },
+    {
+      "id": 17,
+      "gridPos": {
+        "x": 4,
+        "y": 30,
+        "w": 10,
+        "h": 7
+      },
+      "type": "timeseries",
+      "title": "Request queue",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "transparent": true,
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capy_flash_requests_running{job=\"$job\",instance=\"$instance\"}",
+          "legendFormat": "Running",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "capy_flash_requests_waiting{job=\"$job\",instance=\"$instance\"}",
+          "legendFormat": "Queued",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#1BA9CF"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "lineInterpolation": "stepAfter"
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Queued"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#D1A12D"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 18,
+      "gridPos": {
+        "x": 14,
+        "y": 30,
+        "w": 10,
+        "h": 7
+      },
+      "type": "timeseries",
+      "title": "Decode expert misses",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "transparent": true,
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(capy_flash_decode_cpu_experts_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "CPU",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(capy_flash_decode_gpu_experts_total{job=\"$job\",instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "GPU",
+          "instant": false,
+          "range": true,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: experts/s",
+          "decimals": 1,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#D1A12D"
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisBorderShow": false,
+            "scaleDistribution": {
+              "type": "linear"
+            }
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "GPU"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#1BA9CF"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Only available on models reporting expert cache activity."
+    },
+    {
+      "id": 19,
+      "gridPos": {
+        "x": 0,
+        "y": 37,
+        "w": 4,
+        "h": 3
+      },
+      "type": "text",
+      "title": "",
+      "transparent": true,
+      "options": {
+        "mode": "html",
+        "content": "<div style=\"font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;letter-spacing:1px;padding-top:10px;border-top:1px solid #394349;\">SINCE START</div><div style=\"font-size:13px;opacity:.8;margin-top:6px;\">Totals survive reloads.</div>"
+      }
+    },
+    {
+      "id": 20,
+      "gridPos": {
+        "x": 4,
+        "y": 37,
+        "w": 7,
+        "h": 3
+      },
+      "type": "stat",
+      "title": "COMPLETED",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capy_flash_requests_completed_total{job=\"$job\",instance=\"$instance\"}",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "green"
+          },
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "start",
+        "text": {
+          "valueSize": 24
+        }
+      }
+    },
+    {
+      "id": 21,
+      "gridPos": {
+        "x": 11,
+        "y": 37,
+        "w": 6,
+        "h": 3
+      },
+      "type": "stat",
+      "title": "FAILED",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capy_flash_requests_failed_total{job=\"$job\",instance=\"$instance\"}",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "—",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "text"
+              },
+              {
+                "value": 1,
+                "color": "red"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "start",
+        "text": {
+          "valueSize": 24
+        }
+      }
+    },
+    {
+      "id": 22,
+      "gridPos": {
+        "x": 17,
+        "y": 37,
+        "w": 7,
+        "h": 3
+      },
+      "type": "stat",
+      "title": "REJECTED",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${source}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capy_flash_requests_rejected_total{job=\"$job\",instance=\"$instance\"}",
+          "legendFormat": "",
+          "instant": true,
+          "range": false,
+          "editorMode": "code"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "unit": "none",
+          "decimals": 0,
+          "noValue": "—",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "text"
+              },
+              {
+                "value": 1,
+                "color": "orange"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "start",
+        "text": {
+          "valueSize": 24
+        }
+      }
+    }
+  ]
+}

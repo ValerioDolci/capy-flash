@@ -27,6 +27,9 @@ and the next generation or token-count request loads it.
 
 ## Prometheus metrics
 
+The [Grafana dashboard and Prometheus configuration](../../examples/monitoring/README.md)
+show token throughput, queue depth, KV cache usage, per-device telemetry and expert misses.
+
 Add `--metrics` to the server command to register `GET /metrics` on the same port. By default
 the route is absent. It uses the same API key as `/stats` (Bearer or `x-api-key`) and returns
 Prometheus text format 0.0.4. With a key configured, try
