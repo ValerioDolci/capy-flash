@@ -353,6 +353,8 @@ int prometheus_tests() {
     server.gpus[1].temperature_celsius = 45;
 
     const auto text = render_prometheus(engine, server);
+    failures += check(render_prometheus(engine, server) == text,
+                      "repeated scrapes must not consume samples");
     for (const std::string sample :
          {"engine_loaded 1", "requests_running 2", "requests_waiting 4",
           "kv_cache_usage_ratio 0.125", "requests_completed_total 7", "requests_failed_total 2",
@@ -375,6 +377,15 @@ int prometheus_tests() {
     failures += check(text.ends_with('\n') &&
                           text.find("gpu_power_watts{device=\"3\"}") == std::string::npos,
                       "omit missing device samples and terminate the last line");
+    // A field may disappear on one board or on all boards between scrapes.
+    server.gpus[0].utilization_percent.reset();
+    server.gpus[1].power_watts.reset();
+    const auto partial = render_prometheus(engine, server);
+    failures +=
+        check(partial.find("gpu_utilization_ratio{device=\"3\"}") == std::string::npos &&
+                  partial.find("gpu_utilization_ratio{device=\"1\"} 0.75\n") != std::string::npos &&
+                  partial.find("gpu_power_watts") == std::string::npos,
+              "skip missing devices and omit metadata for an empty family");
     return failures;
 }
 

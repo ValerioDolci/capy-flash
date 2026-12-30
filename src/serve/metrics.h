@@ -18,7 +18,16 @@ struct EngineCounters {
     std::uint64_t cpu_experts = 0;
     std::uint64_t gpu_experts = 0;
 
-    void add(const RuntimeStats& stats) noexcept;
+    void add(const RuntimeStats& stats) noexcept {
+        prefill += stats.computed_prefill_tokens;
+        decode += stats.committed_decode_tokens;
+        reused += stats.reused_prompt_tokens;
+        if (stats.expert_cache.present) {
+            has_experts = true;
+            cpu_experts += stats.expert_cache.decode_cpu_experts;
+            gpu_experts += stats.expert_cache.decode_gpu_experts;
+        }
+    }
 };
 
 struct EngineMetrics {

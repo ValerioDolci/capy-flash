@@ -634,14 +634,14 @@ EngineMetrics GenerationService::engine_metrics() const {
     const EngineState state = engine_state();
     EngineMetrics metrics{.loaded = state == EngineState::Loaded, .counters = retired_counters_};
     // A replacement is visible during warmup, but may still fail to load.
-    if (engine_ && state != EngineState::Loading) {
-        const auto stats = engine_->runtime_stats();
-        metrics.counters.add(stats);
-        metrics.running = stats.running_requests;
-        metrics.waiting = stats.waiting_requests;
-        if (const auto capacity = memory_summary_.kv_capacity_page_groups) {
-            metrics.kv_usage = static_cast<double>(stats.device_main_kv_occupied_pages) / capacity;
-        }
+    if (!engine_ || state == EngineState::Loading) { return metrics; }
+
+    const auto stats = engine_->runtime_stats();
+    metrics.counters.add(stats);
+    metrics.running = stats.running_requests;
+    metrics.waiting = stats.waiting_requests;
+    if (const auto capacity = memory_summary_.kv_capacity_page_groups) {
+        metrics.kv_usage = static_cast<double>(stats.device_main_kv_occupied_pages) / capacity;
     }
     return metrics;
 }
