@@ -61,6 +61,25 @@ cmake --build build --parallel --target ninfer_sampling_test
 ctest --test-dir build -R ninfer_sampling_test --output-on-failure
 ```
 
+To check GPU loss reporting, build the simulated and real NVML tests. Neither loads a model.
+The simulated test uses a private fake driver under CTest. The real test reads the local boards
+and expects clocks, power, temperature, energy and clock-event counters.
+
+```bash
+cmake --build build -j --target ninfer_gpu_telemetry_test ninfer_gpu_telemetry_real_test
+ctest --test-dir build -V -R '^ninfer_gpu_telemetry(_real)?_test$'
+```
+
+On a dedicated two-GPU host, compare the printed CUDA ordinals and UUIDs in both orders.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 ctest --test-dir build -V -R '^ninfer_gpu_telemetry_real_test$'
+CUDA_VISIBLE_DEVICES=1,0 ctest --test-dir build -V -R '^ninfer_gpu_telemetry_real_test$'
+```
+
+Expect both UUIDs to swap ordinals and both readers to report energy deltas. A skipped real test
+leaves hardware verification open. Only the simulated test exercises device loss.
+
 Enable uniform floating-point error records when establishing or reviewing an Op criterion:
 
 ```bash
