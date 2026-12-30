@@ -82,7 +82,10 @@ Everything can be changed later from the status card at the bottom left.
   never edited. OpenCode 1.x format.
 - **Tools → other tools**: ready-to-paste settings for Claude Code, the OpenAI Python SDK and curl.
 
-English and Italian (the browser's language, or *Settings*); dark, light or the system's theme.
+The app follows the browser language for English and Italian.
+Other languages default to English. Choose a language in
+*Settings → Appearance* to override the browser, or select *Automatic* to follow it again.
+Choose a dark, light or system theme under *Settings*.
 
 ## Where things are
 
@@ -125,6 +128,16 @@ web/           ES modules, no build step: util, i18n, md, state, chat, panel, se
 The engine goes `stopped → starting` (until `/health` answers) `→ running → stopping → stopped`. An exit with status
 2 while it runs starts it again, at most 3 times in 10 minutes; any other exit is `failed`, with the last lines of its
 log. If the app dies, the engine it started is found again at the next start (pid and command line) and adopted.
+
+## Translations
+
+Each language has a file in `web/locale-*.js`. To add a language, copy `web/locale-en.js`,
+translate the values and register the file with its native name in `web/i18n.js`.
+Keep placeholders such as `{model}` intact. You can move them to suit the language.
+For a language with multiple scripts, check the browser matching rules in `resolveLanguage`.
+
+From the repository root, run `node --test app/tests/i18n.test.mjs` with Node.js 22.12 or newer
+to check language selection, missing strings and placeholders. The app itself needs no Node.js.
 
 ## Tests
 
