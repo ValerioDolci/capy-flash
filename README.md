@@ -53,7 +53,7 @@ NVIDIA, Thinking Machines, Mistral or Meta.
 | Qwen3.8-27B, NVFP4 | two with 16 GB | nothing special (8 GiB of context cache) | 169.2 tok/s | 19.2 GB / 22 GB | `--model 27b` |
 | Flash-Next, 64 GB edition | **one** or two with 16 GB | a **64 GB** machine (~56 GiB free) | 112.2 tok/s on one, 197.5 on two | 108.9 GB / 118 GB | `--model flash-next-64gb` |
 | Flash-Next, NVIDIA NVFP4 (default) | two with 16 GB | a **96 GB** machine (~75 GiB free) | 158.8 tok/s | 126.6 GB / 135 GB | (default) |
-| Qwen4-35B-A3B, NVFP4 experts | two with 16 GB, or **one** with part of the experts in RAM | ~10 GB free (~13 on one GPU); the artifact on an SSD | 447 tok/s on two (below), 96 on one | 42.8 GB / 47 GB | `--model qwen4-35b` |
+| Qwen4-35B-A3B, NVFP4 experts | two with 16 GB, or **one** with part of the experts in RAM | 12 GiB free (18 on one GPU); the artifact on an SSD | 447 tok/s on two (below), 96 on one | 42.8 GB / 47 GB | `--model qwen4-35b` |
 | Inkling 2 Mini, NVFP4 + MXFP8 (the checkpoint's own) | **two** with 16 GB | nothing special | 255.1 tok/s (205.0 with the DSpark drafter alone) | 20.3 GB / 23 GB | `--model inkling2-mini` |
 | NemoChonk Nano, MXFP4 experts (the release's own) | **one** or two with 16 GB | two GPUs: a **48 GB** machine (38 GiB free at least), full speed from 64 GB; one GPU: a **64 GB** machine (~52 GiB free) | 121.0 tok/s on one, 232.4 on two (223.6 with 48 GB of RAM) | 58.7 GB / 62 GB | `--model nemochonk-nano` |
 | Muse Glimmer 1.5, NVFP4 (the release's own) | **two** with 16 GB | nothing special | 198.1 tok/s (97.8 without the drafter) | 17.6 GB / 21 GB | `--model muse-glimmer` |
@@ -205,7 +205,7 @@ Qwen3.8-Flash-Next: Gated DeltaNet and Qwen Sparse Attention layers, hyper-conne
 layer, a vision tower and a native context of 1,048,576 tokens. capy-flash runs it on two 16 GB GPUs, images included.
 
 - **What you need:** two `sm_120` GPUs with 16 GB, or one with part of the experts in RAM (One 16 GB card, below);
-  about 10 GB of free RAM (the expert banks reach the GPUs through the page cache while it starts); the artifact on an
+  12 GiB of free RAM (the expert banks reach the GPUs through the page cache while it starts); the artifact on an
   SSD (below). No expert runs on the CPU, so there is no CPU requirement.
 - **Weights**, two ways (42.8 GB of artifact either way):
   - ready to serve, on Hugging Face:

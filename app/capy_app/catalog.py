@@ -107,8 +107,9 @@ MODELS: List[Dict[str, Any]] = [
     },
     {
         # Two 16 GB GPUs, every routed expert resident on them; the artifact carries the vision tower, which the flags
-        # turn on (the text of a request without images stays the same). RAM: the expert banks pass through the page
-        # cache while it loads. Its launcher ships only in the releases that serve it.
+        # turn on (the text of a request without images stays the same). The expert banks are mapped from the
+        # artifact and pass through the page cache while it loads. Its launcher ships only in the releases that
+        # serve it.
         "key": "qwen4-35b",
         "family": "qwen4-35b",
         "title": "Qwen4-35B-A3B",
@@ -120,7 +121,7 @@ MODELS: List[Dict[str, Any]] = [
         "experts": "",
         "need_gpus": 2,
         "gpus": [2],
-        "need_ram_gib": 28,
+        "need_ram_gib": 12,
         "need_disk_gb": 47,
         "need_simd": False,
         "size_gb": 42.8,

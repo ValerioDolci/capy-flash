@@ -85,13 +85,14 @@ case $model in
     model_id=qwen3.8-27b
     need_ram_gib=8 need_disk_gb=22 need_simd=0 need_gpus=2 ;;
   qwen4-35b)
-    # Every routed expert resident on the two GPUs; the expert banks pass through RAM while loading, and the
-    # n-gram table is read in place from the artifact file (keep it on an SSD).
+    # Every routed expert resident on the two GPUs: the expert banks are mapped from the artifact file and pass
+    # through the page cache while loading, and the n-gram table is read in place from it (keep it on an SSD).
+    # RAM: 6.5 GiB in use, 4.5 of them page-locked at startup, where the server wants at least 4 GiB more free.
     hf_repo=Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash
     artifact=qwen4_35b_a3b_nvfp4_a16_vision.ninfer
     launcher=serve-qwen4-35b.sh
     model_id=qwen4-35b-a3b
-    need_ram_gib=28 need_disk_gb=47 need_simd=0 need_gpus=2 ;;
+    need_ram_gib=12 need_disk_gb=47 need_simd=0 need_gpus=2 ;;
   inkling2-mini)
     # The artifact holds the text model and both drafters (DSpark, DFlash2): the released weights, not requantized.
     hf_repo=Feyd89/Inkling-2-Mini-NVFP4-capy-flash

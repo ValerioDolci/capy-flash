@@ -209,6 +209,7 @@ class TestRules(unittest.TestCase):
             "flash-next-64gb": (56, 118, True, 1),
             "27b": (8, 22, False, 2),
             "27b-16gb": (8, 15, False, 1),
+            "qwen4-35b": (12, 47, False, 2),
         }
         for key, row in want.items():
             m = catalog.model(key)
