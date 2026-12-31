@@ -1,0 +1,22 @@
+{
+  "name": "capy-flash-site",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.23.4"
+  },
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "@fontsource-variable/m-plus-1-code": "^6.0.1",
+    "@fontsource/m-plus-1p": "^6.0.1",
+    "@fontsource/m-plus-rounded-1c": "^6.0.1",
+    "astro": "^7.5.5",
+    "sharp": "^0.35.6",
+    "xeerpe": "^1.1.4"
+  }
+}
