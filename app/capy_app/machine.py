@@ -6,6 +6,7 @@ Everything read from outside goes through a System object, so the tests feed fix
 
 import os
 import platform
+import re
 import shutil
 import subprocess
 import time
@@ -27,6 +28,10 @@ class System:
 
     def uname(self) -> Tuple[str, str]:
         return platform.system(), platform.machine()
+
+    def libc(self) -> Tuple[str, str]:
+        """The C library and its version: ("glibc", "2.43")."""
+        return platform.libc_ver()
 
     def run(self, argv: List[str], timeout: float = 10.0) -> Optional[str]:
         """stdout of a command, or None when it is missing or fails."""
@@ -137,6 +142,10 @@ def parse_cpuinfo(text: str) -> Dict[str, Any]:
     }
 
 
+def _numbers(version: str) -> Tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", version))
+
+
 def probe(system: System, directory: Path) -> Dict[str, Any]:
     """The facts install.sh looks at. Never raises: a missing tool is a fact too."""
     os_name, arch = system.uname()
@@ -144,6 +153,7 @@ def probe(system: System, directory: Path) -> Dict[str, Any]:
         "os": os_name,
         "arch": arch,
         "platform_ok": os_name == "Linux" and arch == "x86_64",
+        "glibc": "",
         "dir": str(directory),
         "gpus": [],
         "usable_gpus": 0,
@@ -161,6 +171,8 @@ def probe(system: System, directory: Path) -> Dict[str, Any]:
         out["disk_free_gb"] = free // 10**9
     if not out["platform_ok"]:
         return out
+    libc, version = system.libc()
+    out["glibc"] = version if libc == "glibc" else ""
     csv = system.run(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap", "--format=csv,noheader,nounits"])
     if csv is not None:
         out["nvidia_smi"] = True
@@ -202,6 +214,15 @@ def check(model: Dict[str, Any], facts: Dict[str, Any], installed: bool = False)
             arch=facts["arch"],
         )
         return {"ok": False, "lines": lines}
+    if facts["glibc"] and _numbers(facts["glibc"]) < _numbers(catalog.MIN_GLIBC):
+        add(
+            "fail",
+            "glibc",
+            f"the release needs glibc {catalog.MIN_GLIBC} or newer (Ubuntu 26.04), this system has {facts['glibc']}: "
+            "run the engine in Docker or build it",
+            need=catalog.MIN_GLIBC,
+            version=facts["glibc"],
+        )
 
     need = model["need_gpus"]
     if not facts["nvidia_smi"]:

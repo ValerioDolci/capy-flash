@@ -3,7 +3,7 @@
 import { $, el, icon, api, bytes, duration, tilde } from "/util.js";
 import { t, units } from "/i18n.js";
 import { S, isMac, act, loadEngine, loadModels, loadState, watchEngine, chosenModel, modelName, errorText, busyNames } from "/state.js";
-import { beforeAfter, tuningProgress, checkList, machineLines, modelCard, progressBlock, useServer, openPanel, tunnel } from "/panel.js";
+import { beforeAfter, tuningProgress, checkList, machineLines, modelCard, progressBlock, missingLibs, useServer, openPanel, tunnel } from "/panel.js";
 
 const U = { open: false, step: "where", info: null, pick: "", server: "", note: "", plan: null, from: "", signature: "" };
 let onFinish = () => {};
@@ -59,7 +59,7 @@ export function renderSetup(force) {
   const typing = body.contains(active) && ["INPUT", "TEXTAREA"].includes(active.tagName);
   const engine = S.eng;
   const signature = JSON.stringify([U.step, U.info, U.pick, U.server, U.note, U.plan,
-    engine && [engine.job, engine.process, engine.models, engine.model],
+    engine && [engine.job, engine.process, engine.models, engine.model, engine.release],
     U.step === "tune" && engine && [engine.tuning, engine.profile]]);
   if (!force && (signature === U.signature || typing)) return;
 
@@ -168,7 +168,7 @@ function connect() {
   out.push(foot(btn(t("su_connect"), { primary: true, k: "connect", onclick: submit }), back));
   out.push(el("div", "info-box", el("p", null, t("conn_tunnel")), tunnel()));
   if (!isMac() && !info.supported && info.why_not.length) {
-    out.push(el("details", { class: "more", "data-k": "why" }, el("summary", null, icon("chevron"), el("span", null, t("su_why"))), el("div", "more-body", checkList(info.why_not))));
+    out.push(el("details", { class: "more", "data-k": "why", open: true }, el("summary", null, icon("chevron"), el("span", null, t("su_why"))), el("div", "more-body", checkList(info.why_not))));
   }
   return out;
 }
@@ -237,6 +237,7 @@ function install() {
   else if (job && job.state === "failed") {
     out.push(el("div", { class: "fail", role: "alert" }, el("strong", null, t("job_failed")), el("span", "fail-detail", errorText(job.error))));
   } else out.push(el("p", "note", t("job_cancelled")));
+  out.push(missingLibs(e));
   if (U.note) out.push(el("p", { class: "note bad", role: "alert" }, U.note));
   const running = job && job.state === "running";
   out.push(foot(
@@ -288,6 +289,7 @@ function ready() {
   const reason = p.error ? errorText(p.error) || p.error.message : t("st_stopped_sub", { model: name });
   return [title(t(p.state === "failed" ? "st_failed_title" : "st_stopped_title")),
     el("div", { class: p.error ? "fail" : "note", role: p.error ? "alert" : null }, el("strong", null, reason), p.error && p.error.log ? el("pre", "log", p.error.log.join("\n")) : null),
+    missingLibs(e),
     U.note ? el("p", { class: "note bad", role: "alert" }, U.note) : null,
     foot(btn(t("start_engine"), { primary: true, k: "start-engine", onclick: guard(() => act("/api/engine/start")) }),
       btn(t("details"), { quiet: true, k: "details", onclick: () => finish("engine") }))];

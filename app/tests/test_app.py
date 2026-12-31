@@ -4,7 +4,9 @@ import http.client
 import json
 import os
 import stat
+import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -406,6 +408,39 @@ class TestOpenCode(AppCase):
         self.assertIn("config", listing["dirs"])
         gone = json.loads(self.request("GET", "/api/folders?path=" + self.tmp.name + "/config/no/such")[2])
         self.assertEqual(gone["path"], str(Path(self.tmp.name).resolve() / "config"), "a deleted folder: its parent")
+
+
+class TestInstallScript(unittest.TestCase):
+    """app/install.sh, on an archive like the ones GitHub makes of the repository."""
+
+    def test_it_installs_and_updates_the_app(self):
+        app = WEB.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            home, archive = Path(tmp) / "home", Path(tmp) / "source.tar.gz"
+            home.mkdir()
+            with tarfile.open(archive, "w:gz") as tar:
+                for name in ("README.md", "capy_app", "launch", "web"):
+                    tar.add(app / name, f"capy-flash-main/app/{name}", filter=self._plain)
+            env = {"PATH": os.environ["PATH"], "HOME": str(home)}
+            command = ["bash", str(app / "install.sh"), "--archive", str(archive), "--no-open"]
+            for _ in range(2):  # the second time over the first, as an update
+                done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("capy-flash app: ready", done.stdout)
+            if sys.platform == "darwin":
+                copy = home / "Applications/capy-flash.app/Contents/Resources/app"
+            else:
+                copy = home / ".local/share/capy-flash/app"
+                self.assertIn(str(copy), (home / ".local/share/applications/capy-flash.desktop").read_text())
+            self.assertTrue((copy / "web/index.html").is_file())
+            started = subprocess.run(
+                [str(copy / "launch/capy-app"), "--help"], env=env, capture_output=True, timeout=60
+            )
+            self.assertEqual(started.returncode, 0)
+
+    @staticmethod
+    def _plain(info):
+        return None if "__pycache__" in info.name else info
 
 
 if __name__ == "__main__":

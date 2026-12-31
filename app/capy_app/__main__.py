@@ -204,6 +204,8 @@ def main() -> int:
 
     if a.install:
         print("installed:", install())
+        if running_instance():
+            print("the app is open with the copy from before: Settings, Quit the app, then open it again")
         return 0
 
     url = running_instance()

@@ -108,7 +108,15 @@ Muse Glimmer 1.5, measured on v0.22.0 with its launcher's flags as the first row
 
 ## Quick start
 
-Check the machine, then install a row of the table with its `--model`. Inkling 2 Mini, two 16 GB cards:
+**With a window:** the [app](#the-capy-flash-app-alpha) (alpha) looks at the computer, says which models fit, installs the
+engine and the one you choose, and opens a chat:
+```bash
+curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/app/install.sh | bash
+```
+A fresh Ubuntu desktop has no `curl`: `wget -qO-` in place of `curl -fsSL` does the same.
+
+**From the terminal:** check the machine, then install a row of the table with its `--model`. Inkling 2 Mini, two 16 GB
+cards:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/install.sh | bash -s -- --check   # can this machine run it?
 curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/install.sh | bash -s -- --model inkling2-mini
@@ -805,10 +813,12 @@ the engine cannot run, it is a chat window for a capy-flash (or other OpenAI-com
 standard library only.
 
 ```bash
-git clone https://github.com/ValerioDolci/capy-flash && cd capy-flash
-app/launch/capy-app             # opens the window
-app/launch/capy-app --install   # adds an icon (macOS: ~/Applications, Linux: the applications menu)
+curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/app/install.sh | bash
 ```
+
+That adds the app's icon (macOS: `~/Applications`, Linux: the applications menu) and opens its window; the same line
+again updates it. No sudo, nothing system-wide. From a clone of this repository, `app/launch/capy-app` opens it without
+installing anything.
 
 It is not in the release tarball yet; network access from other machines, unloading when idle and starting at login
 are not there yet. Problems: [open an issue](https://github.com/ValerioDolci/capy-flash/issues) with what the app

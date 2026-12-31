@@ -14,17 +14,27 @@ only: nothing to install.
 
 ## Start
 
-The app is the `app/` folder of this repository: `git clone https://github.com/ValerioDolci/capy-flash` (or the
-release's *Source code* zip), then, from the repository's folder:
+```sh
+curl -fsSL https://raw.githubusercontent.com/ValerioDolci/capy-flash/main/app/install.sh | bash
+```
+
+[That script](install.sh) downloads this repository's archive, copies the `app/` folder to its place, adds an icon and
+opens the window. No sudo, nothing system-wide, no engine and no model: the app proposes those. A fresh Ubuntu desktop
+has no `curl`: `wget -qO-` in place of `curl -fsSL` does the same. The same line again updates the app; after
+`bash -s --`, `--version vX.Y.Z` takes a release's app and `--no-open` only installs. Without a desktop, and on WSL2,
+it prints the command that serves the page and its address instead of opening a window.
+
+From a clone of the repository (or a release's *Source code* archive), without installing anything:
 
 ```sh
 app/launch/capy-app             # opens the window (a Chromium "app" window if Chrome/Chromium/Edge/Brave is installed)
 app/launch/capy-app --install   # adds an icon: ~/Applications/capy-flash.app (macOS) or a menu/desktop entry (Linux)
 ```
 
-`--install` copies the app to its own place (inside `~/Applications/capy-flash.app` on macOS, `~/.local/share/capy-flash/app`
-on Linux), so the icon keeps working wherever this folder moves; run it again after an update. Starting the app again
-while it runs just opens the window. *Settings → Quit the app* stops it, and the engine it started.
+Both ways of installing copy the app to its own place (inside `~/Applications/capy-flash.app` on macOS, `~/.local/share/capy-flash/app`
+on Linux), so the icon keeps working wherever this folder moves. Starting the app again while it runs just opens the
+window. *Settings → Quit the app* stops it, and the engine it started. To remove the app, quit it and delete that copy
+and the icon (`~/.local/share/applications/capy-flash.desktop`, and the one on the desktop, on Linux).
 
 ## First run
 
@@ -36,8 +46,8 @@ The app looks at the computer and proposes one thing:
   README's "Pick a model" table gives for your GPUs, RAM, CPU and disk is preselected; the others say why they do not
   fit) → download and verify → the engine starts → optionally *Tune now* or *Measure its speed*, depending on the model. The wizard shows the results before
   you open the chat, tools or engine controls. You can also skip this step.
-- **A Mac, or a machine without suitable GPUs**: the engine cannot run there (it needs Linux and NVIDIA `sm_120` GPUs
-  with 16 GB), so the app asks for a server's address — for a server on another machine,
+- **A Mac, or a machine that cannot run the engine** (it needs Linux with glibc 2.43 or newer, as in Ubuntu 26.04, and
+  NVIDIA `sm_120` GPUs with 16 GB): the app says why, and asks for a server's address — for a server on another machine,
   `ssh -N -L 8080:127.0.0.1:8080 user@machine` and `http://127.0.0.1:8080/v1`.
 
 Everything can be changed later from the status card at the bottom left.

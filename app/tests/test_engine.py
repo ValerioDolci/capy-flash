@@ -135,6 +135,12 @@ class TestPlan(EngineCase):
             p["argv"],
             [current + "/serve-nemochonk-nano.sh", models + "/nemochonk-nano/nemochonk_nano_95b_a7b_mxfp4_a16.ninfer"],
         )
+        p = self.plan("qwen4-35b")
+        self.assertEqual(
+            p["argv"],
+            [current + "/serve-qwen4-35b.sh", models + "/qwen4-35b/qwen4_35b_a3b_nvfp4_a16_vision.ninfer"]
+            + ["--vision", "--vision-device", "1", "--max-vision-tokens", "4096"],
+        )
         p = self.plan("muse-glimmer")
         self.assertEqual(
             p["argv"], [current + "/serve-muse-glimmer.sh", models + "/muse-glimmer/muse-glimmer-1.5-nvfp4.ninfer"]
@@ -239,6 +245,21 @@ class TestRun(EngineCase):
         self.assertEqual(error["exit_code"], 1)
         self.assertIn("CUDA out of memory", "\n".join(error["log"]))
         self.assertEqual(len(self.starts()), 1, "a startup failure is not retried")
+
+    def test_missing_libraries_refuse_the_start_until_they_are_there(self):
+        release = self.installer.release()
+        self.system.ldd = "\tlibavcodec.so.62 => not found\n\tlibm.so.6 => /lib/libm.so.6 (0x7f)\n"
+        self.installer._adopt_release(Path(release["path"]), release["version"])
+        with self.assertRaises(EngineError) as refused:
+            self.engine.start("27b")
+        self.assertEqual((refused.exception.code, self.starts()), ("missing_libs", []))
+        self.assertEqual(self.engine.snapshot()["error"]["detail"], {"libs": ["libavcodec.so.62"]})
+        self.system.ldd = "\tlibavcodec.so.62 => /lib/libavcodec.so.62 (0x7f)\n"  # installed meanwhile
+        deadline = time.time() + 10
+        while self.installer.release()["missing_libs"] and time.time() < deadline:
+            time.sleep(0.1)
+        self.engine.start("27b")
+        self.wait_state("running")
 
     def test_exit_2_restarts(self):
         os.environ["FAKE_ENGINE_CRASH_ONCE"] = str(Path(self.tmp.name) / "crashed")

@@ -194,6 +194,17 @@ class TestMac(LocalCase):
         self.assertEqual(self.sources.requests, [], "nothing was downloaded")
 
 
+class TestOldSystem(LocalCase):
+    system_args = {"glibc": "2.39"}
+
+    def test_it_says_so_before_downloading_anything(self):
+        _, setup = self.request("GET", "/api/setup")
+        self.assertEqual((setup["supported"], setup["recommended"], setup["proposal"]), (False, None, "connect"))
+        self.assertEqual([l["code"] for l in setup["why_not"]], ["glibc"])
+        self.assertEqual(self.post("/api/engine/install", {"model": "27b-16gb"})[1]["error"]["code"], "unsupported")
+        self.assertEqual(self.sources.requests, [], "nothing was downloaded")
+
+
 class TestSecurity(LocalCase):
     def test_every_action_is_post_with_token_and_same_origin(self):
         make_install(self.root, ["27b-16gb"])

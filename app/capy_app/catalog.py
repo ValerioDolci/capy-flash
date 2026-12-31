@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 
 GITHUB_REPO = "ValerioDolci/capy-flash"
 TARBALL = "capy-flash-{version}-linux-x86_64-sm120a-ubuntu26.04.tar.gz"
+MIN_GLIBC = "2.43"  # Ubuntu 26.04's, where the release is built: on an older one the engine does not start
 VERSION_RE = re.compile(r"^v\d+\.\d+\.\d+(?:[.-][A-Za-z0-9.]{1,24})?$")
 ENGINE_BINARY = "bin/ninfer-serve"
 DEFAULT_PORT = 8080  # NINFER_PORT's default
@@ -100,6 +101,31 @@ MODELS: List[Dict[str, Any]] = [
         "vision": True,
         "flags": [],
         "flags_2gpu": [],
+    },
+    {
+        # Two 16 GB GPUs, every routed expert resident on them; the artifact carries the vision tower, which the flags
+        # turn on (the text of a request without images stays the same). RAM: the expert banks pass through the page
+        # cache while it loads. Its launcher ships only in the releases that serve it.
+        "key": "qwen4-35b",
+        "family": "qwen4-35b",
+        "title": "Qwen4-35B-A3B",
+        "edition": "NVFP4",
+        "hf_repo": "Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash",
+        "artifact": "qwen4_35b_a3b_nvfp4_a16_vision.ninfer",
+        "launcher": "serve-qwen4-35b.sh",
+        "model_id": "qwen4-35b-a3b",
+        "experts": "",
+        "need_gpus": 2,
+        "gpus": [2],
+        "need_ram_gib": 28,
+        "need_disk_gb": 47,
+        "need_simd": False,
+        "size_gb": 42.8,
+        "context": 262144,
+        "vision": True,
+        "flags": ["--vision", "--vision-device", "1", "--max-vision-tokens", "4096"],
+        "flags_2gpu": [],
+        "optional": True,
     },
     {
         # The NVFP4 Flash-Next plus the Q8 vision tower. install.sh never fetches it; the README serves it with

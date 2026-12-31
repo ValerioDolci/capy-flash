@@ -147,6 +147,14 @@ export function progressBlock(job, opts = {}) {
     opts.noCancel ? null : button(t("job_cancel"), { small: true, quiet: true, k: "job-cancel", onclick: run("models", () => act("/api/engine/cancel", { job: job.id })) })));
 }
 
+/** The libraries the installed release does not find on this system, with the command that installs them; or null. */
+export function missingLibs(e) {
+  const libs = e.release && e.release.missing_libs;
+  if (!libs || !libs.length) return null;
+  return el("div", "warn-box", el("strong", null, t("eng_missing_libs", { libs: libs.join(", ") })), el("span", null, t("eng_missing_libs_fix")),
+    codeBlock("sudo apt install libavcodec-dev libavformat-dev libswscale-dev libcurl4", "apt"));
+}
+
 // ---- Engine -------------------------------------------------------------------------------------------------------
 function engine() {
   const e = S.eng;
@@ -180,10 +188,7 @@ function engine() {
   } else if (p.state === "stopped" && p.error) {
     out.push(el("div", { class: "fail", role: "alert" }, el("strong", null, errorText(p.error))));
   }
-  if (e.release && e.release.missing_libs && e.release.missing_libs.length) {
-    out.push(el("div", "warn-box", el("strong", null, t("eng_missing_libs", { libs: e.release.missing_libs.join(", ") })), el("span", null, t("eng_missing_libs_fix")),
-      codeBlock("sudo apt install libavcodec-dev libavformat-dev libswscale-dev libcurl4", "apt")));
-  }
+  out.push(missingLibs(e));
   out.push(h3(t("eng_this_computer")), machineLines(e.machine));
 
   // Advanced: everything a curious or careful user may want, out of the way

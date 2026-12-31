@@ -44,14 +44,19 @@ class FakeSystem(machine.System):
         free_gb=410,
         processes="",
         cores=12,
+        glibc="2.43",
     ):
         self.os_name, self.arch, self.gpus, self.driver = os_name, arch, gpus, driver
         self.files = {"/proc/meminfo": meminfo(*ram), "/proc/cpuinfo": cpuinfo(flags, cores)}
         self.free_gb, self.processes = free_gb, processes
+        self.glibc, self.ldd = glibc, None
         self.commands = []
 
     def uname(self):
         return self.os_name, self.arch
+
+    def libc(self):
+        return "glibc", self.glibc
 
     def run(self, argv, timeout=10.0):
         self.commands.append(argv)
@@ -63,7 +68,7 @@ class FakeSystem(machine.System):
             if "--query-gpu=driver_version" in argv:
                 return self.driver
             return self.gpus
-        return None
+        return self.ldd if "ldd" in argv else None
 
     def read(self, path):
         return self.files.get(path)
@@ -162,6 +167,14 @@ class TestRules(unittest.TestCase):
         self.assertEqual(
             levels(machine.check(catalog.model("flash-next"), facts(free_gb=100), installed=True))["disk"], "ok"
         )
+
+    def test_a_system_older_than_the_release(self):
+        old = machine.check(catalog.model("27b-16gb"), facts(glibc="2.39"))
+        self.assertFalse(old["ok"])
+        self.assertEqual(levels(old)["glibc"], "fail")
+        self.assertIsNone(machine.recommend(facts(glibc="2.39")))
+        for version in ("2.43", "2.44", "3.0", ""):  # "": not glibc, or not known: nothing to say
+            self.assertNotIn("glibc", levels(machine.check(catalog.model("27b-16gb"), facts(glibc=version))), version)
 
     def test_gpus_for(self):
         f2, f1 = facts(), facts(gpus=GPUS_1X5060)

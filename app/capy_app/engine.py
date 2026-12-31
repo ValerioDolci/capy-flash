@@ -31,7 +31,8 @@ SETTLE_CODES = ("gpu_busy", "ram", "port_busy")
 
 
 class EngineError(Exception):
-    """code: not_local | unsupported | ram | no_release | no_model | unverified | port_busy | gpu_busy | busy | spawn"""
+    """code: not_local | unsupported | ram | no_release | no_model | unverified | port_busy | gpu_busy | missing_libs |
+    no_launcher | busy | spawn"""
 
     def __init__(self, code: str, message: str, detail: Optional[Dict[str, Any]] = None):
         super().__init__(message)
@@ -273,6 +274,14 @@ class Engine:
                 self.installer.verify_current()
             except DownloadError as e:
                 raise EngineError("no_release", e.message)
+            release = self.installer.release() or release
+        missing = release["missing_libs"]
+        if missing:
+            raise EngineError(
+                "missing_libs",
+                "the engine needs libraries this system does not have: " + ", ".join(missing),
+                {"libs": missing},
+            )
         if not self.installer.launcher(model).is_file():  # an optional model's launcher is not in every release
             raise EngineError(
                 "no_launcher",

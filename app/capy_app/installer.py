@@ -32,7 +32,7 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import catalog
 from .downloads import (
@@ -148,6 +148,7 @@ class Installer:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self.on_done = None  # called with the job when an installation ends
+        self._libs: Tuple[Optional[Path], float, List[str]] = (None, 0.0, [])  # _still_missing's last look
 
     # ---- the app's own corner of the root ----------------------------------------------------------------------
     def _state_path(self) -> Path:
@@ -200,7 +201,7 @@ class Installer:
             "version": match.group(1),
             "path": str(path),
             "verified": verified,
-            "missing_libs": record.get("missing_libs") or [] if verified else [],
+            "missing_libs": self._still_missing(path) if verified and record.get("missing_libs") else [],
         }
 
     def launcher(self, model: Dict[str, Any]) -> Path:
@@ -579,6 +580,14 @@ class Installer:
         os.replace(tmp, link)  # atomic, like `ln -sfn`
         state["current"] = folder.name
         self._save_state(state)
+
+    def _still_missing(self, folder: Path) -> List[str]:
+        """The missing libraries looked up again, every 2 s at most, until none is: the user may be installing them."""
+        checked, at, missing = self._libs
+        if checked != folder or (missing and time.monotonic() - at > 2.0):
+            missing = self._missing_libs(folder)
+            self._libs = (folder, time.monotonic(), missing)
+        return missing
 
     def _missing_libs(self, folder: Path) -> List[str]:
         """install.sh's ldd check: shared libraries the engine needs and the system does not have."""
