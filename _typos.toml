@@ -9,6 +9,7 @@ extend-exclude = [
   "bench/capy_flash/sessions.json",
   "bench/slot_curves/requests/",
   "app/web/locale-*.js",
+  "site/src/i18n/",
 ]
 
 [default]
