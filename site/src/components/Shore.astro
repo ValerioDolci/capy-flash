@@ -1,0 +1,11 @@
+---
+// Where the water starts. The wave repeats every 120px and takes the colour of the water below it.
+---
+<svg class="shore" aria-hidden="true" width="100%" height="24">
+  <defs>
+    <pattern id="shore" width="120" height="24" patternUnits="userSpaceOnUse">
+      <path d="M0 12C20 0 40 0 60 12S100 24 120 12V25H0Z" fill="currentColor" />
+    </pattern>
+  </defs>
+  <rect width="100%" height="24" fill="url(#shore)" />
+</svg>

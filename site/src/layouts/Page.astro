@@ -1,0 +1,101 @@
+---
+import { Image } from 'astro:assets';
+import '@fontsource/m-plus-rounded-1c/latin-800.css';
+import '@fontsource/m-plus-rounded-1c/latin-900.css';
+import '@fontsource/m-plus-1p/latin-400.css';
+import '@fontsource/m-plus-1p/latin-700.css';
+import '@fontsource-variable/m-plus-1-code';
+import 'xeerpe/animations.css';
+import '../styles/site.css';
+import { LANGS } from '../i18n/index.js';
+import { COLLECTION, REPO } from '../lib/models.js';
+import { jsonLd } from '../lib/seo.js';
+import { url } from '../lib/site.js';
+import { ripples } from '../lib/water.js';
+import Shore from '../components/Shore.astro';
+import mascot from '../assets/mascots/chat.png';
+import github from '../assets/logos/github.svg?url';
+
+// water: the page already ends in the water, so the footer has no shore.
+// graph: the structured data. text: the markdown version, below the language root of the canonical page.
+// path: the page below the language root. canonical: the language whose copy search engines should index, if only one.
+const { code, title, description, path = '', canonical, current, water, graph, text, cover = code, coverAlt, published } = Astro.props;
+const { t, html } = LANGS[code];
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const root = (c) => (c === 'en' ? `${base}/` : `${base}/${c}/`);
+const page = (c) => url((c === 'en' ? '' : `${c}/`) + path);
+const doc = (p) => `${REPO}/blob/main/${p}`;
+const linkUrls = [REPO, COLLECTION, doc('docs/README.md'), doc('app/README.md'), doc('docs/reports/agentic-bench.md'), `${REPO}/issues`, doc('NOTICE')];
+---
+<!doctype html>
+<html lang={html}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#ffce2e" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="icon" href={`${base}/icon.svg`} type="image/svg+xml" />
+    <link rel="canonical" href={page(canonical ?? code)} />
+    {!canonical && Object.entries(LANGS).map(([c, l]) => <link rel="alternate" hreflang={l.html} href={page(c)} />)}
+    {!canonical && <link rel="alternate" hreflang="x-default" href={page('en')} />}
+    <link rel="alternate" type="text/markdown" href={url(((canonical ?? code) === 'en' ? '' : `${code}/`) + text)} />
+    <link rel="alternate" type="application/atom+xml" title={t.releases.h} href={`${REPO}/releases.atom`} />
+    <meta name="robots" content="max-image-preview:large" />
+    <meta property="og:site_name" content="capy-flash" />
+    <meta property="og:type" content={published ? 'article' : 'website'} />
+    <meta property="og:url" content={page(canonical ?? code)} />
+    <meta property="og:locale" content={LANGS[code].og} />
+    {!canonical && Object.entries(LANGS).filter(([c]) => c !== code).map(([, l]) => <meta property="og:locale:alternate" content={l.og} />)}
+    {published && <meta property="article:published_time" content={published} />}
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={url(`social/${cover}.png`)} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content={coverAlt ?? t.h1} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script is:inline type="application/ld+json" set:html={jsonLd(graph)} />
+  </head>
+  <body>
+    <a class="skip" href="#main">{t.skip}</a>
+    <header class="bar">
+      <a class="brand" href={root(code)}><img src={`${base}/icon.svg`} alt="" width="34" height="34" />capy-flash</a>
+      <nav class="menu" aria-label={t.menu}>
+        {['models', 'install', 'app', 'dashboard'].map((id) => <a href={`${root(code)}#${id}`}>{t.nav[id]}</a>)}
+        <a href={`${root(code)}releases/`} aria-current={current === 'releases' ? 'page' : undefined}>{t.nav.releases}</a>
+      </nav>
+      <nav class="langs" aria-label={t.language}>
+        {Object.entries(LANGS).map(([c, l]) => <a href={root(c) + path} lang={l.html} title={l.name} aria-current={c === code ? 'true' : undefined}>{l.short}</a>)}
+      </nav>
+      <a class="gh" href={REPO} aria-label={t.source}><img src={github} alt="" width="24" height="24" /></a>
+    </header>
+
+    <main id="main"><slot /></main>
+
+    <footer class:list={{ afloat: water }}>
+      {!water && <Shore />}
+      <div class="foot" style={ripples}>
+        <Image src={mascot} alt="" width={260} height={260} />
+        <ul>{t.links.map((label, i) => <li><a href={linkUrls[i]}>{label}</a></li>)}</ul>
+        <p>{t.origin} <a href="https://github.com/Neroued/ninfer">Neroued/ninfer</a>. Apache-2.0. {t.foot}</p>
+      </div>
+    </footer>
+
+    <script>
+      document.addEventListener('click', async (e) => {
+        const b = e.target.closest('.copy');
+        if (!b) return;
+        const code = b.parentElement.querySelector('code');
+        try {
+          await navigator.clipboard.writeText(code.textContent);
+          b.textContent = b.dataset.done;
+          setTimeout(() => { b.textContent = b.dataset.label; }, 1600);
+        } catch {
+          getSelection().selectAllChildren(code);
+        }
+      });
+    </script>
+  </body>
+</html>
