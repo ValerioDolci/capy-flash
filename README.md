@@ -39,7 +39,7 @@ capy-flash started as ninfer-tp2, a fork that added two-GPU tensor parallelism t
 [Neroued/ninfer](https://github.com/Neroued/ninfer) (v0.1-v0.4.9 under that name), and was renamed at v0.5.0. It has
 since become its own engine: from the Qwen3.8-Flash-Next work onward it adds the routed-expert offload (the experts
 that do not fit in VRAM kept in host RAM and computed on the CPU), and Inkling 2 Mini, Mistral 5 and Muse Glimmer as model families of their own.
-GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.22.1**.
+GitHub still shows it as a fork. [NOTICE](NOTICE) lists every piece of prior work it builds on. Status: **v0.22.2**.
 Built, tested and measured on one machine ([below](#benchmarks)); users report other setups. Not affiliated with Qwen,
 NVIDIA, Thinking Machines, Mistral or Meta.
 
@@ -604,6 +604,8 @@ experts run with BF16 inputs, which Mistral's vLLM implementation quantizes to M
 - **Measured** on our machine (Ryzen 9 9900X, 2x RTX 5070 Ti 16 GB without P2P):
   - v0.22.0, the launcher's flags: decode, one request, 8 prose prompts with 256-token answers at temperature 0:
     232.4 tok/s on two GPUs (v0.21.0: 155.9) and 121.0 on one (78.6);
+  - v0.22.2 against v0.22.1, the same prompts on the same day: a decode round takes 2.9 % less time on two GPUs, about
+    2 % less on one;
   - v0.22.0, three requests sent together: 333 tok/s in all with `--spec off` (v0.21.0: 221), 315 with the
     launcher's drafts (212);
   - v0.22.1, one GPU: on 57 turns of recorded agent sessions one to three drafts per round, the launcher's setting from
@@ -1063,6 +1065,25 @@ Working on the engine: [CONTRIBUTING.md](CONTRIBUTING.md), the
 [Adding a model](docs/maintainer/adding-a-model.md).
 
 ## What's new
+
+**v0.22.2** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.22.2)): LoRA adapters on
+Qwen4-35B-A3B, Prometheus metrics, a guided setup in the app, fewer weights to read for NemoChonk Nano on the GPUs
+- `--lora` on Qwen4-35B-A3B: one PEFT adapter of the attention, the linear attention and the shared expert, with every
+  expert in VRAM ([#199](https://github.com/ValerioDolci/capy-flash/pull/199), by
+  [@bitdolg](https://github.com/bitdolg)).
+- `--metrics` exposes `GET /metrics` for Prometheus, off by default, with a Grafana dashboard in
+  [examples/monitoring](examples/monitoring/README.md) ([#202](https://github.com/ValerioDolci/capy-flash/pull/202), by
+  [@lupodevelop](https://github.com/lupodevelop), like the next three).
+- When NVML reports a lost GPU the log names it, with its last temperature, power and clocks
+  ([#203](https://github.com/ValerioDolci/capy-flash/pull/203)).
+- `--idle-unload-seconds` no longer unloads the model right after a request
+  ([#197](https://github.com/ValerioDolci/capy-flash/pull/197)), and the HTTP server starts its threads on demand: 2
+  instead of 258 with a queue of 256 ([#195](https://github.com/ValerioDolci/capy-flash/pull/195)).
+- capy-app: a guided setup, a live monitor, three themes, Spanish and Simplified Chinese
+  ([#201](https://github.com/ValerioDolci/capy-flash/pull/201)).
+- NemoChonk Nano's experts in VRAM read only the weights of the neurons that are on, about one in seven, as the CPU does
+  since v0.22.0: 2.9 % less time per round on two GPUs, about 2 % on one. Same precision; the sums run in another
+  order, so a text at temperature 0 can change where two tokens are nearly tied.
 
 **v0.22.1** ([release notes](https://github.com/ValerioDolci/capy-flash/releases/tag/v0.22.1)): NemoChonk Nano runs with
 48 GB of RAM, Qwen4-35B-A3B on one card or beside other models

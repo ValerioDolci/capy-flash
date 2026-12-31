@@ -4,9 +4,10 @@
 // Fixture: routed experts at the geometry of kMoeM5Nano (H 768, I 4096), generated per global id
 // on the host (E2M1 codes uniform over all 16 words, UE8M0 scales mostly 120..122 with groups at
 // 64 and 126, the two ends of the checkpoint's range), placed in mxfp4 bank parents and in slot
-// pools (planar and slot-major). The oracle decodes every weight from those words, independently
-// of the production decode, and evaluates the contract in FP64 with its one semantic BF16
-// rounding (h).
+// pools (planar and slot-major), W2 neuron-major. Half of their neurons are active; another bank
+// has experts with none, one, a few and all of them (sparse_experts). The oracle decodes every
+// weight from those words, independently of the production decode, and evaluates the contract in
+// FP64 with its one semantic BF16 rounding (h).
 //
 // Criterion (rigorous, per element, the arithmetic profile of the moe_bank suite for A16): an
 // FP32 dot of n terms differs from FP64 by at most (2n + 8) * 2^-24 * sum |w x|. So a lies in
@@ -19,7 +20,9 @@
 // ||partial - S_ref|| / ||S_ref||.
 // Exact properties: Accumulate gives fl32(init + Store) bit for bit; two runs give the same bits;
 // Store(bank 0) + Accumulate(bank 1) equals fl32(Store(bank 0) + Store(bank 1)); slots and grouped
-// give the bits of a bank holding the same experts (the Ops share their arithmetic).
+// give the bits of a bank holding the same experts in a call of the same route; a token has the
+// same bits alone and in any narrow call (over the active neurons), and the same in any wide one
+// (tile kernels).
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/weight_view.h"
@@ -68,17 +71,18 @@ std::unique_ptr<BankParents> make_parents(int first_id, int count) {
                                        std::array<std::uint64_t, 2>{experts * H, I});
     std::vector<std::uint8_t> up(p->up_geometry.bytes, 0), down(p->down_geometry.bytes, 0);
     for (int e = 0; e < count; ++e) {
-        const HostExpert& x = expert(first_id + e);
-        std::copy(x.up_codes.begin(), x.up_codes.end(),
-                  up.begin() + static_cast<std::ptrdiff_t>(e) * x.up_codes.size());
-        std::copy(x.up_scales.begin(), x.up_scales.end(),
+        const auto [up_codes, up_scales, down_codes, down_scales] =
+            stored_planes(expert(first_id + e));
+        std::copy(up_codes.begin(), up_codes.end(),
+                  up.begin() + static_cast<std::ptrdiff_t>(e) * up_codes.size());
+        std::copy(up_scales.begin(), up_scales.end(),
                   up.begin() + static_cast<std::ptrdiff_t>(p->up_geometry.scale_offset +
-                                                           e * x.up_scales.size()));
-        std::copy(x.down_codes.begin(), x.down_codes.end(),
-                  down.begin() + static_cast<std::ptrdiff_t>(e) * x.down_codes.size());
-        std::copy(x.down_scales.begin(), x.down_scales.end(),
+                                                           e * up_scales.size()));
+        std::copy(down_codes.begin(), down_codes.end(),
+                  down.begin() + static_cast<std::ptrdiff_t>(e) * down_codes.size());
+        std::copy(down_scales.begin(), down_scales.end(),
                   down.begin() + static_cast<std::ptrdiff_t>(p->down_geometry.scale_offset +
-                                                             e * x.down_scales.size()));
+                                                             e * down_scales.size()));
     }
     p->up   = std::make_unique<GuardedDeviceBuffer>(up.size());
     p->down = std::make_unique<GuardedDeviceBuffer>(down.size());
@@ -144,14 +148,12 @@ std::unique_ptr<Pool> make_pool(const std::vector<int>& residents, int experts, 
         }
     }
     for (std::size_t i = 0; i < residents.size(); ++i) {
-        const int slot                                            = order[i];
-        p->table[static_cast<std::size_t>(residents[i])]          = slot;
-        const HostExpert& x                                       = expert(residents[i]);
-        const std::array<const std::vector<std::uint8_t>*, 4> src = {&x.up_codes, &x.up_scales,
-                                                                     &x.down_codes, &x.down_scales};
-        std::int64_t offset                                       = 0;
+        const int slot                                   = order[i];
+        p->table[static_cast<std::size_t>(residents[i])] = slot;
+        const auto src                                   = stored_planes(expert(residents[i]));
+        std::int64_t offset                              = 0;
         for (int q = 0; q < 4; ++q) {
-            const auto& from = *src[static_cast<std::size_t>(q)];
+            const auto& from = src[static_cast<std::size_t>(q)];
             auto& to         = slot_major ? host[0] : host[static_cast<std::size_t>(q)];
             const std::int64_t at =
                 slot_major ? slot * slot_bytes + offset : slot * per[static_cast<std::size_t>(q)];
@@ -267,23 +269,49 @@ std::vector<float> run_checked(const std::string& label, int tokens, Issue issue
     return s;
 }
 
-// Every code of every admitted scale through the GPU decode, against mxfp4::bf16_bits.
-__global__ void decode_all(std::uint32_t* out) {
+// The first `tokens` columns of `in`.
+Inputs head_of(const Inputs& in, int first, int tokens) {
+    Inputs out;
+    out.tokens    = tokens;
+    const auto at = [first](const Tensor& t, std::int64_t rows, std::size_t size) {
+        return static_cast<std::uint8_t*>(t.data) + static_cast<std::size_t>(first * rows) * size;
+    };
+    out.tx   = Tensor(at(in.tx, H, 2), DType::BF16, {H, tokens});
+    out.tids = Tensor(at(in.tids, K, 4), DType::I32, {K, tokens});
+    out.tw   = Tensor(at(in.tw, K, 4), DType::FP32, {K, tokens});
+    return out;
+}
+
+// Every code of every admitted scale through the GPU decodes, against mxfp4::bf16_bits: the BF16
+// pairs, and the FP32 values of the codes times that of the scale.
+__global__ void decode_all(std::uint32_t* out, float* out_f32) {
     const std::uint32_t s = 2 + blockIdx.x;
     const std::uint32_t w = threadIdx.x == 0 ? 0x76543210U : 0xFEDCBA98U;
+    const int at          = blockIdx.x * 2 + threadIdx.x;
     std::uint32_t pairs[4];
     ops::detail::relu2::mxfp4x8(w, ops::detail::relu2::scale_pair(s), pairs);
-    for (int p = 0; p < 4; ++p) { out[(blockIdx.x * 2 + threadIdx.x) * 4 + p] = pairs[p]; }
+    for (int p = 0; p < 4; ++p) { out[at * 4 + p] = pairs[p]; }
+    float code[8];
+    ops::detail::relu2::e2m1_f32x8(w, code);
+    for (int i = 0; i < 8; ++i) {
+        // The scale word in each byte of a word whose other bytes are not zero.
+        const std::uint32_t word = 0xA5A5A5A5U ^ ((s ^ 0xA5U) << (8 * (i % 4)));
+        out_f32[at * 8 + i]      = code[i] * ops::detail::relu2::scale_f32(word, i % 4);
+    }
 }
 
 int check_decode() {
     constexpr int kScales = 251;
-    GuardedDeviceBuffer out(static_cast<std::size_t>(kScales) * 2 * 4 * 4);
-    decode_all<<<kScales, 2>>>(static_cast<std::uint32_t*>(out.data()));
+    GuardedDeviceBuffer out(static_cast<std::size_t>(kScales) * 2 * 4 * 4),
+        out_f32(static_cast<std::size_t>(kScales) * 2 * 8 * 4);
+    decode_all<<<kScales, 2>>>(static_cast<std::uint32_t*>(out.data()),
+                               static_cast<float*>(out_f32.data()));
     CUDA_CHECK(cudaGetLastError());
     cuda_synchronize();
     const auto words =
         from_device<std::uint32_t>(out.data(), static_cast<std::size_t>(kScales) * 8);
+    const auto values =
+        from_device<std::uint32_t>(out_f32.data(), static_cast<std::size_t>(kScales) * 16);
     int mismatches = 0;
     for (int b = 0; b < kScales; ++b) {
         for (int half = 0; half < 2; ++half) {
@@ -293,6 +321,9 @@ int check_decode() {
                     const unsigned code = static_cast<unsigned>(half * 8 + 2 * p + e);
                     const auto want     = ops::mxfp4::bf16_bits(code, static_cast<unsigned>(2 + b));
                     mismatches += static_cast<std::uint16_t>(pair >> (16 * e)) != want;
+                    mismatches +=
+                        values[static_cast<std::size_t>((b * 2 + half) * 8 + 2 * p + e)] !=
+                        static_cast<std::uint32_t>(want) << 16;
                 }
             }
         }
@@ -300,6 +331,46 @@ int check_decode() {
     std::cout << "CASE gpu mxfp4 decode, 16 codes x scales 2..252 mismatches=" << mismatches
               << (mismatches ? " FAIL" : " ok") << '\n';
     return mismatches != 0;
+}
+
+// Experts for positive inputs, whose active neurons are the rows of W1 without a negative code:
+// none, the first and the last alone, one of 7, all, and one of 7 with the lowest scale words of
+// W2.
+constexpr int kSparseFirst = 48, kSparseCount = 5;
+
+void make_sparse_experts() {
+    const auto on = [](int which, int n) {
+        switch (which) {
+        case 0:
+            return false;
+        case 1:
+            return n == 0 || n == I - 1;
+        case 3:
+            return true;
+        default:
+            return n % 7 == 3;
+        }
+    };
+    for (int which = 0; which < kSparseCount; ++which) {
+        HostExpert e = expert(kSparseFirst + which);
+        for (int n = 0; n < I; ++n) {
+            for (int c = 0; c < H / 2; ++c) {
+                std::uint8_t& codes = e.up_codes[static_cast<std::size_t>(n) * (H / 2) + c];
+                codes = static_cast<std::uint8_t>((codes & 0x77U) | (on(which, n) ? 0U : 0x88U));
+            }
+        }
+        if (which == 4) { e.down_scales.assign(e.down_scales.size(), ops::mxfp4::kScaleMin); }
+        install_expert(kSparseFirst + which, std::move(e));
+    }
+}
+
+// The bits of `got`'s columns [at, at + tokens) against those of `want`.
+int same_columns(const std::string& label, const std::vector<float>& got, std::size_t at,
+                 const std::vector<float>& want, int tokens) {
+    const bool same = std::memcmp(got.data() + at * H, want.data(),
+                                  static_cast<std::size_t>(tokens) * H * sizeof(float)) == 0;
+    std::cout << "CASE " << label << " same_bits=" << same << (same ? " ok" : " FAIL") << '\n';
+    return same ? 0 : 1;
 }
 
 } // namespace
@@ -329,7 +400,7 @@ int main() {
                                     accumulate ? ops::MoeBankOutput::Accumulate
                                                : ops::MoeBankOutput::Store,
                                     out, work, stream);
-                if (stream != nullptr) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
+                CUDA_CHECK(cudaStreamSynchronize(stream)); // before the workspace goes
             };
         };
 
@@ -368,27 +439,81 @@ int main() {
             failures += same ? 0 : 1;
         }
 
-        // A wide call (columns grouped by expert, tile kernels and merge) gives each token the bits
-        // of a narrow call (decode kernels): the first 8 tokens of T = 33 (16-column tiles on
-        // this bank) and of T = 320 (128-column tiles) alone.
-        for (const int wide : {33, 320}) {
-            const Routing& r        = *routings[wide];
-            const Inputs in         = upload(r, wide);
-            const std::size_t count = static_cast<std::size_t>(8) * H;
-            GuardedDeviceBuffer narrow(count * 4);
-            const Tensor x8(in.x->data(), DType::BF16, {H, 8});
-            const Tensor ids8(in.ids->data(), DType::I32, {K, 8});
-            const Tensor w8(in.weights->data(), DType::FP32, {K, 8});
-            Tensor out8(narrow.data(), DType::FP32, {H, 8});
-            WorkspaceArena work(ops::moe_bank_relu2_workspace_bytes(K, I, 8));
-            const ops::MoeBankRelu2 b{bank.up, bank.down, bank.first_expert};
-            ops::moe_bank_relu2(x8, ids8, w8, b, ops::MoeBankOutput::Store, out8, work, nullptr);
+        // A token's bits do not depend on the others of its call: the wide T = 320 (128-column
+        // tiles on this bank) and its first 33 tokens alone (16-column tiles), the narrow T = 8 and
+        // each of its tokens alone.
+        const auto bank_columns = [&](const Inputs& in, const BankView& v) {
+            const std::size_t count = static_cast<std::size_t>(in.tokens) * H;
+            GuardedDeviceBuffer out(count * 4);
+            Tensor to(out.data(), DType::FP32, {H, in.tokens});
+            bank_issue(in, v)(to, false, nullptr);
             cuda_synchronize();
-            const auto got  = from_device<float>(narrow.data(), count);
-            const bool same = std::memcmp(got.data(), bank_results[wide].data(), count * 4) == 0;
-            std::cout << "CASE bank narrow T=8 vs wide T=" << wide << " same_bits=" << same
-                      << (same ? " ok" : " FAIL") << '\n';
-            failures += same ? 0 : 1;
+            return from_device<float>(out.data(), count);
+        };
+        {
+            const Inputs wide = upload(*routings[320], 320), narrow = upload(*routings[8], 8);
+            failures += same_columns("bank T=33 alone vs T=320", bank_results[320], 0,
+                                     bank_columns(head_of(wide, 0, 33), bank), 33);
+            for (int t = 0; t < 8; ++t) {
+                failures += same_columns("bank token " + std::to_string(t) + " alone vs T=8",
+                                         bank_results[8], static_cast<std::size_t>(t),
+                                         bank_columns(head_of(narrow, t, 1), bank), 1);
+            }
+        }
+
+        // A call wider than its workspace runs in passes, the last one of 8 tokens on the narrow
+        // route: nothing is written past the workspace, and a token has the bits of its pass.
+        {
+            const std::size_t room = ops::moe_bank_relu2_workspace_bytes(K, I, 9);
+            int pass               = 9;
+            while (ops::moe_bank_relu2_workspace_bytes(K, I, pass + 1) <= room) { ++pass; }
+            const int tokens = pass + 8;
+            const Inputs in  = upload(make_routing(bank_ids, kExperts, tokens, 700U), tokens);
+            const std::size_t count = static_cast<std::size_t>(tokens) * H;
+            GuardedDeviceBuffer memory(room, std::size_t{1} << 20), out(count * 4);
+            WorkspaceArena work(DeviceSpan{memory.data(), room});
+            Tensor to(out.data(), DType::FP32, {H, tokens});
+            ops::moe_bank_relu2(in.tx, in.tids, in.tw,
+                                ops::MoeBankRelu2{bank.up, bank.down, bank.first_expert},
+                                ops::MoeBankOutput::Store, to, work, nullptr);
+            cuda_synchronize();
+            const auto got = from_device<float>(out.data(), count);
+            failures += memory.verify_guards("workspace of a call in passes");
+            failures += same_columns("bank in passes, the first of " + std::to_string(pass), got, 0,
+                                     bank_columns(head_of(in, 0, pass), bank), pass);
+            failures +=
+                same_columns("bank in passes, the last of 8", got, static_cast<std::size_t>(pass),
+                             bank_columns(head_of(in, pass, 8), bank), 8);
+        }
+
+        // Few active neurons, or none, or all: positive inputs, both routes.
+        {
+            make_sparse_experts();
+            const auto sparse_parents = make_parents(kSparseFirst, kSparseCount);
+            const BankView sparse     = bank_view(*sparse_parents, kSparseFirst, kSparseCount);
+            std::vector<int> ids;
+            for (int e = 0; e < kSparseCount; ++e) { ids.push_back(kSparseFirst + e); }
+            const auto in_sparse = presence(ids, kExperts);
+            for (const int tokens : {1, 6, 8, 40}) {
+                Routing r = make_routing(ids, kExperts, tokens, 500U + tokens);
+                for (float& v : r.x) { v = std::fabs(v); }
+                const Inputs in = upload(r, tokens);
+                const auto got =
+                    run_checked("sparse", tokens, bank_issue(in, sparse), false, failures);
+                failures += verify("sparse", r, got, tokens, checked_tokens(tokens, 2), in_sparse);
+            }
+            // The expert without active neurons alone: +0.
+            Routing r = make_routing(ids, kExperts, 1, 600U);
+            for (float& v : r.x) { v = std::fabs(v); }
+            r.ids.assign(r.ids.size(), -1);
+            r.ids[2]         = kSparseFirst;
+            const Inputs in  = upload(r, 1);
+            const auto got   = bank_columns(in, sparse);
+            const bool zeros = std::all_of(got.begin(), got.end(),
+                                           [](float v) { return v == 0.0F && !std::signbit(v); });
+            std::cout << "CASE no active neuron zeros=" << zeros << (zeros ? " ok" : " FAIL")
+                      << '\n';
+            failures += zeros ? 0 : 1;
         }
 
         // TP: Store(bank 0) then Accumulate(bank 1) equals fl32(p0 + p1).
@@ -459,7 +584,8 @@ int main() {
             }
         }
 
-        // Grouped over pieces: T = 4097 reports [0, 4096) then [4096, 1).
+        // Grouped over pieces: T = 4097 reports [0, 4096) then [4096, 1). Over the slot table's 512
+        // entries T = 9 is a narrow call: the bits of its tokens alone, T = 4097 those of the bank.
         {
             // moe_grouped_relu2 takes a slot table of E entries.
             const int entries = ops::kMoeM5Nano.experts;
@@ -481,8 +607,15 @@ int main() {
                     [&](std::int32_t first, std::int32_t n) { pieces.emplace_back(first, n); });
                 WorkspaceArena bank_work(ops::moe_bank_relu2_workspace_bytes(K, I, tokens));
                 const ops::MoeBankRelu2 b{bank.up, bank.down, bank.first_expert};
-                ops::moe_bank_relu2(in.tx, in.tids, in.tw, b, ops::MoeBankOutput::Store, tb,
-                                    bank_work, nullptr);
+                const bool wide = tokens > ops::kMoeGroupedRelu2Columns;
+                const int piece = wide ? ops::kMoeGroupedRelu2Columns : 1;
+                for (int first = 0; first < tokens; first += piece) {
+                    const Inputs part = head_of(in, first, std::min(piece, tokens - first));
+                    Tensor to(static_cast<float*>(tb.data) + static_cast<std::size_t>(first) * H,
+                              DType::FP32, {H, part.tokens});
+                    ops::moe_bank_relu2(part.tx, part.tids, part.tw, b, ops::MoeBankOutput::Store,
+                                        to, bank_work, nullptr);
+                }
                 cuda_synchronize();
                 const auto got = from_device<float>(grouped.data(), count);
                 const auto ref = from_device<float>(banked.data(), count);

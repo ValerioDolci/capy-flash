@@ -63,11 +63,11 @@ static_assert(kMoeM5Nano.expert_bytes() == 3'342'336);
 
 // Order of the bytes in the W2 planes of an expert, the same bytes per plane in both.
 enum class Relu2DownLayout : std::uint8_t {
-    // By rows (outputs), as the artifact stores the bank: the one layout the Ops below read.
+    // By rows (outputs), as the artifact stores the bank. No Op reads it: a bank mapped from the
+    // artifact is turned on its way to the GPUs.
     RowMajor,
-    // By neurons (src/ops/moe_relu2/neuron_major.h), for a host bank whose missing experts the CPU
-    // computes: it reads the weights of the active neurons only. The copies of
-    // moe_relu2_stream.h write its experts into slots by rows.
+    // By neurons (src/ops/moe_relu2/neuron_major.h): the CPU executor, moe_slots_relu2 and the
+    // narrow calls of the other two Ops read the weights of the active neurons only.
     NeuronMajor,
 };
 
@@ -77,12 +77,13 @@ enum class Relu2DownLayout : std::uint8_t {
 //   up   [E'*I, H]: rows [e'*I, (e'+1)*I) are expert e''s W1
 //   down [E'*H, I]: rows [e'*H, (e'+1)*H) are expert e''s W2
 // H, I and E' are read from the view shapes: H = up.shape[1], I = down.shape[1],
-// E' = down.shape[0] / H, and up.shape[0] must equal E' * I.
+// E' = down.shape[0] / H, and up.shape[0] must equal E' * I. With NeuronMajor down planes the bytes
+// of an expert's rows hold its W2 in that order.
 struct MoeBankRelu2 {
     const WeightView& up;
     const WeightView& down;
     std::int32_t first_expert   = 0;
-    Relu2DownLayout down_layout = Relu2DownLayout::RowMajor;
+    Relu2DownLayout down_layout = Relu2DownLayout::NeuronMajor;
 };
 
 /**
@@ -112,15 +113,19 @@ struct MoeBankRelu2 {
  * Logical shapes: x BF16 [H,T]; ids I32 [k,T] (global expert ids, -1 = none, as written by
  *   moe_sigmoid_route); weights FP32 [k,T]; partial FP32 [H,T]; bank as MoeBankRelu2.
  * Supported domain: (H, I) = (kMoeM5Nano.hidden, kMoeM5Nano.intermediate); T >= 1;
- *   1 <= k <= 64; E' >= 1; first_expert >= 0; bank.down_layout RowMajor; contiguous tensors, x
- *   16-byte aligned; scale words in [2, 252]; both parents resident on the stream's device or in
+ *   1 <= k <= 64; E' >= 1; first_expert >= 0; bank.down_layout NeuronMajor; contiguous tensors,
+ *   x 16-byte aligned; scale words in [2, 252]; both parents resident on the stream's device or in
  *   mapped page-locked host memory it reads in place.
  * Numeric (A16): h is the one semantic rounding (BF16, round to nearest even), the input of W2;
  *   a and o are FP32 accumulations over the exact weights and the represented BF16 activations,
  *   not rounded; the activation is evaluated in FP32 from a; S is the FP32 sum of the FP32
  *   products weights[j,t] * o_j in top-k order. Deterministic and bit-reproducible for given
- *   inputs and T; Accumulate adds exactly the S that Store would write. FP64 oracle from the
- *   exact weights and the represented input, with the BF16 rounding of h.
+ *   inputs, T and room in the workspace; Accumulate adds exactly the S that Store would write.
+ *   FP64 oracle from the exact weights and the represented input, with the BF16 rounding of h.
+ *   A call runs in passes of as many columns as the workspace holds. A narrow pass sums o over the
+ *   active neurons alone (h > 0) and a wide one over all of them, in two orders: P columns are
+ *   narrow when P <= kMoeSlotsMaxTokens or P * k <= 4 E'. The bits of a column do not depend on the
+ *   other columns, only on which of the two its pass is.
  * Effects: writes `partial` only (every element in Store mode); `partial` must not overlap the
  *   inputs, the weights or the workspace.
  * Workspace: at least moe_bank_relu2_workspace_bytes(k, I, T) bytes of `workspace`; no state
@@ -135,14 +140,15 @@ void moe_bank_relu2(const Tensor& x, const Tensor& ids, const Tensor& weights,
 // One GPU's relu² slot pool (every layer's slots). A slot holds one routed expert of geometry
 // (H, I) in four planes, the expert's row blocks of its layer banks:
 //   up_codes    [I, H/2] bytes of W1 codes      up_scales   [I, H/32] UE8M0 words
-//   down_codes  [H, I/2] bytes of W2 codes      down_scales [H, I/32] UE8M0 words
+//   down_codes  [I, H/2] bytes of W2 codes      down_scales [I/32, H] UE8M0 words
+// the down planes in the NeuronMajor order.
 // Plane q of slot s begins at q.base + s * q.stride. Code planes need 16-byte aligned bases and
 // strides, scale planes 4-byte, and 16-byte too for moe_relu2_expert_copy. A stored bank seen as a
-// pool (slot = expert id) may hold its W2 planes NeuronMajor.
+// pool (slot = expert id) may hold its W2 planes RowMajor, for the copy that turns them.
 struct Relu2SlotPool {
     MoeSlotPlane up_codes, up_scales, down_codes, down_scales;
     std::int32_t slots          = 0;
-    Relu2DownLayout down_layout = Relu2DownLayout::RowMajor;
+    Relu2DownLayout down_layout = Relu2DownLayout::NeuronMajor;
 };
 
 // One layer's view: its geometry and, in slot_table I32 [N], the slot of routed expert e < N in
@@ -175,12 +181,12 @@ struct Relu2SlotsLayer {
  * Logical shapes, with (H, I, E, K) = layer.geometry: x BF16 [H,T]; routed_ids I32 [K,T];
  *   routed_weights FP32 [K,T]; out FP32 [H,T]; slot_table [N], 1 <= N <= 2^30.
  * Supported domain: layer.geometry == kMoeM5Nano; 1 <= T <= kMoeSlotsMaxTokens; pool.slots >= 1
- *   and pool.down_layout RowMajor; plane alignment as Relu2SlotPool; slot scale words in [2, 252].
+ *   and pool.down_layout NeuronMajor; plane alignment as Relu2SlotPool; slot scale words in
+ *   [2, 252].
  * Numeric (A16, as moe_bank_relu2): the BF16 rounding of h is the one semantic rounding; FP32
  *   accumulation of both products over the exact weights; the partial is the FP32 sum over k in
  *   top-k order (deterministic, bit-reproducible, and independent of which slot holds an
- *   expert). Differs from moe_bank_relu2 only in FP32 accumulation order. FP64 oracle as
- *   moe_bank_relu2.
+ *   expert). The bits of a narrow call of moe_bank_relu2. FP64 oracle as moe_bank_relu2.
  * Effects: writes `out` only; must not overlap any input or the workspace.
  * Workspace: moe_slots_relu2_workspace_bytes(geometry, T) bytes of `workspace`, no state between
  *   calls.
@@ -210,16 +216,16 @@ static_assert(kMoeGroupedRelu2Columns % kMoeGroupedChunkColumns == 0);
  * Math / indexing: as moe_slots_relu2 with MoeSlotsOutput::Store, with N = E:
  *   out[:,t] = partial[:,t]   (0 for a token without any resident expert)
  * A call wider than kMoeGroupedRelu2Columns runs in pieces of that width, each the up projection,
- * the down projection and the merge; bit-identical to calling any split of the columns
- * separately.
+ * the down projection and the merge; bit-identical to calling the pieces separately.
  *
  * Logical shapes, with (H, I, E, K) = layer.geometry: x BF16 [H,T]; routed_ids I32 [K,T];
  *   routed_weights FP32 [K,T]; out FP32 [H,T]; slot_table [E].
  * Supported domain: layer.geometry == kMoeM5Nano; T >= 1; 1 <= pool.slots and
- *   pool.slots * H < 2^31; pool.down_layout RowMajor; every plane's stride at least its
+ *   pool.slots * H < 2^31; pool.down_layout NeuronMajor; every plane's stride at least its
  *   per-expert bytes and a multiple of 16; slot scale words in [2, 252].
- * Numeric: as moe_slots_relu2 (the two differ only in FP32 accumulation order); deterministic and
- *   independent of the slot that holds an expert and of the grouping order.
+ * Numeric: as moe_bank_relu2, a piece of T <= kMoeSlotsMaxTokens or T * K <= 4 E columns being
+ *   narrow (the bits of moe_slots_relu2); deterministic and independent of the slot that holds an
+ *   expert and of the grouping order.
  * Effects: writes `out` only; must not overlap any input or the workspace.
  * Workspace: moe_grouped_relu2_workspace_bytes(geometry, T) bytes of `workspace`, no state
  *   between calls.

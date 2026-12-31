@@ -46,16 +46,19 @@ std::size_t hidden_bytes(std::int64_t columns) {
     return static_cast<std::size_t>(columns) * kMoeM5Nano.intermediate * sizeof(std::uint16_t);
 }
 
-// Workspace of one pass of `tokens` tokens: the decode route's, or the wide route's h, o and plan
-// for `keys` keys.
+// Workspace of passes of at most `tokens` tokens: the decode route's, or the wide route's h, o and
+// plan for `keys` keys and no less than the decode route's, which a last pass of few tokens takes
+// (its o is larger per column). Never decreasing in `tokens`.
 std::size_t pass_bytes(std::int64_t tokens, std::int32_t top_k, std::int32_t keys) {
+    const std::int64_t narrow = std::min<std::int64_t>(tokens, kMoeSlotsMaxTokens);
+    const std::size_t decode  = detail::relu2_decode_bytes(static_cast<int>(narrow), top_k);
+    if (tokens == narrow) { return decode; }
     const std::int64_t columns = tokens * top_k;
-    if (tokens <= kMoeSlotsMaxTokens) {
-        return detail::relu2_decode_bytes(static_cast<int>(tokens), top_k);
-    }
-    return align256(hidden_bytes(columns)) +
-           align256(static_cast<std::size_t>(columns) * kMoeM5Nano.hidden * sizeof(float)) +
-           align256(detail::relu2_plan_bytes(keys, static_cast<int>(columns)));
+    return std::max(
+        decode,
+        align256(hidden_bytes(columns)) +
+            align256(static_cast<std::size_t>(columns) * kMoeM5Nano.hidden * sizeof(float)) +
+            align256(detail::relu2_plan_bytes(keys, static_cast<int>(columns))));
 }
 
 // x [H,T], ids and weights [k,T], out FP32 [H,T]: returns T and k.
@@ -80,6 +83,7 @@ std::pair<std::int32_t, std::int32_t> check_io(const Tensor& x, const Tensor& id
 struct BankPlane {
     const std::uint8_t* codes  = nullptr;
     const std::uint8_t* scales = nullptr;
+    std::uint64_t first_row    = 0; // in the parent
     std::uint64_t rows         = 0;
 };
 
@@ -99,9 +103,10 @@ BankPlane resolve_plane(const WeightView& view, std::uint64_t columns, const cha
     const std::uint64_t row_begin = region.begin / columns;
     const auto* data              = reinterpret_cast<const std::uint8_t*>(parent.data);
     BankPlane plane;
-    plane.codes  = data + row_begin * g.code_bytes_per_row;
-    plane.scales = data + g.scale_offset + row_begin * g.scale_bytes_per_row;
-    plane.rows   = view.shape[0];
+    plane.codes     = data + row_begin * g.code_bytes_per_row;
+    plane.scales    = data + g.scale_offset + row_begin * g.scale_bytes_per_row;
+    plane.first_row = row_begin;
+    plane.rows      = view.shape[0];
     require(reinterpret_cast<std::uintptr_t>(plane.codes) % 16 == 0, op,
             name + " codes must be 16-byte aligned");
     return plane;
@@ -151,8 +156,8 @@ detail::Relu2Source pool_source(const Relu2SlotsLayer& layer, const Relu2SlotPoo
                                 const char* op) {
     require(layer.geometry == kMoeM5Nano, op, "geometry must be kMoeM5Nano");
     require(pool.slots >= 1, op, "the pool needs at least one slot");
-    require(pool.down_layout == Relu2DownLayout::RowMajor, op,
-            "the down planes must be by rows (a neuron-major bank is copied into slots)");
+    require(pool.down_layout == Relu2DownLayout::NeuronMajor, op,
+            "the down planes must be neuron-major");
     const auto& g = layer.geometry;
     require(layer.slot_table.dtype == DType::I32 && layer.slot_table.data != nullptr &&
                 layer.slot_table.is_contiguous() && layer.slot_table.numel() >= 1 &&
@@ -199,11 +204,12 @@ void moe_bank_relu2(const Tensor& x, const Tensor& ids, const Tensor& weights,
     const std::uint64_t hidden       = kMoeM5Nano.hidden;
     const std::uint64_t intermediate = kMoeM5Nano.intermediate;
     require(bank.first_expert >= 0, op, "first_expert must be non-negative");
-    require(bank.down_layout == Relu2DownLayout::RowMajor, op,
-            "the down bank must be by rows (the CPU executor alone reads a neuron-major one)");
+    require(bank.down_layout == Relu2DownLayout::NeuronMajor, op,
+            "the down bank must be neuron-major");
     const BankPlane up   = resolve_plane(bank.up, hidden, op, "up");
     const BankPlane down = resolve_plane(bank.down, intermediate, op, "down");
-    require(down.rows % hidden == 0, op, "down rows must be E' * H");
+    require(down.first_row % hidden == 0 && down.rows % hidden == 0, op,
+            "down must be the rows of whole experts, E' * H");
     const std::uint64_t experts = down.rows / hidden;
     require(experts >= 1 &&
                 experts <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max() -
@@ -224,7 +230,8 @@ void moe_bank_relu2(const Tensor& x, const Tensor& ids, const Tensor& weights,
     s.count              = static_cast<std::int32_t>(experts);
 
     // Tokens per pass: as many as the workspace holds (all of them up to max_pass when E' is at
-    // most kRelu2PlanKeys); fewer passes read the weights fewer times, same result.
+    // most kRelu2PlanKeys); fewer passes read the weights fewer times. A column's bits depend on
+    // its pass only through its being narrow or wide.
     const std::size_t start = (workspace.used() + 255) / 256 * 256;
     const std::size_t room  = workspace.capacity() > start ? workspace.capacity() - start : 0;
     std::int32_t pass       = std::min(tokens, max_pass(top_k));

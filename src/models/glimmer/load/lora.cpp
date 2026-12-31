@@ -9,20 +9,20 @@ namespace ninfer::models::glimmer::loading {
 namespace {
 
 using lora::expect;
-using lora::Leaf;
+using lora::Operand;
 
 constexpr std::string_view kBaseModel = "muse-glimmer-1.5-30b";
 
-// The sites of each operand, in the row order of the rank's parent, as LoraLayer.
-std::vector<std::vector<Leaf>> operands(const TextConfig& c) {
+// A layer's operands, as LoraLayer.
+std::vector<Operand> operands(const TextConfig& c) {
     const std::uint64_t h = c.hidden_size, f = c.intermediate_size;
-    return {{{"attention/query", c.query_width(), h},
-             {"attention/key", c.key_width(), h},
-             {"attention/value", c.key_width(), h},
-             {"attention/gate", c.query_width(), h}},
-            {{"attention/output", h, c.query_width()}},
-            {{"ffn/gate", f, h}, {"ffn/up", f, h}},
-            {{"ffn/down", h, f}}};
+    return {{{{"attention/query", c.query_width(), h},
+              {"attention/key", c.key_width(), h},
+              {"attention/value", c.key_width(), h},
+              {"attention/gate", c.query_width(), h}}},
+            {{{"attention/output", h, c.query_width()}}},
+            {{{"ffn/gate", f, h}, {"ffn/up", f, h}}},
+            {{{"ffn/down", h, f}}}};
 }
 
 void check_config(const artifact::Json& config, const TextConfig& c) {
@@ -48,8 +48,7 @@ Lora load_lora(const LoraOptions& options, const TextConfig& config, int tp) {
     width.tp = tp;
     return lora::load_lora(
         options,
-        {.layers       = config.num_hidden_layers,
-         .operands     = operands(config),
+        {.layers       = {config.num_hidden_layers, operands(config)},
          .check_config = [&](const artifact::Json& file) { check_config(file, config); },
          .shard =
              [&](std::string_view name, const artifact::Shape& shape) {

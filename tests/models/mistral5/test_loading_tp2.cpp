@@ -12,11 +12,12 @@
 // exact; every rank's views of a split parameter with the narrowed shape; the expert banks one
 // page-locked copy that every rank addresses, the spans of experts 0, E/2-1, E/2, E-1 of the first
 // and last MoE layer (routed_expert_spans: codes and scales of each bank, 3 342 336 B for the
-// released geometry) equal to the artifact's bytes; each rank's Parameters (its GDP and query
-// heads, its half of the expert ids).
+// released geometry) equal to the artifact's bytes, W2 by neurons; each rank's Parameters (its GDP
+// and query heads, its half of the expert ids).
 // Device expert layers (--expert-exclusive-layers 1 with the offload backend): the banks of the
 // first MoE layer mapped from the artifact with its bytes, out of the page-locked allocation and
-// gone after release_pageable_host_weights(); the later layers' W2 by neurons.
+// gone after release_pageable_host_weights(); the later layers' W2 by neurons, as every layer's
+// without them.
 
 #include "artifact/fixture.h"
 #include "artifact/formats.h"
@@ -29,6 +30,7 @@
 #include "models/mistral5/load/sharding.h"
 #include "ninfer/ops/split_bf16.h"
 #include "ops/common/split_bf16_weight.h"
+#include "ops/moe_relu2/neuron_major_rows.h"
 
 #include <cuda_runtime.h>
 
@@ -146,7 +148,8 @@ int check_expert_spans(const m5::Model& model, const artifact::Reader& reader, i
                     ++failures;
                 }
             }
-            // The artifact's bytes of the expert's spans, from the parameters' own objects.
+            // The artifact's bytes of the expert's spans, from the parameters' own objects; W2's
+            // two planes rearranged.
             const auto spans = m5::routed_expert_spans(model, *moe, expert, 0);
             for (const auto& [bank, id] : {std::pair{&spans.up, moe->experts[expert].up},
                                            std::pair{&spans.down, moe->experts[expert].down}}) {
@@ -154,9 +157,17 @@ int check_expert_spans(const m5::Model& model, const artifact::Reader& reader, i
                 const auto handle = reader.directory().object_index.at(name);
                 auto& bytes       = objects[handle.index];
                 if (bytes.empty()) { bytes = reader.read_object(handle); }
-                for (const auto& span : bank->spans) {
-                    const auto got = download(bank->parent->data + span.offset, span.bytes);
-                    if (std::memcmp(got.data(), bytes.data() + span.offset, span.bytes) != 0) {
+                for (std::size_t plane = 0; plane < bank->spans.size(); ++plane) {
+                    const auto& span = bank->spans[plane];
+                    const auto got   = download(bank->parent->data + span.offset, span.bytes);
+                    std::vector<std::byte> want(bytes.data() + span.offset,
+                                                bytes.data() + span.offset + span.bytes);
+                    if (bank == &spans.down) {
+                        const auto apply = plane == 0 ? ops::neuron_major::codes_from_rows
+                                                      : ops::neuron_major::scales_from_rows;
+                        apply(bytes.data() + span.offset, want.data());
+                    }
+                    if (got != want) {
                         std::cerr << name << " expert " << expert << ": bank bytes differ\n";
                         ++failures;
                     }

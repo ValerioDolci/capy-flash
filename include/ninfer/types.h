@@ -1794,7 +1794,7 @@ struct LoraSummary {
     float scale                  = 1.0F;
     std::size_t sites            = 0; // adapted projections
     std::uint32_t max_rank       = 0;
-    std::uint64_t bytes_per_rank = 0; // Device bytes on each GPU; not in LoadDeviceSummary.
+    std::uint64_t bytes_per_rank = 0; // Device bytes on the fuller GPU; not in LoadDeviceSummary.
 };
 
 // Resident weight bytes of one tensor-parallel rank. The sharded, replicated and local counts are

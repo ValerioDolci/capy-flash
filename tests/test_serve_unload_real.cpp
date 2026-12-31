@@ -6,9 +6,10 @@
 //      level of the first unload, and greedy output after every load equals the output before the
 //      first unload.
 //   3. A request to an unloaded Engine loads it first and answers with the same text.
-//   4. /unload answers 409 while a request runs; /load and /unload answer "already" when there is
-//      nothing to do.
+//   4. /unload answers 409 while a response is held; /load and /unload answer "already" when there
+//      is nothing to do.
 //   5. --idle-unload-seconds unloads after the given time without requests.
+//   6. Authenticated metrics preserve token counts across unloads without loading the Engine.
 #include "product/logging/logging.h"
 #include "serve/generation_service.h"
 #include "serve/http_server.h"
@@ -20,7 +21,6 @@
 #include <unistd.h>
 #include <nlohmann/json.hpp>
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -111,6 +112,9 @@ int main() {
                                      "--log-stats-interval-ms",
                                      "1000",
                                      "--greedy",
+                                     "--metrics",
+                                     "--api-key",
+                                     "metrics-test",
                                      "--unload-endpoints",
                                      "--idle-unload-seconds",
                                      std::to_string(kIdleSeconds)};
@@ -148,24 +152,16 @@ int main() {
             if (!res) { return {0, Json{}}; }
             return {res->status, res->body.empty() ? Json{} : Json::parse(res->body)};
         };
-        // httplib clients are not thread-safe: the request that holds the Engine during the 409
-        // check runs on its own client.
-        httplib::Client long_client("127.0.0.1", options.port);
-        long_client.set_read_timeout(600, 0);
-        const auto chat_on = [&](httplib::Client& on, const std::string& prompt,
-                                 int max_tokens) -> std::string {
+        const auto chat = [&](const std::string& prompt, int max_tokens) -> std::string {
             const Json body = {{"model", server.public_model_id()},
                                {"messages", Json::array({{{"role", "user"}, {"content", prompt}}})},
                                {"max_tokens", max_tokens}};
-            auto res        = on.Post("/v1/chat/completions", body.dump(), "application/json");
+            auto res        = client.Post("/v1/chat/completions", body.dump(), "application/json");
             if (!res || res->status != 200) {
                 return "<status " + std::to_string(res ? res->status : 0) + ">";
             }
             // The whole message: a thinking reply of 48 tokens may have no content yet.
             return Json::parse(res->body)["choices"][0]["message"].dump();
-        };
-        const auto chat = [&](const std::string& prompt, int max_tokens) {
-            return chat_on(client, prompt, max_tokens);
         };
         const std::string prompt = "Name three primary colors and one fact about each.";
 
@@ -173,15 +169,45 @@ int main() {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         failures += check(health().value("engine", "") == "loaded", "/health: not loaded at start");
+        const auto denied = client.Get("/metrics");
+        failures += check(denied && denied->status == 401, "anonymous metrics access");
+        const auto keyed = client.Get("/metrics", httplib::Headers{{"x-api-key", options.api_key}});
+        failures += check(keyed && keyed->status == 200, "metrics refused x-api-key");
+        client.set_bearer_token_auth(options.api_key);
+        const auto check_metrics = [&](bool loaded, std::uint64_t decoded) {
+            const auto response = client.Get("/metrics");
+            if (!response || response->status != 200) {
+                return check(false, "metrics refused bearer token");
+            }
+            const auto has_sample = [&](const std::string& name, std::uint64_t value) {
+                return response->body.find("\ncapy_flash_" + name + " " + std::to_string(value) +
+                                           "\n") != std::string::npos;
+            };
+            int errors = 0;
+            errors += check(response->get_header_value("Content-Type") ==
+                                "text/plain; version=0.0.4; charset=utf-8",
+                            "incorrect metrics content type");
+            errors += check(response->get_header_value("Cache-Control") == "no-store",
+                            "cacheable metrics");
+            errors +=
+                check(has_sample("engine_loaded", loaded), "incorrect Engine state in metrics");
+            errors += check(has_sample("decode_tokens_total", decoded),
+                            "incorrect cumulative decode count");
+            return errors;
+        };
         const std::string reference = chat(prompt, 48);
         failures += check(!reference.empty() && reference[0] != '<', "reference request failed");
 
         std::vector<unsigned long long> unloaded_used;
+        std::uint64_t decoded = 0;
         for (int cycle = 0; cycle < 3; ++cycle) {
+            decoded += service.runtime_stats().committed_decode_tokens;
+            failures += check_metrics(true, decoded);
             const auto [unload_status, unloaded] = post("/unload");
             failures += check(unload_status == 200 && unloaded.value("engine", "") == "unloaded",
                               "/unload did not unload");
-            const Json state = health();
+            failures += check_metrics(false, decoded);
+            const auto state = health();
             failures +=
                 check(state.value("status", "") == "ok" && state.value("engine", "") == "unloaded",
                       "/health: an unloaded Engine is not a healthy, unloaded server");
@@ -212,16 +238,19 @@ int main() {
             }
         }
 
-        // 409 while a request holds the Engine.
-        std::atomic<bool> long_done{false};
-        std::thread long_request([&] {
-            (void)chat_on(long_client, "Write a long story about a lighthouse keeper.", 400);
-            long_done.store(true);
-        });
-        std::this_thread::sleep_for(std::chrono::milliseconds(800));
-        const int busy = post("/unload").first;
-        long_request.join();
-        failures += check(busy == 409 || long_done.load(), "/unload during a request was not 409");
+        // A completed generation still holds the Engine until its response is released.
+        // Keep that reservation alive across the HTTP call, independent of decode speed.
+        {
+            ninfer::serve::GenerationRequest request;
+            request.messages.push_back({.role    = ninfer::ChatRole::User,
+                                        .content = {{.text = prompt, .type_raw = "text"}}});
+            request.max_tokens = 4;
+            auto prepared =
+                service.prepare(request, ninfer::serve::GenerationConsumerMode::Aggregate);
+            (void)service.run(prepared, nullptr);
+            failures +=
+                check(post("/unload").first == 409, "/unload with a held response was not 409");
+        }
         failures += check(health().value("engine", "") == "loaded",
                           "the Engine is not loaded after the refused unload");
 

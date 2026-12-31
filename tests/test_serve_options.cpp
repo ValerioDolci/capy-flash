@@ -138,6 +138,11 @@ int main() {
                       "request JSONL logging is not disabled by default");
     failures += check(defaults.context_cost_presets.empty(),
                       "external context-cost presets are unexpectedly configured by default");
+    failures += check(!defaults.metrics, "Prometheus metrics must be opt-in");
+    failures +=
+        check(parse({"ninfer-serve", "model.ninfer", "--metrics", "--log-stats-interval-ms", "0"})
+                  .metrics,
+              "disabling throughput logs must not disable --metrics");
     failures += check(defaults.log_stats_interval_ms == 5000,
                       "periodic throughput interval default mismatch");
     failures += check(defaults.media_cache_bytes == ninfer::kDefaultMediaCacheBytes &&

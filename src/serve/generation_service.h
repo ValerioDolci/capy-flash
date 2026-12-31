@@ -4,6 +4,7 @@
 // adapters normalize before this layer and render IDs, usage, and response events after it.
 
 #include "ninfer/engine.h"
+#include "serve/metrics.h"
 #include "serve/prefill_miss_dump.h"
 #include "serve/reasoning_retry.h"
 #include "serve/request.h"
@@ -202,6 +203,9 @@ public:
 
     [[nodiscard]] ninfer::MemorySummary memory_summary() const;
 
+    // With --metrics, totals include retired Engines and gauges describe the current one.
+    [[nodiscard]] EngineMetrics engine_metrics() const;
+
     // Counters restart with every Engine: engine_generation() changes at each unload and load, so
     // a reader taking differences starts a new baseline. Zero while unloaded.
     [[nodiscard]] ninfer::RuntimeStats runtime_stats() const;
@@ -224,7 +228,7 @@ public:
         return state_.load(std::memory_order_acquire);
     }
 
-    // Tear the Engine down (POST /unload, the idle timeout): refused with Busy while a request
+    // Tear the Engine down (POST /unload): refused with Busy while a request
     // holds it, from submission until its response is released. `reason` goes to the log.
     EngineTransition unload(std::string_view reason);
     // Build it again (POST /load; a request to an unloaded Engine loads it first). With
@@ -287,8 +291,10 @@ private:
     // device has enough (or without the check).
     [[nodiscard]] std::string memory_shortage() const;
     void run_idle_unload();
+    // Both paths have already claimed Unloading. Do the slow work outside the locks.
+    EngineTransition finish_unload(std::string_view reason,
+                                   std::chrono::steady_clock::time_point started);
     void log_transition(const std::string& line) const;
-    void note_activity() const noexcept;
 
     ServeOptions options_;
     // The options every load builds the Engine from (the observer only at start-up), and the
@@ -310,6 +316,7 @@ private:
     mutable std::condition_variable lifecycle_cv_;
     std::atomic<EngineState> state_{EngineState::Loaded};
     mutable std::shared_mutex engine_mutex_;
+    EngineCounters retired_counters_;
     std::atomic<std::uint64_t> generation_{0};
     // --load-min-free-mib auto, per device: the memory the first Engine took (free before minus
     // free after) less half its expert slot pool and a margin (see the constructor).

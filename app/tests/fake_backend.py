@@ -18,6 +18,7 @@ class FakeBackend:
         self.delay = delay
         self.requests = []  # (method, path, headers, body)
         self.aborted = threading.Event()  # a stream whose reader went away
+        self.stats = None
         self.parts = 3
         self.no_vision = set()  # model ids that answer 400 vision_disabled to a request with an image
         self.bad_request = ""  # a 400 with this message for every chat request (not about images)
@@ -36,6 +37,8 @@ class FakeBackend:
                 fake.requests.append(("GET", self.path, dict(self.headers), b""))
                 if not self._auth_ok():
                     return self._plain(401, b'{"error":"unauthorized"}')
+                if self.path.split("?")[0] == "/stats" and fake.stats is not None:
+                    return self._plain(200, json.dumps(fake.stats).encode())
                 if self.path == "/v1/models":
                     return self._plain(200, json.dumps({"object": "list", "data": MODELS}).encode())
                 self._plain(404, b"{}")

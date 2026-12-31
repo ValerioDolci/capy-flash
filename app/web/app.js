@@ -3,15 +3,20 @@
 import { $, api } from "/util.js";
 import { t, applyLanguage } from "/i18n.js";
 import { S, onChange, changed, loadState, loadModels, loadEngine, scheduleEngine, isLocal, status } from "/state.js";
-import { initChat, renderLog, renderEmpty, renderModels, loadList, newChat, closeRail } from "/chat.js";
+import { openMonitor } from "/monitor.js";
+import { themeOptions } from "/themes.js";
+import { initChat, refreshChatLanguage, renderLog, renderEmpty, renderModels, loadList, newChat, closeRail } from "/chat.js";
 import { initPanel, openPanel, closePanel, render as renderPanel, setPanelHooks } from "/panel.js";
 import { startSetup, renderSetup, setSetupHooks, setupOpen } from "/setup.js";
 
 const systemLight = window.matchMedia("(prefers-color-scheme: light)");
 
 function applyTheme() {
-  const theme = S.settings ? S.settings.theme : "dark";
-  document.documentElement.dataset.theme = theme === "light" || (theme === "system" && systemLight.matches) ? "light" : "dark";
+  const theme = themeOptions().some(([id]) => id === S.settings.theme) ? S.settings.theme : "dark";
+  document.documentElement.dataset.theme = theme === "system" ? (systemLight.matches ? "light" : "dark") : theme;
+  const picker = $("setup-theme");
+  picker.replaceChildren(...themeOptions().map(([value, name]) => new Option(name, value)));
+  picker.value = theme;
 }
 
 function gate(titleKey, textKey) {
@@ -66,22 +71,40 @@ async function init() {
     gate("gate_title", "gate_text");
     return;
   }
-  applyTheme();
   applyLanguage(S.settings.language);
+  const picker = $("setup-theme");
+  picker.onchange = async () => {
+    picker.disabled = true;
+    try {
+      S.settings = await api("POST", "/api/settings", { theme: picker.value });
+    } catch (error) {
+      picker.disabled = false;
+      picker.value = S.settings.theme;
+      picker.setCustomValidity(error.message);
+      picker.reportValidity();
+    } finally {
+      picker.disabled = false;
+      applyTheme();
+    }
+  };
+  picker.oninput = () => picker.setCustomValidity("");
+  applyTheme();
   $("thinking").checked = S.settings.thinking !== false;
   initChat();
   initPanel();
-  setPanelHooks({ startSetup, applyTheme, afterBackendChange, quit });
+  setPanelHooks({ startSetup, applyTheme, refreshChatLanguage, afterBackendChange, quit });
   setSetupHooks({ onFinish: async () => { await afterBackendChange(); await loadModels(); renderLog(); $("input").focus(); } });
   onChange(refresh);
   systemLight.addEventListener("change", applyTheme);
 
+  $("open-monitor").addEventListener("click", () => { closeRail(); openMonitor(); });
   $("status").addEventListener("click", () => { closeRail(); openPanel(isLocal() ? "engine" : "connection"); });
   $("open-tools").addEventListener("click", () => { closeRail(); openPanel("tools"); });
   $("open-settings").addEventListener("click", () => { closeRail(); openPanel("settings"); });
   document.addEventListener("capy:open", (e) => openPanel(e.detail));
   document.addEventListener("keydown", (e) => {
     const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName);
+    if (document.querySelector("dialog.monitor[open]")) return;
     if (e.key === "Escape" && !$("panel").open) {
       if (S.busy) S.busy.abort();
       else closeRail();

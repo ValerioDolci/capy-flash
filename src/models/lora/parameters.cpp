@@ -30,7 +30,8 @@ std::vector<std::vector<LoraParameters>> upload_lora(const Lora& lora, std::size
     cudaPointerAttributes where{};
     CUDA_CHECK(cudaPointerGetAttributes(&where, weights));
     const ScopedCurrentDevice scope(where.device);
-    storage            = DeviceBuffer(lora.rank_bytes(rank));
+    // A rank can hold nothing: an adapter of one shared expert sits on the other one.
+    if (const std::size_t bytes = lora.rank_bytes(rank)) { storage = DeviceBuffer(bytes); }
     std::size_t offset = 0;
     const auto upload  = [&](const LoraMatrix& matrix) {
         const std::size_t bytes = matrix.values.size() * sizeof(std::uint16_t);

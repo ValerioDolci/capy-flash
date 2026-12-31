@@ -1,5 +1,6 @@
 add_library(ninfer_serve STATIC
   http_transport.cpp
+  http_worker_pool.cpp
   request_validation.cpp
   openai_chat_request.cpp
   openai_chat_response.cpp
@@ -24,6 +25,7 @@ add_library(ninfer_serve STATIC
   host_telemetry.cpp
   request_log.cpp
   live_stats.cpp
+  prometheus.cpp
   http_server.cpp
   openai_responses_http.cpp
   serve_options.cpp

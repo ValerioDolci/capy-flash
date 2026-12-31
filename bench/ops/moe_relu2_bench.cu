@@ -8,6 +8,8 @@
 //   slots   moe_slots_relu2: a chain of --chain calls, each with its own slot table and U = --hits
 //           resident experts on slots no other call reads (cold weights), every token routed to
 //           --hits of them and to 10 - hits experts that are not resident.
+// The relu² inputs are positive and every row of W1 has one sign, positive with probability
+// --active: the neurons with a nonzero h are that share of an expert's, the same for every token.
 // Routing (bank, swiglu, grouped): every token 10 distinct random experts of 512. One CUDA graph
 // holds the calls; reported per call: median and minimum over --repeat graph launches, the bytes
 // of the distinct experts read (swiglu: codes and scales of its three matrices), GB/s, and
@@ -49,6 +51,7 @@ struct Options {
     std::vector<int> slot_tokens{1, 2, 4, 8};
     std::vector<int> hits{5, 10};
     int chain = 64, wide_calls = 4, warmup = 3, repeat = 20;
+    double active   = 0.15; // Mistral 5 Nano: 0.13 to 0.17 per column, 0.14 to 0.18 in a round
     double peak_gbs = 855.0;
 };
 
@@ -78,7 +81,7 @@ Options parse(int argc, char** argv) {
             std::puts("usage: ninfer_moe_relu2_bench [--op bank,swiglu,grouped,slots] "
                       "[--swiglu nvfp4,mxfp8] [--tokens 1,8,64,512,4096] [--slot-tokens 1,2,4,8] "
                       "[--hits 5,10] [--chain 64] [--wide-calls 4] [--warmup 3] [--repeat 20] "
-                      "[--peak-gbs 855]");
+                      "[--active 0.15] [--peak-gbs 855]");
             std::exit(0);
         }
         if (++i >= argc) throw std::invalid_argument("missing option value");
@@ -101,6 +104,8 @@ Options parse(int argc, char** argv) {
             o.warmup = std::stoi(v);
         } else if (arg == "--repeat") {
             o.repeat = std::stoi(v);
+        } else if (arg == "--active") {
+            o.active = std::stod(v);
         } else if (arg == "--peak-gbs") {
             o.peak_gbs = std::stod(v);
         } else {
@@ -123,6 +128,28 @@ void fill_mxfp4(std::uint8_t* codes, std::size_t code_bytes, std::uint8_t* scale
     std::mt19937 rng(static_cast<unsigned>(seed));
     for (auto& w : words) w = static_cast<std::uint8_t>(118 + rng() % 5);
     CUDA_CHECK(cudaMemcpy(scales, words.data(), scale_bytes, cudaMemcpyHostToDevice));
+}
+
+// The signs of W1: every code of a row (kH / 8 words) negative, or none with probability `active`.
+__global__ void sign_rows(std::uint32_t* codes, std::int64_t rows, float active,
+                          std::uint32_t seed) {
+    const std::int64_t row = static_cast<std::int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+    if (row >= rows) { return; }
+    std::uint32_t r = (static_cast<std::uint32_t>(row) + seed) * 2654435761U;
+    r               = (r ^ (r >> 15)) * 2246822519U;
+    r ^= r >> 13;
+    const bool on = static_cast<float>(r >> 8) * 0x1p-24F < active;
+    for (int i = static_cast<int>(threadIdx.x); i < kH / 8; i += static_cast<int>(blockDim.x)) {
+        std::uint32_t& word = codes[row * (kH / 8) + i];
+        word                = (word & 0x77777777U) | (on ? 0U : 0x88888888U);
+    }
+}
+
+void set_active(void* up_codes, std::int64_t experts, double active, std::uint32_t seed) {
+    const std::int64_t rows = experts * kI;
+    sign_rows<<<static_cast<unsigned>((rows + 7) / 8), dim3(32, 8)>>>(
+        static_cast<std::uint32_t*>(up_codes), rows, static_cast<float>(active), seed);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 struct Parent {
@@ -205,9 +232,9 @@ struct Inputs {
     DeviceBuffer x, w, out;
 };
 
-Inputs make_inputs(int max_t) {
+Inputs make_inputs(int max_t, float lowest) {
     Inputs in;
-    in.x   = bench::make_bf16(static_cast<std::size_t>(max_t) * kH, 43U, -1.7F, 1.7F);
+    in.x   = bench::make_bf16(static_cast<std::size_t>(max_t) * kH, 43U, lowest, 1.7F);
     in.w   = bench::make_f32(static_cast<std::size_t>(max_t) * kK, 44U, 0.1F, 0.6F);
     in.out = DeviceBuffer(static_cast<std::size_t>(max_t) * kH * sizeof(float));
     return in;
@@ -232,9 +259,10 @@ void run_bank(const Options& o, cudaStream_t stream) {
     for (int b = 0; b < 2; ++b) {
         up.push_back(make_parent("mxfp4", static_cast<std::uint64_t>(kE) * kI, kH, 1, 500U + b));
         down.push_back(make_parent("mxfp4", static_cast<std::uint64_t>(kE) * kH, kI, 1, 600U + b));
+        set_active(up.back()->data.p, kE, o.active, 900U + static_cast<unsigned>(b));
     }
     const int max_t = *std::max_element(o.tokens.begin(), o.tokens.end());
-    Inputs in       = make_inputs(max_t);
+    Inputs in       = make_inputs(max_t, 0.0F);
     WorkspaceArena workspace(ops::moe_bank_relu2_workspace_bytes(kK, kI, max_t));
     for (const int T : o.tokens) {
         const int calls = T > 8 ? o.wide_calls : o.chain;
@@ -258,7 +286,7 @@ void run_bank(const Options& o, cudaStream_t stream) {
 
 void run_swiglu(const Options& o, cudaStream_t stream) {
     const int max_t = *std::max_element(o.tokens.begin(), o.tokens.end());
-    Inputs in       = make_inputs(max_t);
+    Inputs in       = make_inputs(max_t, -1.7F);
     WorkspaceArena workspace(ops::moe_bank_capped_swiglu_workspace_bytes(kK, kI, kH, max_t));
     for (const auto& format : o.swiglu) {
         const auto E = static_cast<std::uint64_t>(kE);
@@ -293,7 +321,7 @@ struct Pool {
     ops::Relu2SlotPool pool;
 };
 
-std::unique_ptr<Pool> make_pool(int slots) {
+std::unique_ptr<Pool> make_pool(int slots, double active) {
     const auto& g = ops::kMoeM5Nano;
     auto p        = std::make_unique<Pool>();
     const std::array<std::int64_t, 4> bytes{g.up_code_bytes(), g.up_scale_bytes(),
@@ -305,6 +333,7 @@ std::unique_ptr<Pool> make_pool(int slots) {
                static_cast<std::uint8_t*>(p->planes[1].p), p->planes[1].bytes, 800U);
     fill_mxfp4(static_cast<std::uint8_t*>(p->planes[2].p), p->planes[2].bytes,
                static_cast<std::uint8_t*>(p->planes[3].p), p->planes[3].bytes, 801U);
+    set_active(p->planes[0].p, slots, active, 902U);
     CUDA_CHECK(cudaDeviceSynchronize());
     p->pool = ops::Relu2SlotPool{{p->planes[0].p, bytes[0]},
                                  {p->planes[1].p, bytes[1]},
@@ -315,7 +344,7 @@ std::unique_ptr<Pool> make_pool(int slots) {
 }
 
 void run_grouped(const Options& o, cudaStream_t stream) {
-    auto pool = make_pool(kE);
+    auto pool = make_pool(kE, o.active);
     std::vector<int> table(kE);
     std::iota(table.begin(), table.end(), 0);
     std::shuffle(table.begin(), table.end(), std::mt19937(5U));
@@ -323,7 +352,7 @@ void run_grouped(const Options& o, cudaStream_t stream) {
     table_device.copy_from_host(table.data(), kE * sizeof(int));
     const ops::Relu2SlotsLayer layer{ops::kMoeM5Nano, Tensor(table_device.p, DType::I32, {kE})};
     const int max_t = *std::max_element(o.tokens.begin(), o.tokens.end());
-    Inputs in       = make_inputs(max_t);
+    Inputs in       = make_inputs(max_t, 0.0F);
     WorkspaceArena workspace(ops::moe_grouped_relu2_workspace_bytes(ops::kMoeM5Nano, max_t));
     for (const int T : o.tokens) {
         const int calls = T > 8 ? o.wide_calls : o.chain;
@@ -346,9 +375,9 @@ void run_grouped(const Options& o, cudaStream_t stream) {
 
 void run_slots(const Options& o, cudaStream_t stream) {
     const int max_hits = *std::max_element(o.hits.begin(), o.hits.end());
-    auto pool          = make_pool(o.chain * max_hits);
+    auto pool          = make_pool(o.chain * max_hits, o.active);
     const int max_t    = *std::max_element(o.slot_tokens.begin(), o.slot_tokens.end());
-    Inputs in          = make_inputs(max_t);
+    Inputs in          = make_inputs(max_t, 0.0F);
     WorkspaceArena workspace(ops::moe_slots_relu2_workspace_bytes(ops::kMoeM5Nano, max_t));
     for (const int hits : o.hits) {
         for (const int T : o.slot_tokens) {
@@ -404,9 +433,10 @@ int main(int argc, char** argv) {
         cudaStream_t stream = nullptr;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         std::printf("{\"device\":\"%s\",\"sms\":%d,\"H\":%d,\"I\":%d,\"E\":%d,\"top_k\":%d,"
-                    "\"chain\":%d,\"wide_calls\":%d,\"repeat\":%d,\"peak_gbs\":%.0f}\n",
+                    "\"chain\":%d,\"wide_calls\":%d,\"repeat\":%d,\"active\":%.2f,"
+                    "\"peak_gbs\":%.0f}\n",
                     prop.name, prop.multiProcessorCount, kH, kI, kE, kK, o.chain, o.wide_calls,
-                    o.repeat, o.peak_gbs);
+                    o.repeat, o.active, o.peak_gbs);
         if (has(o.ops, "slots")) run_slots(o, stream);
         if (has(o.ops, "bank")) run_bank(o, stream);
         if (has(o.ops, "grouped")) run_grouped(o, stream);

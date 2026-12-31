@@ -3,6 +3,7 @@
 #include <sstream>
 #include <fstream>
 
+#include "core/arena.h"
 #include "core/device.h"
 #include "core/device_scope.h"
 #include "core/settled_copy.h"
@@ -10,6 +11,7 @@
 #include "ninfer/ops/moe_relu2_stream.h"
 #include "ops/host_moe/host_moe_mailbox.h"
 #include "ops/host_relu2/host_relu2_service.h"
+#include "ops/moe_relu2/neuron_major_rows.h"
 
 #include <immintrin.h>
 
@@ -21,6 +23,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <numeric>
+#include <optional>
 #include <thread>
 #include <cinttypes>
 #include <limits>
@@ -76,7 +79,7 @@ ops::host::HostRelu2Layer host_layer(const M5ExpertBank& bank) {
     }
     if (b.down_layout != ops::Relu2DownLayout::NeuronMajor) {
         throw std::invalid_argument("Mistral 5 offload experts: the host banks must hold W2 "
-                                    "neuron-major (LoadOptions::offload_experts)");
+                                    "neuron-major");
     }
     ops::host::HostRelu2Layer layer;
     layer.up_codes           = static_cast<const std::uint8_t*>(b.up_codes.base);
@@ -91,8 +94,7 @@ ops::host::HostRelu2Layer host_layer(const M5ExpertBank& bank) {
     return layer;
 }
 
-// ExpertLayout::fill_copy: the four planes of each expert, from its neuron-major bank into its
-// slot.
+// ExpertLayout::fill_copy: the four planes of each expert, from its bank into its slot.
 void fill_slots(void* const* dst, const void* const* src, std::int32_t experts, std::int32_t blocks,
                 cudaStream_t stream) {
     static_assert(expert_cache::ExpertCache::kFillChunkExperts <= ops::kRelu2CopyMaxExperts);
@@ -383,10 +385,10 @@ M5ResidentExperts::M5ResidentExperts(const ops::Relu2ExpertGeometry& geometry,
         const ops::Relu2SlotPool& b = banks[static_cast<std::size_t>(l)].bank;
         const std::array<const ops::MoeSlotPlane*, 4> source{&b.up_codes, &b.up_scales,
                                                              &b.down_codes, &b.down_scales};
-        if (b.slots != E || b.down_layout != ops::Relu2DownLayout::RowMajor) {
+        if (b.slots != E || b.down_layout != ops::Relu2DownLayout::NeuronMajor) {
             throw std::invalid_argument("Mistral 5 resident experts: layer " + std::to_string(l) +
-                                        " is not a bank of " + std::to_string(E) +
-                                        " experts by rows");
+                                        " is not a neuron-major bank of " + std::to_string(E) +
+                                        " experts");
         }
         for (std::size_t q = 0; q < 4; ++q) {
             const auto width = static_cast<std::size_t>(bytes[q]);
@@ -900,9 +902,65 @@ M5OffloadExperts::M5OffloadExperts(std::span<const M5ExpertBank> banks,
     if (options_.split_calibrate) { setup_split_calibration(); }
 }
 
+namespace {
+
+// The startup copy of a device layer's W2 planes, by rows in the bank (mapped from the artifact),
+// by neurons in the slots: a few threads read and turn kAtOnce experts at a time into page-locked
+// staging.
+class StoredDownCopy {
+public:
+    // The experts first, first + step, ... of `bank` into consecutive slots, `stride` bytes apart
+    // in both planes. Waits for `stream`, on the current device.
+    void run(const ops::Relu2SlotPool& bank, std::int32_t first, std::int32_t step,
+             std::byte* codes, std::byte* scales, std::size_t stride, cudaStream_t stream) {
+        using namespace ops::neuron_major;
+        if (!staging_) {
+            staging_.emplace(static_cast<std::size_t>(kAtOnce * (kCodeBytes + kScaleBytes)));
+        }
+        auto* const held_codes       = static_cast<std::byte*>(staging_->data());
+        std::byte* const held_scales = held_codes + kAtOnce * kCodeBytes;
+        const auto* const code_rows  = static_cast<const std::byte*>(bank.down_codes.base);
+        const auto* const scale_rows = static_cast<const std::byte*>(bank.down_scales.base);
+        const std::int32_t count     = kExperts / step;
+        for (std::int32_t begin = 0; begin < count; begin += kAtOnce) {
+            const std::int32_t n = std::min(kAtOnce, count - begin);
+            std::atomic<std::int32_t> next{0};
+            const auto turn = [&] {
+                for (std::int32_t i = next++; i < n; i = next++) {
+                    const std::int64_t e = first + std::int64_t{begin + i} * step;
+                    codes_from_rows(code_rows + e * bank.down_codes.stride,
+                                    held_codes + i * kCodeBytes);
+                    scales_from_rows(scale_rows + e * bank.down_scales.stride,
+                                     held_scales + i * kScaleBytes);
+                }
+            };
+            {
+                std::vector<std::jthread> workers;
+                for (unsigned t = 1; t < threads_; ++t) { workers.emplace_back(turn); }
+                turn();
+            }
+            const auto rows = static_cast<std::size_t>(n);
+            const auto at   = static_cast<std::size_t>(begin) * stride;
+            CUDA_CHECK(cudaMemcpy2DAsync(codes + at, stride, held_codes, kCodeBytes, kCodeBytes,
+                                         rows, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpy2DAsync(scales + at, stride, held_scales, kScaleBytes, kScaleBytes,
+                                         rows, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream)); // the staging is written again
+        }
+    }
+
+private:
+    static constexpr std::int32_t kAtOnce = 64;
+    std::optional<PinnedHostBuffer> staging_;
+    unsigned threads_ = std::clamp(std::thread::hardware_concurrency() / 2, 1U, 8U);
+};
+
+} // namespace
+
 void M5OffloadExperts::load_device_layers(std::span<const M5ExpertBank> banks) {
     const std::array<std::int64_t, 4> bytes   = planar_strides();
     const std::array<std::int64_t, 4> offsets = slot_plane_offsets();
+    StoredDownCopy down;
     // Layer by layer, each to every GPU: a bank mapped from the artifact is read from the page
     // cache once, whatever the RAM holds of the next ones.
     for (std::int32_t l = 0; l < options_.device_layers; ++l) {
@@ -919,7 +977,7 @@ void M5OffloadExperts::load_device_layers(std::span<const M5ExpertBank> banks) {
             const ScopedCurrentDevice on(device_ids_[pi]);
             std::byte* const pool = (p == 0 ? memory_.pool : peer_pool_)[0];
             // The GPU's experts e = p, p + partitions, ... in the layer's base slots in order
-            // (ExpertLayout::device_layers): one strided copy per plane.
+            // (ExpertLayout::device_layers): one strided copy per up plane, then W2.
             for (std::size_t q = 0; q < 4; ++q) {
                 const auto width = static_cast<std::size_t>(bytes[q]);
                 if (source[q]->base == nullptr || source[q]->stride != bytes[q]) {
@@ -927,6 +985,7 @@ void M5OffloadExperts::load_device_layers(std::span<const M5ExpertBank> banks) {
                                                 std::to_string(l) +
                                                 " bank is not expert-contiguous");
                 }
+                if (q >= 2) { continue; }
                 CUDA_CHECK(
                     cudaMemcpy2DAsync(pool + base_offset(l) * kSlotBytes + offsets[q],
                                       static_cast<std::size_t>(kSlotBytes),
@@ -935,6 +994,9 @@ void M5OffloadExperts::load_device_layers(std::span<const M5ExpertBank> banks) {
                                       static_cast<std::size_t>(kExperts / partitions_),
                                       cudaMemcpyHostToDevice, streams_[pi]));
             }
+            std::byte* const slots = pool + base_offset(l) * kSlotBytes;
+            down.run(b, p, partitions_, slots + offsets[2], slots + offsets[3],
+                     static_cast<std::size_t>(kSlotBytes), streams_[pi]);
         }
     }
     for (std::int32_t p = 0; p < partitions_; ++p) {

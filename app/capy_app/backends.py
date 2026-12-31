@@ -12,7 +12,8 @@ from typing import Any, Dict, List, Optional
 
 # Models that do not chat (an endpoint such as llama-swap also serves speech, OCR or embeddings).
 _NOT_CHAT = re.compile(
-    r"(^|[-_ ])(asr|tts|whisper|embed|embedding|rerank|reranker|ocr|stt|speech)([-_ ]|$)", re.IGNORECASE
+    r"(^|[-_ /:])(asr|tts|whisper|embed|embedding|embeddinggemma|rerank|reranker|ocr|stt|speech)([-_ /:]|$)",
+    re.IGNORECASE,
 )
 
 

@@ -12,8 +12,8 @@ namespace ninfer::ops::detail {
 // Where the experts of one call live: a bank (expert b = id - first_expert in [0, count), its row
 // blocks at b times the strides) or a slot pool (expert id < count resident in slot
 // slot_table[id] when that is in [0, slots), its planes at the slot times the strides). Inside an
-// expert, up row r has its codes at r * H/2 and scales at r * H/32 of its blocks, down row r at
-// r * I/2 and r * I/32.
+// expert, up row r has its codes at r * H/2 and scales at r * H/32 of its blocks; the down planes
+// are neuron-major (neuron_major.h).
 struct Relu2Source {
     const std::uint8_t* up_codes    = nullptr;
     const std::uint8_t* up_scales   = nullptr;
@@ -53,16 +53,16 @@ inline constexpr int kRelu2Hidden       = 768;
 inline constexpr int kRelu2Intermediate = 4096;
 
 // The decode route takes calls (passes) of at most kRelu2DecodeTokens tokens (kMoeSlotsMaxTokens)
-// with at most kRelu2MaxTopK positions; its down items are kRelu2DownRows rows.
+// with at most kRelu2MaxTopK positions; its down items are kRelu2DownRows outputs.
 inline constexpr int kRelu2DecodeTokens = 8;
 inline constexpr int kRelu2MaxTopK      = 64;
-inline constexpr int kRelu2DownRows     = 16;
+inline constexpr int kRelu2DownRows     = 256;
 
 // Keys the workspace sizes plan for in one wide pass (a bank's E', a pool's slot table entries).
 inline constexpr int kRelu2PlanKeys = 4096;
 
-// Workspace of the decode route for `tokens` tokens: h (BF16 [T*k][I]), o (FP32 [T*k][H]) and
-// the arrival counters, at 256-byte aligned offsets.
+// Workspace of the decode route for `tokens` tokens: h (BF16 [T*k][I]), the four parts of o (FP32
+// [T*k][4][H]) and the arrival counters, at 256-byte aligned offsets.
 [[nodiscard]] std::size_t relu2_decode_bytes(int tokens, int top_k);
 
 // out[:, t] (+)= the relu² experts of the source for `tokens` <= kRelu2DecodeTokens tokens: two

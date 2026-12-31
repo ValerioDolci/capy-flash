@@ -1,12 +1,13 @@
 // capy-flash app — the panel: engine or connection, models, tuning, tools, settings. One modal window with its
 // sections on the left; details that few people need sit under "Advanced".
+import { themeOptions } from "/themes.js";
 import { $, el, icon, api, copyText, num, bytes, duration, tilde } from "/util.js";
-import { t, units, applyLanguage } from "/i18n.js";
+import { t, units, applyLanguage, has, languages } from "/i18n.js";
 import { S, isLocal, isMac, status, act, loadEngine, loadModels, loadState, watchEngine, chosenModel, modelName,
   jobPercent, errorText, checkText, changed, chatModels, busyNames } from "/state.js";
 
 const P = { section: "", setup: null, plan: null, long: false, update: null, log: null, note: {}, signature: "" };
-let hooks = { startSetup: () => {}, applyTheme: () => {}, afterBackendChange: async () => {}, quit: () => {} };
+let hooks = { startSetup: () => {}, applyTheme: () => {}, refreshChatLanguage: () => {}, afterBackendChange: async () => {}, quit: () => {} };
 export const setPanelHooks = (h) => { hooks = Object.assign(hooks, h); };
 
 const sections = () => (isLocal() ? ["engine", "models", "tuning", "tools", "settings"] : ["connection", "tools", "settings"]);
@@ -117,15 +118,24 @@ export function machineLines(facts) {
   }
   if (facts.cpu.model) rows.push(["CPU", `${facts.cpu.model} · ${t("cpu_cores", { n: facts.cpu.physical_cores })}` + (facts.cpu.simd ? ` · ${facts.cpu.simd === "avx512" ? "AVX-512" : "AVX2"}` : "")]);
   if (facts.ram_total_gib) rows.push(["RAM", t("ram_line", { total: facts.ram_total_gib, free: facts.ram_available_gib })]);
-  if (facts.disk_free_gb != null) rows.push(["Disk", t("disk_line", { free: num(facts.disk_free_gb) })]);
+  if (facts.disk_free_gb != null) rows.push([t("disk_label"), t("disk_line", { free: num(facts.disk_free_gb) })]);
   return el("dl", "facts", rows.map(([k, v]) => [el("dt", null, k), el("dd", null, v)]));
+}
+
+function progressBar(done, total = 100) {
+  const fill = el("span");
+  fill.style.width = Math.round(done / Math.max(total, 1) * 100) + "%";
+  // Polling replaces the bar. Keep the highlight on the document clock across redraws.
+  fill.style.animationDelay = -document.timeline.currentTime + "ms";
+  return el("div", {
+    class: "bar-track", role: "progressbar", "aria-valuemin": "0",
+    "aria-valuemax": String(total), "aria-valuenow": String(done),
+  }, fill);
 }
 
 export function progressBlock(job, opts = {}) {
   const u = units();
-  const pct = jobPercent(job);
-  const bar = el("div", { class: "bar-track", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pct) }, el("span"));
-  bar.firstChild.style.width = pct + "%";
+  const bar = progressBar(jobPercent(job));
   const what = job.phase === "release" ? t("job_release", { v: job.version || "" }).trim() : t("job_model");
   const step = t("job_" + (["download", "verify", "unpack"].includes(job.step) ? job.step : "prepare"));
   const parts = [`${what} — ${step.toLowerCase()}`];
@@ -204,8 +214,15 @@ function engine() {
 }
 
 // ---- Models -------------------------------------------------------------------------------------------------------
-function modelFacts(m) {
-  return t("m_facts", { size: bytes(m.size_gb * 1e9), gpus: m.gpus, ram: m.need_ram_gib, ctx: Math.floor(m.context / 1000) }) + (m.vision ? " · " + t("m_images") : "");
+function modelSpecs(m) {
+  const tag = (name, value) => el("div", null, el("dt", null, name), el("dd", null, value));
+  return el("dl", "model-specs",
+    tag(t("m_size"), num(m.size_gb, Number.isInteger(m.size_gb) ? 0 : 1) + " GB"),
+    tag(t("m_ram"), num(m.need_ram_gib) + " GiB"),
+    tag(t("m_disk"), num(m.need_disk_gb) + " GB"),
+    tag("GPU", num(m.gpus)),
+    tag(t("m_context"), num(m.context)),
+    tag(t("m_images"), t(m.vision ? "m_yes" : "m_no")));
 }
 
 /** What is on disk for a model that the app did not verify, and what the app will (not) do about it. */
@@ -229,7 +246,7 @@ export function modelCard(m, e, opts = {}) {
   if (m.recommended && !inUse) badges.push(el("span", "badge", t("m_recommended")));
   const card = el("div", "card model" + (inUse ? " current" : "") + (m.fit.ok ? "" : " unfit"),
     el("div", "card-head", el("strong", null, m.title), el("span", "edition", m.edition), ...badges),
-    el("p", "card-note", t("m_note_" + m.key)), el("p", "card-facts", modelFacts(m)));
+    has("m_note_" + m.key) ? el("p", "card-note", t("m_note_" + m.key)) : null, modelSpecs(m));
   const problems = m.fit.lines.filter((l) => l.level !== "ok");
   if (problems.length) card.append(checkList(problems));
   const running = job && job.state === "running";
@@ -332,6 +349,19 @@ function trialsTable(trials) {
   return el("div", "table-wrap", el("table", "plain", el("thead", null, head), el("tbody", null, rows)));
 }
 
+export function tuningProgress(tune, cancel) {
+  const out = [], u = units();
+  const n = Math.min(tune.done + 1, tune.total);
+  const bar = progressBar(tune.done, tune.total);
+  const what = t("step_" + (tune.step || "baseline")) + (tune.label ? ` — ${tune.label}` : "");
+  out.push(el("div", "progress", el("div", "progress-title", el("strong", null, t("tune_running", { n, m: tune.total })), el("span", null, what)), bar,
+    el("div", "progress-row", el("span", "progress-text", tune.eta != null ? t("tune_left", { t: duration(tune.eta, u) }) : ""),
+      button(t("tune_cancel"), { small: true, k: "tune-cancel", onclick: cancel }))));
+  out.push(note(t("tune_pause")));
+  if (tune.trials.length) out.push(trialsTable(tune.trials));
+  return out;
+}
+
 function tuning() {
   const e = S.eng;
   if (!e) return [note(t("conn_checking"))];
@@ -340,16 +370,7 @@ function tuning() {
   if (!m || !m.installed) return [note(t("tune_lede")), note(t("tune_need_model")), button(t("nav_models"), { onclick: () => go("models") })];
   const out = [];
   if (tune.state === "running") {
-    const n = Math.min(tune.done + 1, tune.total);
-    const bar = el("div", { class: "bar-track", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": String(tune.total), "aria-valuenow": String(tune.done) }, el("span"));
-    bar.firstChild.style.width = Math.round((tune.done / Math.max(tune.total, 1)) * 100) + "%";
-    const what = t("step_" + (tune.step || "baseline")) + (tune.label ? ` — ${tune.label}` : "");
-    out.push(el("div", "progress", el("div", "progress-title", el("strong", null, t("tune_running", { n, m: tune.total })), el("span", null, what)), bar,
-      el("div", "progress-row", el("span", "progress-text", tune.eta != null ? t("tune_left", { t: duration(tune.eta, u) }) : ""),
-        button(t("tune_cancel"), { small: true, k: "tune-cancel", onclick: run("tuning", () => act("/api/tune/cancel")) }))));
-    out.push(note(t("tune_time", { t: duration(tune.eta || 0, u) }).split(". ").slice(1).join(". ")));
-    if (tune.trials.length) out.push(trialsTable(tune.trials));
-    return out;
+    return tuningProgress(tune, run("tuning", () => act("/api/tune/cancel")));
   }
   out.push(note(t("tune_lede")));
   if (tune.state === "failed") out.push(note(t("tune_failed", { e: tune.error || "" }), "bad"));
@@ -382,7 +403,7 @@ function tuning() {
     return out;
   }
   out.push(el("div", "card tune-card",
-    el("p", "card-note", t("tune_time", { t: duration(plan.seconds, u) })),
+    el("p", "card-note", t("tune_time", { t: duration(plan.seconds, u) }) + " " + t("tune_pause")),
     el("ul", "steps", plan.steps.map((s) => el("li", null, t("step_" + s.id)))),
     longOption(plan, u),
     el("div", "card-actions", button(t("tune_start"), { primary: true, k: "tune", onclick: startTuning }), el("span", "muted small", t("tune_lossless")))));
@@ -512,8 +533,11 @@ function settings() {
   const s = S.settings;
   const save = async (change) => {
     S.settings = await api("POST", "/api/settings", change);
+    if (change.language) {
+      applyLanguage(S.settings.language);
+      hooks.refreshChatLanguage();
+    }
     hooks.applyTheme();
-    applyLanguage(S.settings.language);
     changed();
     render(true);
   };
@@ -521,18 +545,23 @@ function settings() {
   temp.addEventListener("change", () => { const v = temp.value.trim().replace(",", "."); save({ temperature: v === "" || isNaN(Number(v)) ? null : Number(v) }); });
   const max = el("input", { class: "short", inputmode: "numeric", value: s.max_tokens == null ? "" : String(s.max_tokens), "data-k": "max" });
   max.addEventListener("change", () => { const v = parseInt(max.value, 10); save({ max_tokens: v > 0 ? v : null }); });
-  const seg = (current, options, onpick, key) => el("div", { class: "seg", role: "group" }, options.map(([value, label]) =>
-    el("button", { type: "button", class: "seg-item", "aria-pressed": current === value ? "true" : "false", "data-k": key + value, onclick: () => onpick(value) }, label)));
+  const language = el("select", { "data-k": "language", onchange: (e) => save({ language: e.target.value }) },
+    el("option", { value: "auto" }, t("lang_auto")),
+    Array.from(languages, ([id, lang]) => el("option", { value: id, lang: id }, lang.name)));
+  language.value = languages.has(s.language) ? s.language : "auto";
+  const themes = el("div", { class: "seg", role: "group", "aria-label": t("theme") },
+    themeOptions().map(([theme, label]) => el("button", {
+      type: "button", class: "seg-item", "aria-pressed": String(s.theme === theme),
+      "data-k": "theme-" + theme, onclick: () => save({ theme }),
+    }, label)));
   const mod = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl";
   const keys = [["Enter", "sc_send"], ["Shift + Enter", "sc_newline"], ["Esc", "sc_stop"], [`${mod} + Shift + O`, "sc_new"], ["/", "sc_focus"]];
   return [
     h3(t("generation")),
     el("div", "field-row", field(t("temperature"), temp, t("default_hint")), field(t("max_tokens"), max, t("default_hint"))),
     h3(t("appearance")),
-    el("div", "field-row", el("div", "field", el("span", "field-label", t("theme")),
-      seg(s.theme, [["system", t("theme_system")], ["dark", t("dark")], ["light", t("light")]], (v) => save({ theme: v }), "theme-")),
-    el("div", "field", el("span", "field-label", t("language")),
-      seg(s.language === "en" || s.language === "it" ? s.language : "auto", [["auto", t("lang_auto")], ["en", "English"], ["it", "Italiano"]], (v) => save({ language: v }), "lang-"))),
+    el("div", "field-row", el("div", "field", el("span", "field-label", t("theme")), themes),
+      field(t("language"), language)),
     h3(t("keyboard")),
     el("dl", "keys", keys.map(([k, label]) => [el("dt", null, el("kbd", null, k)), el("dd", null, t(label))])),
     h3(t("about")),

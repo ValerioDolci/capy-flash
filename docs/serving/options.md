@@ -23,6 +23,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--attn-pv-f16acc` | opt-in, changes the numbers: the INT8-KV prefill attention sums P x V of each 64-key tile in FP16 before adding it to the FP32 accumulator (the 27B on long prompts: prefill +6 % at 16k, +25 % at 128k; perplexity +1.1 % at 64k) ([README](../../README.md#optional-speed-switches-off-by-default)). `NINFER_ATTN_PV_F16ACC=1` also sets it | off |
 | `--tp-ar-payload fp16\|int8` | `int8` is opt-in and changes the numbers: at tp 2 Flash-Next's prefill exchange between the GPUs (MoE and mixer output) carries int8 codes with an FP16 scale per 32 rows; prefill +7-8 %, perplexity −0.22 % (NVFP4); no effect on the 27B ([README](../../README.md#optional-speed-switches-off-by-default)). `NINFER_TP_AR_PAYLOAD=int8` also sets it | `fp16` |
 | `--kv-lease-window N` | output tokens of Device KV a request reserves beyond its prompt (or the prefill chunk, if larger), extended as the answer grows; `0` reserves the whole `max_tokens` at admission | `4096` |
+| `--metrics` | expose [Prometheus metrics](endpoints.md#prometheus-metrics) at `GET /metrics` | off |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--log-level trace\|debug\|info\|warning\|error\|critical\|off` | pretty stderr verbosity | `info` |
 | `--device N` | CUDA device index | `0` |
@@ -63,7 +64,7 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--loopcd off\|hidden\|logits\|adaptive` | Inkling 2 only ([LoopCD](capy-flash.md#on-inkling-2-mini)): contrastive decoding against the state after an earlier pass of the looped core. `adaptive` (the recommended mode): a second coda (its own K/V) and head read the state after pass B, and the soft-capped logits become c + W (1 - (p1 - p2)) (c - c_B), with p1, p2 each step's two largest probabilities, for greedy, sampling and the drafter's verification; it costs 6 visits of 48, a second output head and the K/V of one more global layer. For experiments only, not validated: `logits` (the same with a fixed W) and `hidden` (before the coda, the last pass's output and core block states s become s + W (s - s_B)) | off |
 | `--loopcd-omega W` | strength W of `--loopcd` (`0..4`; the largest with `adaptive`); 0 is off. `hidden` and `logits` need it | `0.5` with `adaptive` |
 | `--loopcd-pass B` | reference pass of `--loopcd`, before the last | `1` |
-| `--lora FILE` | Muse Glimmer 1.5 only ([format](../maintainer/glimmer-lora.md)): apply one LoRA adapter, converted with `tools/convert/glimmer_lora.py`, to every request for the life of the process. A file that does not match the model stops the start. Its memory comes out of the KV pool | none |
+| `--lora FILE` | Muse Glimmer 1.5 ([format](../maintainer/glimmer-lora.md)) and Qwen4 35B-A3B ([format](../maintainer/qwen4-lora.md)) only: apply one LoRA adapter, converted with `tools/convert/glimmer_lora.py` or `qwen4_lora.py`, to every request for the life of the process. A file that does not match the model stops the start. Its memory comes out of the KV pool | none |
 | `--lora-scale S` | multiplies the adapter's own scaling (`0..4`); needs `--lora` | `1` |
 | `--default-max-tokens N` | output limit when omitted by a request | the context left after the prompt |
 | `--default-thinking-budget N` | positive thinking cap inherited by thinking-enabled requests | unset |
@@ -473,6 +474,16 @@ but Serve throughput is always a persistent record. Redirected stderr contains n
 sequences. Pretty values use readable units and rounded rates; use the independent request JSONL for
 complete fields and full precision. Operational records never contain prompts, generated text,
 request bodies, credentials, or arbitrary client error messages.
+
+If NVML reports `NVML_ERROR_GPU_IS_LOST`, Serve logs the CUDA device number and GPU UUID once
+for that board. The live and JSONL samplers share the last available diagnostic sample. The log
+includes its age and any temperature, power, clocks and clock-event reasons it contains. Neither
+sampler queries the lost board again. Other boards keep their own readings and each sampler keeps
+its own energy interval. No request log or `/stats` client is needed.
+
+These readings precede the error and cannot establish its cause. A process that aborts before
+either sampler observes the loss may leave only the CUDA error.
+
 If a tool marker is returned to text because its structure or tool identity cannot be represented,
 Serve emits one warning with only the failure classification, never the generated markup.
 

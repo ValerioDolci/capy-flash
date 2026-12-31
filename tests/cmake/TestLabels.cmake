@@ -66,6 +66,7 @@ set(NINFER_CPU_TESTS
   ninfer_json_schema_oracle_test
   ninfer_json_schema_test
   ninfer_kv_capacity_test
+  ninfer_gpu_telemetry_test
   ninfer_live_stats_test
   ninfer_materialization_budget_test
   ninfer_media_decode_test
@@ -91,6 +92,7 @@ set(NINFER_CPU_TESTS
   ninfer_qwen3_5_vision_identity_test
   ninfer_qwen4_draft_head_test
   ninfer_qwen4_gguf_pool_test
+  ninfer_qwen4_lora_test
   ninfer_qwen4_shard_map_test
   ninfer_reasoning_retry_test
   ninfer_regex_choice_oracle_test
@@ -102,6 +104,7 @@ set(NINFER_CPU_TESTS
   ninfer_sampling_defaults_test
   ninfer_script_mask_test
   ninfer_series_drafter_test
+  ninfer_serve_idle_unload_test
   ninfer_serve_options_test
   ninfer_suffix_drafter_test
   ninfer_tensor_test

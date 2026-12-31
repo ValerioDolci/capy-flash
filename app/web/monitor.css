@@ -1,0 +1,46 @@
+dialog.monitor {
+  width: min(940px, 96vw); max-width: none; max-height: 94dvh; padding: 0;
+  background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 20px;
+  overflow: auto; font-size: 14px; font-variant-numeric: tabular-nums;
+}
+.monitor::backdrop { background: #0507099c; backdrop-filter: blur(5px); }
+.monitor [hidden] { display: none; }
+.monitor .mon-line, .monitor .mon-axis { display: flex; align-items: center; gap: 12px; }
+.monitor header.mon-line { position: sticky; top: 0; background: var(--bg); padding: 16px 24px; border-bottom: 1px solid var(--line); height: auto; flex-wrap: wrap; }
+.monitor h2 { font-size: 23px; margin: 0; letter-spacing: -.035em; }
+.mon-status { margin-right: auto; font: 12px var(--font-mono); color: var(--muted); overflow-wrap: anywhere; }
+.monitor select, .monitor button { color: inherit; background-color: var(--surface); padding: 7px 10px; border: 1px solid var(--line); border-radius: 9px; font: 500 13px var(--font-ui); cursor: pointer; min-width: 0; width: auto; }
+.monitor .mon-close { border: 0; background: transparent; font-size: 24px; padding: 0 6px; }
+.monitor button:hover { color: var(--accent); }
+.mon-message { margin: 24px; }
+.monitor .mon-retry { margin: 0 24px 24px; }
+.mon-body { display: grid; padding: 21px 24px; gap: 19px; }
+.mon-summary, .mon-engine, .mon-hw { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 12px; }
+.mon-hw { grid-template-columns: repeat(auto-fit, minmax(min(224px,100%),1fr)); }
+.mon-plot, .mon-device { border-radius: 14px; background: var(--surface); border: 1px solid var(--line-soft); padding: 14px 16px; }
+.monitor h3 { font: 600 14px var(--font-ui); letter-spacing: 0; margin: 0 0 12px; text-transform: none; color: var(--text); overflow-wrap: anywhere; }
+.mon-field { display: flex; flex-direction: column; gap: 4px; }
+.mon-field span, .mon-axis { font-size: 12px; color: var(--muted); }
+.mon-field b { font-size: 17px; font-weight: 600; }
+.mon-summary b { font-size: clamp(17px, 2vw, 23px); letter-spacing: -.035em; }
+.mon-summary .mon-field:first-child b { color: var(--speed); }
+.mon-device .mon-field { flex-direction: row; justify-content: space-between; align-items: baseline; margin-top: 6px; }
+.mon-device b, .mon-plot .mon-value, .mon-axis { font: 12px var(--font-mono); }
+.mon-device b { text-align: right; }
+.mon-plot .mon-value { color: var(--speed); margin-right: auto; }
+.mon-plot canvas { cursor: crosshair; display: block; width: 100%; height: 145px; margin: 14px 0 7px; }
+.mon-axis { justify-content: space-between; }
+.mon-engine { border-top: 1px solid var(--line); padding-top: 14px; }
+@media (max-width: 700px) {
+  .mon-summary, .mon-engine { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .monitor header.mon-line, .mon-body { padding: 14px; }
+  .mon-status { order: 4; flex-basis: 100%; }
+  .monitor h2 { margin-right: auto; }
+  .mon-plot .mon-line { flex-wrap: wrap; }
+  .mon-plot .mon-value { order: 3; flex-basis: 100%; }
+  .mon-plot select:first-child { flex: 1; }
+  .mon-axis { font-size: 10px; }
+  .mon-axis span:nth-child(2) { display: none; }
+}
+
+.monitor select { padding-right: 36px; }

@@ -44,6 +44,7 @@ struct ServeOptions {
     std::uint32_t prefill_chunk          = 1024; // --prefill-chunk; 0 = auto
     std::uint32_t kv_lease_window_tokens = 4096; // --kv-lease-window; 0 = reserve max_tokens
     std::filesystem::path context_cost_presets;
+    bool metrics                         = false;
     std::uint32_t log_stats_interval_ms  = 5000; // 0 disables periodic Engine throughput logs
     std::size_t max_request_bytes        = kDefaultMaxRequestBytes;
     std::uint32_t max_request_json_depth = kDefaultMaxRequestJsonDepth; // --max-request-json-depth
@@ -65,7 +66,7 @@ struct ServeOptions {
     std::uint32_t rope_original_max_position = 262144;
     SpeculativeOptions speculative;
     LoopContrastOptions loop_contrast; // --loopcd (Inkling 2)
-    LoraOptions lora;                  // --lora, --lora-scale (Muse Glimmer 1.5)
+    LoraOptions lora;                  // --lora, --lora-scale (Muse Glimmer 1.5, Qwen4 35B-A3B)
     ContextCacheOptions context_cache;
     bool enable_vision = false;
     std::optional<int> vision_device;                      // CUDA device of the Vision tower

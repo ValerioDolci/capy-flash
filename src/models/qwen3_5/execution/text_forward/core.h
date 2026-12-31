@@ -15,6 +15,8 @@
 #include "models/qwen3_5/execution/tp2/gdn_gating_overlap.h"
 #include "ninfer/ops/l2_preload.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/residual_add.h"
+#include "ninfer/ops/residual_f32.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -140,6 +142,33 @@ void TextForward<Arena>::linear(int r, const Tensor& x, const LinearParameters& 
 }
 
 template <class Arena>
+void TextForward<Arena>::lora_add(int r, const Tensor& x, const LoraParameters* p, Tensor& out) {
+    if (p == nullptr || !p->present()) { return; }
+    const std::int32_t T    = kExecute ? x.ne[1] : last_;
+    const std::int32_t wide = std::min(T, kLoraSliceColumns);
+    auto scope              = work(r).scope();
+    Tensor u                = work(r).alloc(DType::BF16, {p->a.weight.n, wide});
+    Tensor d                = work(r).alloc(DType::BF16, {p->b.weight.n, wide});
+    if constexpr (kExecute) {
+        for (std::int32_t first = 0; first < T; first += wide) {
+            const std::int32_t n = std::min(wide, T - first);
+            Tensor un = u.slice(1, 0, n), dn = d.slice(1, 0, n);
+            Tensor target = out.slice(1, first, n);
+            linear(r, x.slice(1, first, n), p->a, un);
+            linear(r, un, p->b, dn);
+            if (out.dtype == DType::FP32) {
+                ops::residual_accumulate_f32(dn, target, s(r));
+            } else {
+                ops::residual_add(dn, target, s(r));
+            }
+        }
+    } else {
+        linear(r, x, p->a, u);
+        linear(r, u, p->b, d);
+    }
+}
+
+template <class Arena>
 void TextForward<Arena>::copy_rows(const Tensor& source, std::int32_t row0, std::int32_t rows,
                                    const Tensor& destination, cudaStream_t stream) {
     if constexpr (kExecute) {
@@ -204,6 +233,8 @@ bool TextForward<Arena>::can_branch(std::initializer_list<const LinearParameters
         if (width_ != 2 || tp_.gating == nullptr || c(0).prefill || T > kBranchMaxColumns) {
             return false;
         }
+        // An adapter's products take scratch, on either stream.
+        if (parameters(0).adapted || parameters(1).adapted) { return false; }
         return std::all_of(linears.begin(), linears.end(), [&](const LinearParameters* p) {
             const Weight& w = p->weight;
             return ops::linear_workspace_capacity_bytes(w.qtype, w.n, w.k, p->policy, T, T) == 0 &&

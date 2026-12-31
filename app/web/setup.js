@@ -1,9 +1,9 @@
 // capy-flash app — the first run: one decision per screen. Where do the models run? → which model? → install →
-// start and (optionally) tune. On a Mac, or with a server already answering, it is a single screen.
+// start and (optionally) tune. An existing endpoint goes straight to the server choice.
 import { $, el, icon, api, bytes, duration, tilde } from "/util.js";
 import { t, units } from "/i18n.js";
 import { S, isMac, act, loadEngine, loadModels, loadState, watchEngine, chosenModel, modelName, errorText, busyNames } from "/state.js";
-import { checkList, machineLines, modelCard, progressBlock, useServer, openPanel, tunnel } from "/panel.js";
+import { beforeAfter, tuningProgress, checkList, machineLines, modelCard, progressBlock, useServer, openPanel, tunnel } from "/panel.js";
 
 const U = { open: false, step: "where", info: null, pick: "", server: "", note: "", plan: null, from: "", signature: "" };
 let onFinish = () => {};
@@ -11,14 +11,14 @@ export const setSetupHooks = (h) => { onFinish = h.onFinish; };
 export const setupOpen = () => U.open;
 
 export async function startSetup(step) {
-  U.open = true; U.step = step || "where"; U.note = ""; U.info = null; U.signature = ""; U.from = step ? "panel" : "";
+  U.open = true; U.step = step || "welcome"; U.plan = null; U.note = ""; U.info = null; U.signature = ""; U.from = step ? "panel" : "";
   $("setup").hidden = false;
   $("shell").hidden = true;
   watchEngine(true);
   renderSetup(true);
   const [info] = await Promise.all([api("GET", "/api/setup"), loadEngine()]);
   U.info = info;
-  if (!step) U.step = info.proposal === "connect" ? "connect" : "where";
+
   if (info.endpoints.length) {
     const current = info.endpoints.find((e) => e.base_url === S.settings.backend.base_url);
     U.server = (current || info.endpoints[0]).base_url;
@@ -57,20 +57,62 @@ export function renderSetup(force) {
   const body = $("setup-body");
   const active = document.activeElement;
   const typing = body.contains(active) && ["INPUT", "TEXTAREA"].includes(active.tagName);
-  const signature = JSON.stringify([U.step, U.info, U.pick, U.server, U.note, U.plan, S.eng && [S.eng.job, S.eng.process, S.eng.models, S.eng.model]]);
+  const engine = S.eng;
+  const signature = JSON.stringify([U.step, U.info, U.pick, U.server, U.note, U.plan,
+    engine && [engine.job, engine.process, engine.models, engine.model],
+    U.step === "tune" && engine && [engine.tuning, engine.profile]]);
   if (!force && (signature === U.signature || typing)) return;
-  const stepChanged = body.dataset.step !== U.step;
+
   U.signature = signature;
   const openKeys = [...body.querySelectorAll("details[open][data-k]")].map((d) => d.dataset.k);
   const focusKey = body.contains(active) && active.dataset ? active.dataset.k : null;
-  body.dataset.step = U.step;
+
   body.textContent = "";
-  const nodes = !U.info || !S.eng ? [el("div", "setup-wait", el("span", "spinner"), el("span", null, t("su_looking")))] : { where, connect, model, install, ready }[U.step]();
-  body.append(...nodes.filter(Boolean));
+  const nodes = !U.info || !S.eng ? [el("div", "setup-wait", el("span", "spinner"), el("span", null, t("su_looking")))] : { welcome, where, connect, model, install, ready, tune, complete }[U.step]();
+  const stepChanged = body.dataset.step !== U.step;
+  body.dataset.step = U.step;
+  if (stepChanged) $("setup").scrollTop = 0;
+  present(body, nodes.filter(Boolean));
   for (const k of openKeys) { const d = body.querySelector(`details[data-k="${k}"]`); if (d) d.open = true; }
   const again = focusKey && body.querySelector(`[data-k="${focusKey}"]`);
   if (again) again.focus();
-  else if (stepChanged) { const h = body.querySelector("h1"); if (h) h.focus(); }
+  else if (stepChanged) { const h = body.querySelector("h1"); if (h) h.focus({ preventScroll: true }); }
+}
+
+const phases = [
+  ["where", "machine", "su_hardware"],
+  ["model", "model", "model"],
+  ["install", "install", "su_install"],
+  ["tune", "tune", "nav_tuning"],
+  ["complete", "chat", "su_launch"],
+];
+
+function present(body, nodes) {
+  const steps = $("steps");
+  const phase = U.step === "ready" ? (S.eng?.process.state === "running" ? "tune" : "install") : U.step;
+  const index = phases.findIndex(([key]) => key === phase);
+  const local = index >= 0 && (phase !== "where" || U.info?.proposal === "local");
+  steps.hidden = !local;
+  if (local) {
+    steps.replaceChildren(...phases.map(([, , label], i) => el("li", {
+      class: i < index ? "done" : "", "aria-current": i === index ? "step" : null,
+    }, el("b", null, i < index ? "✓" : i + 1), el("span", null, t(label)))));
+  }
+  if (nodes[0]?.tagName !== "H1") { body.append(...nodes); return; }
+  const hero = phase === "welcome" || phase === "complete";
+  const art = icon(local ? phases[index][1] : "welcome");
+  art.setAttribute("class", "mascot");
+  const copy = el("div", "setup-copy", nodes.shift());
+  while (nodes[0]?.classList.contains("lede")) copy.append(nodes.shift());
+  body.append(el("div", hero ? "setup-hero" : "setup-guide", art, copy), ...nodes);
+}
+
+function welcome() {
+  const local = U.info.proposal === "local";
+  if (U.info.proposal === "endpoint") return where();
+  return [title(t("su_welcome")), lede(t(local ? "su_intro" : "su_connect_any")),
+    foot(btn(t(local ? "su_begin" : "su_connect"), { primary: true, k: "begin", onclick: go(local ? "where" : "connect") }),
+      local ? btn(t("su_other_server"), { quiet: true, k: "other-server", onclick: go("connect") }) : null)];
 }
 
 // ---- 1. where do the models run? ----------------------------------------------------------------------------------
@@ -122,7 +164,7 @@ function connect() {
   out.push(el("div", "form", el("label", "field", el("span", "field-label", t("conn_url")), url),
     el("label", "field", el("span", "field-label", t("conn_key"), el("span", "field-hint", t("conn_key_none"))), key)));
   if (U.note) out.push(el("p", { class: "note bad", role: "alert" }, U.note));
-  const back = info.proposal !== "connect" ? btn(t("su_back"), { quiet: true, k: "back", onclick: go("where") }) : null;
+  const back = btn(t("su_back"), { quiet: true, k: "back", onclick: go(info.proposal === "local" ? "where" : "welcome") });
   out.push(foot(btn(t("su_connect"), { primary: true, k: "connect", onclick: submit }), back));
   out.push(el("div", "info-box", el("p", null, t("conn_tunnel")), tunnel()));
   if (!isMac() && !info.supported && info.why_not.length) {
@@ -159,7 +201,7 @@ function model() {
   // never used or changed without the user choosing: verify them, a new folder next to them, or as they are.
   const state = picked ? picked.state : "absent";
   const onDisk = ["foreign", "different", "outside"].includes(state);
-  const ENGINE_BYTES = 0.95e9;
+  const ENGINE_BYTES = 0.33e9;
   const modelBytes = picked ? picked.size_gb * 1e9 : 0;
   const downloads = picked && !picked.installed && state !== "foreign";  // (verifying reads, it does not download)
   const withEngine = !e.release && picked && !picked.installed;
@@ -210,17 +252,32 @@ function ready() {
   const name = modelName(m);
   if (p.state === "running") {
     if (!U.plan || U.plan.model !== e.model) {
-      U.plan = { model: e.model };
-      api("GET", "/api/tune/plan?model=" + encodeURIComponent(e.model)).then((plan) => { U.plan = plan; renderSetup(true); }).catch(() => {});
+      const request = U.plan = { model: e.model, pending: true };
+      api("GET", "/api/tune/plan?model=" + encodeURIComponent(e.model))
+        .then((plan) => { if (U.plan === request) U.plan = plan; })
+        .catch(() => { if (U.plan === request) U.plan = { model: e.model, failed: true }; })
+        .finally(() => renderSetup(true));
     }
+    const plan = U.plan;
     const out = [title(t("su_ready_title")), lede(t("su_ready_text", { model: name }))];
     if (U.note) out.push(el("p", { class: "note bad", role: "alert" }, U.note));
-    if (U.plan && U.plan.tunable) {
-      out.push(el("div", "card tune-card", el("div", "card-head", icon("bolt"), el("strong", null, t("su_tune_title"))),
-        el("p", "card-note", t("su_tune_text", { t: duration(U.plan.seconds, u) })),
-        el("div", "card-actions", btn(t("su_tune_now"), { k: "tune", onclick: guard(async () => { await act("/api/tune/start", { long_context: false }); await finish("tuning"); }) }))));
+    const actions = foot();
+    if (plan.pending) out.push(el("p", "muted", t("conn_checking")));
+    else if (plan.failed) out.push(el("p", "note warn", t("su_plan_error")),
+      btn(t("try_again"), { onclick: () => { U.plan = null; renderSetup(true); } }));
+    else {
+      out.push(el("div", "card tune-card",
+        el("strong", null, t(plan.tunable ? "su_tune_title" : "tune_measure")),
+        el("p", "card-note", t(plan.tunable ? "su_tune_text" : "tune_dense", { t: duration(plan.seconds, u) }))));
+      actions.append(btn(t(plan.tunable ? "su_tune_now" : "tune_measure"), {
+        primary: true, k: "tune", onclick: guard(async () => {
+          await act("/api/tune/start", { long_context: false });
+          U.step = "tune";
+        }),
+      }));
     }
-    out.push(foot(btn(t("su_start"), { primary: true, k: "chat", onclick: () => finish() })));
+    actions.append(btn(t("su_skip"), { quiet: true, k: "skip", onclick: go("complete") }));
+    out.push(actions);
     return out;
   }
   if (p.state === "starting" || p.state === "stopping") {
@@ -234,6 +291,31 @@ function ready() {
     U.note ? el("p", { class: "note bad", role: "alert" }, U.note) : null,
     foot(btn(t("start_engine"), { primary: true, k: "start-engine", onclick: guard(() => act("/api/engine/start")) }),
       btn(t("details"), { quiet: true, k: "details", onclick: () => finish("engine") }))];
+}
+
+function tune() {
+  const { tuning, profile } = S.eng;
+  const out = [title(t(U.plan.tunable ? "nav_tuning" : "tune_measure")), lede(modelName(chosenModel()))];
+  if (U.note) out.push(el("p", { class: "note bad", role: "alert" }, U.note));
+  if (tuning.state === "running") {
+    out.push(...tuningProgress(tuning, guard(() => act("/api/tune/cancel"))),
+      foot(btn(t("su_background"), { quiet: true, onclick: () => finish("tuning") })));
+    return out;
+  }
+  if (tuning.state === "done" && profile?.after) out.push(beforeAfter(profile.before || {}, profile.after));
+  if (tuning.state === "failed") out.push(el("p", "note bad", t("tune_failed", { e: tuning.error || "" })));
+  if (tuning.state === "cancelled") out.push(el("p", "note", t("tune_cancelled")));
+  out.push(foot(btn(t("su_next"), { primary: true, k: "next", onclick: go("complete") }),
+    btn(t("details"), { quiet: true, onclick: () => finish("tuning") })));
+  return out;
+}
+
+function complete() {
+  if (S.eng.process.state !== "running") { U.step = "ready"; return ready(); }
+  return [title(t("su_ready_title")), lede(t("su_ready_text", { model: modelName(chosenModel()) })),
+    foot(btn(t("su_start"), { primary: true, k: "chat", onclick: () => finish() }),
+      btn(t("nav_tools"), { quiet: true, onclick: () => finish("tools") }),
+      btn(t("nav_engine"), { quiet: true, onclick: () => finish("engine") }))];
 }
 
 export { loadModels };

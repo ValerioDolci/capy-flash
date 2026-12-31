@@ -5,6 +5,7 @@
 // rigorous per-element criterion described in test_moe_relu2.cu.
 
 #include "ninfer/ops/moe_relu2.h"
+#include "ops/moe_relu2/neuron_major_rows.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -60,7 +61,7 @@ inline double pow2(int s) {
     return table[static_cast<std::size_t>(s)];
 }
 
-// One expert's four planes, in the layout of its bank row blocks.
+// One expert's four planes, by rows as the artifact stores them.
 struct HostExpert {
     std::vector<std::uint8_t> up_codes, up_scales, down_codes, down_scales;
 
@@ -76,6 +77,19 @@ struct HostExpert {
 
     double down(int row, int col) const { return weight(down_codes, down_scales, I, row, col); }
 };
+
+// The expert's four planes as a bank or a slot holds them: W2 neuron-major (its rearrangement is
+// checked against the definition by test_moe_relu2_stream.cu).
+inline std::array<std::vector<std::uint8_t>, 4> stored_planes(const HostExpert& e) {
+    std::array<std::vector<std::uint8_t>, 4> out{e.up_codes, e.up_scales, e.down_codes,
+                                                 e.down_scales};
+    const auto bytes = [](auto& v) { return reinterpret_cast<std::byte*>(v.data()); };
+    ops::neuron_major::codes_from_rows(reinterpret_cast<const std::byte*>(e.down_codes.data()),
+                                       bytes(out[2]));
+    ops::neuron_major::scales_from_rows(reinterpret_cast<const std::byte*>(e.down_scales.data()),
+                                        bytes(out[3]));
+    return out;
+}
 
 inline std::vector<std::uint8_t> random_bytes(std::size_t count, std::uint64_t& state) {
     std::vector<std::uint8_t> out(count);

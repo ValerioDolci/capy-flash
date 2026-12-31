@@ -4,6 +4,7 @@
 #include "core/startup.h"
 #include "models/qwen3_5/execution/reasoning_eos_guard.h"
 #include "models/qwen3_5/load.h"
+#include "models/qwen3_5/load/lora.h"
 #include "models/qwen3_5/measurement.h"
 #include "models/qwen3_5/program/program.h"
 #include "models/vision/engine_options.h"
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -89,10 +91,11 @@ void validate_options(const EngineOptions& options) {
 
 } // namespace
 
-ModelInstance::ModelInstance(std::unique_ptr<Model> source, const EngineOptions& options)
-    : model(std::move(source)), parameters(*model),
+ModelInstance::ModelInstance(std::unique_ptr<Model> source, const EngineOptions& options,
+                             const lora::Lora* lora)
+    : model(std::move(source)), parameters(*model, 0, lora),
       peer_parameters(model->device_count() == 2
-                          ? std::make_unique<const execution::Parameters>(*model, 1)
+                          ? std::make_unique<const execution::Parameters>(*model, 1, lora)
                           : nullptr),
       frontend(make_frontend(
           model->resources(),
@@ -134,6 +137,12 @@ ConstructedModel construct_model(const EngineOptions& requested, ExecutionContex
     inspect.complete();
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
     auto plan = plan_load(reader, models::load_options(options));
+    // Read and checked before the base weights, so a bad adapter or setting fails at once.
+    std::optional<lora::Lora> lora;
+    if (!options.lora.path.empty()) {
+        loading::validate_lora_options(options);
+        lora = loading::load_lora(options.lora, plan.config(), options.tp);
+    }
     // The Program page-locks active KV in RAM's Host planes after the weights, inside the same
     // page-locked limit.
     plan.reserve_host_pinned_bytes(active_kv_host_pinned_bytes(plan.config(), options));
@@ -144,7 +153,8 @@ ConstructedModel construct_model(const EngineOptions& requested, ExecutionContex
                      : materialize_model(std::move(plan), device, &options.startup_observer);
     runtime::synchronize_ranks(ranks);
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
-    auto instance = std::make_unique<ModelInstance>(std::move(model), options);
+    auto instance =
+        std::make_unique<ModelInstance>(std::move(model), options, lora ? &*lora : nullptr);
     if ((execution != nullptr) != (instance->peer_parameters != nullptr)) {
         throw std::logic_error("loaded Model device count does not match the Engine tp");
     }
@@ -393,6 +403,16 @@ ConstructedModel construct_model(const EngineOptions& requested, ExecutionContex
     summary.tp_eager_transport         = instance->program->tp_transport().eager_transport;
     summary.tp_prefill_overlap         = instance->program->tp_transport().prefill_overlap;
     summary.projection_routes          = execution::projection_routes(instance->parameters);
+    if (lora) {
+        // The shared experts alternate between the ranks: the larger share.
+        summary.lora =
+            LoraSummary{.name           = lora->name,
+                        .path           = options.lora.path,
+                        .scale          = lora->scale,
+                        .sites          = lora->sites,
+                        .max_rank       = lora->max_rank,
+                        .bytes_per_rank = std::max(lora->rank_bytes(0), lora->rank_bytes(1))};
+    }
     return {std::move(instance), std::move(summary), std::move(context_cost.model)};
 }
 

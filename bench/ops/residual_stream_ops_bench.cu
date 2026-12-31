@@ -1,8 +1,9 @@
 // The per-token residual-stream Ops at the model geometry (H = 2304; K/V channels 512 per rank,
-// 4 groups): depth_attention, short_conv_static/dynamic, rmsnorm_f32, residual_add_f32 and
-// residual_add_round_bf16. One captured graph issues `--calls` back-to-back calls of one Op on
-// L2-resident operands (as in a decode step, where they are activations just written); the time
-// per call is the graph time divided by the calls, inter-kernel gaps included.
+// 4 groups): depth_attention, short_conv_static/dynamic, rmsnorm_f32, residual_add_f32,
+// residual_accumulate_f32 and residual_add_round_bf16. One captured graph issues `--calls`
+// back-to-back calls of one Op on L2-resident operands (as in a decode step, where they are
+// activations just written); the time per call is the graph time divided by the calls, inter-kernel
+// gaps included.
 #include "ninfer/ops/depth_attention.h"
 #include "ninfer/ops/residual_f32.h"
 #include "ninfer/ops/rmsnorm_f32.h"
@@ -117,6 +118,11 @@ void run(int tokens, int calls) {
            [&](cudaStream_t s) {
                Tensor ts(sum.p, DType::FP32, {H, tokens});
                ops::residual_add_f32(&states[0], states[1], ts, s);
+           });
+    report("residual_accumulate_f32 H=2304 T=" + T, calls, bf16s(col) + 2.0 * f32s(col),
+           [&](cudaStream_t s) {
+               Tensor ts(sum.p, DType::FP32, {H, tokens});
+               ops::residual_accumulate_f32(states[1], ts, s);
            });
     report("residual_add_round_bf16 H=2304 T=" + T, calls, 2.0 * bf16s(col) + f32s(col),
            [&](cudaStream_t s) {

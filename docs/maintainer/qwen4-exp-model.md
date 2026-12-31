@@ -559,7 +559,7 @@ Program-owned inputs and taps in `execution/forward_runtime.h`), entry points in
   experts resident in its own slots, rank 0 publishes to the CPU every routed expert resident on
   neither GPU, reading a residency mirror of both slot tables kept on GPU 0, and the CPU's FP32
   partial joins rank 0's partial before the all-reduce; rank 0's window hooks drive both tables) and, on its blocks (`block % 2`), the
-  shared expert, added into its FP32 partial (`moe_accumulate_shared`). In rounds of up to 16 columns
+  shared expert, added into its FP32 partial (`moe_accumulate_shared`). In rounds of up to 16 columns, without a [LoRA adapter](qwen4-lora.md),
   independent parts of a block run side by side on each rank's side stream (`TextForward::can_branch`
   for the projections: the shared expert beside the routed ones, the GDN gating beside the
   convolution, the QSA indexer and its selection beside the QKV path), and in GDN blocks the side stream

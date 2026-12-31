@@ -32,9 +32,10 @@ The app looks at the computer and proposes one thing:
 
 - **A server already answers** (capy-flash on :8080, vramble on :8099, vLLM, LM Studio, Ollama): it uses that server
   as it is, and never starts an engine next to it.
-- **Linux x86_64 with RTX 50-series GPUs of 16 GB and nothing answering**: *Install here* → pick a model (the one the
+- **Linux x86_64 with RTX 50-series GPUs of 16 GB and nothing answering**: *Install locally* → pick a model (the one the
   README's "Pick a model" table gives for your GPUs, RAM, CPU and disk is preselected; the others say why they do not
-  fit) → download and verify → the engine starts → optionally *Tune now*.
+  fit) → download and verify → the engine starts → optionally *Tune now* or *Measure its speed*, depending on the model. The wizard shows the results before
+  you open the chat, tools or engine controls. You can also skip this step.
 - **A Mac, or a machine without suitable GPUs**: the engine cannot run there (it needs Linux and NVIDIA `sm_120` GPUs
   with 16 GB), so the app asks for a server's address — for a server on another machine,
   `ssh -N -L 8080:127.0.0.1:8080 user@machine` and `http://127.0.0.1:8080/v1`.
@@ -82,7 +83,26 @@ Everything can be changed later from the status card at the bottom left.
   never edited. OpenCode 1.x format.
 - **Tools → other tools**: ready-to-paste settings for Claude Code, the OpenAI Python SDK and curl.
 
-English and Italian (the browser's language, or *Settings*); dark, light or the system's theme.
+The app follows the browser language for English, Italian, Spanish and Simplified Chinese.
+Other languages, including Traditional Chinese, default to English. Choose a language in
+*Settings → Appearance* to override the browser, or select *Automatic* to follow it again.
+Choose Graphite, Latte, Lake or System during setup or under *Settings → Appearance*. System follows
+the computer’s light or dark preference. The app remembers your choice.
+The grid, dots and progress highlight are bundled in [effects.css](web/effects.css).
+They work offline and the highlight follows the system’s reduced motion setting.
+
+## Monitor
+
+Open **Monitor** in the sidebar to inspect the connected capy-flash server. The first read fetches
+up to an hour of [server history](../docs/serving/endpoints.md#live-statistics). Later reads use
+`/stats?since=N`. Choose a time range and a metric, then move the pointer over the chart or focus
+it and use the arrow keys to inspect a sample. Rates use the server's 10-second window. First-token
+latency comes from the newest completed request with a measurement.
+
+The app refreshes every two seconds by default. Choose 1, 2, 5 or 10 seconds, or pause.
+Closing Monitor or hiding the page stops the app's polling. The server continues sampling.
+A dash means no reading. If the endpoint lacks `/stats`, as with Ollama, the chat still shows
+per-reply timings. The app uses the configured server key and needs no extra service.
 
 ## Where things are
 
@@ -119,12 +139,22 @@ capy_app/      Python standard library only
   engine.py      starts, watches and stops the engine
   tuning.py      the benchmark and the tuning run
   store.py, opencode.py, security.py, paths.py
-web/           ES modules, no build step: util, i18n, md, state, chat, panel, setup, app
+web/           ES modules, no build step: util, i18n, md, state, chat, panel, setup, themes, monitor, app
 ```
 
 The engine goes `stopped → starting` (until `/health` answers) `→ running → stopping → stopped`. An exit with status
 2 while it runs starts it again, at most 3 times in 10 minutes; any other exit is `failed`, with the last lines of its
 log. If the app dies, the engine it started is found again at the next start (pid and command line) and adopted.
+
+## Translations
+
+Each language has a file in `web/locale-*.js`. To add a language, copy `web/locale-en.js`,
+translate the values and register the file with its native name in `web/i18n.js`.
+Keep placeholders such as `{model}` intact. You can move them to suit the language.
+For a language with multiple scripts, check the browser matching rules in `resolveLanguage`.
+
+From the repository root, run `node --test app/tests/i18n.test.mjs` with Node.js 22.12 or newer
+to check language selection, missing strings and placeholders. The app itself needs no Node.js.
 
 ## Tests
 

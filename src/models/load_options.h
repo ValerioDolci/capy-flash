@@ -35,8 +35,7 @@ struct LoadOptions {
     // (models/qwen3_5/qwen4_layer_profile.h).
     std::uint32_t host_expert_layers = 0;
     // RoutedExpertBackend::Offload: the GPUs hold the routed experts in slots and the CPU computes
-    // the ones they miss. Mistral 5 then keeps the experts' down banks in the order its CPU
-    // executor reads (models/mistral5/model.h).
+    // the ones they miss.
     bool offload_experts = false;
     // EngineOptions::loop_contrast (Inkling 2 only).
     LoopContrastOptions loop_contrast;

@@ -274,7 +274,7 @@ parameter; the MTP layer's block parameters follow the Text block rules.
 | Rows / columns, halves | `moe/shared/up`, `ffn/up` / `moe/shared/down`, `ffn/down` |
 | Rows by vocabulary (131,072 per rank) | `text/output_head` |
 | Replicated | `token_embedding`, `final_norm`, `readout`, connections and norms, `attention/{key,value}`, `indexer/*`, `moe/{shortcut_read,shortcut_norm,router,router_bias,down,latent_norm,up}`, `mtp/{embedding,hidden,final}_norm`, `mtp/stem` |
-| HostMapped, at every tp | `moe/experts/*` (Text and MTP): one mapped host copy both ranks read, its down banks by neurons with the offload backend ([Routed experts](#routed-experts)), planned pageable with the resident backend, which copies from it at startup; with the offload backend's device layers their banks mapped from the artifact by rows, and dropped once copied; `text/token_embedding` with `--embedding-host` |
+| HostMapped, at every tp | `moe/experts/*` (Text and MTP): one mapped host copy both ranks read, its down banks by neurons ([Routed experts](#routed-experts)), planned pageable with the resident backend, which copies from it at startup; with the offload backend's device layers their banks mapped from the artifact by rows, and dropped once copied; `text/token_embedding` with `--embedding-host` |
 
 `shard_text_config` ([`execution/tp.cpp`](../../src/models/mistral5/execution/tp.cpp)) halves
 the GDP heads, query heads, dense and shared widths, and checks that the vocabulary and the expert
@@ -435,29 +435,30 @@ from `RoutedExpertOptions` (`--experts offload|resident`; the mapped backend thr
   admission and eviction, an insertion cap per layer and window). Slots per layer come from the
   device memory the Program leaves on the tighter rank, minus the graph allowance and
   `slot_headroom_bytes`, at most ⌈E / tp⌉; fewer than 10 fails at startup.
-  The host banks of this backend hold W1 by rows, as the artifact does, and W2 by neurons
+  Banks, slots and the parents of every Op hold W1 by rows, as the artifact does, and W2 by neurons
   ([`neuron_major.h`](../../src/ops/moe_relu2/neuron_major.h): the same bytes per plane, a
-  neuron's codes together), so the CPU reads the weights of the active neurons only. The loader
-  rearranges each expert as it reads it (`HostRearrangement` of the load plan), without a second
-  copy; `Model::expert_down_layout` is the one condition, and every other backend and the forward
-  driver keep the artifact's rows. The slots hold rows in every case: one kernel
-  ([`bank_copy.cu`](../../src/ops/moe_relu2/bank_copy.cu)) reads the bank over PCIe in contiguous
-  bands of 12 KiB, transposes those of W2 and writes the slot. It copies the fills in 5 blocks,
+  neuron's codes together), so that the CPU and the GPUs' calls of few columns read the weights of
+  the active neurons only ([Routes and bits](#routes-and-bits)). The loader rearranges each expert as
+  it reads it (`HostRearrangement` of the load plan), without a second copy, whatever the backend;
+  `Model::expert_down_layout` is the one condition: only the banks of the device layers below keep
+  the artifact's rows. One kernel ([`bank_copy.cu`](../../src/ops/moe_relu2/bank_copy.cu)) reads the
+  bank over PCIe in contiguous bands of 12 KiB and writes the slot. It copies the fills in 5 blocks,
   which bounds the reads in flight to 30 KiB (small reads of the exchange and of the CPU's partials
   do not wait behind a fill), and the prompt's copies below in 16. No fill of this cache goes
   through the copy engine (`ExpertLayout::fill_copy`).
 - **Device layers** (offload, `--expert-exclusive-layers N`: less RAM). The first N Text layers hold
   every expert of the rank's parity in their base slots, for good, and the other layers divide the
   slots left along the demand curves (`layer_slot_profile`; the first layers want the most slots, so
-  the first seven cost little). No RAM holds their experts: the load plan makes their banks load-only
-  (`MaterializationPlan::host_pageable_ranked`), the loader maps them from the artifact beside the
-  page-locked allocation, the backend copies them to the slots and `construct_model` drops them
-  (`release_pageable_host_weights`), 1.6 GiB a layer. A call of such a layer is the GPU's alone: no
-  mailbox (its thread waits for the first layer above them, `HostMoeMailboxConfig::first_layer`), no
-  partial of the CPU, no fill, no copy in a prompt pass. Their slots are never lent, so
-  the prompt's ring and workspace must fit in the layers above (`most_device_layers` bounds N), and
-  the policy never sees them: the cache counters of `/stats` cover the other layers. An unload
-  retains no host weights then, and the next load reads the artifact again.
+  the first seven cost little). No RAM holds their experts: the load plan makes their banks
+  load-only (`MaterializationPlan::host_pageable_ranked`), the loader maps them from the artifact
+  beside the page-locked allocation, the backend copies them to the slots, W2 rearranged by neurons
+  on the way (`StoredDownCopy`), and `construct_model` drops them (`release_pageable_host_weights`),
+  1.6 GiB a layer. A call of such a layer is the GPU's alone: no mailbox (its thread waits for the
+  first layer above them, `HostMoeMailboxConfig::first_layer`), no partial of the CPU, no fill, no
+  copy in a prompt pass. Their slots are never lent, so the prompt's ring and workspace must fit in
+  the layers above (`most_device_layers` bounds N), and the policy never sees them: the cache
+  counters of `/stats` cover the other layers. An unload retains no host weights then, and the next
+  load reads the artifact again.
 - **Prefill streaming** (offload, chunks of at least `--stream-min-tokens`, 256 by default): per
   layer `moe_relu2_stream_plan` leaves out the experts no token routes to and runs the rest on the
   GPU, from their slot or copied from the pinned bank into a ring of lent slots, in two copy
@@ -503,10 +504,13 @@ different orders ([`host_relu2_executor.h`](../../src/ops/host_relu2/host_relu2_
 `ninfer_host_relu2_bench` times the calls on cold experts against a budget per byte read.
 
 An expert gives the same value wherever it runs up to the order of the FP32 sums: GPU Ops and
-CPU executor share the MXFP4 decode and the one BF16 rounding of h. A column's bits from the CPU
-depend neither on the number of threads nor on the other columns of its call. With the offload
-backend the residency depends on the history and timing of earlier windows, so two runs of the same
-request can differ in the last bits of P and, at near ties, in tokens.
+CPU executor share the MXFP4 decode and the one BF16 rounding of h. The GPU has two orders for
+W2 h, both independent of the call's other columns: a narrow call (up to 8 tokens, or on average
+at most 4 columns an expert) sums the active neurons alone, a wide one runs tensor-core tiles over
+all of them. A column's bits from the CPU depend neither on the number of threads nor on the other
+columns of its call. With the offload backend the residency depends on the history and timing of
+earlier windows, so two runs of the same request can differ in the last bits of P and, at near
+ties, in tokens.
 
 ### Routes and bits
 
@@ -517,7 +521,7 @@ request can differ in the last bits of P and, at near ties, in tokens.
 | GDP | decode and verification: `gdp_decode_layer` (conv, step or records, gate-norm in one launch) | prefill: `gdp_conv_silu`, `gated_delta_product` (recurrent below 4 columns, chunked from 4), `gdp_output_gate_norm` |
 | `dsa_select` | visible keys ≤ 2048: all of them, no scores | scores and top-k; from 16 columns, rows past 20,480 keys pass a filter before the exact top-k, same selection |
 | `dsa_attention` | the call's width decides how each column's keys split over CTAs | |
-| Routed experts | `moe_slots_relu2`, slices of ≤ 8 columns | `moe_grouped_relu2` (prompt chunks); same bits per column, up to the FP32 sum order |
+| Routed experts ([`moe_relu2`](../../include/ninfer/ops/moe_relu2.h)) | T ≤ 8, or T · 10 columns on at most 4 an expert (204 tokens on 512 experts): W1 by tensor-core tiles, then W2 over the neurons with h > 0 of an item's columns, the only codes it reads | both matrices by tensor-core tiles, the codes of W2 turned to rows as they are read; h has the bits of the narrow route, o its own FP32 sum order |
 | `moe_sigmoid_route` | per-column routes | from `kMoeSigmoidRouteWideMinColumns` columns the wide route, same bits |
 
 `gated_delta_product_replay_record` gives the outputs of `gated_delta_product_batch_update`

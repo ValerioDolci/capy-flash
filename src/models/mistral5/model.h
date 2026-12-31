@@ -33,21 +33,19 @@ class LoadPlan;
                                    : 0;
 }
 
-// How expert layer `layer`'s bank holds W2: NeuronMajor when the CPU computes the experts the
-// device slots miss (LoadOptions::offload_experts), RowMajor, the artifact's bytes, for every other
-// reader: the kernels that read a bank in place, the copies of whole layers to the GPUs (the
-// resident backend, device_expert_layers), the forward drivers.
+// How expert layer `layer`'s bank holds W2: NeuronMajor, the one order that the CPU executor and
+// the kernels read, but for the banks mapped from the artifact (device_expert_layers), which hold
+// its rows until their copy to the GPUs turns them.
 [[nodiscard]] constexpr ops::Relu2DownLayout expert_down_layout(const LoadOptions& options,
                                                                 std::int32_t layer) noexcept {
-    return options.offload_experts && layer >= device_expert_layers(options)
-               ? ops::Relu2DownLayout::NeuronMajor
-               : ops::Relu2DownLayout::RowMajor;
+    return layer < device_expert_layers(options) ? ops::Relu2DownLayout::RowMajor
+                                                 : ops::Relu2DownLayout::NeuronMajor;
 }
 
 // Where one routed expert lives in its layer's MXFP4 banks: the parent, the expert's rows and the
 // byte ranges from the parent's first byte that hold its codes and its UE8M0 scales (2 spans per
-// bank). An expert slot is up codes, up scales, down codes, down scales in this order, by rows
-// (the bytes of a bank's down spans follow Model::expert_down_layout).
+// bank). An expert slot is up codes, up scales, down codes, down scales in this order (the bytes of
+// a bank's down spans follow Model::expert_down_layout, those of a slot are NeuronMajor).
 struct ExpertBankSpans {
     const WeightParent* parent = nullptr;
     std::uint64_t row_begin    = 0;

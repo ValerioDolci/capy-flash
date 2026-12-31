@@ -434,6 +434,27 @@ OperationalRecord render_request_failure(const RequestLogContext& context,
     return {.severity = failure_severity(failure.classification), .message = out.str()};
 }
 
+OperationalRecord render_gpu_loss(const GpuLoss& loss) {
+    std::ostringstream out;
+    out << "NVML_ERROR_GPU_IS_LOST | CUDA device " << loss.identity.device << " ("
+        << loss.identity.uuid << ")";
+    if (loss.last_sample) {
+        const auto& sample = *loss.last_sample;
+        out << " | last sample " << loss.age.count() << " ms ago";
+        if (sample.temperature_celsius) { out << " | " << *sample.temperature_celsius << " C"; }
+        if (sample.power_watts) { out << " | " << *sample.power_watts << " W"; }
+        if (sample.sm_clock_mhz) { out << " | SM " << *sample.sm_clock_mhz << " MHz"; }
+        if (sample.memory_clock_mhz) { out << " | memory " << *sample.memory_clock_mhz << " MHz"; }
+        for (const auto& reason :
+             clock_event_reason_names(sample.clock_event_reasons.value_or(0))) {
+            out << " | " << reason;
+        }
+    } else {
+        out << " | no previous sample";
+    }
+    return {.severity = OperationalSeverity::Error, .message = out.str()};
+}
+
 OperationalRecord render_engine_failure_cause(std::uint64_t request_id, std::string_view detail) {
     std::ostringstream out;
     out << "engine failed during req#" << request_id << " | "
@@ -681,6 +702,8 @@ void OperationalLog::server_failure(bool serving, std::string_view detail) const
 void OperationalLog::engine_failure_cause(std::uint64_t request_id, std::string_view detail) const {
     write(render_engine_failure_cause(request_id, detail));
 }
+
+void OperationalLog::gpu_loss(const GpuLoss& loss) const { write(render_gpu_loss(loss)); }
 
 void OperationalLog::engine_failure() const {
     logger_->critical("engine unavailable after an engine-wide failure | stopping the server so a "

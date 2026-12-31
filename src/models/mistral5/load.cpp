@@ -15,14 +15,14 @@
 namespace ninfer::models::mistral5 {
 namespace {
 
-// How the host holds the routed experts' banks for the offload backend. The CPU reads W2
+// How the host holds the routed experts' banks. The CPU executor and the kernels read W2
 // neuron-major: every expert's codes and scale words are rearranged in their own place as the bank
 // is read. The banks of the first device_expert_layers() layers keep the artifact's bytes and are
 // load-only copies (MaterializationPlan::host_pageable_ranked): mapped from the artifact, out of
 // the page-locked allocation, until they are on the GPUs.
-void place_offload_banks(artifact::MaterializationPlan& plan, const artifact::Reader& reader,
-                         std::span<const loading::PendingWeight> pending,
-                         const ModelWeights& weights, const LoadOptions& options) {
+void place_expert_banks(artifact::MaterializationPlan& plan, const artifact::Reader& reader,
+                        std::span<const loading::PendingWeight> pending,
+                        const ModelWeights& weights, const LoadOptions& options) {
     using namespace ops::neuron_major;
     std::unordered_set<std::size_t> by_neuron, load_only;
     const auto collect = [&](WeightId id, std::unordered_set<std::size_t>& banks) {
@@ -48,9 +48,11 @@ void place_offload_banks(artifact::MaterializationPlan& plan, const artifact::Re
             ": the model has " + std::to_string(layer) + " Text layers with routed experts");
     }
     if (weights.mtp) { place(weights.mtp->moe); }
-    plan.host_pageable_ranked = !load_only.empty();
-    plan.host_memory_hint     = ", keep the experts of more layers on the GPUs alone "
-                                "(--expert-exclusive-layers N, 1.6 GiB of RAM less per layer)";
+    if (options.offload_experts) {
+        plan.host_pageable_ranked = !load_only.empty();
+        plan.host_memory_hint     = ", keep the experts of more layers on the GPUs alone "
+                                    "(--expert-exclusive-layers N, 1.6 GiB of RAM less per layer)";
+    }
     for (artifact::HostMappedPlacement& placement : plan.host_mapped_objects) {
         if (load_only.contains(placement.object.index)) { placement.pageable_rank = 1; }
         if (!by_neuron.contains(placement.object.index)) { continue; }
@@ -144,9 +146,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->materialization.host_pinned_limit_bytes = options.host_pinned_max_bytes;
     // Resident experts: the banks are only the source of the startup copy to the GPUs.
     out->materialization.host_pageable_ranked = options.resident_experts;
-    if (options.offload_experts) {
-        place_offload_banks(out->materialization, reader, out->pending, out->weights, options);
-    }
+    place_expert_banks(out->materialization, reader, out->pending, out->weights, options);
     out->info.name = reader.directory().metadata.value("name", std::string(kTextArchitecture));
     out->info.metadata_json   = reader.directory().metadata.dump();
     out->info.provenance_json = reader.directory().provenance.dump();

@@ -66,6 +66,36 @@ __device__ __forceinline__ void mxfp4x8(std::uint32_t w, std::uint32_t scale,
     for (int p = 0; p < 4; ++p) { out[p] = bf16x2_mul(out[p], scale); }
 }
 
+// The E2M1 values of the eight codes of `w` in FP32: the magnitude bytes by table, the signs (bit 7
+// of the bytes of w for odd codes, of w << 4 for even ones) into the high bytes.
+__device__ __forceinline__ void e2m1_f32x8(std::uint32_t w, float (&out)[8]) {
+    constexpr auto kHigh0       = static_cast<std::uint32_t>(mxfp4::kE2m1High);
+    constexpr auto kHigh1       = static_cast<std::uint32_t>(mxfp4::kE2m1High >> 32);
+    constexpr auto kLow0        = static_cast<std::uint32_t>(mxfp4::kE2m1Low);
+    constexpr auto kLow1        = static_cast<std::uint32_t>(mxfp4::kE2m1Low >> 32);
+    const std::uint32_t indices = w & 0x77777777U;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        // Selector of the bytes (a0, b0, a1, b1) or (a2, b2, a3, b3) of two words a and b.
+        const std::uint32_t both  = half == 0 ? 0x5140U : 0x7362U;
+        const std::uint32_t index = half == 0 ? indices : indices >> 16;
+        const std::uint32_t signs = prmt(w << 4, w, both) & 0x80808080U;
+        const std::uint32_t high  = prmt(kHigh0, kHigh1, index) | signs;
+        const std::uint32_t low   = prmt(kLow0, kLow1, index);
+        const std::uint32_t p01 = prmt(low, high, 0x5140), p23 = prmt(low, high, 0x7362);
+        out[4 * half]     = __uint_as_float(p01 << 16);
+        out[4 * half + 1] = __uint_as_float(p01 & 0xFFFF0000U);
+        out[4 * half + 2] = __uint_as_float(p23 << 16);
+        out[4 * half + 3] = __uint_as_float(p23 & 0xFFFF0000U);
+    }
+}
+
+// 2^(s - 127) in FP32 for the scale word s in byte `i` of `words`.
+__device__ __forceinline__ float scale_f32(std::uint32_t words, int i) {
+    const std::uint32_t at = i < 3 ? words << (23 - 8 * i) : words >> 1;
+    return __uint_as_float(at & 0x7F800000U);
+}
+
 // d += A . B over one k16 step, BF16 operands, FP32 accumulation.
 __device__ __forceinline__ void mma_bf16(float (&d)[4], std::uint32_t a0, std::uint32_t a1,
                                          std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,

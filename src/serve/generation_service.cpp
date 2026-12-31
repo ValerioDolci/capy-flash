@@ -1,5 +1,6 @@
 #include "serve/generation_service.h"
 #include "serve/prompt_overlap.h"
+#include "serve/request_capacity.h"
 #include "serve/turn_anchors.h"
 
 #include "product/engine_options.h"
@@ -20,61 +21,6 @@
 #include <utility>
 
 namespace ninfer::serve {
-
-struct RequestCapacity {
-    explicit RequestCapacity(std::size_t limit) : maximum(limit) {}
-
-    std::mutex mutex;
-    std::size_t active = 0;
-    const std::size_t maximum;
-    // Engine calls outside a request (token counting): they hold the Engine like a request, so
-    // an unload waits for neither and refuses both.
-    std::size_t users = 0;
-    // When a request or a use last started or ended (steady clock ns): --idle-unload-seconds.
-    std::atomic<std::int64_t> last_activity_ns{0};
-
-    void touch() noexcept {
-        last_activity_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
-                               std::memory_order_relaxed);
-    }
-};
-
-// An Engine call outside a request reservation (token counting): counted in
-// RequestCapacity::users while it runs.
-struct EngineUse {
-    explicit EngineUse(std::shared_ptr<RequestCapacity> owner) : capacity(std::move(owner)) {
-        std::lock_guard lock(capacity->mutex);
-        ++capacity->users;
-    }
-
-    ~EngineUse() {
-        std::lock_guard lock(capacity->mutex);
-        --capacity->users;
-        capacity->touch();
-    }
-
-    EngineUse(const EngineUse&)            = delete;
-    EngineUse& operator=(const EngineUse&) = delete;
-
-    std::shared_ptr<RequestCapacity> capacity;
-};
-
-struct RequestLifetime {
-    RequestLifetime(std::shared_ptr<RequestCapacity> owner,
-                    std::chrono::steady_clock::time_point begin,
-                    std::chrono::steady_clock::time_point limit)
-        : capacity(std::move(owner)), started(begin), deadline(limit) {}
-
-    ~RequestLifetime() {
-        std::lock_guard lock(capacity->mutex);
-        --capacity->active;
-        capacity->touch();
-    }
-
-    std::shared_ptr<RequestCapacity> capacity;
-    std::chrono::steady_clock::time_point started;
-    std::chrono::steady_clock::time_point deadline;
-};
 
 namespace {
 // The grammar vendor prefixes its errors with a timestamp and the server's source path
@@ -537,7 +483,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
                 return engine_ != nullptr ? engine_->detokenize_text(tokens) : std::string{};
             });
     }
-    note_activity();
+    request_capacity_->note_loaded(Clock::now());
     if (options_.idle_unload_seconds != 0) {
         idle_thread_ = std::thread([this] { run_idle_unload(); });
     }
@@ -608,8 +554,6 @@ std::vector<std::size_t> GenerationService::free_device_memory() const {
     return free_bytes;
 }
 
-void GenerationService::note_activity() const noexcept { request_capacity_->touch(); }
-
 void GenerationService::log_transition(const std::string& line) const {
     std::function<void(const std::string&)> log;
     {
@@ -627,6 +571,23 @@ ninfer::LoadSummary GenerationService::load_summary() const {
 ninfer::MemorySummary GenerationService::memory_summary() const {
     std::shared_lock lock(engine_mutex_);
     return engine_ != nullptr ? engine_->memory_summary() : memory_summary_;
+}
+
+EngineMetrics GenerationService::engine_metrics() const {
+    std::shared_lock lock(engine_mutex_);
+    const EngineState state = engine_state();
+    EngineMetrics metrics{.loaded = state == EngineState::Loaded, .counters = retired_counters_};
+    // A replacement is visible during warmup, but may still fail to load.
+    if (!engine_ || state == EngineState::Loading) { return metrics; }
+
+    const auto stats = engine_->runtime_stats();
+    metrics.counters.add(stats);
+    metrics.running = stats.running_requests;
+    metrics.waiting = stats.waiting_requests;
+    if (const auto capacity = memory_summary_.kv_capacity_page_groups) {
+        metrics.kv_usage = static_cast<double>(stats.device_main_kv_occupied_pages) / capacity;
+    }
+    return metrics;
 }
 
 ninfer::RuntimeStats GenerationService::runtime_stats() const {
@@ -662,20 +623,21 @@ EngineTransition GenerationService::unload(std::string_view reason) {
             const EngineState state = state_.load(std::memory_order_acquire);
             return state == EngineState::Loaded || state == EngineState::Unloaded;
         });
-        if (state_.load(std::memory_order_acquire) == EngineState::Unloaded) {
+        const auto decision = request_capacity_->begin_unload(state_);
+        if (decision.holders != 0) {
+            return EngineTransition{.result  = EngineTransition::Result::Busy,
+                                    .message = std::to_string(decision.holders) +
+                                               " request(s) hold the Engine"};
+        }
+        if (!decision.started) {
             return EngineTransition{.result = EngineTransition::Result::Already};
         }
-        std::lock_guard capacity(request_capacity_->mutex);
-        const std::size_t holding = request_capacity_->active + request_capacity_->users;
-        if (holding != 0) {
-            return EngineTransition{.result = EngineTransition::Result::Busy,
-                                    .message =
-                                        std::to_string(holding) + " request(s) hold the Engine"};
-        }
-        // A request that arrives from here on reserves its lifetime and then waits in
-        // ensure_loaded() until the Engine is unloaded, and loads it again.
-        state_.store(EngineState::Unloading, std::memory_order_release);
     }
+    return finish_unload(reason, started);
+}
+
+EngineTransition GenerationService::finish_unload(std::string_view reason,
+                                                  Clock::time_point started) {
     log_transition("engine unloading | " + std::string(reason));
     // The retained conversations go to the disk tier (bounded by --disk-cache-flush-seconds)
     // while the Engine still serves the readers; then it is taken out and freed outside the lock.
@@ -685,6 +647,9 @@ EngineTransition GenerationService::unload(std::string_view reason) {
     std::unique_ptr<ninfer::Engine> released;
     {
         std::unique_lock lock(engine_mutex_);
+        // Retire the last published counts in the same critical section as the Engine.
+        // A scrape sees each generation exactly once, even if it missed the entire unload.
+        if (options_.metrics) { retired_counters_.add(engine_->runtime_stats()); }
         released = std::move(engine_);
         generation_.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -756,9 +721,9 @@ EngineTransition GenerationService::load(std::string_view reason) {
     }
     const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
     log_transition("engine loaded | " + format_seconds(seconds) + " | " + std::string(reason));
-    note_activity();
     {
         std::lock_guard lock(lifecycle_mutex_);
+        request_capacity_->note_loaded(Clock::now());
         state_.store(EngineState::Loaded, std::memory_order_release);
     }
     lifecycle_cv_.notify_all();
@@ -799,7 +764,8 @@ void GenerationService::ensure_loaded(std::string_view reason) const {
 }
 
 void GenerationService::run_idle_unload() {
-    const auto idle = std::chrono::seconds(options_.idle_unload_seconds);
+    const auto idle   = std::chrono::seconds(options_.idle_unload_seconds);
+    const auto reason = "idle " + std::to_string(options_.idle_unload_seconds) + " s";
     for (;;) {
         {
             std::unique_lock lock(idle_mutex_);
@@ -808,39 +774,30 @@ void GenerationService::run_idle_unload() {
                 return;
             }
         }
-        if (state_.load(std::memory_order_acquire) != EngineState::Loaded) { continue; }
-        const auto last = Clock::time_point(
-            Clock::duration(request_capacity_->last_activity_ns.load(std::memory_order_relaxed)));
-        if (Clock::now() - last < idle) { continue; }
-        // Busy (a request just arrived) is fine: its end counts as activity.
-        (void)unload("idle " + std::to_string(options_.idle_unload_seconds) + " s");
-        note_activity();
+        const auto started = Clock::now();
+        {
+            std::lock_guard lock(lifecycle_mutex_);
+            if (!request_capacity_->begin_unload(state_, started - idle).started) { continue; }
+        }
+        (void)finish_unload(reason, started);
     }
 }
 
 std::shared_ptr<RequestLifetime>
 GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy) const {
-    const auto started = Clock::now();
-    {
-        std::lock_guard lock(request_capacity_->mutex);
-        if (request_capacity_->active >= request_capacity_->maximum) {
-            throw_request_error(ninfer::RequestError(RequestErrorKind::Overloaded,
-                                                     "inference request queue is full"));
-        }
-        ++request_capacity_->active;
-        request_capacity_->touch();
+    const auto started  = Clock::now();
+    const auto timeout  = std::chrono::milliseconds(options_.pending_timeout_ms);
+    const auto deadline = deadline_policy == DeadlinePolicy::UnboundedStartup
+                              ? Clock::time_point::max()
+                              : started + timeout;
+    auto lifetime       = std::make_shared<RequestLifetime>(request_capacity_, started, deadline);
+    if (deadline_policy == DeadlinePolicy::ClientPendingTimeout &&
+        engine_state() != EngineState::Loaded) {
+        // The reservation keeps the Engine loaded. Loading time is outside the pending timeout.
+        ensure_loaded("request");
+        lifetime->deadline = Clock::now() + timeout;
     }
-    try {
-        const Clock::time_point deadline =
-            deadline_policy == DeadlinePolicy::UnboundedStartup
-                ? Clock::time_point::max()
-                : started + std::chrono::milliseconds(options_.pending_timeout_ms);
-        return std::make_shared<RequestLifetime>(request_capacity_, started, deadline);
-    } catch (...) {
-        std::lock_guard lock(request_capacity_->mutex);
-        --request_capacity_->active;
-        throw;
-    }
+    return lifetime;
 }
 
 PreparedRequest GenerationService::prepare(const GenerationRequest& request,
@@ -877,18 +834,9 @@ PreparedRequest GenerationService::prepare_impl(
     prepared.reasoning_effort       = semantics.reasoning_effort;
     prepared.reasoning_effort_level = semantics.reasoning_effort_level;
     prepared.preserve_thinking      = semantics.preserve_thinking;
-    prepared.lifetime               = acquire_request_lifetime(deadline_policy);
-    if (deadline_policy == DeadlinePolicy::ClientPendingTimeout &&
-        engine_state() != EngineState::Loaded) {
-        // An unloaded Engine is loaded for this request; the load does not count against the
-        // request's pending timeout.
-        ensure_loaded("request");
-        prepared.lifetime->deadline =
-            std::max(prepared.lifetime->deadline,
-                     Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms));
-    }
 
     try {
+        prepared.lifetime              = acquire_request_lifetime(deadline_policy);
         const auto acquisition_started = Clock::now();
         std::size_t remaining_media_bytes =
             std::min(options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes);
@@ -966,7 +914,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& original,
     const GenerationRequest without_media =
         omit_media ? media_as_text(original) : GenerationRequest{};
     const GenerationRequest& request = omit_media ? without_media : original;
-    const EngineUse use(request_capacity_);
+    const EngineUse use(request_capacity_, EngineUse::Kind::TokenCount);
     ensure_loaded("token count");
     const Clock::time_point deadline =
         Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);

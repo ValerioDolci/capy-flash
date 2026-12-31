@@ -63,9 +63,10 @@ struct AttentionParameters {
 // backend (execution/m5_experts.h). Rank r of tp 2 holds the ids [r E/2, (r+1) E/2).
 struct RoutedBankParameters {
     WeightView up, down;
-    std::int32_t first_expert        = 0;
-    std::int32_t experts             = 0;
-    ops::Relu2DownLayout down_layout = ops::Relu2DownLayout::RowMajor; // Model::expert_down_layout
+    std::int32_t first_expert = 0;
+    std::int32_t experts      = 0;
+    ops::Relu2DownLayout down_layout =
+        ops::Relu2DownLayout::NeuronMajor; // Model::expert_down_layout
 };
 
 struct MoeParameters {

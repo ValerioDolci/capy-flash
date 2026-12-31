@@ -18,6 +18,7 @@ from capy_app.downloads import Fetcher  # noqa: E402
 from capy_app.local import Local  # noqa: E402
 from capy_app.server import LOCAL_POSTS, bind, make_app  # noqa: E402
 from capy_app.store import Conversations, Settings  # noqa: E402
+from capy_app.tuning import signature  # noqa: E402
 from fake_backend import FakeBackend  # noqa: E402
 from fake_sources import Sources, make_install, model_files  # noqa: E402
 from test_engine import KNOBS, free_port  # noqa: E402
@@ -139,6 +140,18 @@ class TestSetup(LocalCase):
         self.assertEqual([m["key"] for m in state["models"] if m["recommended"]], ["flash-next"])
         self.assertEqual(self.post("/api/setup/done")[0], 200)
         self.assertTrue(self.request("GET", "/api/setup")[1]["setup_done"])
+
+    def test_tuned_badge_requires_settings_for_this_machine(self):
+        def tuned():
+            return next(m["tuned"] for m in self.engine_state()["models"] if m["key"] == "flash-next")
+
+        record = {"active": True, "machine": signature(self.local.machine.facts()), "flags": {"expert_cpu_threads": 10}}
+        self.local.profiles.save("flash-next", record)
+        self.assertTrue(tuned())
+        self.local.profiles.set_active("flash-next", False)
+        self.assertFalse(tuned())
+        self.local.profiles.save("flash-next", dict(record, machine={}))
+        self.assertFalse(tuned())
 
     def test_state_says_what_the_platform_can_do(self):
         _, state = self.request("GET", "/api/state")
@@ -351,6 +364,8 @@ class TestFlow(LocalCase):
         self.assertEqual(self.post("/api/tune/start")[0], 200)
         state = self.wait_for(lambda s: s["tuning"]["state"] == "done")
         self.assertGreater(state["profile"]["before"]["decode_tps"], 50)
+        measured = next(m for m in state["models"] if m["key"] == "27b-16gb")
+        self.assertFalse(measured["tuned"], "a measurement alone changes no engine settings")
         self.assertEqual((state["profile"]["active"], state["profile"]["stale"]), (True, False))
         status, state = self.post("/api/tune/revert")
         self.assertEqual((status, state["profile"]["active"]), (200, False))

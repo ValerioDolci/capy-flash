@@ -153,6 +153,9 @@ at 1024). `--prefill-chunk N` after the profile fixes the chunk.
   startup check counts them. The n-gram table (20.8 GB) is never
   loaded: it stays in the artifact file, mapped read-only, and its rows are read in place (keep the artifact on an
   SSD; the page cache keeps the rows in use).
+- **Qwen4-35B-A3B LoRA adapters.** `--lora FILE` applies one PEFT adapter of the text layers' attention, linear
+  attention and shared expert, with `--experts resident`; `python3 -m tools.convert.qwen4_lora --adapter PEFT_DIR --out
+  FILE.lora.ninfer` converts it and refuses anything else ([Qwen4 LoRA adapters](../maintainer/qwen4-lora.md)).
 - **NemoChonk Nano experts.** The MXFP4 routed experts (46 GiB) are page-locked in host RAM, each GPU keeping a
   VRAM cache of the experts of its ID parity. The server leaves max(4 GiB, 5 % of RAM) free (below), so on two GPUs it
   needs 58 GiB free at startup with 4 GiB of idle conversations and 55 with 1 GiB, on one GPU 55 with 1 GiB.

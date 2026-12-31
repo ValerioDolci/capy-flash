@@ -1,5 +1,6 @@
 #pragma once
 
+#include "serve/gpu_telemetry.h"
 #include "serve/request_events.h"
 
 #include <cstdint>
@@ -39,6 +40,7 @@ render_tool_call_parse(const RequestLogContext& context, const GenerationOutcome
 [[nodiscard]] OperationalRecord render_response_failure(std::uint64_t request_id,
                                                         const RequestFailure& failure);
 [[nodiscard]] OperationalRecord render_throughput(const ThroughputReport& report);
+[[nodiscard]] OperationalRecord render_gpu_loss(const GpuLoss& loss);
 // The cause of an Engine-wide failure, reported by the first request it failed.
 [[nodiscard]] OperationalRecord render_engine_failure_cause(std::uint64_t request_id,
                                                             std::string_view detail);
@@ -65,6 +67,7 @@ public:
                       bool auth_enabled) const;
     void server_stopped() const;
     void server_failure(bool serving, std::string_view detail) const;
+    void gpu_loss(const GpuLoss& loss) const;
     void engine_failure() const;
     // --unload-endpoints / --idle-unload-seconds: an Engine unload or load, as one line.
     void engine_transition(std::string_view line) const;

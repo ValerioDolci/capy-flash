@@ -22,8 +22,8 @@
 //
 // moe_relu2_expert_copy and moe_relu2_pick_copy copy experts chosen elsewhere: the fills of an
 // expert cache (a list known to the host) and the picks of a miss split (a list in device memory).
-// The three copies read a host bank whose down planes are NeuronMajor (Relu2DownLayout), as the CPU
-// executor of the missing experts reads them, and write slots by rows.
+// The three copies move bytes: the bank and the slots hold W2 in the one order (Relu2DownLayout::
+// NeuronMajor) that the CPU executor of the missing experts and the GPU kernels read.
 
 #include "core/tensor.h"
 #include "ninfer/ops/moe_relu2.h"
@@ -124,12 +124,11 @@ void moe_relu2_stream_plan(const Tensor& ids, const std::int32_t* resident,
  *   c = plan_out[kRelu2StreamGroupEnds + group], e = plan_out[kRelu2StreamHeader + i], each of
  *   the four planes q (up codes, up scales, down codes, down scales, kMoeM5Nano's bytes):
  *     pool.q.base + (ring_first + i) * pool.q.stride  <-  bank.q.base + e * bank.q.stride
- *   the up planes byte for byte, the down planes from the NeuronMajor to the RowMajor order.
  * Logical shapes: `bank` the layer's stored experts as a slot pool (slot = expert id, in mapped
  *   page-locked host memory or on the device), `pool` this GPU's slot pool.
  * Supported domain: c <= pool.slots - ring_first; every plane base and stride 16-byte aligned;
- *   bank.down_layout NeuronMajor and pool.down_layout RowMajor; 0 <= group <
- *   kRelu2StreamMaxGroups; 1 <= blocks <= 1024.
+ *   bank.down_layout and pool.down_layout NeuronMajor; 0 <= group < kRelu2StreamMaxGroups;
+ *   1 <= blocks <= 1024.
  * Effects: writes the n ring slots only.
  * Execution: `blocks` CTAs of 128 threads, each with at most 6 KiB of the bank in flight; stream
  *   ordered (plan_out read at execution), CUDA Graph capturable. Launch it on a high-priority
@@ -162,7 +161,7 @@ inline constexpr std::int32_t kRelu2CopyMaxExperts = 16;
  * Op: copy of listed experts into their slots
  *
  * As moe_relu2_stream_copy for the experts of a host list, read at the call: every plane by its own
- * address, 16-byte aligned, the down planes NeuronMajor in the bank and RowMajor in the slot.
+ * address, 16-byte aligned.
  * Supported domain: at most kRelu2CopyMaxExperts experts (none: nothing is launched);
  *   1 <= blocks <= 1024.
  */

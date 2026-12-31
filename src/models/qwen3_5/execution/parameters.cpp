@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/weight_view.h"
+#include "models/qwen3_5/load/lora.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
@@ -761,7 +762,8 @@ ops::MoeGeometry routed_expert_geometry(const TextConfig& config) {
                             .top_k        = dimension(moe.num_experts_per_tok)};
 }
 
-Parameters::Parameters(const Model& source, int rank) : model(source), device(rank) {
+Parameters::Parameters(const Model& source, int rank, const lora::Lora* lora)
+    : model(source), device(rank) {
     const Prepare prepare(model, device);
     const auto& w = model.weights();
     if (model.config().text.qwen4()) {
@@ -784,6 +786,7 @@ Parameters::Parameters(const Model& source, int rank) : model(source), device(ra
                 return prepare.qwen4_block(w.qwen4->layers[i]);
             }));
         }
+        if (lora != nullptr) { attach_lora(*lora, q); } // before the decode copy
         qwen4        = std::move(q);
         qwen4_decode = decode_parameters(*qwen4);
         if (w.qwen4_mtp) {
@@ -858,6 +861,41 @@ Parameters::Parameters(const Model& source, int rank) : model(source), device(ra
                     "," + std::to_string(head.weight.k) + "] has no registered linear route (" +
                     error.what() + ")");
             }
+        }
+    }
+}
+
+void Parameters::attach_lora(const lora::Lora& lora, Qwen4Parameters& text_layers) {
+    auto& layers = text_layers.layers;
+    // The fused Ops never hold the projection's output, which the adapter corrects.
+    for (std::size_t l = 0; l < layers.size(); ++l) {
+        const Qwen4FusedRoutes& fused = layers[l].fused;
+        if (fused.gdn_input || fused.gdn_gating || fused.attn_input) {
+            throw std::invalid_argument("--lora: text/layers/" + std::to_string(l) +
+                                        " runs a fused projection, which takes no adapter");
+        }
+    }
+    const auto loaded = lora::upload_lora(lora, static_cast<std::size_t>(device), layers.size(),
+                                          text.output_head.weight.payload, lora_);
+    for (std::size_t l = 0; l < layers.size(); ++l) {
+        const auto& from = loaded[l];
+        for (const LoraParameters& operand : from) { adapted = adapted || operand.present(); }
+        if (auto* qsa = std::get_if<QsaParameters>(&layers[l].mixer)) {
+            qsa->projection_lora = from.at(loading::kLoraMixerInput);
+            qsa->output_lora     = from.at(loading::kLoraMixerOutput);
+        } else {
+            auto& gdn           = std::get<GdnParameters>(layers[l].mixer);
+            gdn.projection_lora = from.at(loading::kLoraMixerInput);
+            gdn.output_lora     = from.at(loading::kLoraMixerOutput);
+            gdn.control_lora    = from.at(loading::kLoraGdnControl);
+        }
+        const LoraParameters& gate_up = from.at(loading::kLoraSharedGateUp);
+        const LoraParameters& down    = from.at(loading::kLoraSharedDown);
+        if (auto& shared = layers[l].moe().shared) {
+            shared->gate_up_lora = gate_up;
+            shared->down_lora    = down;
+        } else if (gate_up.present() || down.present()) {
+            throw std::logic_error("the LoRA adapter's shared expert is on the wrong rank");
         }
     }
 }

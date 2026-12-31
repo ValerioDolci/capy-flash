@@ -83,9 +83,9 @@ inline thread_local M5ColumnGroups* m5_column_groups = nullptr;
 
 // One layer's routed experts as loaded: the layer's host-mapped mxfp4 banks seen as a slot pool,
 // slot = expert id (E slots), each plane an expert's row block of its bank (up codes, up scales,
-// down codes, down scales; ops::Relu2SlotPool). M5OffloadExperts needs the down planes
-// NeuronMajor (its CPU executor reads the active neurons of the missing experts), the backends
-// whose kernels read or copy the banks as they are need them RowMajor.
+// down codes, down scales; ops::Relu2SlotPool). The down planes are NeuronMajor, as the CPU
+// executor and the kernels read them; those of M5OffloadExperts' device layers are RowMajor, the
+// artifact's bytes, and it turns them as it copies them to the GPUs.
 struct M5ExpertBank {
     ops::Relu2SlotPool bank;
 };
@@ -239,7 +239,7 @@ private:
 // Calls of at least this many columns run grouped by expert (moe_grouped_relu2): prompt chunks
 // only, since a decode or verification window has at most 8 lanes x 6 columns or one of 32.
 // Narrower calls run moe_slots_relu2 in slices of kMoeSlotsMaxTokens columns. A column's bits do
-// not depend on the route nor on the other columns of the call (moe_relu2.h).
+// not depend on the other columns of the call, nor on the route up to 204 columns (moe_relu2.h).
 inline constexpr std::int32_t kM5ResidentGroupedColumns = 64;
 
 // The widest decode call: a one-row round that verifies a window copied from the text

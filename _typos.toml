@@ -8,7 +8,7 @@ extend-exclude = [
   "examples/cli/messages/",
   "bench/capy_flash/sessions.json",
   "bench/slot_curves/requests/",
-  "app/web/i18n.js",
+  "app/web/locale-*.js",
 ]
 
 [default]

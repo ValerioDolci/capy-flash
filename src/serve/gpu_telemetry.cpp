@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <iterator>
+#include <mutex>
 #include <utility>
 
 namespace ninfer::serve {
@@ -14,9 +15,10 @@ namespace {
 using NvmlReturn                     = int;
 using NvmlDevice                     = struct NvmlDeviceOpaque*;
 constexpr NvmlReturn kNvmlSuccess    = 0;
-constexpr int kNvmlClockSm           = 1; // NVML_CLOCK_SM
-constexpr int kNvmlClockMemory       = 2; // NVML_CLOCK_MEM
-constexpr int kNvmlTemperatureGpu    = 0; // NVML_TEMPERATURE_GPU
+constexpr NvmlReturn kNvmlGpuIsLost  = 15; // NVML_ERROR_GPU_IS_LOST
+constexpr int kNvmlClockSm           = 1;  // NVML_CLOCK_SM
+constexpr int kNvmlClockMemory       = 2;  // NVML_CLOCK_MEM
+constexpr int kNvmlTemperatureGpu    = 0;  // NVML_TEMPERATURE_GPU
 constexpr const char* kNvmlLibrary   = "libnvidia-ml.so.1";
 constexpr const char* kReasonNames[] = {
     "gpu_idle",                    // 0x1
@@ -117,9 +119,114 @@ struct GpuTelemetry::Library {
 };
 
 struct GpuTelemetry::Device {
-    int device        = 0;
+    void open(const Library& nvml, GpuTelemetryDevice id, const LossHandler& on_loss) {
+        identity = std::move(id);
+        if (!nvml.initialized || identity.uuid.empty()) { return; }
+
+        NvmlDevice resolved = nullptr;
+        const auto status   = nvml.handle_by_uuid(identity.uuid.c_str(), &resolved);
+        if (status != kNvmlSuccess) {
+            if (status == kNvmlGpuIsLost && on_loss) { on_loss(loss()); }
+            return;
+        }
+        if (!resolved) { return; }
+        handle          = resolved;
+        char buffer[96] = {};
+        if (read(nvml.name, buffer, sizeof(buffer))) { name = buffer; }
+        if (!handle && on_loss) { on_loss(loss()); }
+    }
+
+    GpuTelemetrySample sample(const Library& nvml, Reader reader, const LossHandler& on_loss) {
+        GpuTelemetrySample result{.device = identity.device};
+        std::unique_lock lock(mutex);
+        if (!handle) { return result; }
+
+        poll(nvml, reader, result);
+        if (handle) {
+            if (on_loss) { remember(result); }
+            return result;
+        }
+
+        // Only the reader that retired the handle reaches here. Snapshot under the lock,
+        // then let the other reader continue while the log sink runs.
+        if (on_loss) {
+            const auto report = loss();
+            lock.unlock();
+            on_loss(report);
+        }
+        return {.device = identity.device};
+    }
+
+    std::string name;
+
+private:
+    GpuTelemetryDevice identity;
+    std::mutex mutex;
     NvmlDevice handle = nullptr;
-    std::optional<unsigned long long> previous_energy_mj;
+    std::optional<unsigned long long> live_energy_mj;
+    std::optional<unsigned long long> log_energy_mj;
+    std::optional<GpuTelemetrySample> last_sample;
+    std::chrono::steady_clock::time_point sampled_at{};
+
+    void remember(const GpuTelemetrySample& sample) {
+        // A poll with only unrelated counters (e.g. the fixed power limit) must not
+        // displace the last readings we can actually report.
+        if (!(sample.sm_clock_mhz || sample.memory_clock_mhz || sample.power_watts ||
+              sample.temperature_celsius || sample.clock_event_reasons)) {
+            return;
+        }
+        last_sample = sample;
+        sampled_at  = std::chrono::steady_clock::now();
+    }
+
+    bool read(auto query, auto... args) {
+        if (!handle || !query) { return false; }
+        const auto status = query(handle, args...);
+        if (status == kNvmlGpuIsLost) { handle = nullptr; }
+        return status == kNvmlSuccess;
+    }
+
+    GpuLoss loss() const {
+        using namespace std::chrono;
+        const auto age = last_sample ? duration_cast<milliseconds>(steady_clock::now() - sampled_at)
+                                     : milliseconds::zero();
+        return {identity, last_sample, age};
+    }
+
+    void poll(const Library& nvml, Reader reader, GpuTelemetrySample& sample) {
+        auto& previous_energy_mj = reader == Reader::Live ? live_energy_mj : log_energy_mj;
+        unsigned int value       = 0;
+        if (read(nvml.clock_info, kNvmlClockSm, &value)) { sample.sm_clock_mhz = value; }
+        if (read(nvml.clock_info, kNvmlClockMemory, &value)) { sample.memory_clock_mhz = value; }
+        if (read(nvml.power_usage, &value)) {
+            sample.power_watts = static_cast<double>(value) * 1.0e-3;
+        }
+        if (read(nvml.temperature, kNvmlTemperatureGpu, &value)) {
+            sample.temperature_celsius = value;
+        }
+        unsigned long long counter = 0;
+        if (read(nvml.event_reasons, &counter)) { sample.clock_event_reasons = counter; }
+        std::optional<unsigned long long> energy;
+        if (read(nvml.total_energy, &counter)) { energy = counter; }
+        if (energy && previous_energy_mj && *energy >= *previous_energy_mj) {
+            sample.energy_joules = static_cast<double>(*energy - *previous_energy_mj) * 1.0e-3;
+        }
+        previous_energy_mj = energy;
+        NvmlUtilization utilization{};
+        if (read(nvml.utilization, &utilization)) {
+            sample.utilization_percent        = utilization.gpu;
+            sample.memory_utilization_percent = utilization.memory;
+        }
+        NvmlMemory memory{};
+        if (read(nvml.memory_info, &memory)) {
+            sample.memory_used_bytes  = memory.used;
+            sample.memory_total_bytes = memory.total;
+        }
+        if (read(nvml.fan_speed, &value)) { sample.fan_percent = value; }
+        if (read(nvml.power_limit, &value)) {
+            sample.power_limit_watts = static_cast<double>(value) * 1.0e-3;
+        }
+    }
 };
 
 std::vector<std::string> clock_event_reason_names(std::uint64_t reasons) {
@@ -138,16 +245,11 @@ std::vector<std::string> clock_event_reason_names(std::uint64_t reasons) {
     return names;
 }
 
-GpuTelemetry::GpuTelemetry(std::vector<GpuTelemetryDevice> devices)
-    : library_(std::make_unique<Library>()) {
-    devices_.reserve(devices.size());
-    for (const GpuTelemetryDevice& identity : devices) {
-        Device device{.device = identity.device};
-        if (library_->initialized && !identity.uuid.empty() &&
-            library_->handle_by_uuid(identity.uuid.c_str(), &device.handle) != kNvmlSuccess) {
-            device.handle = nullptr;
-        }
-        devices_.push_back(device);
+GpuTelemetry::GpuTelemetry(std::vector<GpuTelemetryDevice> devices, LossHandler on_loss)
+    : library_(std::make_unique<Library>()), on_loss_(std::move(on_loss)),
+      devices_(devices.size()) {
+    for (std::size_t i = 0; i < devices.size(); ++i) {
+        devices_[i].open(*library_, std::move(devices[i]), on_loss_);
     }
 }
 
@@ -156,82 +258,17 @@ GpuTelemetry::~GpuTelemetry() = default;
 bool GpuTelemetry::available() const noexcept { return library_->initialized; }
 
 std::vector<std::string> GpuTelemetry::names() const {
-    std::vector<std::string> out;
-    for (const Device& device : devices_) {
-        char buffer[96] = {};
-        if (library_->initialized && library_->name != nullptr && device.handle != nullptr &&
-            library_->name(device.handle, buffer, sizeof(buffer)) == kNvmlSuccess) {
-            out.emplace_back(buffer);
-        } else {
-            out.emplace_back();
-        }
-    }
-    return out;
+    std::vector<std::string> names;
+    names.reserve(devices_.size());
+    for (const auto& device : devices_) { names.push_back(device.name); }
+    return names;
 }
 
-std::optional<std::vector<GpuTelemetrySample>> GpuTelemetry::sample() {
-    if (!library_->initialized) { return std::nullopt; }
-    const Library& nvml = *library_;
+std::optional<std::vector<GpuTelemetrySample>> GpuTelemetry::sample(Reader reader) {
+    if (!available()) { return std::nullopt; }
     std::vector<GpuTelemetrySample> samples;
     samples.reserve(devices_.size());
-    for (Device& device : devices_) {
-        GpuTelemetrySample sample{.device = device.device};
-        if (device.handle != nullptr) {
-            unsigned int value = 0;
-            if (nvml.clock_info != nullptr &&
-                nvml.clock_info(device.handle, kNvmlClockSm, &value) == kNvmlSuccess) {
-                sample.sm_clock_mhz = value;
-            }
-            if (nvml.clock_info != nullptr &&
-                nvml.clock_info(device.handle, kNvmlClockMemory, &value) == kNvmlSuccess) {
-                sample.memory_clock_mhz = value;
-            }
-            if (nvml.power_usage != nullptr &&
-                nvml.power_usage(device.handle, &value) == kNvmlSuccess) {
-                sample.power_watts = static_cast<double>(value) * 1.0e-3;
-            }
-            if (nvml.temperature != nullptr &&
-                nvml.temperature(device.handle, kNvmlTemperatureGpu, &value) == kNvmlSuccess) {
-                sample.temperature_celsius = value;
-            }
-            unsigned long long counter = 0;
-            if (nvml.event_reasons != nullptr &&
-                nvml.event_reasons(device.handle, &counter) == kNvmlSuccess) {
-                sample.clock_event_reasons = counter;
-            }
-            std::optional<unsigned long long> energy;
-            if (nvml.total_energy != nullptr &&
-                nvml.total_energy(device.handle, &counter) == kNvmlSuccess) {
-                energy = counter;
-            }
-            if (energy && device.previous_energy_mj && *energy >= *device.previous_energy_mj) {
-                sample.energy_joules =
-                    static_cast<double>(*energy - *device.previous_energy_mj) * 1.0e-3;
-            }
-            device.previous_energy_mj = energy;
-            NvmlUtilization utilization{};
-            if (nvml.utilization != nullptr &&
-                nvml.utilization(device.handle, &utilization) == kNvmlSuccess) {
-                sample.utilization_percent        = utilization.gpu;
-                sample.memory_utilization_percent = utilization.memory;
-            }
-            NvmlMemory memory{};
-            if (nvml.memory_info != nullptr &&
-                nvml.memory_info(device.handle, &memory) == kNvmlSuccess) {
-                sample.memory_used_bytes  = memory.used;
-                sample.memory_total_bytes = memory.total;
-            }
-            if (nvml.fan_speed != nullptr &&
-                nvml.fan_speed(device.handle, &value) == kNvmlSuccess) {
-                sample.fan_percent = value;
-            }
-            if (nvml.power_limit != nullptr &&
-                nvml.power_limit(device.handle, &value) == kNvmlSuccess) {
-                sample.power_limit_watts = static_cast<double>(value) * 1.0e-3;
-            }
-        }
-        samples.push_back(sample);
-    }
+    for (auto& device : devices_) { samples.push_back(device.sample(*library_, reader, on_loss_)); }
     return samples;
 }
 

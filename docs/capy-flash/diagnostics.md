@@ -209,6 +209,7 @@ These are not read by the server. The list is not exhaustive; see `tests/README.
 |---|---|
 | `NINFER_TEST_ARTIFACT`, `NINFER_TEST_QWEN4_ARTIFACT`, `NINFER_TEST_QWEN4_VISION_ARTIFACT` | real-artifact tests (skipped when unset) |
 | `NINFER_TEST_FP4_LOCAL_CHECKPOINT` | the FP4-Local checkpoint directory whose real tensors the conversion and PLE gather tests compare (skipped when unset) |
+| `NINFER_TEST_QWEN4_LORA` | `ninfer_qwen4_mtp_engine_test`: an adapter of the artifact; only the LoRA cases run |
 | `NINFER_TEST_QWEN4_REUSE_ONLY`, `NINFER_PREFIX_REAL_SCENARIO`, `NINFER_TEST_PORT`, `NINFER_TEST_SCRATCH_DIR` | integration test selection and setup |
 | `NINFER_TEST_TOKENIZER_DIR`, `NINFER_TEST_SCHEMA_REPORT`, `NINFER_TEST_TOKENS_OUT` | structured output tests: Qwen3.8 tokenizer files, JSONL of constrained results for `validate_constraint_report.py`, greedy token ids of the `equiv` phase |
 | `NINFER_OP_REPORT_STATS` | op tests print statistics |

@@ -22,6 +22,7 @@ STATIC_TYPES = {
     ".js": "text/javascript; charset=utf-8",
     ".svg": "image/svg+xml",
     ".png": "image/png",
+    ".webp": "image/webp",
     ".ico": "image/x-icon",
     ".json": "application/json",
 }
@@ -292,6 +293,10 @@ class AppHandler(BaseHTTPRequestHandler):
             return self._json(200, app.settings.public())
         if path.startswith("/api/setup") or path.startswith("/api/engine") or path.startswith("/api/tune"):
             return self._local_api(path, query)
+        if path == "/api/stats":
+            if method != "GET":
+                raise HttpError(405, "use GET")
+            return self._stats(query)
         if path == "/api/check" and method == "GET":
             return self._json(200, app.backend().check())
         if path == "/api/models" and method == "GET":
@@ -421,6 +426,38 @@ class AppHandler(BaseHTTPRequestHandler):
         }
 
     # ---- proxy to the backend -------------------------------------------------------------------------------
+    def _stats(self, query: Dict[str, Any]) -> None:
+        """Forward only the history cursor to the configured server, outside its /v1 prefix."""
+        cursor = query.get("since", [])
+        if set(query) - {"since"} or len(cursor) > 1:
+            raise HttpError(400, "expected a single history cursor")
+        suffix = ""
+        if cursor:
+            value = cursor[0]
+            if not value.isascii() or not value.isdigit() or len(value) > 20 or int(value) >= 2**64:
+                raise HttpError(400, "invalid history cursor")
+            suffix = "?since=" + value
+        backend = self.app.backend()
+        target = urllib.parse.urlsplit(backend.base_url.removesuffix("/v1") + "/stats")
+        conn = _connection(target, timeout=5)
+        try:
+            conn.request("GET", target.path + suffix, headers=backend.headers())
+            response = conn.getresponse()
+            if response.status in (404, 405, 501):
+                raise HttpError(404, "statistics unsupported")
+            if response.status != 200:
+                raise HttpError(502, "statistics unavailable")
+            if response.headers.get_content_type() != "application/json":
+                raise HttpError(404, "statistics unsupported")
+            data = response.read(MAX_BODY + 1)
+            if len(data) > MAX_BODY:
+                raise HttpError(502, "statistics response too large")
+        except (OSError, http.client.HTTPException) as e:
+            raise HttpError(502, "statistics unavailable") from e
+        finally:
+            conn.close()
+        self._send(200, data, "application/json")
+
     def _proxy(self, sub_path: str, query: str) -> None:
         backend = self.app.backend()
         target = urllib.parse.urlsplit(backend.url(sub_path) + ("?" + query if query else ""))
@@ -509,11 +546,11 @@ LOCAL_POSTS = (
 )
 
 
-def _connection(target: urllib.parse.SplitResult) -> http.client.HTTPConnection:
+def _connection(target: urllib.parse.SplitResult, timeout: int = 900) -> http.client.HTTPConnection:
     port = target.port or (443 if target.scheme == "https" else 80)
     if target.scheme == "https":
-        return http.client.HTTPSConnection(target.hostname, port, timeout=900, context=ssl.create_default_context())
-    return http.client.HTTPConnection(target.hostname, port, timeout=900)
+        return http.client.HTTPSConnection(target.hostname, port, timeout=timeout, context=ssl.create_default_context())
+    return http.client.HTTPConnection(target.hostname, port, timeout=timeout)
 
 
 def list_folders(path: str) -> Dict[str, Any]:

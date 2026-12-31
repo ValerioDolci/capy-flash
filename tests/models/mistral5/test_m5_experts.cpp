@@ -4,8 +4,8 @@
 // experts of 768/4096 mxfp4 per layer, pinned and mapped host memory). Two cache layers: layer 0
 // stands for the Text layers, layer 1 for the MTP layer (text_layers = 1: called several times per
 // window, observed at end_window). Each bank exists in the two orders of its down planes: by
-// neurons for the offload backend, by rows for the oracle and the resident backend. Adapted from
-// tests/models/qwen3_5/test_qwen4_offload_experts.cpp.
+// neurons, as every backend reads it, and by rows, as a device layer's bank is mapped from the
+// artifact. Adapted from tests/models/qwen3_5/test_qwen4_offload_experts.cpp.
 //
 // Oracle: M5MappedExperts over the same banks (the reference route: the relu2 Ops reading every
 // expert in place, slot = expert id), itself qualified against FP64 by ninfer_moe_relu2_test. An
@@ -164,17 +164,17 @@ struct Bank {
         };
         for (std::int32_t e = 0; e < kResidentSet; ++e) { fill(e); }
         for (std::int32_t e = kMissFirst; e < kMissFirst + kMissCount; ++e) { fill(e); }
-        by_rows.bank = ops::Relu2SlotPool{
+        by_neurons.bank = ops::Relu2SlotPool{
             .up_codes    = {plane[0], g.up_code_bytes()},
             .up_scales   = {plane[1], g.up_scale_bytes()},
-            .down_codes  = {plane[2], g.down_code_bytes()},
-            .down_scales = {plane[3], g.down_scale_bytes()},
+            .down_codes  = {neurons[0], g.down_code_bytes()},
+            .down_scales = {neurons[1], g.down_scale_bytes()},
             .slots       = kExperts,
         };
-        by_neurons                       = by_rows;
-        by_neurons.bank.down_codes.base  = neurons[0];
-        by_neurons.bank.down_scales.base = neurons[1];
-        by_neurons.bank.down_layout      = ops::Relu2DownLayout::NeuronMajor;
+        by_rows                       = by_neurons;
+        by_rows.bank.down_codes.base  = plane[2];
+        by_rows.bank.down_scales.base = plane[3];
+        by_rows.bank.down_layout      = ops::Relu2DownLayout::RowMajor;
     }
 
     ~Bank() {
@@ -316,8 +316,8 @@ bool column_equal(const std::vector<float>& a, const std::vector<float>& b, std:
 struct Fixture {
     cudaStream_t stream = nullptr;
     std::vector<std::unique_ptr<Bank>> banks;
-    std::vector<M5ExpertBank> by_rows;    // the oracle's and the resident backend's
-    std::vector<M5ExpertBank> by_neurons; // the offload backend's
+    std::vector<M5ExpertBank> by_neurons; // every backend's
+    std::vector<M5ExpertBank> by_rows;    // the device layers'
     Memory memory;
     // A streamed call of kM5StreamAheadColumns columns takes 440 MiB (moe_grouped_relu2).
     WorkspaceArena work{std::size_t(512) << 20};
@@ -359,7 +359,7 @@ struct Fixture {
     // The oracle partial of the same call.
     std::vector<float> mapped(const Call& c, std::uint64_t seed) {
         M5MappedExperts reference(memory.identity);
-        auto out = call(reference, by_rows, c, seed);
+        auto out = call(reference, by_neurons, c, seed);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         return out;
     }
@@ -507,18 +507,17 @@ void bank_order(Fixture& f) {
     check(refuses("neuron-major",
                   [&] { M5OffloadExperts(f.by_rows, f.options(), f.memory.view, 0, f.stream); }),
           "bank order: the offload backend refuses banks by rows");
-    check(refuses("by rows",
+    check(refuses("neuron-major",
                   [&] {
                       const M5ResidentExperts::DeviceMemory m{f.memory.view.pool,
                                                               f.memory.identity};
-                      M5ResidentExperts(ops::kMoeM5Nano, f.by_neurons, m, 0, 1, f.stream);
+                      M5ResidentExperts(ops::kMoeM5Nano, f.by_rows, m, 0, 1, f.stream);
                   }),
-          "bank order: the resident backend refuses banks by neurons");
+          "bank order: the resident backend refuses banks by rows");
     M5MappedExperts mapped(f.memory.identity);
-    check(refuses(
-              "by rows",
-              [&] { (void)f.call(mapped, f.by_neurons, make_call(0, 1, 0, kResidentSet, 5), 5); }),
-          "bank order: the mapped backend refuses banks by neurons");
+    check(refuses("neuron-major",
+                  [&] { (void)f.call(mapped, f.by_rows, make_call(0, 1, 0, kResidentSet, 5), 5); }),
+          "bank order: the mapped backend refuses banks by rows");
     CUDA_CHECK(cudaStreamSynchronize(f.stream));
 }
 
@@ -1363,10 +1362,10 @@ void resident(Fixture& f) {
                 m.pool[q] = static_cast<std::byte*>(alloc(static_cast<std::size_t>(bytes[q])));
             }
             m.table = Tensor(alloc(sizeof(std::int32_t) * kExperts), DType::I32, {kExperts});
-            M5ResidentExperts backend(g, f.by_rows, m, rank, ranks, f.stream);
+            M5ResidentExperts backend(g, f.by_neurons, m, rank, ranks, f.stream);
             std::vector<std::vector<float>> outs;
             for (std::size_t i = 0; i < calls.size(); ++i) {
-                outs.push_back(f.call(backend, f.by_rows, calls[i], 900 + i));
+                outs.push_back(f.call(backend, f.by_neurons, calls[i], 900 + i));
             }
             CUDA_CHECK(cudaStreamSynchronize(f.stream));
             for (void* p : owned) { CUDA_CHECK(cudaFree(p)); }

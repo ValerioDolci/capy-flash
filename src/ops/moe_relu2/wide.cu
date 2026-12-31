@@ -6,14 +6,18 @@
 // and streams per K step of 128 (one chunk of mxfp4_device.cuh: four scale groups) the raw codes,
 // the scale words and the columns through a cp.async pipeline (Shape: tile width and depth). Warp
 // w decodes the A fragments of rows 16w.. 16w + 15 in registers (mxfp4x8, exact) and multiplies
-// them by every column of the tile in the K order of mxfp4_device.cuh: per column and row the same
-// mma.m16n8k16 chains as the decode kernels (up: one chain over H; down: one chain per two chunks,
-// the sixteen chains summed in order), so a column has the same h and o in every call. The
+// them by every column of the tile in the K order of mxfp4_device.cuh, per column and row in
+// mma.m16n8k16 chains (up: one chain over H, that of the decode kernels, so a column has the same h
+// in every call; down: one chain per two chunks, the sixteen chains summed in order). The
 // columns are staged with their 16-byte pieces swizzled so that the lanes' B fragments load
 // without bank conflicts. Up writes h = BF16(relu(16 tanh(a / 16))^2), down o = W2 h in FP32; the
-// merge sums each token's positions in top-k order.
+// merge sums each token's positions in top-k order. W2 is stored by neurons (neuron_major.h) and
+// most of the neurons are active in some column of a tile: a down step stages the codes of its 128
+// neurons at the block's rows and every warp turns those of its own 16 rows.
 #include "ops/moe_relu2/launch.h"
 #include "ops/moe_relu2/mxfp4_device.cuh"
+#include "ops/moe_relu2/neuron_major.h"
+#include "ops/moe_relu2/neuron_major_device.cuh"
 
 #include "core/device.h" // CUDA_CHECK
 #include "ops/common/memory.cuh"
@@ -69,6 +73,18 @@ constexpr int kNarrowColumnsPerKey = 24;
 __host__ __device__ constexpr int piece_slot(int c, int i) {
     return i ^ (((i >> 3) & 1) << 1) ^ (c & 1);
 }
+
+// A down stage's codes: slot of 16-byte piece p (outputs 32p .. 32p + 31 of the block) of neuron
+// 8b + n. The lanes that turn blocks of codes read neuron n of the sixteen b at once: their pieces
+// spread over the eight bank groups.
+__host__ __device__ constexpr int neuron_slot(int b, int n, int p) {
+    return (n * 16 + b) * 4 + (p ^ ((b >> 1) & 3));
+}
+
+// Its scale words, four at a time: the place of word k of neuron group q (outputs of the block in
+// the order of neuron_major::scale_word). A warp's lanes read two words of each of the four groups
+// at once, in eight banks.
+__host__ __device__ constexpr int scale_slot(int q, int k) { return q * (kRows / 4) + (k ^ q); }
 
 // The pass's plan: for each key b, its columns of [0, columns) in increasing order, at
 // sorted[offsets[b] .. offsets[b + 1]) (offsets [keys + 1], then sorted). Block b counts the
@@ -197,27 +213,36 @@ __global__ void __launch_bounds__(kThreads, S::kCols > 16 ? 1 : 2)
     const int col0 = s_tile[1], valid = s_tile[2];
     if (t < valid) { s_cols[t] = plan[keys + 1 + plan[key] + col0 + t]; }
     // A bank's key is its expert index; a pool's is the expert id, resident in slot_table[id].
-    const std::int64_t index  = source.slot_table == nullptr ? key : source.slot_table[key];
-    const int r0              = static_cast<int>(blockIdx.y) * kRows;
-    const std::uint8_t* codes = (kDown ? source.down_codes + index * source.down_codes_stride
-                                       : source.up_codes + index * source.up_codes_stride) +
-                                static_cast<std::int64_t>(r0) * (K / 2);
-    const std::uint8_t* scales = (kDown ? source.down_scales + index * source.down_scales_stride
-                                        : source.up_scales + index * source.up_scales_stride) +
-                                 static_cast<std::int64_t>(r0) * (K / 32);
+    const std::int64_t index = source.slot_table == nullptr ? key : source.slot_table[key];
+    const int r0             = static_cast<int>(blockIdx.y) * kRows;
+    // The block's rows: up by rows, down the outputs r0 .. of every neuron and neuron group.
+    const std::uint8_t* codes  = kDown
+                                     ? source.down_codes + index * source.down_codes_stride + r0 / 2
+                                     : source.up_codes + index * source.up_codes_stride +
+                                          static_cast<std::int64_t>(r0) * (K / 2);
+    const std::uint8_t* scales = kDown ? source.down_scales + index * source.down_scales_stride + r0
+                                       : source.up_scales + index * source.up_scales_stride +
+                                             static_cast<std::int64_t>(r0) * (K / 32);
     __syncthreads();
-    // This thread's copies, the same at every step: two 16-byte pieces of code rows, (t < kRows)
-    // the four scale words of row t, and kColPieces pieces of the valid columns.
+    // This thread's copies, the same at every step: two 16-byte pieces of codes (64 bytes of a row,
+    // or of a neuron of the step), (t < kRows) four scale words (those of row t, or word t % 32 of
+    // group t / 32) and kColPieces pieces of the valid columns.
+    constexpr std::int64_t kCodeStep = kDown ? kStepK * neuron_major::kNeuronBytes : kStepK / 2;
+    constexpr std::int64_t kScaleStep =
+        kDown ? kStepK / 32 * neuron_major::kGroupWords : kStepK / 32;
     const std::uint8_t* code_src[2];
     int code_dst[2];
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int piece = t + kThreads * j, r = piece >> 2, part = piece & 3;
-        code_src[j] = codes + static_cast<std::int64_t>(r) * (K / 2) + part * 16;
-        code_dst[j] = r * (kStepK / 2) + part * 16;
+        code_src[j] = codes + r * (kDown ? neuron_major::kNeuronBytes : K / 2) + part * 16;
+        code_dst[j] = 16 * (kDown ? neuron_slot(r >> 3, r & 7, part) : piece);
     }
     const std::uint8_t* scale_src =
-        t < kRows ? scales + static_cast<std::int64_t>(t) * (K / 32) : nullptr;
+        t >= kRows ? nullptr
+        : kDown    ? scales + (t >> 5) * neuron_major::kGroupWords + 4 * (t & 31)
+                   : scales + static_cast<std::int64_t>(t) * (K / 32);
+    const int scale_dst = kCodeBytes + 4 * (kDown ? scale_slot(t >> 5, t & 31) : t);
     const std::uint16_t* col_src[S::kColPieces];
     int col_dst[S::kColPieces];
 #pragma unroll
@@ -234,11 +259,9 @@ __global__ void __launch_bounds__(kThreads, S::kCols > 16 ? 1 : 2)
         unsigned char* base = stage(step % kStages);
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            cp_async<16, Cache::cg>(base + code_dst[j], code_src[j] + step * (kStepK / 2));
+            cp_async<16, Cache::cg>(base + code_dst[j], code_src[j] + step * kCodeStep);
         }
-        if (scale_src != nullptr) {
-            cp_async<4>(base + kCodeBytes + t * 4, scale_src + step * (kStepK / 32));
-        }
+        if (scale_src != nullptr) { cp_async<4>(base + scale_dst, scale_src + step * kScaleStep); }
 #pragma unroll
         for (int j = 0; j < S::kColPieces; ++j) {
             if (col_src[j] != nullptr) {
@@ -252,6 +275,29 @@ __global__ void __launch_bounds__(kThreads, S::kCols > 16 ? 1 : 2)
     // Lane (g, q)'s B piece of step pair v is 4q + (v ^ swizzle) of its column (c & 1 = g & 1).
     const int swizzle = ((q >> 1) << 1) ^ (g & 1);
     auto* s_dot       = reinterpret_cast<float*>(s_raw);
+    // Down: the codes of the step by rows, written by the warp that reads them.
+    auto* const s_rows = reinterpret_cast<std::uint32_t*>(s_raw + S::kShared);
+    const auto turn    = [&](const unsigned char* base) {
+        const auto* const words = reinterpret_cast<const std::uint32_t*>(base);
+        const int a = 2 * warp + (lane >> 4), b = lane & 15; // outputs 8a .., neurons 8b ..
+        std::uint32_t neuron[8], row[8];
+#pragma unroll
+        for (int n = 0; n < 8; ++n) { neuron[n] = words[4 * neuron_slot(b, n, a >> 2) + (a & 3)]; }
+        relu2::code_rows(neuron, row);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) { s_rows[(8 * a + r) * (kStepK / 8) + b] = row[r]; }
+        __syncwarp();
+    };
+    // Byte of the staged scale word of the step's group q at row `row` of the block.
+    const auto scale_at = [&](int row) {
+        if constexpr (kDown) {
+            const int word = neuron_major::scale_word(row);
+            return kCodeBytes + 4 * scale_slot(q, word >> 2) + (word & 3);
+        } else {
+            return kCodeBytes + row * 4 + q;
+        }
+    };
+    const int scale_lo = scale_at(row_lo), scale_hi = scale_at(row_hi);
     // The K loop and the dots of the tile's first kTiles n8 column tiles (a predicated-off MMA
     // costs as much as an issued one, so the count is a template constant). Staged columns past
     // the last valid one are never copied: their dots are garbage and never stored. Down keeps the
@@ -271,10 +317,12 @@ __global__ void __launch_bounds__(kThreads, S::kCols > 16 ? 1 : 2)
             if (step + kStages - 1 < steps) { issue(step + kStages - 1); }
             cp_commit();
             const unsigned char* base = stage(step % kStages);
-            const auto* code_words    = reinterpret_cast<const uint4*>(base);
+            if constexpr (kDown) { turn(base); }
+            const auto* code_words = reinterpret_cast<const uint4*>(
+                kDown ? static_cast<const void*>(s_rows) : static_cast<const void*>(base));
             const uint4 lo = code_words[row_lo * 4 + q], hi = code_words[row_hi * 4 + q];
-            const std::uint32_t slo    = scale_pair(base[kCodeBytes + row_lo * 4 + q]);
-            const std::uint32_t shi    = scale_pair(base[kCodeBytes + row_hi * 4 + q]);
+            const std::uint32_t slo    = scale_pair(base[scale_lo]);
+            const std::uint32_t shi    = scale_pair(base[scale_hi]);
             const std::uint32_t wlo[4] = {lo.x, lo.y, lo.z, lo.w};
             const std::uint32_t whi[4] = {hi.x, hi.y, hi.z, hi.w};
             const auto* cols = reinterpret_cast<const uint4*>(base + kCodeBytes + kScaleBytes);
@@ -353,14 +401,14 @@ __global__ void __launch_bounds__(256)
 template <bool kDown, class S>
 void launch_wide(const Relu2Source& source, const std::uint16_t* in, int top_k, int keys,
                  int columns, const std::int32_t* plan, void* out, cudaStream_t stream) {
+    constexpr int kShared = S::kShared + (kDown ? kCodeBytes : 0);
     static FuncAttrPerDevice attr;
-    attr.ensure(relu2_wide_kernel<kDown, S>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                S::kShared);
+    attr.ensure(relu2_wide_kernel<kDown, S>, cudaFuncAttributeMaxDynamicSharedMemorySize, kShared);
     // At most one partial tile per key beyond the full ones.
     const dim3 grid(static_cast<unsigned>((columns + S::kCols - 1) / S::kCols + keys),
                     (kDown ? kRelu2Hidden : kRelu2Intermediate) / kRows);
     relu2_wide_kernel<kDown, S>
-        <<<grid, kThreads, S::kShared, stream>>>(source, in, top_k, keys, plan, out);
+        <<<grid, kThreads, kShared, stream>>>(source, in, top_k, keys, plan, out);
     CUDA_CHECK(cudaGetLastError());
 }
 

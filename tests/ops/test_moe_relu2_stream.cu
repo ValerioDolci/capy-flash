@@ -8,12 +8,11 @@
 // and the copy list; at two partitions both GPUs' plans give the same host share, and every routed
 // expert is in exactly one group of one GPU or on the host.
 // Copies (moe_relu2_stream_copy, moe_relu2_pick_copy, moe_relu2_expert_copy): 48 experts of
-// kMoeM5Nano's planes in mapped page-locked host memory, W1 random bytes and W2 neuron-major from
-// random rows by the definition of ops/moe_relu2/neuron_major.h, copied into a slot-major device
-// pool by a plan in one group and in three, by picks and by lists of 1 to 16 experts. Every slot
-// copied holds its expert by rows and every other one is untouched. Reports the copy's rate (no
-// criterion). The loader's rearrangement (neuron_major_rows.h) gives the same planes as the
-// definition. Merge: fl32(a + b) bit for bit.
+// kMoeM5Nano's planes in mapped page-locked host memory, random bytes, copied into a slot-major
+// device pool by a plan in one group and in three, by picks and by lists of 1 to 16 experts. Every
+// slot copied holds its expert's bytes and every other one is untouched. Reports the copy's rate
+// (no criterion). The loader's rearrangement (neuron_major_rows.h) gives the planes that the
+// definition (ops/moe_relu2/neuron_major.h) gives. Merge: fl32(a + b) bit for bit.
 #include "core/settled_copy.h"
 #include "core/device.h"
 #include "core/tensor.h"
@@ -435,17 +434,7 @@ void test_copy() {
         void* h          = nullptr;
         CUDA_CHECK(cudaHostAlloc(&h, plane, cudaHostAllocMapped | cudaHostAllocPortable));
         bank[q] = static_cast<std::byte*>(h);
-        for (int e = 0; e < kBankExperts; ++e) {
-            const std::byte* const from = stored[q].data() + e * bytes[q];
-            std::byte* const to         = bank[q] + e * bytes[q];
-            if (q == 2) {
-                neurons_from_rows(from, to);
-            } else if (q == 3) {
-                groups_from_rows(from, to);
-            } else {
-                std::memcpy(to, from, static_cast<std::size_t>(bytes[q]));
-            }
-        }
+        std::memcpy(bank[q], stored[q].data(), plane);
     }
     // Slot-major device pool: guard slots, a ring of kBankExperts slots from slot 2, guard after.
     constexpr int kRingFirst = 2, kSlots = kRingFirst + kBankExperts + 1;
@@ -488,7 +477,7 @@ void test_copy() {
             }
         }
         check(wrong == std::array<int, 4>{},
-              what + ": every slot copied holds its expert by rows (wrong W1 codes " +
+              what + ": every slot copied holds its expert (wrong W1 codes " +
                   std::to_string(wrong[0]) + ", scales " + std::to_string(wrong[1]) +
                   ", W2 codes " + std::to_string(wrong[2]) + ", scales " +
                   std::to_string(wrong[3]) + ")");
@@ -588,22 +577,22 @@ void test_copy() {
         }
     }
 
-    // A bank by rows, slots by neurons, more experts than a list holds, no block: refused.
-    ops::Relu2SlotPool by_rows = host_bank, by_neurons = device_pool;
-    by_rows.down_layout    = ops::Relu2DownLayout::RowMajor;
-    by_neurons.down_layout = ops::Relu2DownLayout::NeuronMajor;
+    // A bank or slots by rows, more experts than a list holds, no block: refused.
+    ops::Relu2SlotPool by_rows = host_bank, slots_by_rows = device_pool;
+    by_rows.down_layout       = ops::Relu2DownLayout::RowMajor;
+    slots_by_rows.down_layout = ops::Relu2DownLayout::RowMajor;
     check(refused([&] {
               ops::moe_relu2_stream_copy(d_plan.p, by_rows, device_pool, kRingFirst, 0, 16,
                                          nullptr);
           }) &&
               refused([&] {
-                  ops::moe_relu2_stream_copy(d_plan.p, host_bank, by_neurons, kRingFirst, 0, 16,
+                  ops::moe_relu2_stream_copy(d_plan.p, host_bank, slots_by_rows, kRingFirst, 0, 16,
                                              nullptr);
               }) &&
               refused([&] {
                   ops::moe_relu2_pick_copy(d_plan.p, d_plan.p, by_rows, device_pool, 16, nullptr);
               }),
-          "a bank by rows or slots by neurons are refused");
+          "a bank or slots by rows are refused");
     const std::vector<ops::Relu2ExpertCopy> many(ops::kRelu2CopyMaxExperts + 1, listed(0, 0));
     check(refused([&] { ops::moe_relu2_expert_copy(many, 3, nullptr); }) &&
               refused([&] { ops::moe_relu2_expert_copy({many.data(), 1}, 0, nullptr); }),

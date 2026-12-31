@@ -2,6 +2,7 @@
 
 #include "serve/anthropic_messages.h"
 #include "serve/http_transport.h"
+#include "serve/metrics.h"
 #include "serve/openai_common.h"
 #include "serve/request_log.h"
 #include "serve/request_validation.h"
@@ -324,12 +325,7 @@ HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> log
                               options_.response_store_max_bytes),
       operational_log_(logger),
       request_jsonl_(options_.request_log_jsonl, options_.artifact_path, std::move(logger)) {
-    const std::size_t queued_requests =
-        static_cast<std::size_t>(options_.max_concurrency) + options_.max_pending_requests;
-    const std::size_t worker_count = queued_requests + 1;
-    server_.new_task_queue         = [queued_requests, worker_count] {
-        return new httplib::ThreadPool(worker_count, worker_count, queued_requests);
-    };
+    configure_http_workers(server_, options_.max_concurrency, options_.max_pending_requests);
     server_.set_socket_options(configure_http_server_socket);
     server_.set_payload_max_length(options_.max_request_bytes);
     register_routes();
@@ -609,8 +605,9 @@ void HttpServer::run_stats_reporter() {
     std::uint64_t generation        = service_->engine_generation();
     ninfer::RuntimeStats previous   = service_->runtime_stats();
     Clock::time_point previous_time = Clock::now();
-    // The first sample only sets the energy baseline; NVML reads stay on this thread.
-    if (gpu_telemetry_ != nullptr) { (void)gpu_telemetry_->sample(); }
+    // JSONL has its own energy baseline, independent of the live statistics cadence.
+    auto* const gpus = request_jsonl_.enabled() ? gpu_telemetry_.get() : nullptr;
+    if (gpus) { (void)gpus->sample(GpuTelemetry::Reader::RequestLog); }
     const auto interval             = std::chrono::milliseconds(options_.log_stats_interval_ms);
     Clock::time_point next_deadline = previous_time + interval;
 
@@ -635,7 +632,7 @@ void HttpServer::run_stats_reporter() {
         ThroughputReport report     = make_throughput_report(
             previous, current, std::chrono::duration<double>(now - previous_time).count());
         // Sampled every interval, written or not, so energy always covers exactly one interval.
-        if (gpu_telemetry_ != nullptr) { report.gpus = gpu_telemetry_->sample(); }
+        if (gpus) { report.gpus = gpus->sample(GpuTelemetry::Reader::RequestLog); }
         if (report_has_activity(report)) { record_throughput(report); }
         previous      = current;
         previous_time = now;
@@ -649,7 +646,7 @@ void HttpServer::run_stats_reporter() {
     const Clock::time_point now        = Clock::now();
     ThroughputReport tail              = make_throughput_report(
         previous, current, std::chrono::duration<double>(now - previous_time).count());
-    if (gpu_telemetry_ != nullptr) { tail.gpus = gpu_telemetry_->sample(); }
+    if (gpus) { tail.gpus = gpus->sample(GpuTelemetry::Reader::RequestLog); }
     // The exact partial interval remains useful to measurement consumers. Pretty throughput is a
     // fixed-cadence operational record and deliberately has no irregular shutdown tail.
     if (report_has_activity(tail)) { request_jsonl_.write_throughput(tail); }
@@ -816,6 +813,14 @@ void HttpServer::register_routes() {
             transition(res, service_->load("POST /load"));
         });
     }
+    if (options_.metrics) {
+        server_.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
+            res.set_header("Cache-Control", "no-store");
+            res.set_content(
+                render_prometheus(service_->engine_metrics(), live_stats_.server_metrics()),
+                "text/plain; version=0.0.4; charset=utf-8");
+        });
+    }
     server_.Get("/stats", [this](const httplib::Request& req, httplib::Response& res) {
         handle_stats(req, res);
     });
@@ -952,16 +957,12 @@ void HttpServer::attach(GenerationService& service) {
         identities.push_back(GpuTelemetryDevice{
             .device = device, .uuid = query_server_log_environment(device).gpu_uuid});
     }
-    if (request_jsonl_.enabled() && options_.log_stats_interval_ms != 0) {
-        gpu_telemetry_ = std::make_unique<GpuTelemetry>(identities);
-    }
     const ninfer::MemorySummary memory = service.memory_summary();
     request_jsonl_.write_server_start(options_, engine, service.sampling_defaults(),
                                       public_model_id_, load, memory);
 
-    // GET /stats: its own NVML handle (GpuTelemetry::sample keeps a per-caller energy baseline),
-    // sampled by the live statistics thread.
-    live_gpu_telemetry_ = std::make_unique<GpuTelemetry>(std::move(identities));
+    gpu_telemetry_ = std::make_unique<GpuTelemetry>(
+        std::move(identities), [this](const GpuLoss& loss) { operational_log_.gpu_loss(loss); });
     LiveServerInfo info{
         .model                  = public_model_id_,
         .max_concurrency        = engine.max_concurrency,
@@ -976,9 +977,11 @@ void HttpServer::attach(GenerationService& service) {
         info.draft_tokens        = engine.speculative.draft_tokens;
     }
     LiveGpuSource gpus;
-    if (live_gpu_telemetry_->available()) {
-        gpus.names  = live_gpu_telemetry_->names();
-        gpus.sample = [telemetry = live_gpu_telemetry_.get()] { return telemetry->sample(); };
+    if (gpu_telemetry_->available()) {
+        gpus.names  = gpu_telemetry_->names();
+        gpus.sample = [telemetry = gpu_telemetry_.get()] {
+            return telemetry->sample(GpuTelemetry::Reader::Live);
+        };
     }
     live_host_telemetry_ = std::make_unique<HostTelemetry>();
     live_stats_.configure(

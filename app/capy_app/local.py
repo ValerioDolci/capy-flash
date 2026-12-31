@@ -125,7 +125,6 @@ class Local:
         out = []
         for m in catalog.MODELS:
             status = installed[m["key"]]
-            record = self.profiles.record(m["key"])
             out.append(
                 {
                     "key": m["key"],
@@ -152,7 +151,7 @@ class Local:
                     "deletable": status["deletable"],
                     "mismatch": status["mismatch"][:6],
                     "recommended": m["key"] == recommended,
-                    "tuned": bool(record and record.get("active")),
+                    "tuned": bool(self.profiles.flags(m["key"], facts)),
                 }
             )
         return out

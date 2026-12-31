@@ -59,7 +59,7 @@ struct Case {
     bool in_place;
     bool partial;
     std::uint32_t seed;
-    bool wide = false; // the fused Op reads x, z, a and b inside one projection's columns
+    bool wide = false;           // the fused Op reads x, z, a and b inside one projection's columns
     std::int32_t valid_step = 1; // partial: row r has 1 + r * valid_step (mod W) valid columns
 };
 
