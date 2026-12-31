@@ -83,11 +83,12 @@ Muse Glimmer 1.5, measured on v0.22.0 with its launcher's flags as the first row
 
 ## What you need
 
-- Linux x86_64 (tested on Ubuntu). The release is compiled on Ubuntu 26.04 and needs glibc 2.43 or newer and FFmpeg 8:
-  on an older distribution run it in [Docker](#docker) or [build it](#build). Users run the 27B on WSL2 and on Windows
-  with Docker; a native Windows build exists as a community port
-  ([OmarxGx/capy-flash](https://github.com/OmarxGx/capy-flash)), not in the releases yet. The Inkling 2 Mini code has
-  not been built with MSVC or on Windows.
+- Linux x86_64 (tested on Ubuntu). The release comes in two tarballs: one compiled on Ubuntu 26.04, which needs glibc
+  2.43 or newer and FFmpeg 8, and one compiled on Ubuntu 24.04, for it and the distributions made from it, such as Linux
+  Mint 22. The installers take the right one; on any other distribution run it in [Docker](#docker) or
+  [build it](#build). Users run the 27B on WSL2 and on Windows with Docker; a native Windows build exists as a community
+  port ([OmarxGx/capy-flash](https://github.com/OmarxGx/capy-flash)), not in the releases yet. The Inkling 2 Mini code
+  has not been built with MSVC or on Windows.
 - An NVIDIA driver with CUDA 13.1 support (R580 or newer). The release needs no CUDA toolkit; building does (CUDA 13.1).
 - `sm_120` GPUs with 16 GB: RTX 5060 Ti 16 GB, 5070 Ti, 5080 and 5090 are reported to work; a mixed pair runs at the
   pace of the slower card. Peer-to-peer is not needed; where the driver has it, it is used, and `--no-tp-p2p` turns
@@ -827,9 +828,9 @@ showed and its engine log. Everything else: [app/README.md](app/README.md).
 ## Run it other ways
 
 ### Build
-From source it takes CMake 3.28 or newer, Ninja, the CUDA 13.1 toolkit, GCC 12 to 15 (the release is built with 15, the
-[Dockerfile](Dockerfile) with 13) and the development packages of FFmpeg 5.1 or newer and libcurl. On Ubuntu 24.04 or
-newer:
+From source it takes CMake 3.28 or newer, Ninja, the CUDA 13.1 toolkit, GCC 12 to 15 (the release is built with 15 on
+Ubuntu 26.04, with 13 on 24.04, by the [Dockerfile](Dockerfile)) and the development packages of FFmpeg 5.1 or newer and
+libcurl. On Ubuntu 24.04 or newer:
 ```
 sudo apt install build-essential cmake ninja-build pkg-config libavcodec-dev libavformat-dev libavutil-dev \
   libswscale-dev libcurl4-openssl-dev
@@ -842,8 +843,8 @@ ninja -C build apps/ninfer-serve
 build/apps/ninfer-serve <dir>/qwen3_8_flash_next_nvfp4_idxgdnq8.ninfer --profile flash-next --model-id capy-flash \
   --chat-template tools/chat_templates/qwen3_8.jinja
 ```
-Or take the prebuilt tarball of a [release](https://github.com/ValerioDolci/capy-flash/releases) (Ubuntu 26.04,
-`sm_120a`), which has the launchers ([tools/release](tools/release/README-release.md)).
+Or take the prebuilt tarball of a [release](https://github.com/ValerioDolci/capy-flash/releases) (Ubuntu 26.04 or
+24.04, `sm_120a`), which has the launchers ([tools/release](tools/release/README-release.md)).
 
 ### Profiles
 `--profile NAME` applies the tested configuration of a model; flags given on the command line override it, in any
@@ -1091,6 +1092,8 @@ Qwen4-35B-A3B, Prometheus metrics, a guided setup in the app, fewer weights to r
   instead of 258 with a queue of 256 ([#195](https://github.com/ValerioDolci/capy-flash/pull/195)).
 - capy-app: a guided setup, a live monitor, three themes, Spanish and Simplified Chinese
   ([#201](https://github.com/ValerioDolci/capy-flash/pull/201)).
+- A second tarball for Ubuntu 24.04 and the distributions made from it: the first one runs only on Ubuntu 26.04 and
+  distributions as recent.
 - NemoChonk Nano's experts in VRAM read only the weights of the neurons that are on, about one in seven, as the CPU does
   since v0.22.0: 2.9 % less time per round on two GPUs, about 2 % on one. Same precision; the sums run in another
   order, so a text at temperature 0 can change where two tokens are nearly tied.

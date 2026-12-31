@@ -25,6 +25,18 @@ RUN cmake -S . -B /build -G Ninja \
         -DNINFER_BUILD_BENCHMARKS=OFF \
     && cmake --build /build --parallel --target ninfer ninfer-serve
 
+# The release tarball for Ubuntu 24.04 (the other one is packed on 26.04): the same sources against this distribution's
+# glibc, FFmpeg and compiler.
+#   docker build --target tarball --build-arg VERSION=vX.Y.Z --build-arg COMMIT=$(git rev-parse HEAD) --output dist .
+FROM build AS pack
+ARG VERSION=dev
+ARG COMMIT=unknown
+RUN cmake --build /build --parallel --target ninfer-perplexity \
+    && COMMIT="$COMMIT" tools/release/package.sh /build "$VERSION" /dist
+
+FROM scratch AS tarball
+COPY --from=pack /dist/*.tar.gz /dist/*.tar.gz.sha256 /
+
 FROM nvidia/cuda:13.1.2-runtime-ubuntu24.04
 
 ARG DEBIAN_FRONTEND=noninteractive

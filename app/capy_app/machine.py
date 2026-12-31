@@ -146,6 +146,15 @@ def _numbers(version: str) -> Tuple[int, ...]:
     return tuple(int(n) for n in re.findall(r"\d+", version))
 
 
+def distro(system: System) -> str:
+    """The distribution whose release tarball runs here, as in its name; "" when none does."""
+    libc, version = system.libc()
+    if libc != "glibc" or not version or _numbers(version) >= _numbers(catalog.MIN_GLIBC):
+        return catalog.DISTRO
+    name = re.search(r'^UBUNTU_CODENAME="?(\w+)', system.read("/etc/os-release") or "", re.M)
+    return catalog.OLDER_DISTROS.get(name.group(1), "") if name else ""
+
+
 def probe(system: System, directory: Path) -> Dict[str, Any]:
     """The facts install.sh looks at. Never raises: a missing tool is a fact too."""
     os_name, arch = system.uname()
@@ -154,6 +163,7 @@ def probe(system: System, directory: Path) -> Dict[str, Any]:
         "arch": arch,
         "platform_ok": os_name == "Linux" and arch == "x86_64",
         "glibc": "",
+        "distro": "",
         "dir": str(directory),
         "gpus": [],
         "usable_gpus": 0,
@@ -171,8 +181,7 @@ def probe(system: System, directory: Path) -> Dict[str, Any]:
         out["disk_free_gb"] = free // 10**9
     if not out["platform_ok"]:
         return out
-    libc, version = system.libc()
-    out["glibc"] = version if libc == "glibc" else ""
+    out["glibc"], out["distro"] = system.libc()[1], distro(system)
     csv = system.run(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap", "--format=csv,noheader,nounits"])
     if csv is not None:
         out["nvidia_smi"] = True
@@ -214,12 +223,12 @@ def check(model: Dict[str, Any], facts: Dict[str, Any], installed: bool = False)
             arch=facts["arch"],
         )
         return {"ok": False, "lines": lines}
-    if facts["glibc"] and _numbers(facts["glibc"]) < _numbers(catalog.MIN_GLIBC):
+    if not facts["distro"]:
         add(
             "fail",
             "glibc",
-            f"the release needs glibc {catalog.MIN_GLIBC} or newer (Ubuntu 26.04), this system has {facts['glibc']}: "
-            "run the engine in Docker or build it",
+            f"the release runs on Ubuntu 24.04, or with glibc {catalog.MIN_GLIBC} or newer (Ubuntu 26.04), and this "
+            f"system has {facts['glibc']}: run the engine in Docker or build it",
             need=catalog.MIN_GLIBC,
             version=facts["glibc"],
         )

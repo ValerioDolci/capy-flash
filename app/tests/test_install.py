@@ -19,6 +19,7 @@ from capy_app import catalog, downloads  # noqa: E402
 from capy_app.downloads import DownloadError, Fetcher  # noqa: E402
 from capy_app.installer import Busy, Installer, _extract  # noqa: E402
 from fake_sources import Sources, model_files, release_files, sha256, tarball  # noqa: E402
+from test_machine import FakeSystem  # noqa: E402
 
 M27 = catalog.model("27b-16gb")
 TARBALL = catalog.tarball_name("v0.12.0")
@@ -111,6 +112,14 @@ class TestRelease(InstallCase):
         )
         snap = job.snapshot()
         self.assertEqual(snap["bytes_done"], snap["bytes_total"])
+
+    def test_ubuntu_24_04_takes_its_own_tarball(self):
+        self.installer.system = FakeSystem(glibc="2.39", codename="noble")
+        self.sources.distro = "ubuntu24.04"
+        self.assertEqual(self.installer.latest()["size"], len(self.sources.release))
+        self.assertEqual(self.run_job().state, "done")
+        self.assertEqual(self.asked(TARBALL), [])
+        self.assertEqual(len(self.asked(catalog.tarball_name("v0.12.0", "ubuntu24.04"))), 1)
 
     def test_corrupt_tarball_is_never_unpacked(self):
         self.sources.corrupt.add(TARBALL)

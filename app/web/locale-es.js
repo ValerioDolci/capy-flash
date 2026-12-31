@@ -226,7 +226,7 @@ export default {
   "err_insecure": "La aplicación solo descarga por HTTPS.",
   "err_internal": "Error inesperado.",
   "chk_platform_fail": "capy-flash requiere Linux x86_64. Este equipo usa {os} {arch}.",
-  "chk_glibc_fail": "Este Linux es demasiado antiguo para el motor, que requiere Ubuntu 26.04 o posterior (glibc {need}, aquí {version}). También puedes ejecutar el motor en Docker. Consulta el README.",
+  "chk_glibc_fail": "No hay un motor listo para este Linux. Se necesita Ubuntu 24.04, o bien Ubuntu 26.04 y distribuciones igual de recientes (glibc {need}, aquí {version}). También puedes ejecutar el motor en Docker. Consulta el README.",
   "chk_gpu_ok": "{usable} GPU RTX serie 50 de 16 GB",
   "chk_gpu_fail": "Se necesitan {need} GPU RTX serie 50 de 16 GB. Detectadas: {found}",
   "chk_gpu_none": "ninguna",

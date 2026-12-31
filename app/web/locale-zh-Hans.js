@@ -226,7 +226,7 @@ export default {
   "err_insecure": "应用仅通过 HTTPS 下载。",
   "err_internal": "发生意外错误。",
   "chk_platform_fail": "capy-flash 需要 Linux x86_64。当前系统为 {os} {arch}。",
-  "chk_glibc_fail": "此 Linux 系统版本过旧。引擎需要 Ubuntu 26.04 或更高版本（glibc {need}，当前为 {version}）。也可以在 Docker 中运行引擎，请参阅 README。",
+  "chk_glibc_fail": "没有适用于此 Linux 系统的预编译引擎。需要 Ubuntu 24.04，或 Ubuntu 26.04 及同样新的发行版（glibc {need}，当前为 {version}）。也可以在 Docker 中运行引擎，请参阅 README。",
   "chk_gpu_ok": "{usable} 张 16 GB 的 RTX 50 系列 GPU",
   "chk_gpu_fail": "需要 {need} 张 16 GB 的 RTX 50 系列 GPU，检测到：{found}",
   "chk_gpu_none": "无",

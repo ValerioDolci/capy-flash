@@ -101,7 +101,7 @@ def model_files(artifact: str, size: int = 300_000, parts: int = 0) -> dict:
 
 class Sources:
     def __init__(self, version: str = "v0.12.0"):
-        self.version = version
+        self.version, self.distro = version, "ubuntu26.04"
         self.release = tarball(version, release_files())
         self.release_sha = sha256(self.release)
         self.repos = {}  # hf repo -> {"revision": sha, "files": {path: bytes}}
@@ -189,7 +189,7 @@ class Sources:
         self.repos[repo] = {"revision": revision or hashlib.sha1(repo.encode()).hexdigest(), "files": files}
 
     def lookup(self, path: str):
-        name = f"capy-flash-{self.version}-linux-x86_64-sm120a-ubuntu26.04.tar.gz"
+        name = f"capy-flash-{self.version}-linux-x86_64-sm120a-{self.distro}.tar.gz"
         if path == f"/repos/{REPO}/releases/latest":
             body = {"tag_name": self.version, "assets": [{"name": name, "size": len(self.release)}]}
             return "latest", json.dumps(body).encode(), "application/json"

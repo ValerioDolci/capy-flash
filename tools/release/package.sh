@@ -6,7 +6,8 @@
 # serve-tp2.sh, serve-27b-16gb.sh, serve-qwen4-35b.sh, capy-serve-inkling2-mini.sh, serve-nemochonk-nano.sh,
 # serve-muse-glimmer.sh, chat_templates/ (qwen3_8.jinja + LICENSE), README.md, LICENSE, NOTICE,
 # third_party/ (the licences of the libraries the binaries contain), COMMIT, SHA256SUMS.
-# The tarball is named after the target: linux x86_64, sm_120a, the distribution it was built on.
+# The tarball is named after the target: linux x86_64, sm_120a, the distribution it was built on. COMMIT in the
+# environment names the source's commit where there is no git checkout (the Dockerfile's `tarball` target).
 set -euo pipefail
 [ $# -ge 2 ] || { echo "usage: $0 <build-dir> <version> [out-dir]" >&2; exit 2; }
 build=$1; version=$2; out=${3:-dist}
@@ -38,7 +39,7 @@ cp "$here/../../LICENSE" "$here/../../NOTICE" "$stage/"
 ( cd "$here/../.." && find third_party -type f \( -iname '*license*' -o -iname 'notice*' \) -print0 | tar -cf - --null -T - ) | tar -C "$stage" -xf -
 mkdir -p "$stage/chat_templates"
 cp "$here/../chat_templates/qwen3_8.jinja" "$here/../chat_templates/LICENSE" "$stage/chat_templates/"
-{ echo "version $version"; echo "commit $(git -C "$here" rev-parse HEAD)"; echo "built $(date -u +%Y-%m-%dT%H:%M:%SZ) on $distro"; } > "$stage/COMMIT"
+{ echo "version $version"; echo "commit ${COMMIT:-$(git -C "$here" rev-parse HEAD)}"; echo "built $(date -u +%Y-%m-%dT%H:%M:%SZ) on $distro"; } > "$stage/COMMIT"
 ( cd "$stage" && sha256sum bin/* lib/* serve-flash-next.sh serve-tp2.sh serve-27b-16gb.sh serve-qwen4-35b.sh capy-serve-inkling2-mini.sh serve-nemochonk-nano.sh serve-muse-glimmer.sh chat_templates/* README.md LICENSE NOTICE $(find third_party -type f | sort) COMMIT > SHA256SUMS )
 tar -C "$out" -czf "$out/$name.tar.gz" "$name"
 ( cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256" )

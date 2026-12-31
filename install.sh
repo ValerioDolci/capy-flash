@@ -130,6 +130,14 @@ echo "capy-flash: checking this machine for $model"
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] && ok "Linux x86_64" \
   || fail "Linux x86_64 is required (this is $(uname -s) $(uname -m))"
 
+# The release is packed on two distributions, and a tarball needs the glibc and the FFmpeg of its own.
+glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}' || true)
+if [ -z "$glibc" ] || [ "$(printf '%s\n' 2.43 "$glibc" | sort -V | head -n 1)" = 2.43 ]; then distro=ubuntu26.04
+elif grep -qs '^UBUNTU_CODENAME="\{0,1\}noble' /etc/os-release; then distro=ubuntu24.04
+else distro=""; fi
+if [ -n "$distro" ]; then ok "glibc ${glibc:-unknown}: the $distro tarball"
+else fail "the release runs on Ubuntu 24.04, or with glibc 2.43 or newer (Ubuntu 26.04), and this system has $glibc: use the Dockerfile"; fi
+
 if command -v nvidia-smi > /dev/null 2>&1; then
   gpus=$(nvidia-smi --query-gpu=index,name,memory.total,compute_cap --format=csv,noheader,nounits 2>/dev/null || true)
   driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)
@@ -201,12 +209,16 @@ if [ -z "$version" ]; then
   version=$(curl -fsSL "https://api.github.com/repos/$repo/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)
   [ -n "$version" ] || { echo "capy-flash: cannot find the latest release; pass --version" >&2; exit 1; }
 fi
-tarball=capy-flash-$version-linux-x86_64-sm120a-ubuntu26.04.tar.gz
+tarball=capy-flash-$version-linux-x86_64-sm120a-$distro.tar.gz
 release=$dir/capy-flash-$version
 if [ ! -x "$release/bin/ninfer-serve" ]; then
   echo "capy-flash: downloading release $version"
   url=https://github.com/$repo/releases/download/$version
-  curl -fL --retry 3 -C - --progress-bar -o "$dir/$tarball" "$url/$tarball"
+  curl -fL --retry 3 -C - --progress-bar -o "$dir/$tarball" "$url/$tarball" || {
+    echo "capy-flash: cannot download $url/$tarball" >&2
+    [ "$distro" = ubuntu26.04 ] || echo "            (the releases before v0.22.2 have no $distro tarball)" >&2
+    exit 1
+  }
   curl -fsSL -o "$dir/$tarball.sha256" "$url/$tarball.sha256"
   (cd "$dir" && sha256sum -c "$tarball.sha256") || { echo "capy-flash: the release download is corrupt; delete $dir/$tarball and retry" >&2; exit 1; }
   unpack=$(mktemp -d "$dir/.unpack.XXXXXX")
@@ -226,7 +238,7 @@ missing_libs=$(LD_LIBRARY_PATH="$release/lib" ldd "$release/bin/ninfer-serve" | 
 if [ -n "$missing_libs" ]; then
   warn "missing libraries: $missing_libs"
   echo "        on Ubuntu/Debian: sudo apt install libavcodec-dev libavformat-dev libswscale-dev libcurl4"
-  echo "        (the tarball is built on Ubuntu 26.04; on another distribution use the Dockerfile)"
+  echo "        (the tarball is built on $distro; on another distribution use the Dockerfile)"
 fi
 
 if [ "$fetch_model" = 1 ]; then

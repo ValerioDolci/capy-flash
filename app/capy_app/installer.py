@@ -45,7 +45,7 @@ from .downloads import (
     safe_relative,
     sha256_file,
 )
-from .machine import System
+from .machine import System, distro
 from .store import write_json_atomic
 
 RELEASE_DIR = re.compile(r"^capy-flash-(v\d+\.\d+\.\d+(?:[.-][A-Za-z0-9.]{1,24})?)$")
@@ -429,13 +429,16 @@ class Installer:
                     pass
 
     # ---- release ----------------------------------------------------------------------------------------------
+    def _tarball(self, version: str) -> str:
+        return catalog.tarball_name(version, distro(self.system) or catalog.DISTRO)
+
     def latest(self) -> Dict[str, Any]:
         """Tag and tarball size of the latest release."""
         data = self.fetcher.json(f"{self.github_api}/repos/{catalog.GITHUB_REPO}/releases/latest")
         tag = data.get("tag_name") if isinstance(data, dict) else None
         if not isinstance(tag, str) or not catalog.VERSION_RE.match(tag):
             raise DownloadError("layout", "cannot find the latest capy-flash release")
-        name = catalog.tarball_name(tag)
+        name = self._tarball(tag)
         size = next(
             (a.get("size") for a in data.get("assets") or [] if isinstance(a, dict) and a.get("name") == name), None
         )
@@ -477,7 +480,7 @@ class Installer:
             if not self._created_release(version):
                 raise DownloadError("foreign_release", theirs)
             shutil.rmtree(target)
-        tarball = catalog.tarball_name(version)
+        tarball = self._tarball(version)
         url = f"{self.github}/{catalog.GITHUB_REPO}/releases/download/{version}/{tarball}"
         published = parse_sums(self.fetcher.text(url + ".sha256", limit=4096)).get(tarball)
         if not published:

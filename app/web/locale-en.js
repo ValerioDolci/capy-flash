@@ -226,7 +226,7 @@ export default {
   "err_insecure": "The app only downloads over HTTPS.",
   "err_internal": "Unexpected error.",
   "chk_platform_fail": "capy-flash needs Linux x86_64 (this is {os} {arch})",
-  "chk_glibc_fail": "This Linux is too old for the engine, which needs Ubuntu 26.04 or newer (glibc {need}, here it is {version}). You can run the engine in Docker instead: see the README.",
+  "chk_glibc_fail": "There is no ready-made engine for this Linux: it needs Ubuntu 24.04, or Ubuntu 26.04 and distributions as recent (glibc {need}, here it is {version}). You can run the engine in Docker instead: see the README.",
   "chk_gpu_ok": "{usable} RTX 50-series GPU with 16 GB",
   "chk_gpu_fail": "Needs {need} RTX 50-series GPU with 16 GB — found: {found}",
   "chk_gpu_none": "none",

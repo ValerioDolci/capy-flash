@@ -8,8 +8,11 @@ import re
 from typing import Any, Dict, List, Optional
 
 GITHUB_REPO = "ValerioDolci/capy-flash"
-TARBALL = "capy-flash-{version}-linux-x86_64-sm120a-ubuntu26.04.tar.gz"
-MIN_GLIBC = "2.43"  # Ubuntu 26.04's, where the release is built: on an older one the engine does not start
+# The release is packed on two distributions, and a tarball needs the glibc and the FFmpeg of its own.
+TARBALL = "capy-flash-{version}-linux-x86_64-sm120a-{distro}.tar.gz"
+DISTRO = "ubuntu26.04"
+MIN_GLIBC = "2.43"  # DISTRO's: that tarball runs from there on
+OLDER_DISTROS = {"noble": "ubuntu24.04"}  # below it, by UBUNTU_CODENAME: Linux Mint and the like have it too
 VERSION_RE = re.compile(r"^v\d+\.\d+\.\d+(?:[.-][A-Za-z0-9.]{1,24})?$")
 ENGINE_BINARY = "bin/ninfer-serve"
 DEFAULT_PORT = 8080  # NINFER_PORT's default
@@ -344,7 +347,7 @@ def model(key: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def tarball_name(version: str) -> str:
+def tarball_name(version: str, distro: str = DISTRO) -> str:
     if not VERSION_RE.match(version or ""):
         raise ValueError("not a release tag: %r" % (version,))
-    return TARBALL.format(version=version)
+    return TARBALL.format(version=version, distro=distro)

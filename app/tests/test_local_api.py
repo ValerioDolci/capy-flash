@@ -195,7 +195,7 @@ class TestMac(LocalCase):
 
 
 class TestOldSystem(LocalCase):
-    system_args = {"glibc": "2.39"}
+    system_args = {"glibc": "2.41", "codename": ""}  # Debian 13
 
     def test_it_says_so_before_downloading_anything(self):
         _, setup = self.request("GET", "/api/setup")

@@ -45,9 +45,12 @@ class FakeSystem(machine.System):
         processes="",
         cores=12,
         glibc="2.43",
+        codename="resolute",
     ):
         self.os_name, self.arch, self.gpus, self.driver = os_name, arch, gpus, driver
         self.files = {"/proc/meminfo": meminfo(*ram), "/proc/cpuinfo": cpuinfo(flags, cores)}
+        if codename:
+            self.files["/etc/os-release"] = f'NAME="Some Linux"\nVERSION_CODENAME=wilma\nUBUNTU_CODENAME={codename}\n'
         self.free_gb, self.processes = free_gb, processes
         self.glibc, self.ldd = glibc, None
         self.commands = []
@@ -56,7 +59,7 @@ class FakeSystem(machine.System):
         return self.os_name, self.arch
 
     def libc(self):
-        return "glibc", self.glibc
+        return ("glibc" if self.glibc else ""), self.glibc
 
     def run(self, argv, timeout=10.0):
         self.commands.append(argv)
@@ -168,13 +171,20 @@ class TestRules(unittest.TestCase):
             levels(machine.check(catalog.model("flash-next"), facts(free_gb=100), installed=True))["disk"], "ok"
         )
 
-    def test_a_system_older_than_the_release(self):
-        old = machine.check(catalog.model("27b-16gb"), facts(glibc="2.39"))
-        self.assertFalse(old["ok"])
-        self.assertEqual(levels(old)["glibc"], "fail")
-        self.assertIsNone(machine.recommend(facts(glibc="2.39")))
+    def test_the_tarball_that_runs_here(self):
         for version in ("2.43", "2.44", "3.0", ""):  # "": not glibc, or not known: nothing to say
-            self.assertNotIn("glibc", levels(machine.check(catalog.model("27b-16gb"), facts(glibc=version))), version)
+            for codename in ("resolute", "noble", ""):
+                now = facts(glibc=version, codename=codename)
+                self.assertEqual(now["distro"], "ubuntu26.04", (version, codename))
+                self.assertNotIn("glibc", levels(machine.check(catalog.model("27b-16gb"), now)), version)
+        noble = facts(glibc="2.39", codename="noble")  # Ubuntu 24.04, Linux Mint 22
+        self.assertEqual(noble["distro"], "ubuntu24.04")
+        self.assertTrue(machine.check(catalog.model("27b-16gb"), noble)["ok"])
+        for version, codename in (("2.41", ""), ("2.42", "questing"), ("2.35", "jammy")):  # the first: Debian 13
+            old = facts(glibc=version, codename=codename)
+            result = machine.check(catalog.model("27b-16gb"), old)
+            self.assertEqual((old["distro"], result["ok"], levels(result)["glibc"]), ("", False, "fail"), version)
+            self.assertIsNone(machine.recommend(old))
 
     def test_gpus_for(self):
         f2, f1 = facts(), facts(gpus=GPUS_1X5060)
@@ -204,6 +214,7 @@ class TestRules(unittest.TestCase):
             m = catalog.model(key)
             self.assertEqual((m["need_ram_gib"], m["need_disk_gb"], m["need_simd"], m["need_gpus"]), row, key)
         self.assertEqual(catalog.tarball_name("v0.12.0"), "capy-flash-v0.12.0-linux-x86_64-sm120a-ubuntu26.04.tar.gz")
+        self.assertTrue(catalog.tarball_name("v0.12.0", "ubuntu24.04").endswith("-ubuntu24.04.tar.gz"))
         for bad in ("", "latest", "v1", "v0.1.0/../x", "v0.1.0 ; rm"):
             with self.assertRaises(ValueError):
                 catalog.tarball_name(bad)
