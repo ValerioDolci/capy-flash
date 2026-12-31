@@ -175,6 +175,8 @@ ninfer_add_test(ninfer_qwen4_tp2_moe_abandon_test
 # NINFER_TEST_QWEN4_ARTIFACT or without two devices.
 add_test(NAME ninfer_qwen4_tp2_payload_isolation_test
   COMMAND ninfer_qwen4_tp2_moe_abandon_test --payload-isolation)
+add_test(NAME ninfer_qwen4_tp2_disk_payload_cache_test
+  COMMAND ninfer_qwen4_tp2_moe_abandon_test --disk-payload-cache)
 add_test(NAME ninfer_qwen4_tp2_moe_abandon_direct_fp16_test
   COMMAND ninfer_qwen4_tp2_moe_abandon_test --direct-fp16)
 add_test(NAME ninfer_qwen4_tp2_moe_abandon_direct_int8_test
@@ -202,6 +204,7 @@ add_test(NAME ninfer_qwen4_tp2_xdump_witness_pinned_int8_test
 set_tests_properties(
   ninfer_qwen4_tp2_moe_abandon_test
   ninfer_qwen4_tp2_payload_isolation_test
+  ninfer_qwen4_tp2_disk_payload_cache_test
   ninfer_qwen4_tp2_moe_abandon_direct_fp16_test
   ninfer_qwen4_tp2_moe_abandon_direct_int8_test
   ninfer_qwen4_tp2_sliced_mixer_pinned_fp16_test
@@ -212,7 +215,7 @@ set_tests_properties(
   ninfer_qwen4_tp2_xdump_witness_direct_int8_test
   ninfer_qwen4_tp2_xdump_witness_pinned_fp16_test
   ninfer_qwen4_tp2_xdump_witness_pinned_int8_test
-  PROPERTIES SKIP_RETURN_CODE 77)
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # A request whose Main KV pages are taken between its admission and its reservation (an
 # activation, a prefix fork) is queued again and completes, the Engine keeps its retained context;
@@ -256,6 +259,7 @@ set_tests_properties(
 if(NINFER_TEST_QWEN4_ARTIFACT)
   set_tests_properties(ninfer_qwen4_tp2_engine_test ninfer_qwen4_tp2_moe_abandon_test
     ninfer_qwen4_tp2_payload_isolation_test
+    ninfer_qwen4_tp2_disk_payload_cache_test
     ninfer_qwen4_tp2_moe_abandon_direct_fp16_test
     ninfer_qwen4_tp2_moe_abandon_direct_int8_test
     ninfer_qwen4_tp2_sliced_mixer_pinned_fp16_test

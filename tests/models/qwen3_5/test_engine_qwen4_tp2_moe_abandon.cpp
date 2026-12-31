@@ -17,7 +17,8 @@
 // unsets the forced-host selector, leaves elastic KV disabled and requires the Engine's effective
 // peer access and "direct peer copies" route. --direct-int8 is its explicit INT8 form and requires
 // the exact direct INT8 startup suffix and actual INT8 begin payloads. --payload-isolation checks
-// per-Program resolver precedence and isolation across serial pinned Engines. --sliced-mixer ROUTE
+// per-Program resolver precedence and isolation across serial pinned Engines. --disk-payload-cache
+// checks that a stored prefix is reusable only with the same resolved codec. --sliced-mixer ROUTE
 // PAYLOAD witnesses the production sliced MixerTail trace on the verified four-layer fn4 fixture.
 // --xdump-witness ROUTE PAYLOAD runs eager prefill with isolated TFDUMP/XDUMP directories and
 // asserts the emitted MoE/mixer rank partials while the packed exchange still finishes. Modes that
@@ -47,7 +48,51 @@
 #include <utility>
 #include <vector>
 
+#include <unistd.h>
+
 namespace {
+
+void clear_test_environment() {
+    // The test selects its own Qwen4 diagnostics and validation settings. Snapshot names
+    // before unsetting them, since unsetenv can move entries in environ.
+    std::vector<std::string> names;
+    for (char** entry = environ; *entry != nullptr; ++entry) {
+        const std::string_view variable(*entry);
+        if (variable.starts_with("NINFER_QWEN4_")) {
+            names.emplace_back(variable.substr(0, variable.find('=')));
+        }
+    }
+    for (const auto& name : names) { unsetenv(name.c_str()); }
+    for (const char* name : {"NINFER_TP_AR_PAYLOAD", "NINFER_TP_HOST_EXCHANGE",
+                             "NINFER_TP_PEER_OVERLAP", "NINFER_TP_RANK_PROBE"}) {
+        unsetenv(name);
+    }
+}
+
+class ScratchDirectory {
+public:
+    explicit ScratchDirectory(const char* name) {
+        const char* configured = std::getenv("NINFER_TEST_SCRATCH_DIR");
+        const auto root        = configured != nullptr && *configured != '\0'
+                                     ? std::filesystem::path(configured)
+                                     : std::filesystem::temp_directory_path();
+        std::string pattern    = (root / name).string();
+        if (::mkdtemp(pattern.data()) == nullptr) {
+            throw std::runtime_error("cannot create test directory: " + pattern);
+        }
+        path = std::move(pattern);
+    }
+
+    ~ScratchDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+    }
+
+    ScratchDirectory(const ScratchDirectory&)            = delete;
+    ScratchDirectory& operator=(const ScratchDirectory&) = delete;
+
+    std::filesystem::path path;
+};
 
 std::atomic<bool> g_armed{false};
 std::atomic<bool> g_open{false};
@@ -562,15 +607,59 @@ int run_payload_isolation(const char* artifact) {
     return failures;
 }
 
+int run_disk_payload_cache(const char* artifact) {
+    try {
+        const ScratchDirectory scratch("ninfer-qwen4-tp2-disk-XXXXXX");
+        ninfer::EngineOptions options        = base_engine_options(artifact);
+        options.purpose                      = ninfer::EnginePurpose::Generation;
+        options.use_cuda_graph               = false;
+        options.prefill_chunk                = 3072;
+        options.max_context                  = 8192;
+        options.kv_capacity                  = ninfer::KvCapacityPolicy::explicit_capacity(8192);
+        options.routed_experts.backend       = ninfer::RoutedExpertBackend::Resident;
+        options.context_cache.disk_directory = scratch.path;
+        options.context_cache.disk_capacity_bytes = std::uint64_t{64} << 20;
+        options.context_cache.disk_min_free_bytes = 1;
+        options.context_cache.disk_idle_ms        = 0;
+
+        ninfer::RequestOptions request;
+        request.execution.requested_output_tokens = 1;
+        request.execution.sampling.temperature    = 0.0F;
+        request.stop.include_model_defaults       = false;
+        request.output.raw                        = true;
+
+        constexpr std::size_t saved_tokens = 4608; // Above the disk tier's minimum frontier.
+        const auto run                     = [&](std::size_t tokens, bool persist) {
+            ninfer::Engine engine(options);
+            auto result = engine.generate(engine.prepare_tokens(prompt_of_size(tokens)), request);
+            if (persist) { engine.persist_context_cache(); }
+            std::cout << engine.load_summary().tp_eager_transport << ": resumed "
+                      << result.disk_resumed_prompt_tokens << " of " << tokens << " tokens\n";
+            return result.disk_resumed_prompt_tokens;
+        };
+
+        options.allow_peer_access = false;
+        int failures = check(run(saved_tokens, true) == 0, "new disk cache unexpectedly resumed");
+        // Use direct P2P for the same-payload read when available.
+        options.lossy_prefill.tp_ar_payload_int8 = false;
+        options.allow_peer_access                = true;
+        failures += check(run(saved_tokens + 32, false) == saved_tokens,
+                          "explicit FP16 did not resume the default-FP16 checkpoint");
+        options.lossy_prefill.tp_ar_payload_int8 = true;
+        options.allow_peer_access                = false;
+        failures += check(run(saved_tokens + 32, false) == 0,
+                          "INT8 resumed a checkpoint written with FP16");
+        return failures;
+    } catch (const std::exception& error) {
+        std::cerr << "disk payload cache error: " << error.what() << '\n';
+        return 1;
+    }
+}
+
 // One sliced MixerTail arm on the verified four-layer fn4 fixture: route and payload are explicit
 // arguments, the real text prefill handles 3072 predictors in one chunk and only the final target
 // needs a score.
 int run_sliced_mixer(const char* artifact, const std::string& route, const std::string& payload) {
-    for (const char* name : {"NINFER_TP_AR_PAYLOAD", "NINFER_TP_P2P", "NINFER_TP_HOST_EXCHANGE",
-                             "NINFER_TP_PEER_OVERLAP", "NINFER_QWEN4_TFDUMP", "NINFER_QWEN4_XDUMP",
-                             "NINFER_QWEN4_XDUMP_STRIDE"}) {
-        unsetenv(name);
-    }
     const bool direct   = route == "direct";
     const bool int8     = payload == "int8";
     const int requested = int8 ? 1 : 0;
@@ -753,36 +842,14 @@ int validate_xdump_npy(const std::filesystem::path& path, std::int64_t elements)
 // TFDUMP/XDUMP directories records the pre-sum FP32 MoE and mixer rank partials while the packed
 // exchange still begins and finishes on the requested route and payload with no fallback.
 int run_xdump_witness(const char* artifact, const std::string& route, const std::string& payload) {
-    for (const char* name : {"NINFER_TP_AR_PAYLOAD", "NINFER_TP_P2P", "NINFER_TP_HOST_EXCHANGE",
-                             "NINFER_TP_PEER_OVERLAP", "NINFER_QWEN4_TFDUMP", "NINFER_QWEN4_XDUMP",
-                             "NINFER_QWEN4_XDUMP_STRIDE", "NINFER_QWEN4_TFDUMP_LAYERS",
-                             "NINFER_QWEN4_TFDUMP_LOGITS"}) {
-        unsetenv(name);
-    }
-    const bool direct    = route == "direct";
-    const bool int8      = payload == "int8";
-    const int requested  = int8 ? 1 : 0;
-    int failures         = 0;
-    char temp_template[] = "/tmp/opencode/qwen4-tp2-xdump-witness-XXXXXX";
-    char* temp_dir       = ::mkdtemp(temp_template);
-    if (temp_dir == nullptr) {
-        std::cerr << "FAIL: xdump witness: cannot create an isolated temporary directory\n";
-        return 1;
-    }
-    const std::filesystem::path root(temp_dir);
-    const std::filesystem::path tensors  = root / "tensors";
-    const std::filesystem::path partials = root / "partials";
-    const auto cleanup                   = [&] {
-        for (const char* name : {"NINFER_TP_AR_PAYLOAD", "NINFER_TP_P2P", "NINFER_TP_HOST_EXCHANGE",
-                                 "NINFER_TP_PEER_OVERLAP", "NINFER_QWEN4_TFDUMP",
-                                 "NINFER_QWEN4_XDUMP", "NINFER_QWEN4_XDUMP_STRIDE",
-                                 "NINFER_QWEN4_TFDUMP_LAYERS", "NINFER_QWEN4_TFDUMP_LOGITS"}) {
-            unsetenv(name);
-        }
-        std::error_code ec;
-        std::filesystem::remove_all(root, ec);
-    };
+    const bool direct   = route == "direct";
+    const bool int8     = payload == "int8";
+    const int requested = int8 ? 1 : 0;
+    int failures        = 0;
     try {
+        const ScratchDirectory scratch("ninfer-qwen4-tp2-xdump-XXXXXX");
+        const auto tensors  = scratch.path / "tensors";
+        const auto partials = scratch.path / "partials";
         setenv("NINFER_QWEN4_TFDUMP", tensors.c_str(), 1);
         setenv("NINFER_QWEN4_XDUMP", partials.c_str(), 1);
         setenv("NINFER_QWEN4_TFDUMP_LAYERS", "none", 1);
@@ -925,7 +992,6 @@ int run_xdump_witness(const char* artifact, const std::string& route, const std:
         std::cerr << "xdump witness error: " << error.what() << '\n';
         failures += 1;
     }
-    cleanup();
     return failures;
 }
 
@@ -937,8 +1003,17 @@ int main(int argc, char** argv) {
         DirectFp16,
         DirectInt8,
         PayloadIsolation,
+        DiskPayloadCache,
         SlicedMixer,
         XdumpWitness
+    };
+    const auto usage = [&] {
+        std::cerr
+            << "usage: " << argv[0]
+            << " [--direct-fp16 | --direct-int8 | --payload-isolation | --disk-payload-cache | "
+               "--sliced-mixer <pinned|direct> <fp16|int8> | "
+               "--xdump-witness <pinned|direct> <fp16|int8>]\n";
+        return 2;
     };
     Mode mode = Mode::Default;
     std::string route_arg;
@@ -951,46 +1026,19 @@ int main(int argc, char** argv) {
             mode = Mode::DirectInt8;
         } else if (arg == "--payload-isolation") {
             mode = Mode::PayloadIsolation;
-        } else if (arg == "--sliced-mixer") {
-            if (i + 2 >= argc) {
-                std::cerr << "usage: " << argv[0]
-                          << " [--direct-fp16 | --direct-int8 | --payload-isolation | "
-                             "--sliced-mixer <pinned|direct> <fp16|int8> | "
-                             "--xdump-witness <pinned|direct> <fp16|int8>]\n";
-                return 2;
-            }
+        } else if (arg == "--disk-payload-cache") {
+            mode = Mode::DiskPayloadCache;
+        } else if (arg == "--sliced-mixer" || arg == "--xdump-witness") {
+            if (i + 2 >= argc) { return usage(); }
             route_arg   = argv[++i];
             payload_arg = argv[++i];
             if ((route_arg != "pinned" && route_arg != "direct") ||
                 (payload_arg != "fp16" && payload_arg != "int8")) {
-                std::cerr << "usage: " << argv[0]
-                          << " --sliced-mixer <pinned|direct> <fp16|int8>\n";
-                return 2;
+                return usage();
             }
-            mode = Mode::SlicedMixer;
-        } else if (arg == "--xdump-witness") {
-            if (i + 2 >= argc) {
-                std::cerr << "usage: " << argv[0]
-                          << " [--direct-fp16 | --direct-int8 | --payload-isolation | "
-                             "--sliced-mixer <pinned|direct> <fp16|int8> | "
-                             "--xdump-witness <pinned|direct> <fp16|int8>]\n";
-                return 2;
-            }
-            route_arg   = argv[++i];
-            payload_arg = argv[++i];
-            if ((route_arg != "pinned" && route_arg != "direct") ||
-                (payload_arg != "fp16" && payload_arg != "int8")) {
-                std::cerr << "usage: " << argv[0]
-                          << " --xdump-witness <pinned|direct> <fp16|int8>\n";
-                return 2;
-            }
-            mode = Mode::XdumpWitness;
+            mode = arg == "--sliced-mixer" ? Mode::SlicedMixer : Mode::XdumpWitness;
         } else {
-            std::cerr << "usage: " << argv[0]
-                      << " [--direct-fp16 | --direct-int8 | --payload-isolation | "
-                         "--sliced-mixer <pinned|direct> <fp16|int8> | "
-                         "--xdump-witness <pinned|direct> <fp16|int8>]\n";
-            return 2;
+            return usage();
         }
     }
     const char* artifact = std::getenv("NINFER_TEST_QWEN4_ARTIFACT");
@@ -998,14 +1046,13 @@ int main(int argc, char** argv) {
         std::cout << "skip: NINFER_TEST_QWEN4_ARTIFACT is not set\n";
         return 77;
     }
+    const std::string artifact_path(artifact);
+    artifact = artifact_path.c_str();
+    clear_test_environment();
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 2) {
         std::cout << "skip: two CUDA devices are required\n";
         return 77;
-    }
-    for (const char* name : {"NINFER_TP_AR_PAYLOAD", "NINFER_TP_P2P", "NINFER_TP_HOST_EXCHANGE",
-                             "NINFER_TP_PEER_OVERLAP"}) {
-        unsetenv(name);
     }
     const bool direct_mode =
         mode == Mode::DirectFp16 || mode == Mode::DirectInt8 ||
@@ -1043,6 +1090,10 @@ int main(int argc, char** argv) {
     case Mode::PayloadIsolation:
         failures = run_payload_isolation(artifact);
         if (failures == 0) { std::cout << "OK qwen4 tp2 payload isolation\n"; }
+        break;
+    case Mode::DiskPayloadCache:
+        failures = run_disk_payload_cache(artifact);
+        if (failures == 0) { std::cout << "OK qwen4 tp2 disk payload cache\n"; }
         break;
     case Mode::SlicedMixer:
         failures = run_sliced_mixer(artifact, route_arg, payload_arg);

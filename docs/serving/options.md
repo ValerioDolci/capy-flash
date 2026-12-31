@@ -245,8 +245,11 @@ such as a system prompt another conversation left, made the long conversation pr
   server leaves no partial file (temporaries are deleted at the next start). Every 4 MiB block carries a
   checksum and every KV block its tokens; a broken file is deleted and the request prefills normally.
 - Each file carries a validity key: artifact and executable (path, size, modification time), tensor
-  parallel width, KV dtype, speculative mode and the KV/state layouts; files with another key are
-  ignored. A new build or artifact starts with an empty disk tier.
+  parallel width, KV dtype, speculative mode and the KV/state layouts. Qwen4 at TP2 also keys
+  checkpoints on the resolved prefill payload: switching between FP16 and INT8 makes checkpoints
+  written with the other payload ineligible, while changing between pinned-host and direct P2P
+  alone keeps them eligible. Files with another key are ignored. A new build or artifact starts
+  with an empty disk tier.
 - Text and image prompts (an image's placeholder tokens are named on disk by the
   item's content digest, grid and offset, so another picture never resumes a saved one; a checkpoint
   never splits an item); without speculation or with MTP (DFlash2 turns the disk tier
