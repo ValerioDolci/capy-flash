@@ -45,12 +45,12 @@ NVIDIA, Thinking Machines, Mistral or Meta.
 
 ## Pick a model
 
-**16 GB of VRAM per GPU is the minimum.** RAM matters for Flash-Next and NemoChonk Nano only.
+**16 GB of VRAM per GPU is the minimum.** RAM matters most for Flash-Next and NemoChonk Nano.
 
 | what you want to run | GPUs (RTX 50 series, sm_120) | RAM | decode, one request | download / free disk | `install.sh` |
 |---|---|---|---|---|---|
-| Qwen3.8-27B, 3-bit | **one** with 16 GB of VRAM (the minimum) | nothing special | 124.4 tok/s | 12.5 GB / 15 GB | `--model 27b-16gb` |
-| Qwen3.8-27B, NVFP4 | two with 16 GB | nothing special (8 GiB of context cache) | 169.2 tok/s | 19.2 GB / 22 GB | `--model 27b` |
+| Qwen3.8-27B, 3-bit | **one** with 16 GB of VRAM (the minimum) | 12 GiB free | 124.4 tok/s | 12.5 GB / 15 GB | `--model 27b-16gb` |
+| Qwen3.8-27B, NVFP4 | two with 16 GB | 16 GiB free (8 of context cache) | 169.2 tok/s | 19.2 GB / 22 GB | `--model 27b` |
 | Flash-Next, 64 GB edition | **one** or two with 16 GB | a **64 GB** machine (~56 GiB free) | 112.2 tok/s on one, 197.5 on two | 108.9 GB / 118 GB | `--model flash-next-64gb` |
 | Flash-Next, NVIDIA NVFP4 (default) | two with 16 GB | a **96 GB** machine (~75 GiB free) | 158.8 tok/s | 126.6 GB / 135 GB | (default) |
 | Qwen4-35B-A3B, NVFP4 experts | two with 16 GB, or **one** with part of the experts in RAM | 12 GiB free (18 on one GPU); the artifact on an SSD | 447 tok/s on two (below), 96 on one | 42.8 GB / 47 GB | `--model qwen4-35b` |

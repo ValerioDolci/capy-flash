@@ -146,6 +146,8 @@ class TestRules(unittest.TestCase):
         # one GPU: the 64 GB edition with enough RAM, else the 3-bit 27B
         self.assertEqual(machine.recommend(facts(gpus=GPUS_1X5060, ram=(62, 58))), "flash-next-64gb")
         self.assertEqual(machine.recommend(facts(gpus=GPUS_1X5060, ram=(31, 26))), "27b-16gb")
+        # a PC with 16 GB of RAM: the server of the two-GPU edition would not start there
+        self.assertEqual(machine.recommend(facts(ram=(15, 12))), "27b-16gb")
         # Flash-Next needs AVX2 or AVX-512; the 27B does not
         self.assertEqual(machine.recommend(facts(flags=FLAGS_AVX2)), "flash-next")
         self.assertEqual(machine.recommend(facts(flags=FLAGS_OLD)), "27b")
@@ -207,8 +209,8 @@ class TestRules(unittest.TestCase):
         want = {
             "flash-next": (75, 135, True, 2),
             "flash-next-64gb": (56, 118, True, 1),
-            "27b": (8, 22, False, 2),
-            "27b-16gb": (8, 15, False, 1),
+            "27b": (16, 22, False, 2),
+            "27b-16gb": (12, 15, False, 1),
             "qwen4-35b": (12, 47, False, 2),
         }
         for key, row in want.items():

@@ -72,18 +72,20 @@ case $model in
     need_ram_gib=56 need_disk_gb=118 need_simd=1 need_gpus=1 ;;
   27b-16gb)
     # v0.7: ISTA-DASLab's 3-bit GSQ weights on ONE 16 GB GPU (MMLU-Pro below the NVFP4 27B: see the README).
+    # RAM: 5.1 GiB page-locked at startup for idle conversations, where the server wants at least 4 GiB more free.
     hf_repo=Feyd89/Qwen3.8-27B-GSQ-3bit-capy-flash
     artifact=qwen3_8_27b_gsq3.ninfer
     launcher=serve-27b-16gb.sh
     model_id=qwen3.8-27b
-    need_ram_gib=8 need_disk_gb=15 need_simd=0 need_gpus=1 ;;
+    need_ram_gib=12 need_disk_gb=15 need_simd=0 need_gpus=1 ;;
   27b)
     hf_repo=Feyd89/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer
     # The artifact holds the DFlash2 drafter: --profile 27b decodes with DFlash2.
+    # RAM: 9.5 GiB page-locked at startup for idle conversations, where the server wants at least 4 GiB more free.
     artifact=qwen3_8_27b_quasar_nvfp4_dflash2.ninfer
     launcher=serve-tp2.sh
     model_id=qwen3.8-27b
-    need_ram_gib=8 need_disk_gb=22 need_simd=0 need_gpus=2 ;;
+    need_ram_gib=16 need_disk_gb=22 need_simd=0 need_gpus=2 ;;
   qwen4-35b)
     # Every routed expert resident on the two GPUs: the expert banks are mapped from the artifact file and pass
     # through the page cache while loading, and the n-gram table is read in place from it (keep it on an SSD).
