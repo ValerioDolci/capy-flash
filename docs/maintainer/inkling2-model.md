@@ -419,6 +419,25 @@ The head computes each rank's vocabulary half and gathers it on rank 0 (`concat_
 chooses the token. The replicated Ops are deterministic, so both ranks hold bit-identical residual
 streams, routing decisions and convolution tails.
 
+An eager two-rank prefill call of at least 768 columns overlaps each half's attention and MoE
+exchanges with the other half's work. The first half is rounded down to a multiple of 128 columns.
+The [schedule](../../src/models/inkling2/execution/forward/overlap.h) uses direct `PeerLanes` when
+peer access is active in both directions, or pinned-host `HostExchange` when the driver cannot
+enable it or `--no-tp-p2p` is set. Startup reports `direct peer lanes + halves` or
+`pinned host lanes + halves`; the captured decode and verification graphs use the mailbox.
+
+On two P2P-capable RTX 5060 Ti 16 GB cards (driver 615.71.09, CUDA 13.1), the server ran
+13.9–14.0k-token cold text prompts with both drafters available (`--spec auto --draft-tokens 3`,
+64-token outputs). With the launcher's 4,096-token chunks at concurrency 1, median prefill rose
+from 3,447 to 3,968 tok/s against the old direct whole-call path (median paired gain 15.07%,
+range 14.89–15.74%, six requests). With 2,048-token chunks and two simultaneous requests it rose
+from 3,380 to 3,824 tok/s (13.13%, range 12.98–13.80%, twelve requests). Direct prefill was within
+0.10% of `--no-tp-p2p` on every paired long request and the 300-token unsplit controls matched the
+old direct route within 0.08%. Greedy responses and reported draft counts matched. The
+launcher-size 253,952-token KV capacity fit in all three configurations.
+On the real model, the visit state and soft-capped logits also matched the old direct whole-call
+path byte for byte after prefill and continuation at 767, 768, 2,048 and 4,096 columns.
+
 Weight bytes per rank at tp 2, computed from the shapes of Inkling 2 Mini:
 
 | Class | Per rank |
@@ -1043,6 +1062,12 @@ reference at visit 0.
    asked again against the same requests from the root, and an eviction, on the real artifact at
    tp 2), the same with the drafter (`ninfer_inkling2_prefix_reuse_spec_test`,
    `--prefill-chunk 1 --spec 3`) and the frontend tests.
+   The `ninfer_inkling2_*_transport*` tests compare configured-off and direct runs in fresh
+   processes. The Program checks both ranks' visit state and rank 0's soft-capped logits at 767,
+   768, 2,048 and 4,096 columns and after continuation. Engine checks cover prefix reuse, batched
+   decode, an image across the first prefill call's half boundary, fixed DSpark and DFlash2, and
+   automatic drafter selection. Fixed-drafter comparisons require verification rounds and the
+   same accepted drafts. The direct cases skip when CUDA cannot enable peer access.
 7. **Speculative decoding** (synthetic artifact with an `mtp` component from
    `tools/ref_ink/synthetic_mtp.py`): `ninfer_inkling2_speculative_round{,_tp2}_test` (fake
    drafts, K = 1, 3, 5, 7), `ninfer_inkling2_features_tp2_test` (the feature sink) and

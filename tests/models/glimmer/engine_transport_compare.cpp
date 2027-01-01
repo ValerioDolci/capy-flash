@@ -4,7 +4,7 @@
 // counts). The direct arm returns 77 when the pair cannot establish direct peer access; the
 // comparator then returns 77 (CTest SKIP_RETURN_CODE). Without --artifact it skips (77).
 
-#include "transport_test_util.h"
+#include "models/transport_test_util.h"
 
 #include <cstdint>
 #include <filesystem>

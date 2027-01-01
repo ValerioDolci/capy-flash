@@ -356,6 +356,11 @@ reports `eager all-reduces: pinned host exchange | prefill overlap: pinned host 
 On two P2P-capable RTX 5060 Ti cards, the paired text workloads matched within 0.10% prefill
 throughput and the chunk/concurrency sweep within 0.28%. Sliced vision parity remains unverified.
 
+Inkling 2 Mini at `--tp 2` uses a two-half overlap schedule for prefill calls of at least 768
+columns. It reports `prefill overlap: direct peer lanes + halves` with effective peer access, or
+`prefill overlap: pinned host lanes + halves` when peer access is disabled or unavailable.
+Captured decode and speculative verification use the mailbox with either setting.
+
 At `--tp 2` the Host tiers hold both ranks' halves of a checkpoint: each pinned Host record keeps
 rank 0's half followed by rank 1's, and each GPU copies its own half on its own transfer stream, so
 the RAM cost per token is the same as on one GPU. They are off unless asked for: an omitted

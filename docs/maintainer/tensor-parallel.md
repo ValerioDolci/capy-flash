@@ -334,8 +334,8 @@ the half-chunk overlap (lanes 0 and 1); a shorter, multimodal or batched-tap chu
 slices (one lane per slice, up to eight); a chunk under 256 tokens runs one call per all-reduce.
 Muse Glimmer 1.5 uses the pinned-host `HostExchange` for sliced prefill without effective peer
 access and direct `PeerLanes` with it, reporting `prefill overlap: pinned host lanes + slices` or
-`direct peer lanes + slices`. Inkling 2 Mini uses pinned-host lanes when peer access is off; direct
-`PeerLanes` attachment for Inkling remains separate follow-up work.
+`direct peer lanes + slices`. Inkling 2 Mini makes the same transport choice for its own two-half
+schedule (§14).
 The rule and both schedules belong to the plain residual (`TextForward::run_plain`, `prefill_overlap`, `prefill_slices`); the
 hyper-connection residual of Qwen4Exp has its own: the MoE exchange by column groups of the routed
 experts, the mixer output projected and exchanged by slices of 2048 columns (`output_projection`,
@@ -773,13 +773,11 @@ short DFlash2 run. It is the gate of every change to the tp2 layer
 ## 11. Known limits and not-done items
 
 - **Two ranks, verified GPU pairs.** Verified on two RTX 5070 Ti 16 GB without P2P, Linux, CUDA
-  13.1; the Muse Glimmer 1.5 P2P transport measurements additionally used a P2P-capable 2× RTX
-  5060 Ti 16 GB pair. Other P2P-capable pairs and other boards are untested by the maintainers.
-- **P2P sliced-prefill transports.** Inkling 2 Mini still lacks the direct `PeerLanes` attachment
-  and its P2P-enabled prefill regression remains open; the Qwen4 packed-route findings also remain
-  as recorded above. For Muse Glimmer 1.5, the controlled text comparison met the throughput
-  target on both primary workloads and across the chunk/concurrency sweep. Sliced vision parity
-  has not been measured on the P2P-capable pair.
+  13.1; the Muse Glimmer 1.5 and Inkling 2 Mini P2P transport checks additionally used a P2P-capable
+  2× RTX 5060 Ti 16 GB pair. Other P2P-capable pairs and other boards are untested by the maintainers.
+- **P2P sliced-prefill transports.** For Muse Glimmer 1.5, the controlled text comparison met the
+  throughput target on both primary workloads and across the chunk/concurrency sweep. Sliced vision
+  parity has not been measured for Glimmer on the P2P-capable pair.
 - **Memory report.** `ProgramImpl::memory_summary` describes rank 0's device (weights, persistent,
   workspace), and `available_after_startup_bytes` is the bottleneck rank's free memory; rank 1 shows
   only in `LoadSummary::devices` and the per-rank graph observation.
@@ -948,14 +946,15 @@ and KV heads (rows; the output projection by columns) and the output head by voc
 rank holds one bank of half the experts of every layer (`SingleDevice`, IDs [r·E/2, (r+1)·E/2)) and
 the rest is replicated. Each rank keeps the whole residual and computes the replicated work itself,
 so the two ranks hold bit-identical residual streams and routing decisions. A visit exchanges twice:
-the attention output partials (one BF16 all-reduce) and the MoE partials (`allreduce_sum_f32`,
-rounded to BF16 once); the head gathers the vocabulary halves on rank 0 (`concat_rows_rank0`).
-Decode is one two-device CUDA Graph with a `PeerMailbox` and a `DecodeGraphPeerBridge` (§5); eager
-calls without peer access use a `HostExchange`. The DSpark drafter (`--spec mtp`) splits the same
+the BF16 attention output and the MoE partials (FP32 at narrow widths, BF16 at prefill widths);
+the head gathers the vocabulary halves on rank 0 (`concat_rows_rank0`). Prefill calls of at least
+768 columns overlap exchanges with compute across two halves, on direct `PeerLanes` with effective
+peer access or a pinned-host `HostExchange` otherwise. Captured decode and verification use
+`PeerMailbox` and `DecodeGraphPeerBridge` (§5). The DSpark drafter (`--spec mtp`) splits the same
 way: heads and MLP halves per rank, its folded head by vocabulary rows, two BF16 all-reduces per
 layer and one 16-byte exchange of the two ranks' top-1 per proposal; its verification round is one
 more two-device graph ([Inkling 2 model, Speculative decoding](inkling2-model.md#speculative-decoding)).
 Up to 16 requests at a time: a decode step of B ≥ 2 requests replays the two-device graph captured for B rows
-([Inkling 2 model, Several requests](inkling2-model.md#several-requests)). No Vision. Tests: `ninfer_inkling2_forward_tp2_test` (synthetic, tp 2 against tp 1 within the
-registered KL bounds, replicated values bit-identical on the two ranks) and the family's shard-map
-and loading tests ([Inkling 2 model, Validating a change](inkling2-model.md#validating-a-change)).
+([Inkling 2 model, Several requests](inkling2-model.md#several-requests)). Text and image prompts use
+the same prefill exchange. See [Inkling 2 model, Validating a change](inkling2-model.md#validating-a-change)
+for the transport, forward, and loading tests.

@@ -15,7 +15,7 @@
 // requested artifact component; the comparator then returns 77 as well (the CTest
 // SKIP_RETURN_CODE). Without --artifact it skips (77).
 
-#include "transport_test_util.h"
+#include "models/transport_test_util.h"
 
 #include <cstdint>
 #include <filesystem>

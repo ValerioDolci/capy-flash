@@ -161,6 +161,11 @@ public:
                                              std::to_string(layout_.prefill_chunk) + " here)");
                 }
                 events_->attach_host_exchange(&*exchange_);
+            } else {
+                // Over direct copies the split-phase sums need their lanes: without them a sum
+                // waits for its transfer and the compute beside it for the sum.
+                peer_lanes_.emplace(execution_, true);
+                events_->attach_peer_lanes(&*peer_lanes_);
             }
         }
         max_logits_ = std::int32_t(layout_.logit_columns);
@@ -650,6 +655,11 @@ public:
         }
         if (tp_ != 2) { return out; }
         out.eager_transport = exchange_ ? "pinned host exchange" : "direct peer copies";
+        if (peer_lanes_) {
+            out.prefill_overlap = "direct peer lanes + halves";
+        } else if (exchange_) {
+            out.prefill_overlap = "pinned host lanes + halves";
+        }
         if (layout_.cuda_graph) {
             out.transport  = "mailbox";
             out.slot_bytes = kMailboxSlotBytes;
@@ -1299,7 +1309,6 @@ private:
     TextConfig rank_config_;
     std::array<const exec::Parameters*, 2> parameters_{};
     std::optional<ops::PeerEvents> events_;
-    std::optional<ops::HostExchange> exchange_;
     std::optional<ops::PeerMailbox> mailbox_;
     std::optional<DecodeGraphPeerBridge> bridge_;
     DecodeGraphDefinition definition_;
@@ -1361,6 +1370,11 @@ private:
     std::array<Tensor, 2> features_;
     bool fed_synced_ = false;
     std::optional<StartupCosts> startup_costs_;
+    // The eager exchanges' transports, attached to events_. Declared last so their destructors
+    // drain outstanding side-stream transfers (and both devices) before any workspace, state or
+    // drafter buffer they may still touch is freed, including when constructor warmup throws.
+    std::optional<ops::HostExchange> exchange_;
+    std::optional<ops::PeerLanes> peer_lanes_;
 };
 
 [[nodiscard]] const std::optional<draft::DraftConfig>& logical_draft(const exec::Parameters& p) {

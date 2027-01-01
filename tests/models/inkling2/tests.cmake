@@ -297,14 +297,48 @@ ninfer_add_test(ninfer_inkling2_decode_graph_tp2_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decode_graph.cpp"
   LIBRARIES ninfer_engine ninfer_model_runtime
   ARGS ${inkling2_synth_args} --tp 2)
+add_test(NAME ninfer_inkling2_decode_graph_tp2_peer_test
+  COMMAND ninfer_inkling2_decode_graph_tp2_test ${inkling2_synth_args} --tp 2 --require-p2p)
+add_test(NAME ninfer_inkling2_decode_graph_tp2_host_test
+  COMMAND ninfer_inkling2_decode_graph_tp2_test ${inkling2_synth_args} --tp 2 --no-tp-p2p)
 add_test(NAME ninfer_inkling2_decode_graph_tp1_test
   COMMAND ninfer_inkling2_decode_graph_tp2_test ${inkling2_synth_args} --tp 1)
 add_test(NAME ninfer_inkling2_decode_graph_tp2_real_test
   COMMAND ninfer_inkling2_decode_graph_tp2_test ${inkling2_real_args} --tp 2)
 set_tests_properties(
   ninfer_inkling2_decode_graph_tp2_test
+  ninfer_inkling2_decode_graph_tp2_peer_test
+  ninfer_inkling2_decode_graph_tp2_host_test
   ninfer_inkling2_decode_graph_tp1_test
   ninfer_inkling2_decode_graph_tp2_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# Apply each transport policy in a fresh process. The host arm always runs when the artifact and
+# two GPUs are present; the direct arm skips if peer access cannot be established.
+ninfer_add_test(ninfer_inkling2_prefill_transport_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_transport.cpp"
+  LIBRARIES ninfer_engine ninfer_model_runtime
+  ARGS ${inkling2_synth_args} program)
+add_test(NAME ninfer_inkling2_prefill_transport_real_test
+  COMMAND ninfer_inkling2_prefill_transport_test ${inkling2_real_args} program)
+set(inkling2_engine_transport_tests)
+foreach(mode IN ITEMS text batch vision mtp dflash2 auto)
+  if(mode STREQUAL "vision")
+    set(transport_args ${inkling2_vision_real_args})
+  elseif(mode STREQUAL "dflash2" OR mode STREQUAL "auto")
+    set(transport_args ${inkling2_df2_args})
+  else()
+    set(transport_args ${inkling2_real_args})
+  endif()
+  set(transport_test ninfer_inkling2_engine_${mode}_transport_test)
+  add_test(NAME ${transport_test}
+    COMMAND ninfer_inkling2_prefill_transport_test ${transport_args} ${mode})
+  list(APPEND inkling2_engine_transport_tests ${transport_test})
+endforeach()
+set_tests_properties(
+  ninfer_inkling2_prefill_transport_test
+  ninfer_inkling2_prefill_transport_real_test
+  ${inkling2_engine_transport_tests}
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # The loop contrast (--loopcd) on the same checks: the drafter's verification rounds against the

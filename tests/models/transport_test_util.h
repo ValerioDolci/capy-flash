@@ -1,6 +1,6 @@
 #pragma once
 
-// The small process and file helpers shared by the Glimmer transport comparators: launch a
+// The small process and file helpers shared by the model transport comparators: launch a
 // driver executable in a fresh process, read its dump, and compare two dumps byte for byte.
 
 #include <sys/wait.h>
