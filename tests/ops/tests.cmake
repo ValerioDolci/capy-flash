@@ -96,6 +96,10 @@ ninfer_add_op_test(ninfer_peer_mailbox_startup_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_mailbox_startup.cpp"
   LIBRARIES ninfer_ops
   WRAP cudaMalloc cudaFree cudaHostAlloc cudaFreeHost cudaMemsetAsync cudaStreamSynchronize)
+ninfer_add_op_test(ninfer_peer_lanes_startup_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_lanes_startup.cpp"
+  LIBRARIES ninfer_ops
+  WRAP cudaStreamCreateWithFlags cudaStreamDestroy cudaEventCreateWithFlags cudaEventDestroy)
 
 # Host only; compares the NVFP4 route inventory with tests/ops/nvfp4_routes.txt.
 ninfer_add_op_test(ninfer_decode_policy_routes_test

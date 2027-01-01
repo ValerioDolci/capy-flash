@@ -42,6 +42,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace ninfer::models::glimmer::draft {
 
@@ -138,6 +139,12 @@ public:
     // (every layer's ring), on every rank; the lane's pending features are not part of it.
     void save_image(std::int32_t lane, std::uint32_t image);
     void restore_image(std::int32_t lane, std::uint32_t image);
+
+    // Test observation (ProgramExecution::observation): every rank's context rings of `lane`
+    // (K then V per layer, the first `frontier` ring slots at most, i.e. the live ring bytes)
+    // followed by its first `pending_columns` pending feature columns, in host memory.
+    [[nodiscard]] std::vector<std::uint8_t> snapshot(std::int32_t lane, std::uint32_t frontier,
+                                                     std::int32_t pending_columns) const;
 
     // Device bytes per rank of the state (without images; with the head's screen when it has one)
     // and of the workspace of a drafter of rank geometry `rank` (shard_dflash2_config of `config`)

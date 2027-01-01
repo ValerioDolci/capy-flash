@@ -522,6 +522,10 @@ public:
     }
 
 private:
+    // Destroys the streams and events already created. The constructor calls it without draining
+    // when startup fails partway (no work was enqueued); the destructor also drains both devices.
+    void release(bool drain) noexcept;
+
     struct Lane {
         bool active = false;
         std::array<Tensor, 2> buffer, staging;

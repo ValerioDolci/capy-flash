@@ -193,6 +193,12 @@ public:
     // Every layer's ring of `lane` into or from state image `image`, on every rank; waits.
     void copy_image(std::int32_t lane, std::uint32_t image, bool save);
 
+    // Test observation (ProgramExecution::observation): every layer's context ring of `lane`
+    // on rank `r`, K and V each as dense BF16 bytes for the first `live_slots` ring slots. The
+    // rank's device must be current.
+    [[nodiscard]] std::vector<std::uint8_t> lane_ring_bytes(int r, std::int32_t lane,
+                                                            std::int32_t live_slots) const;
+
     [[nodiscard]] std::uint32_t images() const noexcept { return extents_.images; }
 
     // The merged candidates of the last walk of `columns` proposals on rank r: ids I32 and unary

@@ -162,6 +162,11 @@ public:
                                              std::to_string(layout_.prefill_chunk) + " here)");
                 }
                 events_->attach_host_exchange(&*exchange_);
+            } else {
+                // Over direct copies the split-phase sums need their lanes: without them a sum
+                // waits for its transfer and the compute beside it for the sum.
+                peer_lanes_.emplace(execution_, true);
+                events_->attach_peer_lanes(&*peer_lanes_);
             }
         }
         for (int r = 0; r < tp_; ++r) {
@@ -580,21 +585,30 @@ public:
 
     std::vector<std::uint8_t> snapshot(std::uint32_t lane) const override {
         require_lane(lane);
+        ProgramObservation state;
+        collect_kv_logits(state);
         std::vector<std::uint8_t> out;
-        const auto append = [&](const void* device, std::size_t bytes) {
-            const std::size_t offset = out.size();
-            out.resize(offset + bytes);
-            CUDA_CHECK(cudaMemcpy(out.data() + offset, device, bytes, cudaMemcpyDeviceToHost));
-        };
-        for (int r = 0; r < tp_; ++r) {
-            const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
-            CUDA_CHECK(cudaStreamSynchronize(stream(r)));
-            append(backing_[at(r)]->p, backing_[at(r)]->bytes);
-        }
-        for (int r = 0; r < tp_ && written_logits_[at(r)].data != nullptr; ++r) {
-            const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
-            const Tensor& rows = written_logits_[at(r)];
-            append(rows.slice(1, rows.ne[1] - 1, 1).data, std::size_t(rows.ne[0]) * 4);
+        out.reserve(state.kv.size() + state.logits.size());
+        out.insert(out.end(), state.kv.begin(), state.kv.end());
+        out.insert(out.end(), state.logits.begin(), state.logits.end());
+        return out;
+    }
+
+    ProgramObservation observation(std::uint32_t lane) const override {
+        require_lane(lane);
+        ProgramObservation out;
+        collect_kv_logits(out);
+        if (drafter_) {
+            // Pending columns are not materialized into the rings until catch_up/round, so the
+            // live ring frontier is the fed frontier less the pending columns.
+            const std::uint32_t fed       = context_.end(lane);
+            const std::uint32_t pending   = static_cast<std::uint32_t>(pending_[lane]);
+            const std::uint32_t material  = fed > pending ? fed - pending : 0U;
+            out.drafter_fed               = fed;
+            out.drafter_material_frontier = material;
+            out.drafter_pending_columns   = pending;
+            out.drafter =
+                drafter_->snapshot(static_cast<std::int32_t>(lane), material, pending_[lane]);
         }
         return out;
     }
@@ -640,6 +654,11 @@ public:
         }
         if (tp_ != 2) { return out; }
         out.eager_transport = exchange_ ? "pinned host exchange" : "direct peer copies";
+        if (peer_lanes_) {
+            out.prefill_overlap = "direct peer lanes + slices";
+        } else if (exchange_) {
+            out.prefill_overlap = "pinned host lanes + slices";
+        }
         if (layout_.cuda_graph) {
             out.transport  = "mailbox";
             out.slot_bytes = kMailboxSlotBytes;
@@ -650,6 +669,33 @@ public:
     }
 
 private:
+    // The one collection of every rank's KV bytes and written capped logits, with their byte
+    // counts; snapshot() serializes the two parts and observation() adds the drafter's state.
+    void collect_kv_logits(ProgramObservation& out) const {
+        const auto append = [](std::vector<std::uint8_t>& destination, const void* device,
+                               std::size_t bytes) {
+            const std::size_t offset = destination.size();
+            destination.resize(offset + bytes);
+            CUDA_CHECK(
+                cudaMemcpy(destination.data() + offset, device, bytes, cudaMemcpyDeviceToHost));
+        };
+        for (int r = 0; r < tp_; ++r) {
+            const auto rank = static_cast<std::size_t>(at(r));
+            const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
+            CUDA_CHECK(cudaStreamSynchronize(stream(r)));
+            out.kv_rank_bytes[rank] = backing_[at(r)]->bytes;
+            append(out.kv, backing_[at(r)]->p, backing_[at(r)]->bytes);
+        }
+        for (int r = 0; r < tp_ && written_logits_[at(r)].data != nullptr; ++r) {
+            const auto rank = static_cast<std::size_t>(at(r));
+            const ScopedCurrentDevice scope(execution_.dev[at(r)]->device);
+            const Tensor& rows          = written_logits_[at(r)];
+            const std::size_t bytes     = std::size_t(rows.ne[0]) * 4U;
+            out.logits_rank_bytes[rank] = bytes;
+            append(out.logits, rows.slice(1, rows.ne[1] - 1, 1).data, bytes);
+        }
+    }
+
     void require_lane(std::uint32_t lane) const {
         if (lane >= lanes_) { throw std::logic_error("Glimmer execution has no such lane"); }
     }
@@ -1376,6 +1422,7 @@ private:
     exec::ForwardBounds bounds_;
     std::optional<ops::PeerEvents> events_;
     std::optional<ops::HostExchange> exchange_;
+    std::optional<ops::PeerLanes> peer_lanes_;
     std::optional<ops::PeerMailbox> mailbox_;
     std::optional<DecodeGraphPeerBridge> bridge_;
     // The ordinary step of B batch rows (index B - 1).
@@ -1408,7 +1455,7 @@ private:
     static constexpr std::size_t kStepWords = 4;
     std::unique_ptr<PinnedHostBuffer> step_io_;
     Tensor logits_;
-    // The logits of the last call, a round's too, by rank (snapshot()).
+    // The logits of the last call, a round's too, by rank (snapshot()/observation()).
     std::array<Tensor, 2> written_logits_;
     // The drafter (--spec dflash2 or auto with the artifact's component), the context it holds of
     // every lane (the pending features included), and the rounds of B rows (index B - 1).

@@ -252,11 +252,16 @@ Each rank owns a `KvState` ([`state/kv_state.h`](../../src/models/glimmer/state/
 - At `--tp 2` a prompt chunk of at least 768 tokens runs in slices of about 1,024 columns (`prefill_slices`), issued
   block by block (the attention of every slice, the FFN of every slice, the next layer's attention, ...;
   [`execution/forward/overlap.h`](../../src/models/glimmer/execution/forward/overlap.h)): each block begins its
-  exchange on its slice's lane of the `HostExchange` (`allreduce_sum_begin`), the slice's next block receives it
+  exchange on its slice's lane of the split transport (`allreduce_sum_begin`), the slice's next block receives it
   (`allreduce_sum_receive`) and its residual step adds the two partials as the combine does, so a slice's exchange
-  overlaps the other slices' compute with the bits of the chunk as one call. The exchange of 1,024 columns through the
-  host takes longer than their FFN: with two slices the GPUs wait for it twice per layer, with the four of a chunk of
-  4,096 never.
+  overlaps the other slices' compute with the bits of the chunk as one call. Without direct peer access (or with
+  `--no-tp-p2p`) the split transport is the pinned-host `HostExchange` and its 1,024-column exchange takes longer than
+  the slice's FFN: with two slices the GPUs wait for it twice per layer, with the four of a chunk of 4,096 never. With
+  effective peer access `ForwardExecution` attaches direct `PeerLanes` at startup. The log reports
+  `prefill overlap: direct peer lanes + slices` or `pinned host lanes + slices`. On a P2P-capable 2× RTX 5060 Ti
+  16 GB pair the direct route matched `--no-tp-p2p` within 0.10% on both the chunk-2048/concurrency-2
+  workload and `--profile muse-glimmer`, with identical greedy text tokens and accepted drafts.
+  The chunk/concurrency sweep stayed within 0.28%; sliced vision parity remains unverified.
 - A chunk above 2,048 tokens runs whole only while no other lane is running and in a prompt without images to read;
   otherwise 2,048 at a time, so that the other lanes' steps come as often. The bits do not depend on the other lanes:
   each call also carries the tokens of the chunk it is a piece of (`prompt_call`, `ForwardColumns::route_tokens`), by
@@ -767,6 +772,27 @@ First token: through the server with the profile and `--vision --vision-device 1
   inside one), `NINFER_TEST_GLIMMER_VISION_ARTIFACT`, the released model, for `ninfer_glimmer_engine_vision_real_test`
   (conversations that share their system message with other images, with the drafter). A change of the tower is measured
   with `ninfer_glimmer_vision_driver`, which writes its stages, and `tools/ref_gl/vision_ref.py compare`.
+- Transport exactness at `--tp 2`: `ninfer_glimmer_program_transport_tp2_test`,
+  `ninfer_glimmer_program_transport_dflash2_tp2_test`, `ninfer_glimmer_program_transport_vision_tp2_test` and
+  `ninfer_glimmer_program_transport_vision_real_test` (`program_transport_driver.cpp`,
+  `program_transport_compare.cpp`) apply the peer policy before loading, construct the production
+  `ProgramExecution`, assert the selected prefill-overlap status, and compare fresh-process dumps of the generated
+  tokens and three observation checkpoints (immediately after prefill, after the first continuation step or
+  verification round, and at the end) across the 2,048 sliced and 512 whole call widths and the direct and
+  configured-off arms. The checkpoints carry metadata for both ranks' KV byte counts, nonempty capped FP32 logits,
+  and the drafter's materialized/pending frontiers; the DFlash2 matrix checks materialized context at prompt
+  completion and pending features after the first round. The vision matrix places a synthetic image across the
+  1,024-column slice boundary of a 2,048-token call and requires that verified geometry on the wide arms. The public
+  Engine comparison (`engine_transport_driver.cpp`, `engine_transport_compare.cpp`) runs with CUDA Graphs enabled,
+  asserts the selected eager/prefill routes and captured mailbox, and compares generated tokens, accepted drafts,
+  finish reason and prefix counts at chunk widths 4,096 and 2,048, an exact-width unsliced 512-token control, DFlash2
+  (requiring verification rounds), a narrow image-chunk transport case, and vision prompts whose image rows are
+  verified to cross a slice boundary inside a sliced call. The graph and speculation guards
+  `ninfer_glimmer_decode_graph_tp2_p2p_test` and `ninfer_glimmer_spec_round_tp2_p2p_test` (and their `..._host` counterparts)
+  apply the direct and configured-off policies before loading and assert the selected direct/host prefill transport
+  and captured mailbox. Direct arms skip (77) when the pair cannot establish peer access, and vision tests skip (77)
+  when the artifact lacks the vision component. `ninfer_peer_lanes_startup_test` covers `PeerLanes` destroying
+  partially created streams/events and propagating the CUDA error.
 - A change of the forward is checked against a CPU reference written from vLLM's modeling (teacher-forced logits on
   short and 8k-token prompts, compared with `ninfer_glimmer_tf_driver --mode score` and `tools/ref_q4/tf_compare.py`),
   and a change of the frontend through the server on the OpenAI and Anthropic endpoints, streaming and not.

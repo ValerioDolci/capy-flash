@@ -348,6 +348,13 @@ the resolved preference at startup as ` | prefill payload: fp16` or ` | prefill 
 the eager all-reduces line. That suffix is a Program preference, not a per-call codec report (an
 INT8 preference falls back to FP16 per call when the row count is not a multiple of 32). Decode
 exchanges remain FP32.
+For Muse Glimmer 1.5 at `--tp 2`, the same effective peer-access fact selects the sliced-prefill
+transport: with effective peer access it attaches direct `PeerLanes` and reports
+`eager all-reduces: direct peer copies | prefill overlap: direct peer lanes + slices`; with
+`--no-tp-p2p` or a driver that denies peer access it attaches the pinned-host `HostExchange` and
+reports `eager all-reduces: pinned host exchange | prefill overlap: pinned host lanes + slices`.
+On two P2P-capable RTX 5060 Ti cards, the paired text workloads matched within 0.10% prefill
+throughput and the chunk/concurrency sweep within 0.28%. Sliced vision parity remains unverified.
 
 At `--tp 2` the Host tiers hold both ranks' halves of a checkpoint: each pinned Host record keeps
 rank 0's half followed by rank 1's, and each GPU copies its own half on its own transfer stream, so

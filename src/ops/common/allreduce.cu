@@ -1143,39 +1143,68 @@ void HostExchange::sum_receive(int lane_index, const ExecutionContext& ec) {
 PeerLanes::PeerLanes(const ExecutionContext& ec, bool direct) : direct_(direct) {
     require_two_devices(ec, "PeerLanes: requires an ExecutionContext with two distinct devices");
     const CurrentDeviceGuard guard;
-    for (int rank = 0; rank < 2; ++rank) {
-        const auto r = static_cast<std::size_t>(rank);
-        devices_[r]  = ec.dev[rank]->device;
-        CurrentDeviceGuard::set(ec.dev[rank]->device);
-        CUDA_CHECK(cudaStreamCreateWithFlags(&pull_[r], cudaStreamNonBlocking));
-        for (Lane& lane : lanes_) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&lane.begun[r], cudaEventDisableTiming));
-            CUDA_CHECK(cudaEventCreateWithFlags(&lane.received[r], cudaEventDisableTiming));
+    const auto fail = [](const char* what, cudaError_t status) {
+        throw std::runtime_error(std::string("PeerLanes: ") + what + " failed: " +
+                                 cudaGetErrorName(status) + ": " + cudaGetErrorString(status));
+    };
+    try {
+        for (int rank = 0; rank < 2; ++rank) {
+            const auto r               = static_cast<std::size_t>(rank);
+            const int device           = ec.dev[rank]->device;
+            const cudaError_t selected = cudaSetDevice(device);
+            if (selected != cudaSuccess) { fail("cudaSetDevice", selected); }
+            devices_[r]         = device;
+            cudaStream_t stream = nullptr;
+            const cudaError_t stream_status =
+                cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+            if (stream_status != cudaSuccess) { fail("stream creation", stream_status); }
+            pull_[r] = stream;
+            for (Lane& lane : lanes_) {
+                cudaEvent_t begun  = nullptr;
+                cudaError_t status = cudaEventCreateWithFlags(&begun, cudaEventDisableTiming);
+                if (status != cudaSuccess) { fail("event creation", status); }
+                lane.begun[r]        = begun;
+                cudaEvent_t received = nullptr;
+                status               = cudaEventCreateWithFlags(&received, cudaEventDisableTiming);
+                if (status != cudaSuccess) { fail("event creation", status); }
+                lane.received[r] = received;
+            }
         }
+    } catch (...) {
+        release(false);
+        throw;
     }
 }
 
-PeerLanes::~PeerLanes() {
+PeerLanes::~PeerLanes() { release(true); }
+
+void PeerLanes::release(bool drain) noexcept {
     int previous = 0;
     if (cudaGetDevice(&previous) != cudaSuccess) { previous = -1; }
     for (std::size_t rank = 0; rank < 2; ++rank) {
         if (devices_[rank] < 0 || cudaSetDevice(devices_[rank]) != cudaSuccess) { continue; }
         if (pull_[rank] != nullptr) {
-            (void)cudaStreamSynchronize(pull_[rank]);
+            if (drain) { (void)cudaStreamSynchronize(pull_[rank]); }
             (void)cudaStreamDestroy(pull_[rank]);
+            pull_[rank] = nullptr;
         }
         for (Lane& lane : lanes_) {
-            for (cudaEvent_t e : {lane.begun[rank], lane.received[rank]}) {
-                if (e != nullptr) { (void)cudaEventDestroy(e); }
+            for (cudaEvent_t* event : {&lane.begun[rank], &lane.received[rank]}) {
+                if (*event != nullptr) {
+                    (void)cudaEventDestroy(*event);
+                    *event = nullptr;
+                }
             }
         }
     }
-    // The side streams read the peer's memory and the combines of an open lane may still be
-    // queued on the ranks' streams: drain both devices before the operands can go (PR #15,
-    // DirectExchange's destructor).
-    for (std::size_t rank = 0; rank < 2; ++rank) {
-        if (devices_[rank] >= 0 && cudaSetDevice(devices_[rank]) == cudaSuccess) {
-            (void)cudaDeviceSynchronize();
+    if (drain) {
+        // The side streams read the peer's memory and the combines of an open lane may still be
+        // queued on the ranks' streams: drain both devices before the operands can go (PR #15,
+        // DirectExchange's destructor).
+        for (std::size_t rank = 0; rank < 2; ++rank) {
+            if (devices_[rank] >= 0 && cudaSetDevice(devices_[rank]) == cudaSuccess) {
+                (void)cudaDeviceSynchronize();
+            }
         }
     }
     if (previous >= 0) { (void)cudaSetDevice(previous); }

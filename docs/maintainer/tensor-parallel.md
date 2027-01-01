@@ -332,6 +332,10 @@ one-call `residual_add`, so the pull overlaps the peer's remaining GEMM with the
 One rule per prefill chunk: a text chunk of at least 768 tokens without a batched-feature tap runs
 the half-chunk overlap (lanes 0 and 1); a shorter, multimodal or batched-tap chunk runs the column
 slices (one lane per slice, up to eight); a chunk under 256 tokens runs one call per all-reduce.
+Muse Glimmer 1.5 uses the pinned-host `HostExchange` for sliced prefill without effective peer
+access and direct `PeerLanes` with it, reporting `prefill overlap: pinned host lanes + slices` or
+`direct peer lanes + slices`. Inkling 2 Mini uses pinned-host lanes when peer access is off; direct
+`PeerLanes` attachment for Inkling remains separate follow-up work.
 The rule and both schedules belong to the plain residual (`TextForward::run_plain`, `prefill_overlap`, `prefill_slices`); the
 hyper-connection residual of Qwen4Exp has its own: the MoE exchange by column groups of the routed
 experts, the mixer output projected and exchanged by slices of 2048 columns (`output_projection`,
@@ -768,8 +772,14 @@ short DFlash2 run. It is the gate of every change to the tp2 layer
 
 ## 11. Known limits and not-done items
 
-- **Two ranks, one verified pair.** Verified only on two RTX 5070 Ti 16 GB without P2P, Linux,
-  CUDA 13.1. P2P-capable pairs and other boards are untested by the maintainers.
+- **Two ranks, verified GPU pairs.** Verified on two RTX 5070 Ti 16 GB without P2P, Linux, CUDA
+  13.1; the Muse Glimmer 1.5 P2P transport measurements additionally used a P2P-capable 2× RTX
+  5060 Ti 16 GB pair. Other P2P-capable pairs and other boards are untested by the maintainers.
+- **P2P sliced-prefill transports.** Inkling 2 Mini still lacks the direct `PeerLanes` attachment
+  and its P2P-enabled prefill regression remains open; the Qwen4 packed-route findings also remain
+  as recorded above. For Muse Glimmer 1.5, the controlled text comparison met the throughput
+  target on both primary workloads and across the chunk/concurrency sweep. Sliced vision parity
+  has not been measured on the P2P-capable pair.
 - **Memory report.** `ProgramImpl::memory_summary` describes rank 0's device (weights, persistent,
   workspace), and `available_after_startup_bytes` is the bottleneck rank's free memory; rank 1 shows
   only in `LoadSummary::devices` and the per-rank graph observation.

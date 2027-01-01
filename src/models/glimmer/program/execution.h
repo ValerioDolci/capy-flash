@@ -8,6 +8,7 @@
 #include "ninfer/types.h"
 #include "runtime/contract/row_constraint.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -60,6 +61,20 @@ struct RoundRow {
     runtime::RowConstraint* constraint = nullptr;
     speculative::WidthPrice price;
     std::uint32_t* verified = nullptr;
+};
+
+// Narrow test observation of the execution's state (program_transport_driver.cpp): every rank's
+// KV bytes and capped FP32 logits, plus the drafter's live context rings and pending features with
+// the frontiers that produced them. Empty members mean the corresponding observation is absent.
+struct ProgramObservation {
+    std::vector<std::uint8_t> kv;
+    std::vector<std::uint8_t> logits;
+    std::array<std::uint64_t, 2> kv_rank_bytes{};
+    std::array<std::uint64_t, 2> logits_rank_bytes{};
+    std::vector<std::uint8_t> drafter;
+    std::uint32_t drafter_fed               = 0;
+    std::uint32_t drafter_material_frontier = 0;
+    std::uint32_t drafter_pending_columns   = 0;
 };
 
 // The model execution the Program drives: per-lane KV state, the forward over prompt chunks and
@@ -192,6 +207,13 @@ public:
     // of the last call that wrote them, as bytes: two executions of the same calls compare byte
     // for byte (tests/models/glimmer/test_decode_graph.cpp).
     [[nodiscard]] virtual std::vector<std::uint8_t> snapshot(std::uint32_t lane) const = 0;
+
+    // Narrow test observation: every rank's KV bytes and capped logits, and with a drafter its
+    // live context rings followed by pending feature columns, with frontiers and byte counts.
+    [[nodiscard]] virtual ProgramObservation observation(std::uint32_t lane) const {
+        (void)lane;
+        return {};
+    }
 };
 
 // The execution of `layout` over `parameters` (rank 0) and `peer_parameters` (rank 1 at tp 2,

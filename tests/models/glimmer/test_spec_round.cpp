@@ -28,10 +28,14 @@
 //
 // Usage: --artifact PATH [--tp 1|2] [--prompt FILE]... [--max-new N] [--draft-tokens K,K,...]
 //        [--adaptive] [--rows B,B,...] [--seeds S,S,...] [--no-greedy] [--eager] [--whole-head]
-//        [--json OUT] [--lora FILE] (with that adapter on the text layers; the drafter has none)
+//        [--require-p2p|--no-tp-p2p] [--json OUT] [--lora FILE] (with that adapter on the text
+//        layers; the drafter has none)
 // A prompt file is a JSON object with "ids" (the token ids, e.g. tools/ref_gl prompts) or a list
 // of ids; without one, a fixed synthetic prompt (with --rows, one per row). Without an artifact, or
-// with an artifact without the dflash2 component, it skips (77).
+// with an artifact without the dflash2 component, it skips (77). At tp 2 --require-p2p applies the
+// production peer-access entry point before loading and skips (77) when direct access is
+// unavailable, --no-tp-p2p exercises the configured-off route, and both assert the selected
+// transport and that captured rounds use the mailbox.
 
 #include "artifact/reader.h"
 #include "core/device.h"
@@ -41,6 +45,7 @@
 #include "models/glimmer/program/execution.h"
 #include "models/glimmer/program/program_impl.h"
 #include "models/glimmer/program/speculative/shape.h"
+#include "models/require_peer_access.h"
 #include "ninfer/ops/allreduce.h"
 
 #include <nlohmann/json.hpp>
@@ -92,10 +97,12 @@ struct Options {
     std::vector<std::uint32_t> drafts{3};
     std::vector<std::uint32_t> rows;
     std::vector<std::uint64_t> seeds;
-    bool greedy   = true;
-    bool graph    = true;
-    bool adaptive = false;
-    bool screen   = true;
+    bool greedy      = true;
+    bool graph       = true;
+    bool adaptive    = false;
+    bool screen      = true;
+    bool require_p2p = false;
+    bool no_tp_p2p   = false;
     std::filesystem::path json;
     LoraOptions lora;
 };
@@ -141,6 +148,24 @@ std::uint32_t extent_of(std::uint64_t i, std::uint32_t K) {
     return i % 4 == 1 ? K : kAdaptiveDrafts;
 }
 
+void require_transport_status(const gl::detail::ProgramExecution& run,
+                              const ExecutionContext& execution, bool graph) {
+    if (execution.tp != 2) { return; }
+    const std::string expected_eager =
+        execution.peer_access ? "direct peer copies" : "pinned host exchange";
+    const std::string expected_prefill =
+        execution.peer_access ? "direct peer lanes + slices" : "pinned host lanes + slices";
+    const gl::TpTransportStatus status   = run.tp_transport();
+    const std::string expected_transport = graph ? "mailbox" : expected_eager;
+    if (status.eager_transport != expected_eager || status.prefill_overlap != expected_prefill ||
+        status.transport != expected_transport) {
+        throw std::runtime_error(
+            "transport status does not match peer_access=" + std::to_string(execution.peer_access) +
+            ": eager='" + status.eager_transport + "' prefill='" + status.prefill_overlap +
+            "' transport='" + status.transport + "'");
+    }
+}
+
 class Runner {
 public:
     Runner(const Options& options, const gl::execution::Parameters& parameters,
@@ -166,6 +191,7 @@ public:
         auto layout = gl::detail::plan_sequence_layout(parameters_, peer_, engine);
         if (K > 0 && options_.screen) { layout.take_head_screen(); }
         auto run = gl::detail::make_program_execution(parameters_, peer_, layout, execution_);
+        require_transport_status(*run, execution_, options_.graph);
         if (run->draft_tokens() != K) {
             throw std::runtime_error("the execution has " + std::to_string(run->draft_tokens()) +
                                      " drafts per round, not " + std::to_string(K));
@@ -275,7 +301,8 @@ public:
         auto layout = gl::detail::plan_sequence_layout(parameters, peer, engine);
         if (K > 0 && options.screen) { layout.take_head_screen(); }
         if (lanes > 1) { layout.pool_pages = lanes * ((context + 63U) / 64U); }
-        run_     = gl::detail::make_program_execution(parameters, peer, layout, execution);
+        run_ = gl::detail::make_program_execution(parameters, peer, layout, execution);
+        require_transport_status(*run_, execution, options.graph);
         lanes_   = lanes;
         context_ = context;
         drafts_  = K;
@@ -494,7 +521,16 @@ int run(const Options& options) {
     std::vector<int> ids;
     for (int device = 0; device < options.tp; ++device) { ids.push_back(device); }
     ExecutionContext execution(ids);
-    if (options.tp == 2) { execution.peer_access = ops::enable_peer_access(execution); }
+    if (options.tp == 2) {
+        if (options.require_p2p) {
+            const int skip = test::require_direct_peer_access(execution);
+            if (skip != 0) { return skip; }
+        } else if (options.no_tp_p2p) {
+            execution.peer_access = false;
+        } else {
+            execution.peer_access = ops::enable_peer_access(execution);
+        }
+    }
     auto model = gl::materialize_model(std::move(plan), execution);
     if (!model->weights().dflash2) { throw std::runtime_error("the drafter was not bound"); }
     std::optional<gl::loading::Lora> lora;
@@ -630,6 +666,10 @@ int main(int argc, char** argv) {
                 options.graph = false;
             } else if (arg == "--whole-head") {
                 options.screen = false;
+            } else if (arg == "--require-p2p") {
+                options.require_p2p = true;
+            } else if (arg == "--no-tp-p2p") {
+                options.no_tp_p2p = true;
             } else if (arg == "--json") {
                 options.json = value();
             } else if (arg == "--lora") {
@@ -637,7 +677,8 @@ int main(int argc, char** argv) {
             } else {
                 std::cerr << "usage: --artifact PATH [--tp 1|2] [--prompt FILE]... [--max-new N] "
                              "[--draft-tokens K,...] [--adaptive] [--rows B,...] [--seeds S,...] "
-                             "[--no-greedy] [--eager] [--whole-head] [--json OUT] [--lora FILE]\n";
+                             "[--no-greedy] [--eager] [--whole-head] [--require-p2p|--no-tp-p2p] "
+                             "[--json OUT] [--lora FILE]\n";
                 return 2;
             }
         }
@@ -645,6 +686,12 @@ int main(int argc, char** argv) {
             std::cout
                 << "SKIP: supply --artifact (a Glimmer artifact with the dflash2 component)\n";
             return 77;
+        }
+        if (options.require_p2p && options.no_tp_p2p) {
+            throw std::invalid_argument("--require-p2p and --no-tp-p2p are exclusive");
+        }
+        if ((options.require_p2p || options.no_tp_p2p) && options.tp != 2) {
+            throw std::invalid_argument("--require-p2p and --no-tp-p2p require --tp 2");
         }
         if (options.max_new < 2 || options.drafts.empty() ||
             std::any_of(

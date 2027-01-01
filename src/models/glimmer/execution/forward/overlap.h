@@ -7,8 +7,9 @@
 //   attention(0) of every slice, FFN(0) of every slice, attention(1) of every slice, ...
 //
 // A block of slice i receives the all-reduce its slice's previous block began on lane i of the
-// split exchange (allreduce_sum_receive: the slice's y holds the rank's partial, staging the
-// peer's), applies that block's residual step to the slice's columns with the all-reduce's combine
+// split exchange (allreduce_sum_receive: with peer access the direct PeerLanes, otherwise the
+// pinned-host HostExchange; the slice's y holds the rank's partial, staging the peer's), applies
+// that block's residual step to the slice's columns with the all-reduce's combine
 // folded in (the two-operand glimmer_norm_residual_norm), computes, and begins its own closing
 // all-reduce on lane i (close_slice). So one slice's exchange moves while the other slices compute:
 // with three or more it always ends before its slice goes on; with two, an exchange longer than the
