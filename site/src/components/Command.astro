@@ -1,0 +1,7 @@
+---
+const { text, t, name } = Astro.props;
+---
+<div class="cmd" data-cmd={name}>
+  <pre tabindex="0"><code>{text}</code></pre>
+  <button class="copy" type="button" data-label={t.copy} data-done={t.copied} aria-live="polite">{t.copy}</button>
+</div>

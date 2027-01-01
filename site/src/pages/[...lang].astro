@@ -1,0 +1,289 @@
+---
+import { getCollection } from 'astro:content';
+import { Image, getImage } from 'astro:assets';
+import { LANGS } from '../i18n/index.js';
+import { APP_INSTALL, MODELS, RAW, REPO, best, clients, commands, fit } from '../lib/models.js';
+import engine from '../data/engine.json';
+import { figures } from '../lib/engine.js';
+import { homeGraph } from '../lib/seo.js';
+import { allReleases, url } from '../lib/site.js';
+import { bob, deck, floor, ripples } from '../lib/water.js';
+import Avatar from '../components/Avatar.astro';
+import Command from '../components/Command.astro';
+import Lifebuoy from '../components/Lifebuoy.astro';
+import Shore from '../components/Shore.astro';
+import Page from '../layouts/Page.astro';
+
+export function getStaticPaths() {
+  return Object.keys(LANGS).map((code) => ({ params: { lang: code === 'en' ? undefined : code }, props: { code } }));
+}
+
+const { code } = Astro.props;
+const { t, html } = LANGS[code];
+
+const files = (glob) => Object.fromEntries(Object.entries(glob).map(([p, m]) => [p.split('/').pop().replace(/\.\w+$/, ''), m.default]));
+const mascots = files(import.meta.glob('../assets/mascots/*.png', { eager: true }));
+const shots = files(import.meta.glob('../assets/shots/*.png', { eager: true }));
+const logos = files(import.meta.glob('../assets/logos/*.{svg,webp,png}', { eager: true, query: '?url' }));
+
+const num = new Intl.NumberFormat(html, { maximumFractionDigits: 1 });
+const start = { gpus: 2, ram: 96 };
+
+const first = MODELS[0];
+const lanes = MODELS.toSorted((a, b) => best(b) - best(a));
+const top = best(lanes[0]);
+const step = [50, 100, 200, 500].find((n) => top / n < 5) ?? 1000;
+const ticks = Array.from({ length: Math.floor(top / step) + 1 }, (_, i) => i * step);
+const doc = (path) => `${REPO}/blob/main/${path}`;
+const full = async (name) => (await getImage({ src: shots[name], format: 'webp' })).src;
+const steps = [['machine', `machine-${code}`], ['model', `wizard-${code}`], ['chat', `chat-${code}`]];
+const monitor = await full(`monitor-${code}`);
+const grafana = await full('grafana');
+const people = (await getCollection('people')).map((p) => p.data).sort((a, b) => a.order - b.order);
+const floatSize = (n) => (n > 9 ? 76 : n > 3 ? 62 : n > 1 ? 50 : 42);
+const profile = (login) => `<a href="https://github.com/${login}">${login}</a>`;
+const peopleIntro = t.people.intro.replace('{owner}', profile('ValerioDolci')).replace('{origin}', profile('Neroued'));
+const releaseRoot = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/${code === 'en' ? '' : `${code}/`}releases/`;
+// Lengths of the two ropes of each comparison. For the exchange, the slower end of each range.
+const f = figures(engine);
+const ropes = [[f.nccl, f.exchange], [f.plain, f.drafted]].map((pair) => pair.map((v) => [v].flat().at(-1))).map((pair) => pair.map((v) => v / Math.max(...pair)));
+const path = code === 'en' ? '' : `${code}/`;
+const graph = homeGraph({ t, html, url, path, latest: (await allReleases())[0] });
+const clientTabs = clients(t, first.id);
+---
+<Page code={code} title={t.title} description={t.description} graph={graph} text="index.md" water>
+  <section class="hero">
+    <div class="hero-in">
+      <div class="hero-copy">
+        <h1>{t.h1}</h1>
+        <p>{t.lede}</p>
+        <a class="btn" href="#install">{t.cta}</a>
+      </div>
+      <div class="hero-capy" style={bob}><Image src={mascots.welcome} alt={t.mascot} width={456} height={456} loading="eager" fetchpriority="high" /></div>
+    </div>
+    <Shore />
+    <div class="hero-water" style={ripples}></div>
+    <div class="coping"></div>
+  </section>
+
+  <section class="pool" id="models" style={deck} data-text={JSON.stringify({ ...t.models, lang: html })}>
+    <div class="wrap">
+      <h2>{t.models.h}</h2>
+      <form class="picker">
+        <fieldset><legend>{t.models.gpus}</legend>
+          {[1, 2].map((n) => <label><input type="radio" name="gpus" value={n} checked={n === start.gpus} /><span>{n}</span></label>)}
+        </fieldset>
+        <fieldset><legend>{t.models.ram}</legend>
+          {[32, 48, 64, 96].map((n) => <label><input type="radio" name="ram" value={n} checked={n === start.ram} /><span>{n} GB</span></label>)}
+        </fieldset>
+        <output id="count">{t.models.count.replace('{n}', MODELS.length).replace('{total}', MODELS.length)}</output>
+      </form>
+      <div class="basin" style={`--top:${top}`}>
+      <div class="tank" aria-hidden="true"><div style={floor}></div></div>
+      <ul class="lanes">
+        {lanes.map((m, i) => {
+          const f = fit(m, start.gpus, start.ram);
+          return (
+            <li class="lane" data-key={m.key}>
+              <div class="lane-name">
+                <h3><a href={m.source}>{m.name}</a> <span>{m.edition}</span></h3>
+                <p>{m.maker}{m.vision && `, ${t.models.images}`}. <a href={m.weights}>{t.models.weights}, {num.format(m.size)} GB</a></p>
+              </div>
+              <span class="block" aria-hidden="true">{i + 1}</span>
+              <div class="lane-water"><div class="lane-track">
+                <div class="swimmer" style={`--v:${f.speed}`}>
+                  <img src={logos[m.logo]} alt="" width="30" height="30" />
+                  <p><b data-speed>{num.format(f.speed)}</b> <span data-note></span></p>
+                </div>
+              </div></div>
+            </li>
+          );
+        })}
+      </ul>
+      </div>
+      <div class="ticks" aria-hidden="true" style={`--top:${top}`}><div>{ticks.map((n) => <span style={`--v:${n}`}>{n}</span>)}</div></div>
+      <p class="axis">{t.models.axis}</p>
+      <details><summary>{t.models.condH}</summary><p>{t.models.cond}</p></details>
+    </div>
+  </section>
+
+  <section class="wrap install" id="install">
+    <div class="install-top">
+      <div><h2>{t.install.h}</h2><p class="lead">{t.install.app}</p></div>
+      <Image src={mascots.install} alt="" width={250} height={250} />
+    </div>
+    <div class="big-cmd"><Command text={APP_INSTALL} t={t} /></div>
+    <p>{t.install.update} <span set:html={t.install.wget} /></p>
+    <Command text={`wget -qO- ${RAW}/app/install.sh | bash`} t={t} />
+
+    <div class="needs">
+      <h3>{t.install.need}</h3>
+      <dl>{t.install.needs.map(([k, v]) => <div><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
+    </div>
+
+    <div class="terminal" id="terminal">
+      <h3>{t.install.term}</h3>
+      <label>{t.install.pick}
+        <select id="cmd-model">{MODELS.map((m) => <option value={m.key}>{m.name}, {m.edition}</option>)}</select>
+      </label>
+      <ol>
+        <li><p>{t.install.check}</p><Command text={`curl -fsSL ${RAW}/install.sh | bash -s -- --check --model ${first.key}`} t={t} name="check" /></li>
+        <li><p>{t.install.get}</p><Command text={commands(first).install} t={t} name="install" /></li>
+        <li><p>{t.install.run}</p><div><Command text={commands(first).serve} t={t} name="serve" /><p id="one-gpu" hidden set:html={t.install.oneGpu} /></div></li>
+        <li><p>{t.install.ask}</p><Command text={commands(first).test} t={t} name="test" /></li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="app" id="app">
+    <div class="wrap">
+      <h2>{t.app.h}</h2>
+      <div class="tour">
+        <div class="tour-tabs" role="tablist" aria-label={t.app.h}>
+          {t.app.steps.map(([h, d], i) => (
+            <button type="button" role="tab" id={`tab-${i}`} aria-controls={`shot-${i}`} aria-selected={i === 0 ? 'true' : 'false'} tabindex={i === 0 ? 0 : -1}>
+              <Image src={mascots[steps[i][0]]} alt="" width={112} height={112} />
+              <span><b>{h}</b><span>{d}</span></span>
+            </button>
+          ))}
+        </div>
+        <div class="tour-shots">
+          {t.app.steps.map(([, , alt], i) => (
+            <figure id={`shot-${i}`} role="tabpanel" aria-labelledby={`tab-${i}`} hidden={i !== 0}>
+              <Image src={shots[steps[i][1]]} alt={alt} widths={[640, 1100, 1920]} sizes="(max-width: 900px) 92vw, 780px" />
+              <figcaption>{alt}. {t.sample}</figcaption>
+            </figure>
+          ))}
+        </div>
+      </div>
+      <p class="lead">{t.app.more} {t.app.alpha}</p>
+    </div>
+  </section>
+
+  <section class="wrap dash" id="dashboard">
+    <h2>{t.dash.h}</h2>
+    <p class="lead">{t.dash.text}</p>
+    <figure><a href={monitor}><Image src={shots[`monitor-${code}`]} alt={t.dash.shot} widths={[640, 1410]} sizes="(max-width: 1180px) 92vw, 1100px" /></a><figcaption>{t.dash.shot}. {t.sample}</figcaption></figure>
+    <div class="grafana">
+      <p><span set:html={t.dash.graf} /> <a href={doc('examples/monitoring/README.md')}>{t.dash.grafLink}</a></p>
+      <a class="graf" href={grafana}><Image src={shots.grafana} alt={`${t.dash.grafShot}. ${t.sample}`} widths={[480, 960]} sizes="(max-width: 900px) 92vw, 520px" /></a>
+    </div>
+  </section>
+
+  <section class="wrap connect" id="connect">
+    <h2>{t.connect.h}</h2>
+    <p class="lead">{t.connect.intro} <a href={doc('docs/serving/capy-flash.md#connect-a-client')}>{t.connect.more}</a></p>
+    <div class="client-tabs" role="tablist" aria-label={t.connect.h}>
+      {clientTabs.map(([logo, name], i) => (
+        <button type="button" role="tab" id={`client-${i}`} aria-controls={`conf-${i}`} aria-selected={i === 0 ? 'true' : 'false'} tabindex={i === 0 ? 0 : -1}>
+          <img src={logos[logo]} alt="" width="28" height="28" />{name}
+        </button>
+      ))}
+    </div>
+    {clientTabs.map(([, , conf, note], i) => (
+      <div class="conf" id={`conf-${i}`} role="tabpanel" aria-labelledby={`client-${i}`} hidden={i !== 0}>
+        <Command text={conf} t={t} /><p set:html={note} />
+      </div>
+    ))}
+  </section>
+
+  <section class="wrap hood" id="hood">
+    <h2>{t.hood.h}</h2>
+    {t.hood.items.map(([h, d, from, to, unit], i) => (
+      <div class:list={['why', { fig: to }]}>
+        <div><h3>{h}</h3><p>{d}</p></div>
+        {to && (
+          <figure class="ropes">
+            {[from, to].map((value, k) => (
+              <div><p>{t.hood.bars[i][k]} <b>{value}</b></p><i class="rope" style={`width:${ropes[i][k] * 100}%`}></i></div>
+            ))}
+            <figcaption>{unit}</figcaption>
+          </figure>
+        )}
+      </div>
+    ))}
+    <p class="more"><a href={`${REPO}#benchmarks`}>{t.hood.guide}</a> <a href={doc('docs/reports/capy-flash-v0.16.6-speed-report.pdf')}>{t.hood.report}</a></p>
+  </section>
+
+  <section class="wrap faq" id="faq">
+    <h2>{t.faq.h}</h2>
+    <div>{t.faq.items.map(([q, a]) => <details><summary><h3>{q}</h3></summary><p>{a}</p></details>)}</div>
+  </section>
+
+  <section class="people" id="contributors">
+    <Shore />
+    <div class="people-water" style={ripples}>
+      <div class="wrap">
+        <h2>{t.people.h}</h2>
+        <p class="lead" set:html={peopleIntro} />
+        <ul>
+          {people.map((p) => (
+            <li style={`--s:${floatSize(p.tags.length)}px`}>
+              <a class="who" href={`https://github.com/${p.login}`}><Lifebuoy><Avatar person={p} size={152} /></Lifebuoy>{p.login}</a>
+              <a class="cited" title={p.tags.join(', ')} href={`${releaseRoot}${p.tags[0]}/`}>{p.tags.length === 1 ? p.tags[0] : t.people.many.replace('{n}', p.tags.length)}</a>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  </section>
+</Page>
+
+<script>
+  import { MODELS, RAW, commands, fit } from '../lib/models.js';
+
+  const $ = (s, root = document) => root.querySelector(s);
+  const pool = $('#models');
+  const t = JSON.parse(pool.dataset.text);
+  const num = new Intl.NumberFormat(t.lang, { maximumFractionDigits: 1 });
+
+  function showFit() {
+    const data = new FormData($('form', pool));
+    const gpus = Number(data.get('gpus'));
+    const ram = Number(data.get('ram'));
+    let running = 0;
+    for (const m of MODELS) {
+      const lane = $(`[data-key="${m.key}"]`, pool);
+      const f = fit(m, gpus, ram);
+      if (!f.missing) running++;
+      lane.classList.toggle('out', !!f.missing);
+      $('.swimmer', lane).style.setProperty('--v', f.missing ? 0 : f.speed);
+      $('[data-speed]', lane).textContent = f.missing ? '' : num.format(f.speed);
+      $('[data-note]', lane).textContent = f.missing === 'gpus' ? t.needGpus : f.missing ? t.needRam.replace('{n}', f.ram)
+        : m.manualOneGpu && f.gpus === 1 ? t.manual : '';
+    }
+    $('#count').textContent = t.count.replace('{n}', running).replace('{total}', MODELS.length);
+  }
+  pool.addEventListener('change', showFit);
+  showFit();
+
+  const select = $('#cmd-model');
+  function showCommands() {
+    const m = MODELS.find((x) => x.key === select.value);
+    const c = { ...commands(m), check: `curl -fsSL ${RAW}/install.sh | bash -s -- --check --model ${m.key}` };
+    for (const [name, text] of Object.entries(c)) $(`[data-cmd="${name}"] code`).textContent = text;
+    $('#one-gpu').hidden = new Set(m.setups.map((s) => s.gpus)).size < 2 || !!m.manualOneGpu;
+  }
+  select.addEventListener('change', showCommands);
+  showCommands();
+
+  for (const list of document.querySelectorAll('[role=tablist]')) {
+    const tabs = [...list.querySelectorAll('[role=tab]')];
+    const show = (tab) => {
+      for (const x of tabs) {
+        x.setAttribute('aria-selected', String(x === tab));
+        x.tabIndex = x === tab ? 0 : -1;
+        document.getElementById(x.getAttribute('aria-controls')).hidden = x !== tab;
+      }
+    };
+    list.addEventListener('click', (e) => { const tab = e.target.closest('[role=tab]'); if (tab) show(tab); });
+    list.addEventListener('keydown', (e) => {
+      const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      const next = tabs[(tabs.indexOf(document.activeElement) + step + tabs.length) % tabs.length];
+      show(next);
+      next.focus();
+    });
+  }
+</script>

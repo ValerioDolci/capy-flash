@@ -1,0 +1,278 @@
+{
+  "models": [
+    {
+      "key": "qwen4-35b",
+      "name": "Qwen4-35B-A3B",
+      "edition": "NVFP4",
+      "maker": "Qwen",
+      "logo": "qwen",
+      "kind": "moe",
+      "vision": true,
+      "size": 42.8,
+      "setups": [
+        {
+          "gpus": 1,
+          "ram": 32,
+          "speed": 96,
+          "prompts": 12
+        },
+        {
+          "gpus": 2,
+          "ram": 32,
+          "speed": 447,
+          "prompts": 60
+        }
+      ],
+      "manualOneGpu": true,
+      "source": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+      "weights": "https://huggingface.co/Feyd89/Qwen4-35B-A3B-NVFP4-capy-flash",
+      "launcher": "serve-qwen4-35b.sh",
+      "artifact": "qwen4_35b_a3b_nvfp4_a16_vision.ninfer",
+      "id": "qwen4-35b-a3b"
+    },
+    {
+      "key": "inkling2-mini",
+      "name": "Inkling 2 Mini",
+      "edition": "NVFP4 + MXFP8",
+      "maker": "Thinking Machines",
+      "logo": "thinkingmachines",
+      "kind": "moe",
+      "vision": false,
+      "size": 20.3,
+      "setups": [
+        {
+          "gpus": 2,
+          "ram": 32,
+          "speed": 255.1
+        }
+      ],
+      "source": "https://huggingface.co/thinkingmachines/Inkling-2-Mini",
+      "weights": "https://huggingface.co/Feyd89/Inkling-2-Mini-NVFP4-capy-flash",
+      "launcher": "capy-serve-inkling2-mini.sh",
+      "artifact": "capy-flash-inkling2-mini-nvfp4.ninfer",
+      "id": "inkling-2-mini"
+    },
+    {
+      "key": "nemochonk-nano",
+      "name": "NemoChonk Nano",
+      "edition": "MXFP4",
+      "maker": "Mistral AI",
+      "logo": "mistral",
+      "kind": "moe",
+      "vision": false,
+      "size": 58.7,
+      "setups": [
+        {
+          "gpus": 1,
+          "ram": 64,
+          "speed": 121
+        },
+        {
+          "gpus": 2,
+          "ram": 48,
+          "speed": 223.6
+        },
+        {
+          "gpus": 2,
+          "ram": 64,
+          "speed": 232.4
+        }
+      ],
+      "source": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "weights": "https://huggingface.co/Feyd89/NemoChonk-Nano-95B-A7B-Preview-capy-flash",
+      "launcher": "serve-nemochonk-nano.sh",
+      "artifact": "nemochonk_nano_95b_a7b_mxfp4_a16.ninfer",
+      "id": "nemochonk-nano"
+    },
+    {
+      "key": "muse-glimmer",
+      "name": "Muse Glimmer 1.5",
+      "edition": "NVFP4",
+      "maker": "Meta",
+      "logo": "meta",
+      "kind": "dense",
+      "vision": false,
+      "size": 17.6,
+      "setups": [
+        {
+          "gpus": 2,
+          "ram": 32,
+          "speed": 198.1,
+          "withoutDrafts": 97.8,
+          "prefill": {
+            "speed": 5810,
+            "promptTokens": 63283
+          }
+        }
+      ],
+      "source": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B",
+      "weights": "https://huggingface.co/Feyd89/Muse-Glimmer-1.5-30B-NVFP4-capy-flash",
+      "launcher": "serve-muse-glimmer.sh",
+      "artifact": "muse-glimmer-1.5-nvfp4.ninfer",
+      "id": "muse-glimmer-1.5"
+    },
+    {
+      "key": "flash-next-64gb",
+      "name": "Qwen3.8-Flash-Next",
+      "edition": "64 GB",
+      "maker": "Qwen",
+      "logo": "qwen",
+      "kind": "moe",
+      "vision": false,
+      "size": 108.9,
+      "setups": [
+        {
+          "gpus": 1,
+          "ram": 64,
+          "speed": 112.2,
+          "withoutDrafts": 85.0,
+          "prefill": {
+            "speed": 4154,
+            "promptTokens": 131000
+          }
+        },
+        {
+          "gpus": 2,
+          "ram": 64,
+          "speed": 197.5,
+          "withoutDrafts": 136.2,
+          "eightClients": 369.1,
+          "prefill": {
+            "speed": 5915,
+            "promptTokens": 131000
+          }
+        }
+      ],
+      "source": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+      "weights": "https://huggingface.co/Feyd89/Qwen3.8-Flash-Next-GSQ-RCO-capy-flash",
+      "launcher": "serve-flash-next.sh",
+      "artifact": "qwen3_8_flash_next_gsqrco_mtpB.ninfer",
+      "id": "capy-flash",
+      "flags": " --host-kv-mib 1024 --host-state-slots 2"
+    },
+    {
+      "key": "flash-next",
+      "name": "Qwen3.8-Flash-Next",
+      "edition": "NVFP4",
+      "maker": "Qwen",
+      "logo": "qwen",
+      "kind": "moe",
+      "vision": false,
+      "size": 126.6,
+      "setups": [
+        {
+          "gpus": 2,
+          "ram": 96,
+          "speed": 158.8,
+          "withoutDrafts": 113.2,
+          "eightClients": 193.2,
+          "prefill": {
+            "speed": 6691,
+            "promptTokens": 131000
+          }
+        }
+      ],
+      "source": "https://huggingface.co/Qwen/Qwen3.8-Flash-Next",
+      "weights": "https://huggingface.co/Feyd89/Qwen3.8-Flash-Next-NVFP4-capy-flash",
+      "launcher": "serve-flash-next.sh",
+      "artifact": "qwen3_8_flash_next_nvfp4_idxgdnq8.ninfer",
+      "id": "capy-flash",
+      "otherMeasures": [
+        {
+          "gpus": 1,
+          "speed": 82.1,
+          "withoutDrafts": 70.5
+        }
+      ]
+    },
+    {
+      "key": "27b",
+      "name": "Qwen3.8-27B",
+      "edition": "NVFP4",
+      "maker": "Qwen",
+      "logo": "qwen",
+      "kind": "dense",
+      "vision": true,
+      "size": 19.2,
+      "setups": [
+        {
+          "gpus": 2,
+          "ram": 32,
+          "speed": 169.2,
+          "withoutDrafts": 93.2,
+          "eightClients": 778.9,
+          "prefill": {
+            "speed": 4088,
+            "promptTokens": 131000
+          }
+        }
+      ],
+      "source": "https://huggingface.co/Qwen/Qwen3.8-27B",
+      "weights": "https://huggingface.co/Feyd89/Qwen3.8-27B-QUASAR-QAT-nvfp4-NInfer",
+      "launcher": "serve-tp2.sh",
+      "artifact": "qwen3_8_27b_quasar_nvfp4_dflash2.ninfer",
+      "id": "qwen3.8-27b"
+    },
+    {
+      "key": "27b-16gb",
+      "name": "Qwen3.8-27B",
+      "edition": "3-bit",
+      "maker": "Qwen",
+      "logo": "qwen",
+      "kind": "dense",
+      "vision": true,
+      "size": 12.5,
+      "setups": [
+        {
+          "gpus": 1,
+          "ram": 32,
+          "speed": 124.4,
+          "withoutDrafts": 64.1,
+          "prefill": {
+            "speed": 2501,
+            "promptTokens": 58809
+          }
+        }
+      ],
+      "source": "https://huggingface.co/Qwen/Qwen3.8-27B",
+      "weights": "https://huggingface.co/Feyd89/Qwen3.8-27B-GSQ-3bit-capy-flash",
+      "launcher": "serve-27b-16gb.sh",
+      "artifact": "qwen3_8_27b_gsq3.ninfer",
+      "id": "qwen3.8-27b",
+      "otherMeasures": [
+        {
+          "gpus": 2,
+          "speed": 213.4,
+          "withoutDrafts": 118.3,
+          "eightClients": 628.3
+        }
+      ]
+    }
+  ],
+  "exchangeUs": {
+    "nccl": [
+      20.1,
+      26.5
+    ],
+    "capyFlash": [
+      3.39,
+      6.18
+    ]
+  },
+  "speculative": {
+    "drafter": "DFlash2",
+    "drafts": 7
+  },
+  "expertsGib": 64.6,
+  "mmluPro": {
+    "threeBit": 0.72,
+    "nvfp4": 0.78
+  },
+  "test": {
+    "gpu": "RTX 5070 Ti",
+    "cpu": "Ryzen 9 9900X",
+    "memory": "DDR5-5600",
+    "prompts": 8,
+    "answerTokens": 256
+  }
+}

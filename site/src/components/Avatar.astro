@@ -1,0 +1,8 @@
+---
+import { Image } from 'astro:assets';
+
+const { person, size } = Astro.props;
+---
+{person.avatar
+  ? <Image class="avatar" src={person.avatar} alt="" width={size} height={size} />
+  : <span class="avatar" aria-hidden="true">{person.login[0]}</span>}

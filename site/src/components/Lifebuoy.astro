@@ -1,0 +1,14 @@
+---
+// A lifebuoy seen from the side, around what the slot holds: half of the ring behind it and half in front.
+const halves = { back: 'M15 78A45 15 0 0 1 105 78', front: 'M15 78A45 15 0 0 0 105 78' };
+---
+<span class="buoy">
+  {Object.entries(halves).map(([side, d]) => (
+    <svg class={side} viewBox="0 0 120 106" aria-hidden="true">
+      <path d={d} stroke="var(--bark)" stroke-width="25" />
+      <path d={d} stroke="var(--foam)" stroke-width="18" />
+      <path d={d} stroke="var(--red)" stroke-width="18" pathLength="4" stroke-dasharray="1 1" stroke-dashoffset=".5" />
+    </svg>
+  ))}
+  <slot />
+</span>
