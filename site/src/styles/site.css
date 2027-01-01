@@ -1,4 +1,6 @@
+/* "only" stops browsers that darken light pages: they lighten the text and keep the yellow under it. */
 :root {
+  color-scheme: only light;
   --yuzu: #ffce2e;
   --water: #34b3b4;
   --bark: #3a1d0a;
