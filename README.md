@@ -961,7 +961,7 @@ conditions (paired, p 1.0). Details in [docs/capy-flash/diagnostics.md](docs/cap
 
 Every speed measurement of v0.16.6 on our machine (AMD Ryzen 9 9900X, 96 GB DDR5-5600, 2x RTX 5070 Ti 16 GB on PCIe 5.0
 x8 + x8 without P2P, free clocks) is in the [speed report](docs/reports/capy-flash-v0.16.6-speed-report.pdf) (PDF) and its
-[interactive guide](https://valeriodolci.github.io/capy-flash/), by engine part: the measured ceilings of the machine and
+[interactive guide](https://valeriodolci.github.io/capy-flash/report/), by engine part: the measured ceilings of the machine and
 how close each model gets to them, where the decode time goes, drafters at one request and with concurrent clients,
 prefill and long context, memory and start-up, llama.cpp on the same machine, and the version history. The main numbers:
 
