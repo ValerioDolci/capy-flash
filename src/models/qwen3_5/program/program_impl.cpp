@@ -46,7 +46,7 @@ ZeroFill tensor_parallel_zero_fill(const SequencePlanImpl& plan) noexcept {
 
 // The text model reads three-axis positions, its MTP layer the item column, and a chunk holds one
 // media item.
-FamilyTraits family_traits(const SequencePlanImpl& plan) {
+FamilyTraits family_traits(const TextConfig& text, const SequencePlanImpl& plan) {
     FamilyTraits traits;
     traits.geometry             = PromptGeometry::MRoPE;
     traits.mtp_reads_media      = true;
@@ -55,6 +55,12 @@ FamilyTraits family_traits(const SequencePlanImpl& plan) {
     traits.identity_tag         = static_cast<std::uint32_t>(plan.inputs.proposal_head) << 8U;
     traits.disk_key = "head=" + std::to_string(static_cast<int>(plan.inputs.proposal_head)) +
                       ";qwen4=" + (plan.persistent.qwen4 ? "1" : "0");
+    // Prefill with different codecs can leave different KV and recurrent state for the same
+    // prefix. The transport does not change the codec.
+    if (plan.inputs.tp == 2 && text.qwen4()) {
+        traits.disk_key +=
+            plan.inputs.tp_ar_payload_int8 ? ";prefill_payload=int8" : ";prefill_payload=fp16";
+    }
     return traits;
 }
 
@@ -94,8 +100,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                          DeviceContext& device_in, const StartupObserver& startup_observer,
                          ExecutionContext* execution_in,
                          const execution::Parameters* peer_parameters_in)
-    : ContextStore(family_traits(plan), store_options(plan), device_in,
-                   peer_device_of(execution_in)),
+    : ContextStore(family_traits(parameters_in.model.config().text, plan), store_options(plan),
+                   device_in, peer_device_of(execution_in)),
       parameters(parameters_in),
       prompt_vision_tokens(std::min(plan.inputs.capacity, plan.inputs.max_prompt_vision_tokens)),
       qwen4_prompt_base_chunk(plan.qwen4_base_chunk),

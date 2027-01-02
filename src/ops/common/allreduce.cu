@@ -417,12 +417,25 @@ cudaStream_t create_receive_stream(bool by_kernel) {
 }
 } // namespace
 
+HostExchange* PeerEvents::host_exchange() const noexcept {
+    return host_exchange_ && !host_exchange_->direct_columns() ? host_exchange_ : nullptr;
+}
+
 HostExchange::HostExchange(const ExecutionContext& ec, const Capacity& capacity,
-                           std::size_t chunk_bytes, bool read_by_kernel)
-    : chunk_bytes_(chunk_bytes) {
+                           std::size_t chunk_bytes, bool read_by_kernel, Route route,
+                           Payload payload)
+    : direct_columns_(route == Route::DirectColumns), payload_(payload), chunk_bytes_(chunk_bytes) {
     require_two_devices(ec, "HostExchange: requires an ExecutionContext with two distinct devices");
     require(chunk_bytes_ > 0 && chunk_bytes_ % 256 == 0,
             "HostExchange: chunk must be a multiple of 256 bytes");
+    require(route != Route::DirectColumns || ec.peer_access,
+            "HostExchange: DirectColumns requires effective peer access");
+    bool lane_capacity = false;
+    for (const std::size_t lane : capacity.lane_bytes) {
+        lane_capacity = lane_capacity || lane != 0;
+    }
+    require(route != Route::DirectColumns || (capacity.call_bytes == 0 && !lane_capacity),
+            "HostExchange: DirectColumns requires zero pinned capacity");
     // Every page-locked buffer first, before any stream or event exists: a refusal releases what
     // was taken and throws with nothing else to undo.
     std::vector<std::byte**> taken;
@@ -468,6 +481,7 @@ HostExchange::HostExchange(const ExecutionContext& ec, const Capacity& capacity,
         CUDA_CHECK(cudaEventCreateWithFlags(&begun_[r], cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&received_[r], cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&pulled_[r], cudaEventDisableTiming));
+        if (direct_columns_) { continue; }
         CUDA_CHECK(cudaStreamCreateWithFlags(&lane_send_[r], cudaStreamNonBlocking));
         lane_receive_[r] = create_receive_stream(calls_by_kernel_);
         for (Lane& lane : lanes_) {
@@ -808,7 +822,7 @@ bool HostExchange::begin_sum_f32(const std::array<Tensor, 2>& partial,
     p.columns = static_cast<std::int64_t>(partial[0].numel()) / std::max<std::int64_t>(p.rows, 1);
     if (p.payload == Payload::INT8 && p.rows % kInt8Block != 0) { p.payload = Payload::FP16; }
     const std::size_t bytes = static_cast<std::size_t>(partial[0].numel()) * 2;
-    reserve(bytes, 0, ec);
+    if (!direct_columns_) { reserve(bytes, 0, ec); }
     for (int rank = 0; rank < 2; ++rank) {
         const auto r = static_cast<std::size_t>(rank);
         CurrentDeviceGuard::set(ec.dev[rank]->device);
@@ -872,25 +886,35 @@ void HostExchange::columns_ready(int rank, std::int64_t first, std::int64_t coun
         destination = reinterpret_cast<std::byte*>(
             static_cast<std::uint16_t*>(p.staging[peer].data) + total + begin);
     }
-    const std::size_t chunks = (bytes + chunk_bytes_ - 1) / chunk_bytes_;
+    const std::size_t chunks    = (bytes + chunk_bytes_ - 1) / chunk_bytes_;
+    const std::size_t transfers = direct_columns_ ? 1 : chunks;
     grow(group_ready_[r], p.groups[r] + 1, ec.dev[rank]->device);
-    grow(pipe_chunk_[r], p.chunks[r] + chunks, ec.dev[rank]->device);
+    grow(pipe_chunk_[r], p.chunks[r] + transfers, ec.dev[rank]->device);
     CurrentDeviceGuard::set(ec.dev[rank]->device);
     const cudaEvent_t ready = group_ready_[r][p.groups[r]++];
     CUDA_CHECK(cudaEventRecord(ready, stream));
     CUDA_CHECK(cudaStreamWaitEvent(side_[r], ready, 0));
-    for (std::size_t c = 0; c < chunks; ++c) {
+    for (std::size_t c = 0; c < transfers; ++c) {
         const std::size_t o = c * chunk_bytes_;
-        const std::size_t m = std::min(chunk_bytes_, bytes - o);
+        const std::size_t m = direct_columns_ ? bytes : std::min(chunk_bytes_, bytes - o);
         CurrentDeviceGuard::set(ec.dev[rank]->device);
-        CUDA_CHECK(cudaMemcpyAsync(host_[r] + offset + o, source + o, m, cudaMemcpyDeviceToHost,
-                                   side_[r]));
+        if (direct_columns_) {
+            // The peer's previous combine must retire before we write its staging buffer.
+            CUDA_CHECK(cudaStreamWaitEvent(side_[r], begun_[peer], 0));
+            CUDA_CHECK(
+                cudaMemcpyAsync(destination, source, bytes, cudaMemcpyDeviceToDevice, side_[r]));
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(host_[r] + offset + o, source + o, m, cudaMemcpyDeviceToHost,
+                                       side_[r]));
+        }
         const cudaEvent_t done = pipe_chunk_[r][p.chunks[r]++];
         CUDA_CHECK(cudaEventRecord(done, side_[r]));
         CurrentDeviceGuard::set(ec.dev[1 - rank]->device);
         CUDA_CHECK(cudaStreamWaitEvent(receive_[peer], done, 0));
-        receive_to_device(destination + o, host_[r] + offset + o, m, receive_[peer],
-                          receive_by_kernel_);
+        if (!direct_columns_) {
+            receive_to_device(destination + o, host_[r] + offset + o, m, receive_[peer],
+                              receive_by_kernel_);
+        }
     }
     grow(group_arrived_[peer], p.groups[r], ec.dev[1 - rank]->device);
     CurrentDeviceGuard::set(ec.dev[1 - rank]->device);

@@ -207,6 +207,9 @@ struct SequencePlanningInputs {
     int tp = 1;
     // At tp 2 with CUDA Graphs: captured all-reduces use the PeerMailbox transport.
     bool tp_mailbox = true;
+    // The tp 2 prefill payload of this Program (Qwen4 only), resolved once at planning from the
+    // option and NINFER_TP_AR_PAYLOAD: false = FP16, true = INT8.
+    bool tp_ar_payload_int8 = false;
     ContextCacheOptions context_cache;
     // Qwen4Exp routed experts (EngineOptions::routed_experts). Offload with slots_per_layer 0
     // plans no slot pool: a sizing probe only (the Engine resolves the count first).

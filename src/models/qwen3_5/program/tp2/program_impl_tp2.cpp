@@ -223,6 +223,9 @@ void ProgramImpl::construct_tensor_parallel(const SequencePlanImpl& plan,
                 tp2_eager_transport(peer_access, plan.inputs.elastic_kv.enabled,
                                     host_exchange_env ? host_exchange_env : "",
                                     peer_overlap_env ? peer_overlap_env : "");
+            const ops::HostExchange::Payload payload = plan.inputs.tp_ar_payload_int8
+                                                           ? ops::HostExchange::Payload::INT8
+                                                           : ops::HostExchange::Payload::FP16;
             if (eager.host_exchange) {
                 // All of its page-locked memory now, for the widest prompt chunk, round and
                 // logits the plan runs: serving allocates none, and a budget too small for it
@@ -236,7 +239,9 @@ void ProgramImpl::construct_tensor_parallel(const SequencePlanImpl& plan,
                 try {
                     host_exchange.emplace(
                         *execution_context,
-                        execution::host_exchange_capacity(text, prompt, round, logits, rows1));
+                        execution::host_exchange_capacity(text, prompt, round, logits, rows1),
+                        ops::HostExchange::kChunkBytes, /*read_by_kernel=*/false,
+                        ops::HostExchange::Route::Pinned, payload);
                 } catch (const std::runtime_error& error) {
                     // Name what sizes the buffers most, and a flag only where one lowers it.
                     std::string cause;
@@ -263,14 +268,27 @@ void ProgramImpl::construct_tensor_parallel(const SequencePlanImpl& plan,
                     throw std::runtime_error(std::string(error.what()) + ". Mostly sized by " +
                                              cause);
                 }
-                peer_events->attach_host_exchange(&*host_exchange);
+            } else if (parameters.model.config().text.qwen4()) {
+                // Non-pinned Qwen4 (effective peer access, non-elastic device-arena backing and
+                // no forced host route): packed prefill moves its column groups directly into
+                // the peer's staging half, with no pinned payload buffers (Capacity{}).
+                host_exchange.emplace(*execution_context, ops::HostExchange::Capacity{},
+                                      ops::HostExchange::kChunkBytes,
+                                      /*read_by_kernel=*/false,
+                                      ops::HostExchange::Route::DirectColumns, payload);
             }
+            if (host_exchange) { peer_events->attach_host_exchange(&*host_exchange); }
             if (eager.peer_lanes) {
                 peer_lanes.emplace(*execution_context, eager.peer_lanes_direct);
                 peer_events->attach_peer_lanes(&*peer_lanes);
             }
             tp_transport_status.eager_transport =
                 eager.host_exchange ? "pinned host exchange" : "direct peer copies";
+            if (parameters.model.config().text.qwen4()) {
+                tp_transport_status.eager_transport += plan.inputs.tp_ar_payload_int8
+                                                           ? " | prefill payload: int8"
+                                                           : " | prefill payload: fp16";
+            }
             // The plain residual (dense Qwen3.5) overlaps each prefill chunk's exchanges
             // (TextForward::run_plain); the hyper-connection residual exchanges by column
             // groups and slices of its own (moe_combine, output_projection).

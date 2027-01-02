@@ -315,9 +315,10 @@ host memory. `--no-tp-p2p` disables direct peer access at `--tp 2` (there is no 
 form) and is accepted and ignored at `--tp 1`. The decision is made at Engine startup and fixed for
 its lifetime: restart the process to change it. With the flag the Engine skips enabling peer
 access, which keeps direct P2P off in a fresh process; CUDA peer mappings are context-wide, so the
-flag does not revoke mappings already enabled in that process. On Qwen4-35B-A3B, disabling P2P
-can change the prefill exchange payload from FP32 to FP16, so outputs can differ; decode exchanges
-remain FP32. In CUDA Graph decode, a single request's all-reduces instead exchange through a small
+flag does not revoke mappings already enabled in that process. Changing between direct and
+pinned-host transports does not change the selected Qwen4 prefill payload: `--tp-ar-payload`
+(or the consulted `NINFER_TP_AR_PAYLOAD`) resolves it per Program at planning time; decode
+exchanges remain FP32. In CUDA Graph decode, a single request's all-reduces instead exchange through a small
 pinned host mailbox, one kernel per GPU, with identical results, with or without peer access;
 `--no-tp-mailbox` keeps them on the cross-device copies.
 [`tools/tp2/mailbox_probe.cu`](../tools/README.md#standalone-tp2-mailbox-probe) checks the mailbox

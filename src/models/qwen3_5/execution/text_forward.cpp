@@ -14,17 +14,7 @@
 #include "models/qwen3_5/execution/text_forward/qsa.h"
 #include "models/qwen3_5/execution/text_forward/residual.h"
 
-#include <atomic>
-
 namespace ninfer::models::qwen3_5::execution {
-
-namespace {
-std::atomic<bool> g_prefill_moe_int8{false};
-} // namespace
-
-void qwen4_force_prefill_moe_int8() { g_prefill_moe_int8.store(true, std::memory_order_relaxed); }
-
-bool qwen4_prefill_moe_int8_forced() { return g_prefill_moe_int8.load(std::memory_order_relaxed); }
 
 template class TextForward<WorkspaceArena>;
 template class TextForward<WorkspaceLayoutBuilder>;

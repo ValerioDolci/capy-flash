@@ -77,12 +77,6 @@
 
 namespace ninfer::models::qwen3_5::execution {
 
-// EngineOptions::lossy_prefill.tp_ar_payload_int8 (ninfer-serve --tp-ar-payload int8): the int8
-// payload of the tp 2 prefill MoE exchange for the prompts that follow, as
-// NINFER_TP_AR_PAYLOAD=int8 does. Process-wide.
-void qwen4_force_prefill_moe_int8();
-bool qwen4_prefill_moe_int8_forced();
-
 // The columns one forward processes: W columns of B sequences (prefill: W = T, B = 1).
 struct ForwardColumns {
     std::int32_t width            = 0;
@@ -738,19 +732,8 @@ private:
     void moe_combine(std::size_t layer, const RankTensors& x, MoeBuffers& b, RankTensors& y,
                      const RankTensors& staging);
 
-    // The pipelined MoE exchange of a prompt chunk at tp 2: an FP16 payload (the bytes of BF16
-    // with an 8x smaller rounding of the partial sums) by column groups of
-    // ops::kMoeGroupedChunkColumns, which overlap the routed experts of the later columns.
-    // NINFER_TP_AR_PAYLOAD=int8 (read once) or qwen4_force_prefill_moe_int8 sets the int8 payload
-    // (also for the mixer output).
-    struct PrefillMoeExchange {
-        ops::HostExchange::Payload payload = ops::HostExchange::Payload::FP16;
-    };
-
-    static PrefillMoeExchange prefill_moe_exchange();
-
     // Columns per slice of a prompt chunk's mixer output projection at tp 2 (output_projection):
-    // each slice's partial starts its host exchange while the following slices are projected.
+    // each slice's partial starts its packed exchange while the following slices are projected.
     static constexpr std::int32_t kPrefillOutputSliceColumns = 2048;
 
     // Columns of the slice that starts at `first` of a T-column chunk: a tail shorter than half a

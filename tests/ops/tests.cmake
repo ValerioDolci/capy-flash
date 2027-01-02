@@ -27,7 +27,6 @@ set(ninfer_op_tests
   target_logprobs
   position
   allreduce
-  allreduce_f32
   linear_split
   output_head_split
   proposal_head_split
@@ -84,6 +83,14 @@ foreach(op IN LISTS ninfer_op_tests)
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
     LIBRARIES ninfer_ops)
 endforeach()
+
+# Packed Q3/Q4 qualification: link-time wrappers around cudaMemcpyAsync and cudaStreamWaitEvent
+# hold the first packed transfer behind a host-callback gate and bypass only the selected rank's
+# abandonment waits in negative controls. Wrappers stay in this test executable only.
+ninfer_add_op_test(ninfer_allreduce_f32_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_allreduce_f32.cpp"
+  LIBRARIES ninfer_ops
+  WRAP cudaMemcpyAsync cudaStreamWaitEvent)
 
 ninfer_add_op_test(ninfer_peer_mailbox_startup_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_mailbox_startup.cpp"

@@ -41,9 +41,9 @@ std::string usage_text() {
            "--no-tp-p2p disables direct peer access at --tp 2 (automatic driver-gated detection "
            "otherwise); it is ignored at --tp 1 and fixed for the Engine lifetime (restart to "
            "change). The Engine skips enabling peer access, which keeps direct P2P off in a fresh "
-           "process; mappings already enabled in the process remain. On Qwen4-35B-A3B, disabling "
-           "P2P can change the prefill exchange payload from FP32 to FP16, so outputs can "
-           "differ.\n"
+           "process; mappings already enabled in the process remain. Qwen4 uses the same "
+           "prefill payload on direct and pinned-host transports (FP16 by default; set "
+           "NINFER_TP_AR_PAYLOAD to fp16 or int8 to select it).\n"
            "--prefill-chunk N tokens per prefill step (multiple of 128, default 1024); a wider\n"
            "chunk reads each offloaded expert once for more tokens.\n";
 }

@@ -597,7 +597,7 @@ void validate_target_options(const execution::ProgramParameters& parameters,
         throw std::invalid_argument("Mistral 5: elastic KV is not implemented");
     }
     const LossyPrefillOptions& lossy = options.lossy_prefill;
-    if (lossy.q8_a8 != 0 || lossy.attn_pv_f16acc || lossy.tp_ar_payload_int8) {
+    if (lossy.q8_a8 != 0 || lossy.attn_pv_f16acc || lossy.tp_ar_payload_int8.value_or(false)) {
         throw std::invalid_argument("Mistral 5 has no lossy prefill modes");
     }
     if (device.compute_capability() != 120) {
