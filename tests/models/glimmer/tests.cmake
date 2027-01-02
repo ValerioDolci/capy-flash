@@ -157,7 +157,9 @@ set_tests_properties(
 # The decode step from the captured CUDA Graphs against the same step run eagerly, through the
 # Program's execution (test_decode_graph.cpp): KV state and capped logits byte for byte after
 # every step, one lane and four lanes decoded as rows of one call, on the synthetic artifact at
-# tp 1 and tp 2 and on the real one at tp 2. Without the artifacts they skip (77).
+# tp 1 and tp 2 and on the real one at tp 2. The tp2_p2p and tp2_host cases apply the direct and
+# configured-off peer policies before loading and assert the selected direct/host prefill transport
+# and captured mailbox. Without the artifacts they skip (77).
 ninfer_add_test(ninfer_glimmer_decode_graph_tp2_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decode_graph.cpp"
   LIBRARIES ninfer_engine ninfer_model_runtime
@@ -170,12 +172,18 @@ add_test(NAME ninfer_glimmer_decode_graph_tp2_real_test
   COMMAND ninfer_glimmer_decode_graph_tp2_test ${glimmer_real_args} --tp 2)
 add_test(NAME ninfer_glimmer_decode_graph_k8v4_rows_tp2_test
   COMMAND ninfer_glimmer_decode_graph_tp2_test ${glimmer_synth_args} --tp 2 --lanes 4 --kv k8v4)
+add_test(NAME ninfer_glimmer_decode_graph_tp2_p2p_test
+  COMMAND ninfer_glimmer_decode_graph_tp2_test ${glimmer_synth_args} --tp 2 --require-p2p)
+add_test(NAME ninfer_glimmer_decode_graph_tp2_host_test
+  COMMAND ninfer_glimmer_decode_graph_tp2_test ${glimmer_synth_args} --tp 2 --no-tp-p2p)
 set_tests_properties(
   ninfer_glimmer_decode_graph_tp2_test
   ninfer_glimmer_decode_graph_tp1_test
   ninfer_glimmer_decode_graph_rows_tp2_test
   ninfer_glimmer_decode_graph_tp2_real_test
   ninfer_glimmer_decode_graph_k8v4_rows_tp2_test
+  ninfer_glimmer_decode_graph_tp2_p2p_test
+  ninfer_glimmer_decode_graph_tp2_host_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # Prefix reuse through the public Engine on the real artifact at tp 2 (test_prefix_reuse.cpp):
@@ -279,6 +287,100 @@ add_test(NAME ninfer_glimmer_engine_vision_real_test
   --draft-tokens 7 --part kept)
 set_tests_properties(ninfer_glimmer_loading_vision_tp2_test
   ninfer_glimmer_engine_vision_test ninfer_glimmer_engine_vision_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# The Program-level transport driver and comparator
+# (program_transport_driver.cpp, program_transport_compare.cpp): loads a synthetic Glimmer
+# artifact, applies peer policy before loading, constructs the production ProgramExecution and
+# asserts the selected prefill-overlap status; compares the 2x2 matrix of call width 2,048
+# (sliced) and 512 (whole) over the direct and configured-off arms with three observation
+# checkpoints (immediately after prefill, after the first continuation step or verification round,
+# and at the end), including metadata for both ranks' KV bytes, nonempty capped logits and the
+# drafter's context/pending frontiers. The DFlash2 matrix checks the materialized context at prompt
+# completion and pending features after the first round. The vision matrix places one synthetic
+# image across the 1,024-column slice boundary of a 2,048-token call and requires that geometry on
+# the wide arms. Each arm is a fresh process.
+# Without the artifact, its component, or direct peer access these skip (77).
+ninfer_add_test(ninfer_glimmer_program_transport_driver
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/program_transport_driver.cpp"
+  LIBRARIES ninfer_engine ninfer_model_runtime)
+set_tests_properties(ninfer_glimmer_program_transport_driver PROPERTIES DISABLED TRUE)
+ninfer_add_test(ninfer_glimmer_program_transport_compare
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/program_transport_compare.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_glimmer_program_transport_compare PROPERTIES DISABLED TRUE)
+add_test(NAME ninfer_glimmer_program_transport_tp2_test
+  COMMAND ninfer_glimmer_program_transport_compare
+  --driver ninfer_glimmer_program_transport_driver ${glimmer_synth_args})
+add_test(NAME ninfer_glimmer_program_transport_dflash2_tp2_test
+  COMMAND ninfer_glimmer_program_transport_compare
+  --driver ninfer_glimmer_program_transport_driver ${glimmer_synth_args} --draft-tokens 7)
+add_test(NAME ninfer_glimmer_program_transport_vision_tp2_test
+  COMMAND ninfer_glimmer_program_transport_compare
+  --driver ninfer_glimmer_program_transport_driver ${glimmer_synth_vision_args} --vision)
+add_test(NAME ninfer_glimmer_program_transport_vision_real_test
+  COMMAND ninfer_glimmer_program_transport_compare
+  --driver ninfer_glimmer_program_transport_driver ${glimmer_real_vision_args} --vision)
+set_tests_properties(
+  ninfer_glimmer_program_transport_tp2_test
+  ninfer_glimmer_program_transport_dflash2_tp2_test
+  ninfer_glimmer_program_transport_vision_tp2_test
+  ninfer_glimmer_program_transport_vision_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
+
+# Public-Engine transport exactness driver and comparator
+# (engine_transport_driver.cpp, engine_transport_compare.cpp): a fresh Engine process per arm with
+# prefix reuse disabled, greedy sampling and CUDA Graphs enabled, asserting the selected eager and
+# prefill transports and captured mailbox. It compares generated tokens, accepted draft counts,
+# finish reason and prompt/cached-prefix counts at chunk widths 4,096 and 2,048, an exact-width
+# unsliced control, DFlash2 (requiring verification rounds), and deterministic vision prompts whose
+# image geometry is verified against the production slice rule. The narrow chunk-16 vision case
+# remains as image-chunk scheduler coverage; the sliced vision cases require an image crossing a
+# slice boundary inside a prefill call. Each skips (77) without its artifact or direct peer access.
+ninfer_add_test(ninfer_glimmer_engine_transport_driver
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/engine_transport_driver.cpp"
+  LIBRARIES ninfer_engine ninfer::json)
+set_tests_properties(ninfer_glimmer_engine_transport_driver PROPERTIES DISABLED TRUE)
+ninfer_add_test(ninfer_glimmer_engine_transport_compare
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/engine_transport_compare.cpp"
+  LIBRARIES ninfer_model_runtime)
+set_tests_properties(ninfer_glimmer_engine_transport_compare PROPERTIES DISABLED TRUE)
+add_test(NAME ninfer_glimmer_engine_transport_4096_tp2_test
+  COMMAND ninfer_glimmer_engine_transport_compare
+  --driver ninfer_glimmer_engine_transport_driver ${glimmer_synth_args}
+  --prefill-chunk 4096 --prompt-length 9100 --generate 16)
+add_test(NAME ninfer_glimmer_engine_transport_2048_tp2_test
+  COMMAND ninfer_glimmer_engine_transport_compare
+  --driver ninfer_glimmer_engine_transport_driver ${glimmer_synth_args}
+  --prefill-chunk 2048 --prompt-length 9100 --generate 16)
+add_test(NAME ninfer_glimmer_engine_transport_unsliced_tp2_test
+  COMMAND ninfer_glimmer_engine_transport_compare
+  --driver ninfer_glimmer_engine_transport_driver ${glimmer_synth_args}
+  --prefill-chunk 512 --prompt-length 512 --generate 16)
+add_test(NAME ninfer_glimmer_engine_transport_dflash2_tp2_test
+  COMMAND ninfer_glimmer_engine_transport_compare
+  --driver ninfer_glimmer_engine_transport_driver ${glimmer_synth_args}
+  --prefill-chunk 2048 --prompt-length 9100 --generate 16 --draft-tokens 7)
+add_test(NAME ninfer_glimmer_engine_transport_vision_real_test
+  COMMAND ninfer_glimmer_engine_transport_compare
+  --driver ninfer_glimmer_engine_transport_driver ${glimmer_real_vision_args}
+  --prefill-chunk 16 --prompt-length 0 --generate 16 --vision)
+add_test(NAME ninfer_glimmer_engine_transport_vision_sliced_tp2_test
+  COMMAND ninfer_glimmer_engine_transport_compare
+  --driver ninfer_glimmer_engine_transport_driver ${glimmer_synth_vision_args}
+  --prefill-chunk 2048 --prompt-length 0 --generate 16 --vision --require-sliced-image)
+add_test(NAME ninfer_glimmer_engine_transport_vision_sliced_real_test
+  COMMAND ninfer_glimmer_engine_transport_compare
+  --driver ninfer_glimmer_engine_transport_driver ${glimmer_real_vision_args}
+  --prefill-chunk 2048 --prompt-length 0 --generate 8 --vision --require-sliced-image)
+set_tests_properties(
+  ninfer_glimmer_engine_transport_4096_tp2_test
+  ninfer_glimmer_engine_transport_2048_tp2_test
+  ninfer_glimmer_engine_transport_unsliced_tp2_test
+  ninfer_glimmer_engine_transport_dflash2_tp2_test
+  ninfer_glimmer_engine_transport_vision_real_test
+  ninfer_glimmer_engine_transport_vision_sliced_tp2_test
+  ninfer_glimmer_engine_transport_vision_sliced_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK ninfer_gpu_memory)
 
 # The frontend's tests and the drafter's join with their own fragments.

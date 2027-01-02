@@ -171,6 +171,31 @@ void DFlash2Drafter::restore_image(std::int32_t lane, std::uint32_t image) {
     core_.copy_image(lane, image, false);
 }
 
+std::vector<std::uint8_t> DFlash2Drafter::snapshot(std::int32_t lane, std::uint32_t frontier,
+                                                   std::int32_t pending_columns) const {
+    if (lane < 0 || lane >= lanes_ || pending_columns < 0 ||
+        pending_columns > this->pending_columns()) {
+        throw std::invalid_argument("Glimmer DFlash2 drafter: snapshot out of range");
+    }
+    const std::int32_t live =
+        static_cast<std::int32_t>(std::min<std::uint32_t>(frontier, config_.sliding_window));
+    std::vector<std::uint8_t> out;
+    core_.ranks().each([&](int r) {
+        const std::vector<std::uint8_t> rings = core_.lane_ring_bytes(r, lane, live);
+        out.insert(out.end(), rings.begin(), rings.end());
+        if (pending_columns == 0) { return; }
+        CUDA_CHECK(cudaStreamSynchronize(core_.ranks().stream(r)));
+        const Tensor all         = pending(r);
+        const Tensor features    = lanes_ == 1 ? all.slice(1, 0, pending_columns)
+                                               : all.slice(2, lane, 1).slice(1, 0, pending_columns);
+        const std::size_t offset = out.size();
+        out.resize(offset + features.bytes());
+        CUDA_CHECK(cudaMemcpy(out.data() + offset, features.data, features.bytes(),
+                              cudaMemcpyDeviceToHost));
+    });
+    return out;
+}
+
 void DFlash2Drafter::propose(const DFlash2Round& round) {
     // Each row's block: the anchor and one mask column per proposal.
     const std::int32_t rows = round.rows, K = round.proposals, W = K + 1;

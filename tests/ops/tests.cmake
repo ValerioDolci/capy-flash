@@ -27,7 +27,6 @@ set(ninfer_op_tests
   target_logprobs
   position
   allreduce
-  allreduce_f32
   linear_split
   output_head_split
   proposal_head_split
@@ -85,10 +84,22 @@ foreach(op IN LISTS ninfer_op_tests)
     LIBRARIES ninfer_ops)
 endforeach()
 
+# Packed Q3/Q4 qualification: link-time wrappers around cudaMemcpyAsync and cudaStreamWaitEvent
+# hold the first packed transfer behind a host-callback gate and bypass only the selected rank's
+# abandonment waits in negative controls. Wrappers stay in this test executable only.
+ninfer_add_op_test(ninfer_allreduce_f32_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_allreduce_f32.cpp"
+  LIBRARIES ninfer_ops
+  WRAP cudaMemcpyAsync cudaStreamWaitEvent)
+
 ninfer_add_op_test(ninfer_peer_mailbox_startup_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_mailbox_startup.cpp"
   LIBRARIES ninfer_ops
   WRAP cudaMalloc cudaFree cudaHostAlloc cudaFreeHost cudaMemsetAsync cudaStreamSynchronize)
+ninfer_add_op_test(ninfer_peer_lanes_startup_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peer_lanes_startup.cpp"
+  LIBRARIES ninfer_ops
+  WRAP cudaStreamCreateWithFlags cudaStreamDestroy cudaEventCreateWithFlags cudaEventDestroy)
 
 # Host only; compares the NVFP4 route inventory with tests/ops/nvfp4_routes.txt.
 ninfer_add_op_test(ninfer_decode_policy_routes_test

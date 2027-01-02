@@ -92,13 +92,14 @@ Faster paths that change the arithmetic (lossy, or a different summation order).
 
 ## 4. Numerical paths of the TP2 exchanges
 
-Defaults are the adopted values. `int8` is an opt-in, less precise payload; the other values select equivalent
-transports.
+Defaults are the adopted values. `int8` is an opt-in, less precise payload; the other values select
+transports with the same arithmetic. For Qwen4 packed prefill, changing the eligible transport does
+not change the selected payload precision: the payload is resolved once per Program at planning time.
 
 | variable | values (default) | effect | class | results |
 |---|---|---|---|---|
-| `NINFER_TP_AR_PAYLOAD` | `fp16` (default), `int8` | Same as `--tp-ar-payload`. Payload of the TP2 prefill MoE exchange (column groups of 2,048 that overlap the expert GEMM; the FP16 payload carries v·2^-2, saturated to the FP16 range, rescaled exactly on receipt). Decode MoE exchanges are always FP32. `int8` (opt-in, lossy): 32-row blocks of int8 codes with binary16 scales, 2,720 instead of 5,120 bytes per 2,560-row column, also for the mixer output projection; columns whose rows are not a multiple of 32 use FP16. `int8` applies to Flash-Next only: the 27B has no MoE exchange and its mixer output projections are not Q8/MXFP8, so the value has no effect there. | opt-in | numerics |
-| `NINFER_TP_HOST_EXCHANGE` | auto (default), `1` | Eager (prefill) exchanges go through pinned host buffers asynchronously. Auto: on without P2P or with `--elastic`, off with P2P (direct peer copy, faster); `1` forces it on (a board whose P2P is faulty). | production | timing; prefill exchange precision |
+| `NINFER_TP_AR_PAYLOAD` | `fp16` (default), `int8`; unset = `fp16` | Same as `--tp-ar-payload` for Qwen4-35B-A3B and Qwen3.8-Flash-Next only. Payload of the TP2 prefill MoE exchange (column groups of 2,048 that overlap the expert GEMM; the FP16 payload carries v·2^-2, saturated to the FP16 range, rescaled exactly on receipt) and of the applicable mixer output projections (Q8/MXFP8), on both direct-P2P and pinned-host routes. Decode MoE exchanges are always FP32. `int8` (opt-in, lossy): 32-row blocks of int8 codes with binary16 scales, 2,720 instead of 5,120 bytes per 2,560-row column; columns whose rows are not a multiple of 32 use FP16. Explicit `--tp-ar-payload fp16\|int8` wins without consulting this variable; it is consulted only when the flag is absent and only by Qwen4 planning, resolved per Program at planning time. Unset means `fp16`; any other set string, including empty, fails configuration when read. Non-Qwen4 families (including dense Qwen3.8-27B) do not read it; explicit `fp16` is an accepted no-op there, while Mistral 5 (NemoChonk Nano) still rejects explicit `int8`. | opt-in | numerics |
+| `NINFER_TP_HOST_EXCHANGE` | auto (default), `1` | Eager (prefill) exchanges go through the pinned-host route asynchronously. Auto: pinned without peer access or with `--elastic`, direct with peer access (for eligible Qwen4 prefill the `DirectColumns` packed route); `1` forces the pinned route (a board whose P2P is faulty). On the eligible Qwen4 packed exchange, configured-disabled or unavailable peer access, `--elastic` and this forced route select the pinned `HostExchange`; changing between the pinned and direct packed transports does not change the selected precision. | production | timing/transport selection |
 | `NINFER_TP_PEER_OVERLAP` | auto (default), `force` | Transport of the 27B prefill overlap's split-phase all-reduces on P2P boards: `ops::PeerLanes` pull the peer's operand device-to-device on a side stream per rank, so the pull overlaps the remaining compute (attached with P2P when no HostExchange is). `force` attaches the lanes without P2P too, driver-staged and host-ordered (a bit test of the P2P path, no overlap). | diagnostic (test) | same bits |
 
 ## 5. Diagnostics: observation (dumps, logs, probes)
@@ -125,7 +126,7 @@ note above). Variables marked *eager* need `--no-cuda-graph`.
 | `NINFER_QWEN4_TFDUMP_TOPK` | n (0 = all) | Keep only the top-n logits per position. |
 | `NINFER_LEASE_DEBUG` | set | Log lines for the KV lease demotions run by admission pressure. |
 | `NINFER_VISION_DUMP` | directory | Each encoded image/video item: `itemN.patches.bf16` (the patches the tower received, BF16 [patches, patch features]: 1536 on the Qwen models, 1200 on Inkling 2), `itemN.merged.bf16` (its merged embeddings, BF16 [merged, H]) and `itemN.json` (grid, counts). Synchronizes the encoding device per item. Compare with an independent tower reference on the same patches. |
-| `NINFER_QWEN4_XDUMP` | directory | The two rank partials of each TP2 prefill exchange, before the sum. |
+| `NINFER_QWEN4_XDUMP` | directory (eager; requires `NINFER_QWEN4_TFDUMP` set) | The two rank partials of each TP2 prefill exchange, captured before the sum: mixer partials and MoE pre-sum FP32 rank partials on both direct-P2P and pinned-host packed routes, with the packed exchange left active (diagnostics do not bypass it). Format, rank naming, column stride selection and `index.tsv` schema are unchanged. Synchronizes and is untimed. |
 | `NINFER_QWEN4_XDUMP_STRIDE` | `16` (default), n | Column stride of the exchange taps. |
 | `NINFER_QWEN4_REPLAY_RECORD` | file | Records `req` / `win` lines (prompt, MTP rounds) for the deterministic fast bench. |
 | `NINFER_HOST_MOE_CALL_LOG` | file | Per-call, per-thread timestamps of the CPU expert executor (about 20 ns per stamp). |

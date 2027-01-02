@@ -10,8 +10,11 @@
 // the rounds accept drafts); the rounds' licensed tokens must be the same too. With both, B up to 4
 // sequences take their rounds and steps together, each at its own position. --kv k8v4 keeps the
 // K/V of the global layers in K8V4.
-// Usage: --artifact PATH [--tp 1|2] [--steps N] [--lanes B] [--auto K] [--kv bf16|k8v4]; without
-// an artifact it skips (77).
+// Usage: --artifact PATH [--tp 1|2] [--steps N] [--lanes B] [--auto K] [--kv bf16|k8v4]
+//        [--require-p2p|--no-tp-p2p]; without an artifact it skips (77). --require-p2p applies the
+// production peer-access entry point before loading and skips (77) when the pair cannot establish
+// direct access; --no-tp-p2p exercises the configured-off route. At tp 2 both arms assert the
+// selected eager/prefill transport and that captured decode uses the mailbox.
 
 #include "artifact/reader.h"
 #include "core/device.h"
@@ -20,6 +23,7 @@
 #include "models/glimmer/program/execution.h"
 #include "models/glimmer/program/program_impl.h"
 #include "models/glimmer/program/speculative/shape.h"
+#include "models/require_peer_access.h"
 #include "ninfer/ops/allreduce.h"
 
 #include <cuda_runtime.h>
@@ -58,7 +62,7 @@ std::optional<std::size_t> first_difference(const std::vector<std::uint8_t>& a,
 }
 
 int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uint32_t lanes,
-        std::uint32_t K, KvCacheStorage kv) {
+        std::uint32_t K, KvCacheStorage kv, bool require_p2p, bool no_tp_p2p) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < tp) {
         std::cout << "SKIP: needs " << tp << " CUDA devices\n";
@@ -76,7 +80,16 @@ int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uin
     std::vector<int> ids;
     for (int device = 0; device < tp; ++device) { ids.push_back(device); }
     ExecutionContext execution(ids);
-    if (tp == 2) { execution.peer_access = ops::enable_peer_access(execution); }
+    if (tp == 2) {
+        if (require_p2p) {
+            const int skip = test::require_direct_peer_access(execution);
+            if (skip != 0) { return skip; }
+        } else if (no_tp_p2p) {
+            execution.peer_access = false;
+        } else {
+            execution.peer_access = ops::enable_peer_access(execution);
+        }
+    }
     auto model = gl::materialize_model(std::move(plan), execution);
     const gl::execution::Parameters parameters(*model, 0);
     std::unique_ptr<const gl::execution::Parameters> peer;
@@ -105,6 +118,26 @@ int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uin
         gl::detail::make_program_execution(parameters, peer.get(), graph_layout, execution);
     auto eager =
         gl::detail::make_program_execution(parameters, peer.get(), eager_layout, execution);
+    if (tp == 2) {
+        const std::string expected_eager =
+            execution.peer_access ? "direct peer copies" : "pinned host exchange";
+        const std::string expected_prefill =
+            execution.peer_access ? "direct peer lanes + slices" : "pinned host lanes + slices";
+        const gl::TpTransportStatus graph_status = graph->tp_transport();
+        const gl::TpTransportStatus eager_status = eager->tp_transport();
+        if (graph_status.transport != "mailbox" || graph_status.eager_transport != expected_eager ||
+            graph_status.prefill_overlap != expected_prefill ||
+            eager_status.transport != expected_eager ||
+            eager_status.prefill_overlap != expected_prefill) {
+            std::cerr << "FAIL: transport status does not match peer_access="
+                      << execution.peer_access << ": graph transport='" << graph_status.transport
+                      << "' eager='" << graph_status.eager_transport << "' prefill='"
+                      << graph_status.prefill_overlap << "', eager transport='"
+                      << eager_status.transport << "' prefill='" << eager_status.prefill_overlap
+                      << "'\n";
+            return 1;
+        }
+    }
 
     // Sampled, so both paths bring the capped FP32 logits to the Host (greedy with --auto).
     ResolvedSamplingParameters sampling;
@@ -220,7 +253,8 @@ int main(int argc, char** argv) {
         std::filesystem::path path;
         int tp              = 2;
         std::uint32_t steps = 24, lanes = 1, K = 0;
-        auto kv = KvCacheStorage::BFloat16;
+        auto kv          = KvCacheStorage::BFloat16;
+        bool require_p2p = false, no_tp_p2p = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg(argv[i]);
             if (arg == "--artifact" && i + 1 < argc) {
@@ -237,9 +271,13 @@ int main(int argc, char** argv) {
                 if (std::string_view(argv[++i]) == "k8v4") {
                     kv = KvCacheStorage::Fp8KeyNvfp4Value;
                 }
+            } else if (arg == "--require-p2p") {
+                require_p2p = true;
+            } else if (arg == "--no-tp-p2p") {
+                no_tp_p2p = true;
             } else {
                 std::cerr << "usage: --artifact PATH [--tp 1|2] [--steps N] [--lanes B] [--auto "
-                             "K] [--kv bf16|k8v4]\n";
+                             "K] [--kv bf16|k8v4] [--require-p2p|--no-tp-p2p]\n";
                 return 2;
             }
         }
@@ -247,11 +285,17 @@ int main(int argc, char** argv) {
             std::cout << "SKIP: supply --artifact (a Glimmer artifact)\n";
             return 77;
         }
+        if (require_p2p && no_tp_p2p) {
+            throw std::invalid_argument("--require-p2p and --no-tp-p2p are exclusive");
+        }
+        if ((require_p2p || no_tp_p2p) && tp != 2) {
+            throw std::invalid_argument("--require-p2p and --no-tp-p2p require --tp 2");
+        }
         if (lanes == 0 || lanes > 8) { throw std::invalid_argument("--lanes takes 1..8"); }
         if (K > 15 || (K > 0 && lanes > gl::speculative::kMaxRows)) {
             throw std::invalid_argument("--auto takes 1..15, at up to 4 lanes");
         }
-        const int failures = run(path, tp, steps, lanes, K, kv);
+        const int failures = run(path, tp, steps, lanes, K, kv, require_p2p, no_tp_p2p);
         if (failures == 77) { return 77; }
         std::cout << (failures ? "FAIL" : "OK") << " glimmer decode graph against eager, tp " << tp
                   << ", lanes " << lanes << '\n';

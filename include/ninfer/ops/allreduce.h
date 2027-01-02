@@ -178,13 +178,22 @@ public:
 
     [[nodiscard]] bool staged_only() const noexcept { return staged_scopes_ != 0; }
 
-    // Selects `exchange` (null: none) as the transport of this pair's EAGER (uncaptured) staged
-    // collectives: allreduce_sum() and allreduce_sum_f32() outside a capture move the peer's
-    // operand through its pinned host buffers instead of the driver-staged cross-device copy.
-    // Captured calls ignore it. It must serve the ExecutionContext these events were created for.
+    // Selects `exchange` (null: none) as this pair's packed prefill column exchange. On the
+    // pinned route it also serves the EAGER (uncaptured) staged collectives: allreduce_sum() and
+    // allreduce_sum_f32() outside a capture move the peer's operand through its pinned host
+    // buffers instead of the driver-staged cross-device copy. DirectColumns leaves
+    // host_exchange() null and is visible only through prefill_exchange(). Captured calls ignore
+    // it. It must serve the ExecutionContext these events were created for.
     void attach_host_exchange(HostExchange* exchange) noexcept { host_exchange_ = exchange; }
 
-    [[nodiscard]] HostExchange* host_exchange() const noexcept { return host_exchange_; }
+    // The attached exchange for ordinary eager collectives: pinned route only, null for none or
+    // DirectColumns.
+    [[nodiscard]] HostExchange* host_exchange() const noexcept;
+
+    // The attached packed-prefill exchange, on either route (null: none). Packed prefill sites
+    // select through this accessor so a DirectColumns exchange stays invisible to eager/captured
+    // callers.
+    [[nodiscard]] HostExchange* prefill_exchange() const noexcept { return host_exchange_; }
 
     // Selects `lanes` (null: none) as the transport of this pair's EAGER split-phase sums
     // (allreduce_sum_begin / allreduce_sum_finish), ahead of an attached HostExchange's lanes.
@@ -230,6 +239,18 @@ private:
  */
 class HostExchange {
 public:
+    enum class Payload : int { FP16, INT8 };
+
+    // Pinned moves packed groups through page-locked host buffers. DirectColumns moves them
+    // device-to-device into the peer's receive half of the FP32 staging and needs no pinned
+    // payload buffers; it is available only with effective peer access.
+    enum class Route { Pinned, DirectColumns };
+
+    [[nodiscard]] bool direct_columns() const noexcept { return direct_columns_; }
+
+    // The exchange's configured payload (begin_sum_f32 takes the payload of each call).
+    [[nodiscard]] Payload payload() const noexcept { return payload_; }
+
     // Independent split-phase lanes (sum_begin / sum_finish).
     static constexpr int kSumLanes = 8;
 
@@ -246,8 +267,12 @@ public:
     // peer access the host-to-device leg of the one-call exchanges and of the lanes is read by a
     // kernel, as begin_sum_f32's is, instead of queueing on the device's copy engine behind the
     // uploads (NINFER_TP_XIN_KERNEL=0 keeps the copies). The bytes moved are the same.
+    // `route` selects Pinned or DirectColumns; Route::DirectColumns requires `ec.peer_access`
+    // and a zero `capacity` (it allocates no pinned payload buffers, lane resources or events).
+    // `payload` records the packed exchange's payload (payload()); begin_sum_f32 takes its own.
     HostExchange(const ExecutionContext& ec, const Capacity& capacity,
-                 std::size_t chunk_bytes = kChunkBytes, bool read_by_kernel = false);
+                 std::size_t chunk_bytes = kChunkBytes, bool read_by_kernel = false,
+                 Route route = Route::Pinned, Payload payload = Payload::FP16);
     ~HostExchange();
     HostExchange(const HostExchange&)            = delete;
     HostExchange& operator=(const HostExchange&) = delete;
@@ -292,17 +317,22 @@ public:
     // the FP16 range (NaN stays NaN), and the receiver multiplies by 2^2 (both scalings exact), so
     // partials up to 4 x 65504 keep their range.
     //
-    // Transport: rank r's group goes device-to-host on rank r's side stream (narrowed first on
-    // rank r's stream into the first half of staging[r]) in chunks, each chunk host-to-device on a
-    // receive stream of the peer into the second half of staging[1-r]. finish waits on rank r's
-    // stream for both receive streams (its inbound data, and the peer's reads of rank r's host
-    // buffer, which follow rank r's own device-to-host copies) and combines. The receive stream of
-    // rank r starts each call behind rank r's stream at begin (the previous call's combine has read
-    // staging[r]).
+    // Transport: both routes narrow rank r's group into the first half of staging[r] on rank r's
+    // stream. DirectColumns then moves the packed group directly device-to-device into the second
+    // half of staging[1-r] after both buffers are free (the same arrival events gate combines).
+    // Pinned: rank r's group goes device-to-host on rank r's side stream in chunks, each chunk
+    // host-to-device on a receive stream of the peer into the second half of staging[1-r]. finish
+    // waits on rank r's stream for both receive streams (its inbound data, and the peer's reads of
+    // rank r's staging or host buffer) and combines. The receive stream of rank r starts each call
+    // behind rank r's stream at begin (the previous call's combine has read staging[r]).
     // Eager only: begin returns false, enqueuing nothing, when either rank's stream is capturing.
-    // `staging[r]`: FP32 of the partial's shape, disjoint from it. Not thread-safe; one call at a
-    // time; the pinned buffers are shared with pull() (calls on the two paths are stream-ordered
-    // through each rank's stream).
+    // Prerequisite for both routes: `staging[r]` is a contiguous FP32 tensor of the partial's
+    // shape, disjoint from `partial[r]` and the output; on DirectColumns both ranks' staging is
+    // also peer-addressable (the Program owns the contiguous device-arena staging and its
+    // construction verifies that ownership, not a per-group CUDA pointer query). Not thread-safe;
+    // one call at a time; on the pinned route the pinned buffers are shared with pull() (calls on
+    // the two paths are stream-ordered through each rank's stream). DirectColumns has no pinned
+    // buffers and serves only the packed column operations.
     //
     // INT8 (NINFER_TP_AR_PAYLOAD=int8, opt-in): per column `rows` int8 codes and rows / 32 FP16
     // scales, rows * 17 / 16 bytes (2720 instead of 5120 for 2560 rows). Per 32-row block s =
@@ -310,7 +340,6 @@ public:
     // value q * s: values beyond 127 * 65504 saturate, an all-zero block is 0, a block holding NaN
     // or Inf becomes NaN in all 32 rows. Lossy (on real Qwen3.8 Flash partials ~3.4-3.8x the BF16
     // payload's error); rows not a multiple of 32 use FP16.
-    enum class Payload : int { FP16, INT8 };
     [[nodiscard]] bool begin_sum_f32(const std::array<Tensor, 2>& partial,
                                      const std::array<Tensor, 2>& staging,
                                      const std::array<Tensor, 2>* bf16_out, Payload payload,
@@ -327,9 +356,9 @@ public:
     void finish_sum_f32();
     // Closes the open call without combining, for a caller that failed between begin_sum_f32 and
     // finish_sum_f32: each rank's stream waits for the copies already enqueued, after which
-    // partial, staging and the pinned buffers may be reused and the next begin_sum_f32 opens.
-    // partial[r] and bf16_out[r] are left unspecified. Does nothing without an open call; CUDA
-    // errors are ignored (the caller is already propagating a failure).
+    // partial, staging and any pinned buffers may be reused and the next begin_sum_f32 opens.
+    // Works on both routes. partial[r] and bf16_out[r] are left unspecified. Does nothing without
+    // an open call; CUDA errors are ignored (the caller is already propagating a failure).
     void abandon_sum_f32() noexcept;
 
     // Columns of rank r reported in the open call (0 when none is open).
@@ -387,6 +416,8 @@ private:
     static void grow(std::vector<cudaEvent_t>& events, std::size_t count, int device);
 
     std::array<int, 2> devices_{-1, -1};
+    bool direct_columns_     = false;
+    Payload payload_         = Payload::FP16;
     std::size_t chunk_bytes_ = 0;
     std::size_t capacity_    = 0;
     std::array<std::byte*, 2> host_{nullptr, nullptr};
@@ -491,6 +522,10 @@ public:
     }
 
 private:
+    // Destroys the streams and events already created. The constructor calls it without draining
+    // when startup fails partway (no work was enqueued); the destructor also drains both devices.
+    void release(bool drain) noexcept;
+
     struct Lane {
         bool active = false;
         std::array<Tensor, 2> buffer, staging;

@@ -19,9 +19,9 @@ upstream startup example selects a long-context FP8/MTP3 configuration.
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `600000` (10 minutes) |
 | `--decode-share F` | while a request's prompt runs, the requests already decoding get `F` times the time of each prompt unit (at least one decode round per unit). `0` keeps one round per unit: with Flash-Next a prompt unit of 16k tokens takes several seconds, during which the others produce almost nothing; `1` gives both equal time. Measured (Flash-Next, 2 GPUs, one request decoding while a 48k prompt arrives): the decoding request gets 1.7 / 41.8 / 71.0 tokens/s during that prompt with `0` / `0.5` / `1`, and the prompt's first token comes after 10.2 / 14.7 / 19.5 s. A prompt unit is not split: with 16k-token units the decoding requests still wait about 3.3 s per unit | `0` |
 | `--prefill-chunk N\|auto` | text-prefill chunk, a multiple of 128; `auto`: the widest of 8192, 4096, 2048 and 1024 whose plan fits the KV capacity asked for (a wider chunk prefills faster and takes more VRAM: with `--kv-capacity auto` it leaves fewer KV tokens), 1024 with routed experts offloaded to the host (Flash-Next, whose long prompts already run in wider chunks on lent expert slots) and on Inkling 2 Mini; the startup line `capacity` ends with the chunk, `(auto)` when chosen | `1024` (`auto` in `--profile 35b-a3b`) |
-| `--q8-a8 32\|128` | opt-in, changes the numbers: Flash-Next's dense Q8 projections of a prompt chunk (64 tokens and more) run on int8 tensor cores, activations quantized per token in groups of 32 or 128 values; prefill +7-8 % on 2x RTX 5070 Ti, perplexity +0.21 % (NVFP4), +0.004 % (64 GB edition) ([README](../../README.md#optional-speed-switches-off-by-default)). `NINFER_Q8_A8` also sets it (the flag wins) | off |
-| `--attn-pv-f16acc` | opt-in, changes the numbers: the INT8-KV prefill attention sums P x V of each 64-key tile in FP16 before adding it to the FP32 accumulator (the 27B on long prompts: prefill +6 % at 16k, +25 % at 128k; perplexity +1.1 % at 64k) ([README](../../README.md#optional-speed-switches-off-by-default)). `NINFER_ATTN_PV_F16ACC=1` also sets it | off |
-| `--tp-ar-payload fp16\|int8` | `int8` is opt-in and changes the numbers: at tp 2 Flash-Next's prefill exchange between the GPUs (MoE and mixer output) carries int8 codes with an FP16 scale per 32 rows; prefill +7-8 %, perplexity −0.22 % (NVFP4); no effect on the 27B ([README](../../README.md#optional-speed-switches-off-by-default)). `NINFER_TP_AR_PAYLOAD=int8` also sets it | `fp16` |
+| `--q8-a8 32\|128` | opt-in, changes the numbers: Flash-Next's dense Q8 projections of a prompt chunk (64 tokens and more) run on int8 tensor cores, activations quantized per token in groups of 32 or 128 values; prefill +7-8 % on 2x RTX 5070 Ti, perplexity +0.21 % (NVFP4), +0.004 % (64 GB edition) ([README](../../README.md#optional-speed-switches)). `NINFER_Q8_A8` also sets it (the flag wins) | off |
+| `--attn-pv-f16acc` | opt-in, changes the numbers: the INT8-KV prefill attention sums P x V of each 64-key tile in FP16 before adding it to the FP32 accumulator (the 27B on long prompts: prefill +6 % at 16k, +25 % at 128k; perplexity +1.1 % at 64k) ([README](../../README.md#optional-speed-switches)). `NINFER_ATTN_PV_F16ACC=1` also sets it | off |
+| `--tp-ar-payload fp16\|int8` | TP2 prefill MoE and mixer output payload for Qwen4-35B-A3B and Qwen3.8-Flash-Next, on both direct-P2P and pinned-host routes (no effect on the other families). `fp16` is the default; `int8` is opt-in and reduces precision: int8 codes with an FP16 scale per 32 rows, with FP16 fallback when the row count is not a multiple of 32. Explicit `--tp-ar-payload fp16\|int8` overrides `NINFER_TP_AR_PAYLOAD`; the variable is consulted only when the flag is absent and only by Qwen4 planning, resolved per Program at planning time (unset means `fp16`; any other set string, including empty, fails configuration when read). Non-Qwen4 families do not read it; explicit `fp16` is an accepted no-op there, while Mistral 5 (NemoChonk Nano) still rejects explicit `int8`. Decode MoE stays FP32. The historical Flash-Next measurements are in [README](../../README.md#optional-speed-switches); no current-route, Qwen4 or INT8 performance or quality claim is made here | `fp16` |
 | `--kv-lease-window N` | output tokens of Device KV a request reserves beyond its prompt (or the prefill chunk, if larger), extended as the answer grows; `0` reserves the whole `max_tokens` at admission | `4096` |
 | `--metrics` | expose [Prometheus metrics](endpoints.md#prometheus-metrics) at `GET /metrics` | off |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
@@ -246,8 +246,11 @@ such as a system prompt another conversation left, made the long conversation pr
   server leaves no partial file (temporaries are deleted at the next start). Every 4 MiB block carries a
   checksum and every KV block its tokens; a broken file is deleted and the request prefills normally.
 - Each file carries a validity key: artifact and executable (path, size, modification time), tensor
-  parallel width, KV dtype, speculative mode and the KV/state layouts; files with another key are
-  ignored. A new build or artifact starts with an empty disk tier.
+  parallel width, KV dtype, speculative mode and the KV/state layouts. Qwen4 at TP2 also keys
+  checkpoints on the resolved prefill payload: switching between FP16 and INT8 makes checkpoints
+  written with the other payload ineligible, while changing between pinned-host and direct P2P
+  alone keeps them eligible. Files with another key are ignored. A new build or artifact starts
+  with an empty disk tier.
 - Text and image prompts (an image's placeholder tokens are named on disk by the
   item's content digest, grid and offset, so another picture never resumes a saved one; a checkpoint
   never splits an item); without speculation or with MTP (DFlash2 turns the disk tier
@@ -335,8 +338,29 @@ is accepted and ignored at `--tp 1`. It maps to `EngineOptions::allow_peer_acces
 final `--tp 2`. The decision is made at Engine startup and fixed for its lifetime: restart the
 process to change it. With the flag the Engine skips enabling peer access, which keeps direct P2P
 off in a fresh process; CUDA peer mappings are context-wide, so the flag does not revoke mappings
-already enabled in that process. On Qwen4-35B-A3B, disabling P2P can change the prefill exchange
-payload from FP32 to FP16, so outputs can differ; decode exchanges remain FP32.
+already enabled in that process. For the eligible Qwen4 TP2 prefill exchange, configured-disabled
+or unavailable peer access, `--elastic` and a forced host route (`NINFER_TP_HOST_EXCHANGE=1`)
+select the pinned-host `HostExchange`; with effective peer access, non-elastic KV and no forced
+host route, the `DirectColumns` route moves packed column groups device-to-device into the peer's
+staging without pinned payload buffers. Changing between those two packed transports does not
+change the selected prefill precision: `--tp-ar-payload` (or the consulted
+`NINFER_TP_AR_PAYLOAD`) selects the payload once per Qwen4 Program at planning time and reports
+the resolved preference at startup as ` | prefill payload: fp16` or ` | prefill payload: int8` on
+the eager all-reduces line. That suffix is a Program preference, not a per-call codec report (an
+INT8 preference falls back to FP16 per call when the row count is not a multiple of 32). Decode
+exchanges remain FP32.
+For Muse Glimmer 1.5 at `--tp 2`, the same effective peer-access fact selects the sliced-prefill
+transport: with effective peer access it attaches direct `PeerLanes` and reports
+`eager all-reduces: direct peer copies | prefill overlap: direct peer lanes + slices`; with
+`--no-tp-p2p` or a driver that denies peer access it attaches the pinned-host `HostExchange` and
+reports `eager all-reduces: pinned host exchange | prefill overlap: pinned host lanes + slices`.
+On two P2P-capable RTX 5060 Ti cards, the paired text workloads matched within 0.10% prefill
+throughput and the chunk/concurrency sweep within 0.28%. Sliced vision parity remains unverified.
+
+Inkling 2 Mini at `--tp 2` uses a two-half overlap schedule for prefill calls of at least 768
+columns. It reports `prefill overlap: direct peer lanes + halves` with effective peer access, or
+`prefill overlap: pinned host lanes + halves` when peer access is disabled or unavailable.
+Captured decode and speculative verification use the mailbox with either setting.
 
 At `--tp 2` the Host tiers hold both ranks' halves of a checkpoint: each pinned Host record keeps
 rank 0's half followed by rank 1's, and each GPU copies its own half on its own transfer stream, so

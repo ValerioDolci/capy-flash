@@ -454,6 +454,43 @@ void DFlash2Core::copy_image(std::int32_t lane, std::uint32_t image, bool save) 
     });
 }
 
+std::vector<std::uint8_t> DFlash2Core::lane_ring_bytes(int r, std::int32_t lane,
+                                                       std::int32_t live_slots) const {
+    if (r < 0 || r >= ranks_.width() || lane < 0 || lane >= extents_.lanes || live_slots < 0) {
+        throw std::out_of_range("DFlash2 drafter: no such ring or lane");
+    }
+    const State& own = state_[at(r)];
+    CUDA_CHECK(cudaStreamSynchronize(ranks_.stream(r)));
+    std::vector<std::uint8_t> out;
+    const auto append = [&](const Tensor& t) {
+        std::vector<std::uint8_t> host(t.bytes());
+        CUDA_CHECK(cudaMemcpy(host.data(), t.data, host.size(), cudaMemcpyDeviceToHost));
+        const std::int32_t live = std::min(live_slots, t.ne[2]);
+        if (live == t.ne[2] && t.ne[3] == 1) {
+            out.insert(out.end(), host.begin(), host.end());
+            return;
+        }
+        if (live == 0) { return; }
+        const auto* bytes      = static_cast<const std::uint8_t*>(host.data());
+        const std::size_t elem = dtype_size(t.dtype);
+        for (std::int32_t d = 0; d < t.ne[0]; ++d) {
+            for (std::int32_t h = 0; h < t.ne[1]; ++h) {
+                for (std::int32_t w = 0; w < live; ++w) {
+                    const std::size_t offset = std::size_t(d) * t.nb[0] + std::size_t(h) * t.nb[1] +
+                                               std::size_t(w) * t.nb[2] +
+                                               std::size_t(lane) * t.nb[3];
+                    out.insert(out.end(), bytes + offset, bytes + offset + elem);
+                }
+            }
+        }
+    };
+    for (const ops::DraftKVCacheView& cache : own.caches) {
+        append(cache.k);
+        append(cache.v);
+    }
+    return out;
+}
+
 PerRank<Tensor> DFlash2Core::candidates(int r, std::int32_t columns) const {
     if (r < 0 || r >= ranks_.width() || columns < 1 || columns > extents_.proposals()) {
         throw std::invalid_argument("DFlash2 drafter: no such candidates");

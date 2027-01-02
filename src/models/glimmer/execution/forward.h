@@ -27,8 +27,9 @@
 // projection (row-parallel, one BF16 all-reduce each). The logits are gathered on rank 0.
 // A prompt chunk that prefill_slices cuts overlaps these exchanges with compute
 // (forward/overlap.h): its slices run as consecutive chunks issued block by block, each block's
-// all-reduce moving on its slice's HostExchange lane while the other slices compute and its combine
-// folded into the slice's next residual step, with the bits of the chunk as one call.
+// all-reduce moving on its slice's split-exchange lane (HostExchange without peer access,
+// PeerLanes with it) while the other slices compute and its combine folded into the slice's next
+// residual step, with the bits of the chunk as one call.
 //
 // With a LoRA adapter (docs/maintainer/glimmer-lora.md) each Linear's output takes B (A x) before
 // its first reader, and a row-parallel projection's partial before the all-reduce. Without one the

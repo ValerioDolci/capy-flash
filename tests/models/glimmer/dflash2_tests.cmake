@@ -19,11 +19,18 @@ ninfer_add_test(ninfer_glimmer_dflash2_shard_test
 # columns the bits of decode steps, the one-device NVFP4 shapes do not. The sampled test draws at
 # temperature 1 with the drafts drawn by the text's noise or by argmax. The drafter reads the output
 # head through its screen, and all of it in the eager test and in the decode graph tests below.
-# Without the artifacts they skip (77).
+# The p2p and host cases apply the direct and configured-off peer policies before loading and
+# assert the selected prefill transport and captured mailbox. Without the artifacts they skip (77).
 ninfer_add_test(ninfer_glimmer_spec_round_tp2_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_spec_round.cpp"
   LIBRARIES ninfer_engine ninfer_model_runtime
   ARGS ${glimmer_synth_args} --tp 2 --max-new 48 --draft-tokens 1,3,7,15)
+add_test(NAME ninfer_glimmer_spec_round_tp2_p2p_test
+  COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_synth_args} --tp 2 --max-new 48
+  --draft-tokens 1,3,7,15 --require-p2p)
+add_test(NAME ninfer_glimmer_spec_round_tp2_host_test
+  COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_synth_args} --tp 2 --max-new 48
+  --draft-tokens 1,3,7,15 --no-tp-p2p)
 add_test(NAME ninfer_glimmer_spec_round_eager_tp2_test
   COMMAND ninfer_glimmer_spec_round_tp2_test ${glimmer_synth_args} --tp 2 --max-new 48
   --draft-tokens 3 --eager --whole-head)
@@ -62,6 +69,8 @@ add_test(NAME ninfer_glimmer_spec_round_lora_tp2_test
 set_tests_properties(
   ninfer_glimmer_spec_round_lora_tp2_test
   ninfer_glimmer_spec_round_tp2_test
+  ninfer_glimmer_spec_round_tp2_p2p_test
+  ninfer_glimmer_spec_round_tp2_host_test
   ninfer_glimmer_spec_round_eager_tp2_test
   ninfer_glimmer_spec_round_tp2_real_test
   ninfer_glimmer_spec_round_rows_tp2_real_test

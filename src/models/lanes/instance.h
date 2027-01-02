@@ -171,6 +171,7 @@ construct_model(const EngineOptions& options, ExecutionContext& execution) {
     summary.context_cost       = std::move(context_cost.summary);
     summary.tp_transport       = instance->program->tp_transport().transport;
     summary.tp_eager_transport = instance->program->tp_transport().eager_transport;
+    summary.tp_prefill_overlap = instance->program->tp_transport().prefill_overlap;
     Startup::describe(*instance, summary);
     if constexpr (kAdapts) {
         if (adapter) { Startup::describe_adapter(*adapter, options, summary); }

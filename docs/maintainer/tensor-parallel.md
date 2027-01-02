@@ -51,9 +51,21 @@ unified virtual addresses: a direct PCIe copy with peer access, staged by the dr
 memory without it, as on the GeForce boards the mode was verified on. `cudaMemcpyPeerAsync` is not
 used because stream capture rejects it (`pull_peer` in
 [`allreduce.cu`](../../src/ops/common/allreduce.cu)). Peer access does not change the captured
-transport: the pinned-host mailbox (§4) is used with and without it. On Qwen4-35B-A3B, disabling
-P2P can change the prefill exchange payload from FP32 to FP16, so outputs can differ; decode
-exchanges remain FP32.
+transport: the pinned-host mailbox (§4) is used with and without it. `HostExchange` has two routes:
+`Route::Pinned` moves ordinary eligible eager exchanges and Qwen4 packed prefill through pinned host
+buffers with `cudaMemcpyDeviceToHost`/`cudaMemcpyHostToDevice`; `Route::DirectColumns` serves Qwen4
+packed prefill on effective peer access with non-elastic device-arena staging, moving packed column
+groups device-to-device into the peer's receive half and allocating no pinned payload buffers or
+lane resources (it requires `ExecutionContext::peer_access`, and `PeerEvents::host_exchange()`
+returns null for it so ordinary eager callers never see it; the packed prefill sites select through
+`PeerEvents::prefill_exchange()`). The Qwen4 prefill payload (`--tp-ar-payload fp16|int8`, or
+`NINFER_TP_AR_PAYLOAD` when the flag is absent) is resolved once per Program at planning time and
+applies to both Qwen4-35B-A3B and Qwen3.8-Flash-Next on both packed routes; FP16 is the default,
+INT8 is opt-in, and changing the transport does not change the payload precision
+([Two GPUs](../serving/options.md#two-gpus),
+[TP2 exchange variables](../capy-flash/diagnostics.md#4-numerical-paths-of-the-tp2-exchanges)).
+Startup reports the resolved Program preference as ` | prefill payload: fp16` or
+` | prefill payload: int8` on the eager all-reduces line. Decode exchanges remain FP32.
 
 What the mode rejects, and where the first check sits:
 
@@ -312,13 +324,18 @@ VMM memory a UVA pull cannot read), whose page-locked buffers are all taken ther
 prompt chunk, round and logits of the plan (`execution::host_exchange_capacity`; each lane for the
 widest half or slice of `prefill_lane_columns`): serving allocates none, an exchange wider than them
 is a logic error, and a budget too small for them (WSL2 caps page-locked memory) stops the startup
-with the sizes; `ops::PeerLanes` with P2P: at `sum_begin` both ranks record
+with the sizes; on Qwen4 with effective peer access and no pinned route, a `DirectColumns`
+`HostExchange` serves only the packed prefill exchange with no pinned payload buffers; `ops::PeerLanes` with P2P: at `sum_begin` both ranks record
 their operand complete, a side stream per rank waits on both and pulls the peer's operand
 device-to-device, and `sum_finish` orders the main stream after both pulls and combines with the
 one-call `residual_add`, so the pull overlaps the peer's remaining GEMM with the bits of one call.
 One rule per prefill chunk: a text chunk of at least 768 tokens without a batched-feature tap runs
 the half-chunk overlap (lanes 0 and 1); a shorter, multimodal or batched-tap chunk runs the column
 slices (one lane per slice, up to eight); a chunk under 256 tokens runs one call per all-reduce.
+Muse Glimmer 1.5 uses the pinned-host `HostExchange` for sliced prefill without effective peer
+access and direct `PeerLanes` with it, reporting `prefill overlap: pinned host lanes + slices` or
+`direct peer lanes + slices`. Inkling 2 Mini makes the same transport choice for its own two-half
+schedule (§14).
 The rule and both schedules belong to the plain residual (`TextForward::run_plain`, `prefill_overlap`, `prefill_slices`); the
 hyper-connection residual of Qwen4Exp has its own: the MoE exchange by column groups of the routed
 experts, the mixer output projected and exchanged by slices of 2048 columns (`output_projection`,
@@ -737,7 +754,7 @@ in [`tests/ops/tests.cmake`](../../tests/ops/tests.cmake), `tests/artifact/tests
 | `ninfer_qwen3_5_engine_dflash2_tp2_real_test` (+ `_eager_real`: CUDA Graphs off) | DFlash2 K=4 `--lm-head-draft` (split drafter): token ids identical to plain tp 2 on three prompts, ≥ 30% acceptance, two-lane rounds, prefix reuse |
 | `ninfer_proposal_topk_split_test`, `ninfer_dflash2_head_blocks_test` | the split top sixteen against `linear_topk` over the whole head (ids and score bits, eager and through the mailbox, planted ties); the drafter's head-block Ops (16/4 attention, H4 context K/V, the Q8 QKV shard, 16/4 norm-RoPE) against the complete profiles' heads bit for bit, the convolution finish and `n5120_k2048` against FP64 |
 | `ninfer_qwen3_5_engine_vision_tp2_real_test` (+ `_mtp_real`, `_dflash2_real`) | `vision_device` outside `devices` rejected, text identical with and without Vision, colors of synthetic images with the tower on device 0, same token ids with it on device 1, second turn resumed |
-| `ninfer_qwen4_tp2_moe_abandon_test` | Qwen4Exp on `NINFER_TEST_QWEN4_ARTIFACT`, CausalScoring over the HostExchange: a prompt chunk that throws inside its open MoE exchange (injected by wrapping `ops::moe_accumulate_shared`) abandons the call, and the next scoring reproduces the scores before the failure bit for bit |
+| `ninfer_qwen4_tp2_moe_abandon_test` (+ `_payload_isolation`, `_direct_fp16`, `_direct_int8`, `_sliced_mixer_*`, `_xdump_witness_*`) | Qwen4Exp on `NINFER_TEST_QWEN4_ARTIFACT`, CausalScoring over the HostExchange: a prompt chunk that throws inside its open MoE exchange (injected by wrapping `ops::moe_accumulate_shared`) abandons the call, and the next scoring reproduces the scores before the failure bit for bit; per-Program payload precedence/isolation, direct-route and sliced-mixer witnesses, and XDUMP pre-sum partials on both packed routes (direct cases skip 77 without effective peer access) |
 | `ninfer_serve_engine_failure_real_test` | a thrown decode-round failure (injected by wrapping `cudaStreamSynchronize`) stops the server with `engine_failed()` set, so it exits 2 |
 | `ninfer_serve_tp_transport_recovery_real_test` | MTP K=3: a mailbox hang (injected by wrapping `PeerMailbox::hang_reported()`) mid-stream in a streamed answer's decode, and again at the first check of a later request, fails each request with `service_unavailable` (503), the server keeps serving, and after each step-down (copies everywhere at the end) the greedy answer, reasoning included, is the one the mailbox gave; on `NINFER_TEST_ARTIFACT` and on `NINFER_TEST_QWEN4_ARTIFACT` (Qwen4Exp, routed-expert residency frozen with `NINFER_QWEN4_VALIDATION=1 NINFER_QWEN4_EXPERT_FREEZE=all`), each when set |
 
@@ -755,8 +772,12 @@ short DFlash2 run. It is the gate of every change to the tp2 layer
 
 ## 11. Known limits and not-done items
 
-- **Two ranks, one verified pair.** Verified only on two RTX 5070 Ti 16 GB without P2P, Linux,
-  CUDA 13.1. P2P-capable pairs and other boards are untested by the maintainers.
+- **Two ranks, verified GPU pairs.** Verified on two RTX 5070 Ti 16 GB without P2P, Linux, CUDA
+  13.1; the Muse Glimmer 1.5 and Inkling 2 Mini P2P transport checks additionally used a P2P-capable
+  2× RTX 5060 Ti 16 GB pair. Other P2P-capable pairs and other boards are untested by the maintainers.
+- **P2P sliced-prefill transports.** For Muse Glimmer 1.5, the controlled text comparison met the
+  throughput target on both primary workloads and across the chunk/concurrency sweep. Sliced vision
+  parity has not been measured for Glimmer on the P2P-capable pair.
 - **Memory report.** `ProgramImpl::memory_summary` describes rank 0's device (weights, persistent,
   workspace), and `available_after_startup_bytes` is the bottleneck rank's free memory; rank 1 shows
   only in `LoadSummary::devices` and the per-rank graph observation.
@@ -862,32 +883,51 @@ recipe and the hyper-connection/a|b parents of both): `[6656,2560]`, `[8192,2560
 ```text
 x, inj  = HC_attn(R)                        local on each rank (R, weights replicated)
 y_r     = mixer shard (12/1 QSA with replicated indexer, or 8/24 GDN); o_r = out_proj_r(y_r)
-y       = allreduce_sum(o_0, o_1)            BF16, [2560, T]          exchange 1
+y       = exchange(o_0, o_1) -> BF16         [2560, T]          exchange 1
 R       = combine(R, inj, y); x, inj = HC_ffn(R)                       local
 ids, w  = router(x)                          replicated, deterministic: both ranks route alike
 p_r     = moe_slots(resident experts with id % 2 == r)  (FP32 Store)
         + CPU path (missing experts with id % 2 == r)   (FP32, added into p_r)
         + shared expert, on rank (block % 2) only      (its BF16 output added in FP32)
-y       = allreduce_sum_f32(p_0, p_1) -> BF16          FP32, [2560, T]  exchange 2
+y       = exchange(p_0, p_1) -> BF16          FP32 partials, [2560, T]  exchange 2
 R       = combine(R, inj, y)
 ```
 
-The MoE output is rounded to BF16 once, after the cross-rank FP32 sum
-(`ops::allreduce_sum_f32`: `fl32(p_0 + p_1)`, commutative, so both ranks hold the same bits, then
-`RNE`). Everything a rank contributes is accumulated in FP32 before the exchange; the shared
-expert's output is the one BF16-rounded term (it comes out of a BF16 Linear). The attention/GDN
-output keeps the 27B's BF16 all-reduce of BF16 partials (`linear` writes BF16). The partition
-relies on both ranks routing identically: the router input is the same BF16 `x` on both ranks
-(all-reduced block outputs, replicated HC), and the router/top-k kernels are deterministic.
+In prompt chunks (`c(0).prefill`), the MoE exchange and the mixer output exchange for
+`Q8_G32_FP16`/`MXFP8_E4M3FN_G32_UE8M0` mixer weights carry each rank's FP32 partials through
+`HostExchange`: on the pinned route (no effective peer access, `--elastic`, or
+`NINFER_TP_HOST_EXCHANGE=1`) through pinned host buffers, and on `Route::DirectColumns` (effective
+peer access, non-elastic device-arena staging, no forced host route) directly into the peer's
+staging half with no pinned payload buffers. Both routes share the same FP16/INT8 codecs, column
+grouping, events and one BF16 output rounding; the payload is the Program's planning-time
+preference from `--tp-ar-payload` / `NINFER_TP_AR_PAYLOAD` ([Two GPUs](../serving/options.md#two-gpus),
+[TP2 exchange variables](../capy-flash/diagnostics.md#4-numerical-paths-of-the-tp2-exchanges)), and
+changing the transport does not change the selected precision. In a prompt chunk the MoE reports
+2048-column groups (`ops::kMoeGroupedChunkColumns`) as the routed experts finish them, overlapping
+the exchange with later groups; the applicable mixer output projection above
+`kPrefillOutputSliceColumns` (2048) projects and exchanges by slices through
+`prefill_output_slice` (2048 columns, or all remaining columns when fewer than 3072 remain, so a
+tail shorter than 1024 columns merges into the previous slice), combining each slice as it arrives
+(`MixerTail` / `HostExchange::combine_columns`) for FP16 only; INT8 refuses the early combine and
+combines once at finish. Active exchange taps disable mixer slicing while keeping the unsliced
+packed exchange. A BF16 mixer keeps its BF16 all-reduce path instead of the packed FP32 partial
+exchange. The MoE output is rounded to BF16 once, after the cross-rank sum; everything a rank
+contributes is accumulated in FP32 before the exchange, and the shared expert's output is the one
+BF16-rounded term (it comes out of a BF16 Linear). The partition relies on both ranks routing
+identically: the router input is the same BF16 `x` on both ranks (all-reduced block outputs,
+replicated HC), and the router/top-k kernels are deterministic.
 
-`allreduce_sum_f32` uses the same mailbox slots, flags and per-lane epochs as the BF16 exchange
-(a pipelined FP32 kernel, `peer_exchange_pipelined_f32_kernel`), so BF16 and FP32 exchanges
-interleave in one round; the Program must size the ordinary slot for the FP32 payload,
-`2560 x (K+1) x 4` bytes (40 KiB at MTP-3, the 27B's MTP-3 BF16 slot).
+Ordinary decode (`c(0).prefill` false) never takes the packed exchange: the MoE and the applicable
+mixer output use the FP32 `allreduce_sum_f32` path (one BF16 rounding), and the BF16 alternate
+mixer keeps its BF16 exchange. `allreduce_sum_f32` uses the same mailbox slots, flags and per-lane
+epochs as the BF16 exchange (a pipelined FP32 kernel, `peer_exchange_pipelined_f32_kernel`), so
+BF16 and FP32 exchanges interleave in one round; the Program's Qwen4 mailbox slot carries the FP32
+payload, `2560 x (K+1) x 4` bytes (40 KiB at MTP-3, the 27B's MTP-3 BF16 slot).
 
-**Exchanges.** HC replicated: two per block (96 per target forward at hidden 2560: 48 BF16 of
-`[2560,T]` and 48 FP32 of `[2560,T]`), two per MTP forward, plus the vocabulary-split head's
-gather or argmax exchange.
+**Exchanges.** HC replicated: two per block, two per MTP forward, plus the vocabulary-split head's
+gather or argmax exchange. In prompt chunks the MoE and applicable Q8/MXFP8 mixer exchanges are
+packed `HostExchange` calls (or a BF16 all-reduce for a BF16 mixer); in decode and captured rounds
+they use the mailbox or copies.
 
 **Tests** (two devices; 77 with fewer): `ninfer_allreduce_f32_test` (exact oracle, both
 transports, interleaved with BF16, node counts; `--bench` FP32 vs BF16 payload cost),
@@ -906,14 +946,15 @@ and KV heads (rows; the output projection by columns) and the output head by voc
 rank holds one bank of half the experts of every layer (`SingleDevice`, IDs [r·E/2, (r+1)·E/2)) and
 the rest is replicated. Each rank keeps the whole residual and computes the replicated work itself,
 so the two ranks hold bit-identical residual streams and routing decisions. A visit exchanges twice:
-the attention output partials (one BF16 all-reduce) and the MoE partials (`allreduce_sum_f32`,
-rounded to BF16 once); the head gathers the vocabulary halves on rank 0 (`concat_rows_rank0`).
-Decode is one two-device CUDA Graph with a `PeerMailbox` and a `DecodeGraphPeerBridge` (§5); eager
-calls without peer access use a `HostExchange`. The DSpark drafter (`--spec mtp`) splits the same
+the BF16 attention output and the MoE partials (FP32 at narrow widths, BF16 at prefill widths);
+the head gathers the vocabulary halves on rank 0 (`concat_rows_rank0`). Prefill calls of at least
+768 columns overlap exchanges with compute across two halves, on direct `PeerLanes` with effective
+peer access or a pinned-host `HostExchange` otherwise. Captured decode and verification use
+`PeerMailbox` and `DecodeGraphPeerBridge` (§5). The DSpark drafter (`--spec mtp`) splits the same
 way: heads and MLP halves per rank, its folded head by vocabulary rows, two BF16 all-reduces per
 layer and one 16-byte exchange of the two ranks' top-1 per proposal; its verification round is one
 more two-device graph ([Inkling 2 model, Speculative decoding](inkling2-model.md#speculative-decoding)).
 Up to 16 requests at a time: a decode step of B ≥ 2 requests replays the two-device graph captured for B rows
-([Inkling 2 model, Several requests](inkling2-model.md#several-requests)). No Vision. Tests: `ninfer_inkling2_forward_tp2_test` (synthetic, tp 2 against tp 1 within the
-registered KL bounds, replicated values bit-identical on the two ranks) and the family's shard-map
-and loading tests ([Inkling 2 model, Validating a change](inkling2-model.md#validating-a-change)).
+([Inkling 2 model, Several requests](inkling2-model.md#several-requests)). Text and image prompts use
+the same prefill exchange. See [Inkling 2 model, Validating a change](inkling2-model.md#validating-a-change)
+for the transport, forward, and loading tests.

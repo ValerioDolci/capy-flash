@@ -72,8 +72,9 @@ there is no `on` or `force` form, and the flag is accepted and ignored at `--tp 
 made at Engine startup and fixed for its lifetime: restart the process to change it. With the flag
 the Engine skips enabling peer access, which keeps direct P2P off in a fresh process; CUDA peer
 mappings are context-wide, so the flag does not revoke mappings already enabled in that process.
-On Qwen4-35B-A3B, disabling P2P can change the prefill exchange payload from FP32 to FP16, so
-outputs can differ; decode exchanges remain FP32.
+Changing between direct and pinned-host transports does not change the selected Qwen4 prefill
+payload; `--tp-ar-payload` (or the consulted `NINFER_TP_AR_PAYLOAD`) resolves it per Program at
+planning time, and decode exchanges remain FP32.
 
 As for every `--tp 2` run, the Main KV types are `bf16` and `int8` only, so the default `fp8` is
 rejected at startup. The split projections sum their halves in a different order and round each

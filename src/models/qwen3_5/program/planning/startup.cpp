@@ -7,6 +7,7 @@
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/program/planning/startup.h"
+#include "models/qwen3_5/program/tp2/tp_ar_payload.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/execution/workspace.h"
 #include "models/qwen3_5/qwen4_layer_profile.h"
@@ -1766,7 +1767,8 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
 }
 
 // The lossy prefill switches set in the options (each variable still sets its own when the option
-// does not): process-wide, before the workspaces are sized (the Q8 A8 workspace follows the mode).
+// does not): q8_a8 and attn_pv_f16acc are process-wide, applied before the workspaces are sized
+// (the Q8 A8 workspace follows the mode). The tp 2 exchange payload is resolved per Program.
 void apply_lossy_prefill(const LossyPrefillOptions& lossy) {
     if (lossy.q8_a8 != 0) {
         if (lossy.q8_a8 != 32 && lossy.q8_a8 != 128) {
@@ -1776,7 +1778,6 @@ void apply_lossy_prefill(const LossyPrefillOptions& lossy) {
                                                         : ops::detail::Q8A8Mode::G128);
     }
     if (lossy.attn_pv_f16acc) { ops::detail::int8_kv_pv_half_acc_force(1); }
-    if (lossy.tp_ar_payload_int8) { execution::qwen4_force_prefill_moe_int8(); }
 }
 
 // The widest window a round verifies past its anchor. MTP with --prompt-lookup: lookup windows up
@@ -1823,6 +1824,9 @@ make_sequence_planner_impl(const execution::Parameters& parameters,
         throw std::invalid_argument("single-device planning takes no rank 1 Parameters");
     }
     apply_lossy_prefill(options.lossy_prefill);
+    const bool tp_ar_payload_int8 = detail::resolve_tp_ar_payload(
+        parameters.model.config().text.qwen4(), options.lossy_prefill.tp_ar_payload_int8,
+        detail::read_tp_ar_payload_environment);
     SequencePlanningInputs inputs{
         .parameters             = &parameters,
         .vision_parameters      = models::vision_rank(options) == 1 ? peer_parameters : &parameters,
@@ -1856,6 +1860,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters,
         .device              = options.device,
         .tp                  = options.tp,
         .tp_mailbox          = options.tp_mailbox,
+        .tp_ar_payload_int8  = tp_ar_payload_int8,
         .context_cache       = options.context_cache,
     };
     // The draft shortlist (Qwen4Exp MTP): read and split here, the rows gathered by the

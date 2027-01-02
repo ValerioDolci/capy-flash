@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -38,12 +39,92 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
 using namespace ninfer;
 using namespace ninfer::test;
+
+// Link-time wrappers (only this test executable): the Q3 held-transfer fixture intercepts the
+// first packed transfer and the rank-specific retirement bypass negative control gates only the
+// cuts it chooses. Everything else delegates to the real CUDA entry points.
+extern "C" {
+cudaError_t __real_cudaMemcpyAsync(void* dst, const void* src, std::size_t count,
+                                   cudaMemcpyKind kind, cudaStream_t stream);
+cudaError_t __real_cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned int flags);
+}
+
+namespace {
+
+struct GateHoldState {
+    std::atomic<bool> release{false};
+    std::atomic<bool> running{false};
+    std::atomic<bool> expired{false};
+    std::chrono::steady_clock::time_point deadline{};
+};
+
+GateHoldState g_gate_hold;
+
+void CUDART_CB gate_hold_callback(void*) {
+    g_gate_hold.running.store(true, std::memory_order_release);
+    for (;;) {
+        if (g_gate_hold.release.load(std::memory_order_acquire)) { break; }
+        if (std::chrono::steady_clock::now() >= g_gate_hold.deadline) {
+            g_gate_hold.expired.store(true, std::memory_order_release);
+            break;
+        }
+    }
+    g_gate_hold.running.store(false, std::memory_order_release);
+}
+
+struct TransferInterceptState {
+    std::atomic<bool> active{false};
+    std::atomic<bool> intercepted{false};
+    std::atomic<bool> prepended_wait{false};
+    const void* source     = nullptr;
+    cudaMemcpyKind kind    = cudaMemcpyDefault;
+    cudaEvent_t gate_event = nullptr;
+};
+
+TransferInterceptState g_transfer_intercept;
+
+struct AbandonBypassState {
+    std::atomic<bool> active{false};
+    cudaStream_t bypass_stream = nullptr;
+    std::atomic<int> bypassed{0};
+};
+
+AbandonBypassState g_abandon_bypass;
+
+} // namespace
+
+extern "C" {
+cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, std::size_t count,
+                                   cudaMemcpyKind kind, cudaStream_t stream) {
+    TransferInterceptState& state = g_transfer_intercept;
+    if (state.active.load(std::memory_order_acquire) && kind == state.kind && src == state.source &&
+        !state.intercepted.exchange(true)) {
+        const cudaError_t wait = __real_cudaStreamWaitEvent(stream, state.gate_event, 0);
+        if (wait != cudaSuccess) {
+            state.intercepted.store(false);
+            return wait;
+        }
+        state.prepended_wait.store(true, std::memory_order_release);
+    }
+    return __real_cudaMemcpyAsync(dst, src, count, kind, stream);
+}
+
+cudaError_t __wrap_cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event, unsigned int flags) {
+    AbandonBypassState& state = g_abandon_bypass;
+    if (state.active.load(std::memory_order_acquire) && stream == state.bypass_stream) {
+        state.bypassed.fetch_add(1);
+        return cudaSuccess;
+    }
+    return __real_cudaStreamWaitEvent(stream, event, flags);
+}
+} // extern "C"
 
 namespace {
 
@@ -1243,7 +1324,8 @@ int run_pipelined_case(const char* label, std::int32_t ne0, std::int32_t ne1,
 // INT8 payload blocks at the edges, one call: an all-zero column, subnormal-only and tiny blocks, a
 // value beyond the scale range (saturates to 127 * 65504), a NaN and an Inf (each turns its 32-row
 // block into NaN on both ranks).
-int run_int8_special_case(const ExecutionContext& ec, ops::HostExchange& exchange) {
+int run_int8_special_case(const ExecutionContext& ec, ops::HostExchange& exchange,
+                          const char* route_label = nullptr) {
     using Payload              = ops::HostExchange::Payload;
     constexpr std::int32_t ne0 = 64;
     constexpr std::int32_t ne1 = 6;
@@ -1298,10 +1380,991 @@ int run_int8_special_case(const ExecutionContext& ec, ops::HostExchange& exchang
             }
         }
         failures += bad != 0 ? 1 : 0;
-        failures += buffers.staging[rank]->verify_guards("int8 edge blocks staging");
+        const std::string prefix =
+            std::string("int8 edge blocks ") + (route_label != nullptr ? route_label : "pinned");
+        failures += buffers.staging[rank]->verify_guards(prefix + " staging");
+        failures += buffers.partial[rank]->verify_guards(prefix + " partial");
+        failures += buffers.out[rank]->verify_guards(prefix + " out");
     }
     std::cout << "pipelined int8 edge blocks (zero, subnormal, saturated, NaN, Inf): "
               << (failures ? "FAIL" : "ok") << '\n';
+    if (route_label != nullptr) {
+        std::cerr << "packed matrix route=" << route_label
+                  << " payload=int8 shape=64x6 case=int8-edge result="
+                  << (failures ? "FAIL" : "pass") << '\n';
+    }
+    return failures;
+}
+
+// ---- Packed Q3/Q4 qualification and direct-attachment guards --------------------------------
+
+using Payload = ops::HostExchange::Payload;
+using Route   = ops::HostExchange::Route;
+
+const char* payload_name(Payload payload) { return payload == Payload::FP16 ? "fp16" : "int8"; }
+
+const char* route_name(Route route) { return route == Route::DirectColumns ? "direct" : "pinned"; }
+
+Payload effective_payload(Payload payload, std::int32_t rows) {
+    return payload == Payload::INT8 && rows % 32 != 0 ? Payload::FP16 : payload;
+}
+
+int check(bool condition, const std::string& message) {
+    if (condition) { return 0; }
+    std::cerr << "FAIL: " << message << '\n';
+    return 1;
+}
+
+void clear_wrapper_state() {
+    g_transfer_intercept.active.store(false, std::memory_order_release);
+    g_transfer_intercept.intercepted.store(false, std::memory_order_release);
+    g_transfer_intercept.prepended_wait.store(false, std::memory_order_release);
+    g_transfer_intercept.source     = nullptr;
+    g_transfer_intercept.kind       = cudaMemcpyDefault;
+    g_transfer_intercept.gate_event = nullptr;
+    g_abandon_bypass.active.store(false, std::memory_order_release);
+    g_abandon_bypass.bypass_stream = nullptr;
+    g_abandon_bypass.bypassed.store(0, std::memory_order_release);
+}
+
+bool query_event_state(cudaEvent_t event, bool& complete) {
+    const cudaError_t status = cudaEventQuery(event);
+    if (status == cudaSuccess) {
+        complete = true;
+        return true;
+    }
+    if (status == cudaErrorNotReady) {
+        complete = false;
+        (void)cudaGetLastError();
+        return true;
+    }
+    complete = false;
+    std::cerr << "event query failed: " << cudaGetErrorString(status) << '\n';
+    return false;
+}
+
+// Independent oracle for one packed exchange: narrow each rank's FP32 partials with the codec's
+// exact host definition, add in FP32 once, round to BF16 once. Never compares routes.
+Expected oracle_for_payload(const std::vector<float>& a, const std::vector<float>& b,
+                            std::int32_t rows, Payload payload) {
+    const auto na = narrow_columns_host(a, rows, payload);
+    const auto nb = narrow_columns_host(b, rows, payload);
+    std::vector<float> sum(a.size());
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const volatile float s = na[i] + nb[i];
+        sum[i]                 = s;
+    }
+    Expected out;
+    out.sum = f32_bits(sum);
+    out.bf16.resize(sum.size());
+    for (std::size_t i = 0; i < sum.size(); ++i) { out.bf16[i] = f32_to_bf16(sum[i]); }
+    return out;
+}
+
+std::uint16_t fp16_narrow_bits_host(float v) {
+    float x = std::ldexp(v, -2);
+    if (std::fabs(x) > 65504.0F) { x = std::copysign(65504.0F, x); }
+    const _Float16 h   = static_cast<_Float16>(x);
+    std::uint16_t bits = 0;
+    std::memcpy(&bits, &h, 2);
+    return bits;
+}
+
+// The packed bytes a rank sends for its narrow payload, from the same codec definition as
+// narrow_columns_host: FP16 scaled/saturated RNE bits, or INT8 codes with an upward-rounded FP16
+// scale per 32-row block and column; rows not a multiple of 32 use the FP16 payload.
+std::vector<std::uint8_t> pack_columns_host(const std::vector<float>& v, std::int32_t rows,
+                                            std::int32_t columns, Payload payload) {
+    if (effective_payload(payload, rows) == Payload::FP16) {
+        std::vector<std::uint8_t> out(v.size() * 2);
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            const std::uint16_t bits = fp16_narrow_bits_host(v[i]);
+            std::memcpy(out.data() + i * 2, &bits, 2);
+        }
+        return out;
+    }
+    const std::size_t column_bytes =
+        static_cast<std::size_t>(rows + rows / 16); // rows + rows / 32 half scales
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(columns) * column_bytes);
+    for (std::int32_t col = 0; col < columns; ++col) {
+        std::byte* const base =
+            reinterpret_cast<std::byte*>(out.data()) + static_cast<std::size_t>(col) * column_bytes;
+        auto* const codes  = reinterpret_cast<std::int8_t*>(base);
+        auto* const scales = reinterpret_cast<std::uint16_t*>(base + rows);
+        for (std::int32_t block = 0; block < rows / 32; ++block) {
+            bool bad   = false;
+            float amax = 0.0F;
+            for (std::int32_t j = 0; j < 32; ++j) {
+                const float x = v[static_cast<std::size_t>(col) * rows + block * 32 + j];
+                if (!std::isfinite(x)) { bad = true; }
+                amax = std::fmax(amax, std::fabs(x));
+            }
+            if (bad) {
+                scales[block] = 0x7E00U; // quiet NaN: the block becomes NaN
+                for (std::int32_t j = 0; j < 32; ++j) { codes[block * 32 + j] = 0; }
+                continue;
+            }
+            if (amax == 0.0F) {
+                scales[block] = 0;
+                for (std::int32_t j = 0; j < 32; ++j) { codes[block * 32 + j] = 0; }
+                continue;
+            }
+            volatile float s    = amax / 127.0F;
+            const float c       = std::fmin(std::fmax(s, 6.103515625e-05F), 65504.0F);
+            _Float16 h          = static_cast<_Float16>(c);
+            std::uint16_t hbits = 0;
+            std::memcpy(&hbits, &h, 2);
+            if (static_cast<float>(h) < c) {
+                ++hbits;
+                std::memcpy(&h, &hbits, 2);
+            }
+            scales[block]      = hbits;
+            const float sf     = static_cast<float>(h);
+            volatile float inv = 1.0F / sf;
+            for (std::int32_t j = 0; j < 32; ++j) {
+                const float x       = v[static_cast<std::size_t>(col) * rows + block * 32 + j];
+                volatile float prod = x * inv;
+                const int q =
+                    static_cast<int>(std::fmin(std::fmax(std::nearbyint(prod), -127.0F), 127.0F));
+                codes[block * 32 + j] = static_cast<std::int8_t>(q);
+            }
+        }
+    }
+    return out;
+}
+
+struct PinnedHostBuffer {
+    void* ptr         = nullptr;
+    std::size_t bytes = 0;
+
+    explicit PinnedHostBuffer(std::size_t n) : bytes(n) {
+        if (n != 0) {
+            const cudaError_t status = cudaHostAlloc(&ptr, n, cudaHostAllocPortable);
+            if (status != cudaSuccess) {
+                throw std::runtime_error(std::string("cudaHostAlloc: ") +
+                                         cudaGetErrorString(status));
+            }
+        }
+    }
+
+    ~PinnedHostBuffer() {
+        if (ptr != nullptr) { (void)cudaFreeHost(ptr); }
+    }
+
+    PinnedHostBuffer(const PinnedHostBuffer&)            = delete;
+    PinnedHostBuffer& operator=(const PinnedHostBuffer&) = delete;
+
+    std::byte* data() noexcept { return static_cast<std::byte*>(ptr); }
+
+    const std::byte* data() const noexcept { return static_cast<const std::byte*>(ptr); }
+};
+
+struct DeviceAllocation {
+    void* ptr         = nullptr;
+    std::size_t bytes = 0;
+    int device        = -1;
+
+    DeviceAllocation(int dev, std::size_t n) : bytes(n), device(dev) {
+        cuda_check(cudaSetDevice(dev), "device allocation set device");
+        const cudaError_t status = cudaMalloc(&ptr, n);
+        if (status != cudaSuccess) {
+            throw std::runtime_error(std::string("cudaMalloc: ") + cudaGetErrorString(status));
+        }
+    }
+
+    ~DeviceAllocation() {
+        if (ptr != nullptr) {
+            (void)cudaSetDevice(device);
+            (void)cudaFree(ptr);
+        }
+    }
+
+    DeviceAllocation(const DeviceAllocation&)            = delete;
+    DeviceAllocation& operator=(const DeviceAllocation&) = delete;
+};
+
+struct OwnedEvents {
+    std::array<cudaEvent_t, 2> event{nullptr, nullptr};
+
+    ~OwnedEvents() {
+        for (cudaEvent_t& e : event) {
+            if (e != nullptr) { (void)cudaEventDestroy(e); }
+        }
+    }
+};
+
+// Holds the first packed transfer behind a gate event recorded after a bounded host callback on an
+// independent nonblocking stream. The callback spins only on host atomics and a deadline.
+struct GateHold {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t event   = nullptr;
+    bool armed          = false;
+
+    void begin(int device, std::chrono::seconds budget) {
+        cuda_check(cudaSetDevice(device), "gate cudaSetDevice");
+        g_gate_hold.release.store(false, std::memory_order_release);
+        g_gate_hold.expired.store(false, std::memory_order_release);
+        g_gate_hold.running.store(false, std::memory_order_release);
+        g_gate_hold.deadline = std::chrono::steady_clock::now() + budget;
+        cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "gate stream");
+        cuda_check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "gate event");
+        cuda_check(cudaLaunchHostFunc(stream, gate_hold_callback, nullptr), "gate callback");
+        cuda_check(cudaEventRecord(event, stream), "gate event record");
+        armed              = true;
+        const auto started = std::chrono::steady_clock::now();
+        while (!g_gate_hold.running.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() - started < std::chrono::seconds(2)) {
+            std::this_thread::yield();
+        }
+    }
+
+    void release_now() {
+        if (armed) { g_gate_hold.release.store(true, std::memory_order_release); }
+    }
+
+    void close() {
+        if (stream != nullptr) {
+            release_now();
+            (void)cudaStreamSynchronize(stream);
+        }
+        if (event != nullptr) {
+            (void)cudaEventDestroy(event);
+            event = nullptr;
+        }
+        if (stream != nullptr) {
+            (void)cudaStreamDestroy(stream);
+            stream = nullptr;
+        }
+        armed = false;
+    }
+
+    ~GateHold() { close(); }
+};
+
+int verify_pinned_exact(const ExecutionContext& ec, const char* label, const void* pinned,
+                        const Expected& expected) {
+    (void)ec;
+    int failures = 0;
+    std::vector<std::uint32_t> got_sum(expected.sum.size());
+    if (!got_sum.empty()) { std::memcpy(got_sum.data(), pinned, got_sum.size() * 4); }
+    failures += verify_exact(label, got_sum, expected.sum);
+    return failures;
+}
+
+// Q3: hold rank 0's only leading-group transfer across abandon, then immediately reuse the touched
+// staging bytes and reopen without any host/device barrier. A correct abandonment keeps both ranks'
+// compute streams behind the held transfer; bypassing the abandonment waits of a selected rank is
+// the negative control and must let that rank's reuse event complete while the gate is still held.
+int run_abandoned_reuse_case(const char* label, const ExecutionContext& ec,
+                             ops::HostExchange& exchange, const ops::PeerEvents& events,
+                             Payload payload, std::int32_t ne0, std::int32_t ne1,
+                             const std::array<std::vector<std::int32_t>, 2>& groups,
+                             std::uint32_t seed_initial, std::uint32_t seed_new,
+                             int bypass_rank = -1) {
+    clear_wrapper_state();
+    const bool direct = exchange.direct_columns();
+    const std::string base(label);
+    int failures = 0;
+
+    // Preallocate/warm the exchange on the same geometry/groups before the held window.
+    failures += run_pipelined_case((base + " warmup").c_str(), ne0, ne1, payload, groups, 1, false,
+                                   seed_initial ^ 0x5au, ec, exchange, events);
+    if (failures != 0) { return failures; }
+
+    const std::int32_t first_count = groups[0].empty() ? 0 : groups[0][0];
+    if (first_count <= 0 || first_count > ne1) {
+        std::cerr << base << ": invalid Q3 leading group\n";
+        return 1;
+    }
+    const std::size_t count        = static_cast<std::size_t>(ne0) * static_cast<std::size_t>(ne1);
+    const std::size_t total_bytes  = count * 4;
+    const Payload effective        = effective_payload(payload, ne0);
+    const std::size_t column_bytes = effective == Payload::INT8
+                                         ? static_cast<std::size_t>(ne0 + ne0 / 16)
+                                         : static_cast<std::size_t>(2 * ne0);
+    const std::size_t group_bytes  = static_cast<std::size_t>(first_count) * column_bytes;
+    const std::size_t receive_offset = 2 * count; // bytes: the second staging half, both routes
+    if (receive_offset + group_bytes > total_bytes) {
+        std::cerr << base << ": Q3 touched range exceeds staging\n";
+        return 1;
+    }
+
+    const auto a                = make_partial(count, seed_initial);
+    const auto b                = make_partial(count, seed_initial + 1);
+    const auto new_a            = make_partial(count, seed_new);
+    const auto new_b            = make_partial(count, seed_new + 1);
+    const Expected old_expected = oracle_for_payload(a, b, ne0, payload);
+    const Expected new_expected = oracle_for_payload(new_a, new_b, ne0, payload);
+    if (new_expected.sum == old_expected.sum && new_expected.bf16 == old_expected.bf16) {
+        std::cerr << base << ": Q3 changed inputs do not discriminate the successor\n";
+        return 1;
+    }
+
+    PinnedHostBuffer new_host0(count * 4), new_host1(count * 4);
+    std::memcpy(new_host0.data(), new_a.data(), count * 4);
+    std::memcpy(new_host1.data(), new_b.data(), count * 4);
+    PinnedHostBuffer snapshot0(group_bytes), snapshot1(group_bytes);
+
+    RankBuffers buffers(ec, ne0, ne1);
+    OwnedEvents reuse_events;
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        cuda_check(cudaEventCreateWithFlags(&reuse_events.event[rank], cudaEventDisableTiming),
+                   "reuse event");
+        buffers.staging[rank]->fill(0x3c);
+        buffers.partial[rank]->fill(0x71);
+        buffers.out[rank]->fill(0x2d);
+    }
+    synchronize_both(ec);
+    buffers.upload(ec, a, b);
+
+    GateHold gate;
+    gate.begin(ec.dev[0]->device, std::chrono::seconds(10));
+
+    g_transfer_intercept.source     = buffers.staging[0]->data();
+    g_transfer_intercept.kind       = direct ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
+    g_transfer_intercept.gate_event = gate.event;
+    g_transfer_intercept.intercepted.store(false, std::memory_order_release);
+    g_transfer_intercept.prepended_wait.store(false, std::memory_order_release);
+    g_transfer_intercept.active.store(true, std::memory_order_release);
+
+    if (!exchange.begin_sum_f32(buffers.partial_t, buffers.staging_t, &buffers.out_t, payload,
+                                ec)) {
+        g_transfer_intercept.active.store(false, std::memory_order_release);
+        std::cerr << base << ": Q3 begin_sum_f32 refused an eager call\n";
+        return 1;
+    }
+    try {
+        exchange.columns_ready(0, 0, first_count);
+    } catch (...) {
+        g_transfer_intercept.active.store(false, std::memory_order_release);
+        throw;
+    }
+    g_transfer_intercept.active.store(false, std::memory_order_release);
+
+    failures += !g_transfer_intercept.intercepted.load() ? 1 : 0;
+    failures += !g_transfer_intercept.prepended_wait.load() ? 1 : 0;
+    if (!g_transfer_intercept.intercepted.load() || !g_transfer_intercept.prepended_wait.load()) {
+        std::cerr << base << ": Q3 did not intercept the first packed transfer\n";
+    }
+    bool gate_complete = false;
+    failures += !query_event_state(gate.event, gate_complete) ? 1 : 0;
+    failures += gate_complete ? 1 : 0;
+    if (gate_complete) { std::cerr << base << ": Q3 gate event was already complete\n"; }
+    failures += g_gate_hold.running.load() ? 0 : 1;
+    if (!g_gate_hold.running.load()) { std::cerr << base << ": Q3 hold callback is not active\n"; }
+
+    // Abandon after only rank 0's leading group. In the negative control scope, the selected rank's
+    // compute-stream retirement waits inside abandon_sum_f32 are bypassed.
+    g_abandon_bypass.bypassed.store(0);
+    g_abandon_bypass.bypass_stream = bypass_rank >= 0 ? ec.dev[bypass_rank]->stream : nullptr;
+    g_abandon_bypass.active.store(bypass_rank >= 0, std::memory_order_release);
+    exchange.abandon_sum_f32();
+    g_abandon_bypass.active.store(false, std::memory_order_release);
+    const int bypassed             = g_abandon_bypass.bypassed.load();
+    g_abandon_bypass.bypass_stream = nullptr;
+
+    constexpr int kSentinel[2] = {0x5a, 0xa5};
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        std::byte* const region = static_cast<std::byte*>(buffers.staging[rank]->data()) +
+                                  (rank == 0 ? 0 : receive_offset);
+        cuda_check(cudaMemsetAsync(region, kSentinel[rank], group_bytes, ec.dev[rank]->stream),
+                   "Q3 sentinel overwrite");
+        cuda_check(cudaMemcpyAsync(rank == 0 ? snapshot0.data() : snapshot1.data(), region,
+                                   group_bytes, cudaMemcpyDeviceToHost, ec.dev[rank]->stream),
+                   "Q3 sentinel snapshot");
+        cuda_check(cudaEventRecord(reuse_events.event[rank], ec.dev[rank]->stream),
+                   "Q3 reuse event");
+        cuda_check(cudaMemcpyAsync(buffers.partial[rank]->data(),
+                                   rank == 0 ? new_host0.data() : new_host1.data(), count * 4,
+                                   cudaMemcpyHostToDevice, ec.dev[rank]->stream),
+                   "Q3 changed input upload");
+    }
+
+    if (!exchange.begin_sum_f32(buffers.partial_t, buffers.staging_t, &buffers.out_t, payload,
+                                ec)) {
+        std::cerr << base << ": Q3 successor begin_sum_f32 refused an eager call\n";
+        return 1;
+    }
+    for (int rank = 0; rank < 2; ++rank) {
+        std::int64_t first = 0;
+        for (const std::int32_t n : groups[rank]) {
+            exchange.columns_ready(rank, first, n);
+            first += n;
+        }
+    }
+    const bool expected_combine = effective == Payload::FP16;
+    const bool combined         = exchange.combine_columns(first_count);
+    if (combined != expected_combine) {
+        std::cerr << base << ": Q3 successor combine_columns returned the wrong payload result\n";
+        ++failures;
+    }
+    exchange.finish_sum_f32();
+
+    const auto observe_started = std::chrono::steady_clock::now();
+    bool early[2]              = {false, false};
+    bool observe_ok            = true;
+    for (;;) {
+        for (int rank = 0; rank < 2; ++rank) {
+            if (early[rank]) { continue; }
+            bool complete = false;
+            if (!query_event_state(reuse_events.event[rank], complete)) {
+                observe_ok = false;
+            } else if (complete) {
+                early[rank] = true;
+            }
+        }
+        if (bypass_rank >= 0 && early[bypass_rank]) { break; }
+        if (bypass_rank < 0 && (early[0] || early[1])) { break; }
+        if (std::chrono::steady_clock::now() - observe_started >= std::chrono::milliseconds(100)) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!observe_ok) { ++failures; }
+    bool gate_still_complete = false;
+    failures += !query_event_state(gate.event, gate_still_complete) ? 1 : 0;
+    if (gate_still_complete) {
+        std::cerr << base << ": Q3 gate completed before release\n";
+        ++failures;
+    }
+    if (g_gate_hold.expired.load()) {
+        std::cerr << base << ": Q3 hold callback expired before release\n";
+        ++failures;
+    }
+
+    gate.release_now();
+    cuda_check(cudaStreamSynchronize(gate.stream), "Q3 gate stream sync");
+    synchronize_both(ec);
+
+    if (bypass_rank >= 0) {
+        if (!early[bypass_rank]) {
+            std::cerr << base << ": Q3 negative control did not detect early reuse on rank "
+                      << bypass_rank << '\n';
+            ++failures;
+        }
+        if (early[1 - bypass_rank]) {
+            std::cerr << base << ": Q3 negative control observed early reuse on the intact rank\n";
+            ++failures;
+        }
+        if (bypassed <= 0) {
+            std::cerr << base << ": Q3 negative control bypassed no retirement wait on rank "
+                      << bypass_rank << '\n';
+            ++failures;
+        }
+    } else {
+        if (early[0] || early[1]) {
+            std::cerr << base << ": Q3 reuse write completed while the old transfer was held\n";
+            ++failures;
+        }
+        for (int rank = 0; rank < 2; ++rank) {
+            const std::byte* snap = rank == 0 ? snapshot0.data() : snapshot1.data();
+            std::size_t bad       = 0;
+            for (std::size_t i = 0; i < group_bytes; ++i) {
+                if (snap[i] != static_cast<std::byte>(kSentinel[rank])) { ++bad; }
+            }
+            if (bad != 0) {
+                std::cerr << base << ": Q3 rank " << rank << " sentinel snapshot has " << bad
+                          << " wrong bytes\n";
+                ++failures;
+            }
+        }
+        failures += buffers.verify(ec, base.c_str(), new_expected, true);
+    }
+
+    clear_wrapper_state();
+    return failures;
+}
+
+// Q4: a delayed previous consumer on the stream whose receive half round 2's reversed leader will
+// overwrite, with a stream-ordered snapshot of the old receive half; then back-to-back re-begin on
+// the same staging with asymmetric rounds and an early common-prefix combine.
+int run_delayed_consumer_case(const char* label, const ExecutionContext& ec,
+                              ops::HostExchange& exchange, const ops::PeerEvents& events,
+                              Payload payload, std::int32_t ne0, std::int32_t ne1,
+                              const std::array<std::vector<std::int32_t>, 2>& round2_groups,
+                              std::int32_t early_prefix, std::uint32_t seed1, std::uint32_t seed2) {
+    clear_wrapper_state();
+    const std::string base(label);
+    int failures            = 0;
+    const std::size_t count = static_cast<std::size_t>(ne0) * static_cast<std::size_t>(ne1);
+    const Payload effective = effective_payload(payload, ne0);
+    const std::size_t old_receive_bytes =
+        effective == Payload::INT8
+            ? static_cast<std::size_t>(ne1) * static_cast<std::size_t>(ne0 + ne0 / 16)
+            : 2 * count;
+    if (2 * count + old_receive_bytes > count * 4) {
+        std::cerr << base << ": Q4 receive-half snapshot exceeds staging\n";
+        return 1;
+    }
+
+    const auto a1            = make_partial(count, seed1);
+    const auto b1            = make_partial(count, seed1 + 1);
+    const auto a2            = make_partial(count, seed2);
+    const auto b2            = make_partial(count, seed2 + 1);
+    const Expected expected1 = oracle_for_payload(a1, b1, ne0, payload);
+    const Expected expected2 = oracle_for_payload(a2, b2, ne0, payload);
+    if (expected1.sum == expected2.sum && expected1.bf16 == expected2.bf16) {
+        std::cerr << base << ": Q4 rounds do not discriminate stale data\n";
+        return 1;
+    }
+    const std::vector<std::uint8_t> expected_packed_peer = pack_columns_host(b1, ne0, ne1, payload);
+    if (expected_packed_peer.size() != old_receive_bytes) {
+        std::cerr << base << ": Q4 packed oracle length mismatch\n";
+        return 1;
+    }
+
+    RankBuffers buffers(ec, ne0, ne1);
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        buffers.staging[rank]->fill(0x3c);
+        buffers.out[rank]->fill(0x2d);
+    }
+    synchronize_both(ec);
+    buffers.upload(ec, a1, b1);
+
+    PinnedHostBuffer round1_partial0(count * 4), round1_partial1(count * 4);
+    PinnedHostBuffer round1_out0(count * 2), round1_out1(count * 2);
+    PinnedHostBuffer old_receive_snapshot(old_receive_bytes);
+    PinnedHostBuffer round2_host0(count * 4), round2_host1(count * 4);
+    std::memcpy(round2_host0.data(), a2.data(), count * 4);
+    std::memcpy(round2_host1.data(), b2.data(), count * 4);
+
+    DeviceAllocation delay0(ec.dev[0]->device, std::size_t{128} << 20);
+    DeviceAllocation delay1(ec.dev[1]->device, std::size_t{64} << 20);
+
+    // Round 1: rank 0 leads; rank 1's production is deliberately delayed on its compute stream.
+    if (!exchange.begin_sum_f32(buffers.partial_t, buffers.staging_t, &buffers.out_t, payload,
+                                ec)) {
+        std::cerr << base << ": Q4 round1 begin_sum_f32 refused an eager call\n";
+        return 1;
+    }
+    exchange.columns_ready(0, 0, ne1);
+    set_device(ec, 1);
+    cuda_check(cudaMemsetAsync(delay1.ptr, 1, delay1.bytes, ec.dev[1]->stream),
+               "Q4 delayed rank-1 producer");
+    exchange.columns_ready(1, 0, ne1);
+    exchange.finish_sum_f32();
+
+    // Snapshot round 1 results without a host barrier.
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        cuda_check(cudaMemcpyAsync(rank == 0 ? round1_partial0.data() : round1_partial1.data(),
+                                   buffers.partial[rank]->data(), count * 4, cudaMemcpyDeviceToHost,
+                                   ec.dev[rank]->stream),
+                   "Q4 round1 partial snapshot");
+        cuda_check(cudaMemcpyAsync(rank == 0 ? round1_out0.data() : round1_out1.data(),
+                                   buffers.out[rank]->data(), count * 2, cudaMemcpyDeviceToHost,
+                                   ec.dev[rank]->stream),
+                   "Q4 round1 output snapshot");
+    }
+
+    // Delayed previous consumer on rank 0's stream (whose receive half rank 1's reversed lead will
+    // overwrite): a bounded device workload then a stream-ordered snapshot of the old receive half,
+    // both before round 2's begun_ record.
+    set_device(ec, 0);
+    cuda_check(cudaMemsetAsync(delay0.ptr, 2, delay0.bytes, ec.dev[0]->stream),
+               "Q4 delayed old consumer");
+    cuda_check(
+        cudaMemcpyAsync(old_receive_snapshot.data(),
+                        static_cast<const std::byte*>(buffers.staging[0]->data()) + 2 * count,
+                        old_receive_bytes, cudaMemcpyDeviceToHost, ec.dev[0]->stream),
+        "Q4 old receive half snapshot");
+    // Changed round-2 inputs are stream-ordered on each rank's compute stream (no host barrier).
+    for (int rank = 0; rank < 2; ++rank) {
+        set_device(ec, rank);
+        cuda_check(cudaMemcpyAsync(buffers.partial[rank]->data(),
+                                   rank == 0 ? round2_host0.data() : round2_host1.data(), count * 4,
+                                   cudaMemcpyHostToDevice, ec.dev[rank]->stream),
+                   "Q4 round2 input upload");
+    }
+
+    // Round 2: back-to-back re-begin on the same staging, lead reversed (rank 1 first).
+    if (!exchange.begin_sum_f32(buffers.partial_t, buffers.staging_t, &buffers.out_t, payload,
+                                ec)) {
+        std::cerr << base << ": Q4 round2 begin_sum_f32 refused an eager call\n";
+        return 1;
+    }
+    std::array<std::int64_t, 2> next_first{0, 0};
+    std::array<std::size_t, 2> next_group{0, 0};
+    const auto report_until = [&](int rank, std::int64_t target) {
+        while (next_first[rank] < target) {
+            if (next_group[rank] >= round2_groups[rank].size()) {
+                throw std::logic_error("Q4 group pattern does not cover the early prefix");
+            }
+            const std::int32_t n = round2_groups[rank][next_group[rank]++];
+            exchange.columns_ready(rank, next_first[rank], n);
+            next_first[rank] += n;
+        }
+    };
+    const int leader = 1;
+    report_until(leader, early_prefix);
+    report_until(0, early_prefix);
+    if ((next_first[0] >= ne1) && (next_first[1] >= ne1)) {
+        std::cerr << base << ": Q4 early combine has no rank with a tail outstanding\n";
+        ++failures;
+    }
+    const bool expected_combine = effective == Payload::FP16;
+    const bool combined         = exchange.combine_columns(early_prefix);
+    if (combined != expected_combine) {
+        std::cerr << base << ": Q4 early combine_columns returned the wrong payload result\n";
+        ++failures;
+    }
+    if (expected_combine) {
+        bool threw       = false;
+        bool threw_wrong = false;
+        try {
+            (void)exchange.combine_columns(1);
+        } catch (const std::invalid_argument&) { threw = true; } catch (const std::exception&) {
+            threw_wrong = true;
+        }
+        if (!threw || threw_wrong) {
+            std::cerr << base << ": Q4 combine accepted columns past the common reported prefix\n";
+            ++failures;
+        }
+    }
+    const auto report_remaining = [&](int rank) {
+        while (next_group[rank] < round2_groups[rank].size()) {
+            const std::int32_t n = round2_groups[rank][next_group[rank]++];
+            exchange.columns_ready(rank, next_first[rank], n);
+            next_first[rank] += n;
+        }
+    };
+    report_remaining(leader);
+    report_remaining(0);
+    if (next_first[0] != ne1 || next_first[1] != ne1) {
+        std::cerr << base << ": Q4 round2 groups do not cover the width\n";
+        ++failures;
+    }
+    exchange.finish_sum_f32();
+    synchronize_both(ec);
+
+    failures += verify_pinned_exact(ec, (base + " round1 partial rank 0").c_str(),
+                                    round1_partial0.data(), expected1);
+    failures += verify_pinned_exact(ec, (base + " round1 partial rank 1").c_str(),
+                                    round1_partial1.data(), expected1);
+    for (int rank = 0; rank < 2; ++rank) {
+        std::vector<std::uint16_t> got(expected1.bf16.size());
+        std::memcpy(got.data(), rank == 0 ? round1_out0.data() : round1_out1.data(),
+                    got.size() * 2);
+        failures += verify_exact((base + " round1 bf16 rank " + std::to_string(rank)).c_str(), got,
+                                 expected1.bf16);
+    }
+    std::vector<std::uint8_t> old_got(old_receive_bytes);
+    std::memcpy(old_got.data(), old_receive_snapshot.data(), old_receive_bytes);
+    failures +=
+        verify_exact((base + " old receive half snapshot").c_str(), old_got, expected_packed_peer);
+    failures += buffers.verify(ec, (base + " round2").c_str(), expected2, true);
+    return failures;
+}
+
+struct PackedCase {
+    const char* name;
+    std::int32_t rows;
+    std::int32_t columns;
+    Payload payload;
+    std::array<std::vector<std::int32_t>, 2> groups;
+    std::int32_t early_prefix;
+};
+
+struct PackedMatrixResult {
+    int failures     = 0;
+    int q3_cases     = 0;
+    int q4_cases     = 0;
+    int neg_controls = 0;
+    bool ran         = false;
+};
+
+PackedMatrixResult run_packed_qualification_matrix(const ExecutionContext& ec, Route route) {
+    clear_wrapper_state();
+    PackedMatrixResult result;
+    const bool direct = route == Route::DirectColumns;
+    std::cerr << "packed qualification route=" << route_name(route)
+              << " peer_access=" << (ec.peer_access ? "active" : "inactive") << '\n';
+
+    // Maximum staging size used below: [2560,4096] FP32. Pinned allocates it once; direct needs 0.
+    const std::size_t max_bytes = std::size_t{2560} * 4096 * 4;
+    ops::HostExchange::Capacity capacity;
+    if (!direct) { capacity = exchange_capacity(max_bytes); }
+    ops::HostExchange exchange(ec, capacity, ops::HostExchange::kChunkBytes,
+                               /*read_by_kernel=*/false, route, Payload::FP16);
+    ops::PeerEvents events(ec);
+    events.attach_host_exchange(&exchange);
+
+    auto record = [&](const std::string& label, int case_failures, const char* kind) {
+        result.failures += case_failures;
+        std::cerr << "packed matrix route=" << route_name(route) << " case=" << kind << " " << label
+                  << " result=" << (case_failures ? "FAIL" : "pass") << '\n';
+    };
+
+    // The independent oracles separate FP16, INT8 and ordinary FP32 on these operands.
+    {
+        const int rows          = 2560;
+        const auto da           = make_partial(rows, 9101u);
+        const auto db           = make_partial(rows, 9102u);
+        const Expected fp16     = oracle_for_payload(da, db, rows, Payload::FP16);
+        const Expected int8     = oracle_for_payload(da, db, rows, Payload::INT8);
+        const Expected plain    = oracle(da, db, 1.0);
+        const bool disc_payload = fp16.sum != int8.sum || fp16.bf16 != int8.bf16;
+        const bool disc_plain   = fp16.sum != plain.sum || fp16.bf16 != plain.bf16;
+        const bool disc_ok      = disc_payload && disc_plain;
+        result.failures += check(disc_ok, "packed oracle operands do not discriminate payloads");
+        std::cerr << "packed oracle discrimination route=" << route_name(route)
+                  << " fp16_vs_int8=" << (disc_payload ? "differ" : "same")
+                  << " packed_vs_fp32=" << (disc_plain ? "differ" : "same") << '\n';
+    }
+
+    struct MatrixCase {
+        const char* label;
+        std::int32_t rows;
+        std::int32_t columns;
+        Payload payload;
+        std::array<std::vector<std::int32_t>, 2> groups;
+        std::vector<std::int32_t> combines;
+    };
+
+    const std::vector<MatrixCase> matrix = {
+        {"shape=2048x2560 payload=fp16 slices=2560",
+         2048,
+         2560,
+         Payload::FP16,
+         {{{2560}, {2560}}},
+         {2560}},
+        {"shape=2048x2560 payload=int8 slices=2560",
+         2048,
+         2560,
+         Payload::INT8,
+         {{{2560}, {2560}}},
+         {2560}},
+        {"shape=2560x4096 payload=fp16 slices=2048+2048",
+         2560,
+         4096,
+         Payload::FP16,
+         {{{2048, 2048}, {2048, 2048}}},
+         {2048, 2048}},
+        {"shape=2560x4096 payload=int8 slices=2048+2048",
+         2560,
+         4096,
+         Payload::INT8,
+         {{{2048, 2048}, {2048, 2048}}},
+         {2048, 2048}},
+        {"shape=2560x2048 payload=fp16 boundary=2048",
+         2560,
+         2048,
+         Payload::FP16,
+         {{{2048}, {2048}}},
+         {}},
+        {"shape=2560x2048 payload=int8 boundary=2048",
+         2560,
+         2048,
+         Payload::INT8,
+         {{{2048}, {2048}}},
+         {}},
+        {"shape=2560x3072 payload=fp16 slices=2048+1024",
+         2560,
+         3072,
+         Payload::FP16,
+         {{{2048, 1024}, {2048, 1024}}},
+         {2048, 1024}},
+        {"shape=2560x3072 payload=int8 slices=2048+1024",
+         2560,
+         3072,
+         Payload::INT8,
+         {{{2048, 1024}, {2048, 1024}}},
+         {2048, 1024}},
+        {"shape=17x5 payload=int8 fallback=fp16", 17, 5, Payload::INT8, {{{0, 5}, {2, 3}}}, {5}},
+        {"shape=2049x64 payload=int8 fallback=fp16 groups=3",
+         2049,
+         64,
+         Payload::INT8,
+         {{{7, 25, 32}, {16, 16, 32}}},
+         {7, 25}},
+    };
+    std::uint32_t seed = 500u;
+    for (const MatrixCase& c : matrix) {
+        const std::string text = c.label;
+        const int case_failures =
+            run_pipelined_case(("packed " + text).c_str(), c.rows, c.columns, c.payload, c.groups,
+                               2, false, seed + static_cast<std::uint32_t>(result.q3_cases * 7), ec,
+                               exchange, events, c.combines);
+        record(text, case_failures, "pipelined");
+        seed += 13u;
+    }
+    const int special_failures = run_int8_special_case(ec, exchange, route_name(route));
+    result.failures += special_failures;
+
+    // Q3/Q4 lifetime matrix: both payloads at the representative shapes, the 2048-column boundary,
+    // the 3072 split threshold and both requested INT8 fallback extents.
+    const std::array<std::vector<int32_t>, 2> asym_2048     = {{{256, 1792}, {1024, 1024}}};
+    const std::array<std::vector<int32_t>, 2> asym_2560     = {{{256, 2304}, {1024, 1536}}};
+    const std::array<std::vector<int32_t>, 2> asym_4096     = {{{256, 3840}, {1024, 3072}}};
+    const std::array<std::vector<int32_t>, 2> split_3072    = {{{2048, 1024}, {2048, 1024}}};
+    const std::array<std::vector<int32_t>, 2> fallback_17   = {{{3, 5}, {4, 4}}};
+    const std::array<std::vector<int32_t>, 2> fallback_2049 = {{{7, 25, 32}, {16, 16, 32}}};
+    const std::vector<PackedCase> cases                     = {
+        {"shape=2048x2560 payload=fp16", 2048, 2560, Payload::FP16, asym_2560, 256},
+        {"shape=2048x2560 payload=int8", 2048, 2560, Payload::INT8, asym_2560, 256},
+        {"shape=2560x4096 payload=fp16", 2560, 4096, Payload::FP16, asym_4096, 256},
+        {"shape=2560x4096 payload=int8", 2560, 4096, Payload::INT8, asym_4096, 256},
+        {"shape=2560x2048 payload=fp16", 2560, 2048, Payload::FP16, asym_2048, 256},
+        {"shape=2560x2048 payload=int8", 2560, 2048, Payload::INT8, asym_2048, 256},
+        {"shape=2560x3072 payload=fp16", 2560, 3072, Payload::FP16, split_3072, 2048},
+        {"shape=2560x3072 payload=int8", 2560, 3072, Payload::INT8, split_3072, 2048},
+        {"shape=17x8 payload=int8 fallback=fp16", 17, 8, Payload::INT8, fallback_17, 3},
+        {"shape=2049x64 payload=int8 fallback=fp16", 2049, 64, Payload::INT8, fallback_2049, 7},
+    };
+    for (const PackedCase& c : cases) {
+        const std::string q3_label =
+            std::string("route=") + route_name(route) + " " + c.name + " case=Q3";
+        const int q3_failures =
+            run_abandoned_reuse_case(q3_label.c_str(), ec, exchange, events, c.payload, c.rows,
+                                     c.columns, c.groups, seed + 101u, seed + 211u);
+        ++result.q3_cases;
+        record(q3_label, q3_failures, "Q3");
+        const std::string q4_label =
+            std::string("route=") + route_name(route) + " " + c.name + " case=Q4";
+        const int q4_failures = run_delayed_consumer_case(q4_label.c_str(), ec, exchange, events,
+                                                          c.payload, c.rows, c.columns, c.groups,
+                                                          c.early_prefix, seed + 307u, seed + 401u);
+        ++result.q4_cases;
+        record(q4_label, q4_failures, "Q4");
+        seed += 17u;
+    }
+
+    // Representative negative controls: same Q3 schedule and check, bypassing only abandon's
+    // retirement waits on the selected rank's compute stream.
+    const PackedCase& neg = cases[0];
+    for (const int rank : {0, 1}) {
+        const std::string label = std::string("route=") + route_name(route) +
+                                  " rank=" + std::to_string(rank) + " schedule=" + neg.name +
+                                  " case=Q3-negative";
+        const int neg_failures =
+            run_abandoned_reuse_case(label.c_str(), ec, exchange, events, neg.payload, neg.rows,
+                                     neg.columns, neg.groups, seed + 503u, seed + 601u, rank);
+        ++result.neg_controls;
+        result.failures += neg_failures;
+        std::cerr << "packed Q3 negative control route=" << route_name(route) << " rank=" << rank
+                  << " result=" << (neg_failures ? "FAIL" : "detected") << '\n';
+    }
+    std::cerr << "packed qualification route=" << route_name(route)
+              << " q3_cases=" << result.q3_cases << " q4_cases=" << result.q4_cases
+              << " negative_controls=" << result.neg_controls << " failures=" << result.failures
+              << '\n';
+    result.ran = true;
+    return result;
+}
+
+int run_capture_refusal_case(const ExecutionContext& ec, ops::HostExchange& direct) {
+    constexpr std::int32_t ne0 = 64, ne1 = 16;
+    RankBuffers buffers(ec, ne0, ne1);
+    const std::size_t count = static_cast<std::size_t>(ne0) * ne1;
+    buffers.upload(ec, make_partial(count, 551u), make_partial(count, 552u));
+    synchronize_both(ec);
+    const DecodeGraphPeerBridge bridge(ec.dev[0]->device, ec.dev[1]->device);
+    DecodeGraphDefinition definition;
+    bool began = true;
+    capture_two_devices(ec, bridge, definition, [&] {
+        set_device(ec, 0);
+        cuda_check(cudaMemsetAsync(buffers.staging[0]->data(), 0, 256, ec.dev[0]->stream),
+                   "capture refusal memset r0");
+        set_device(ec, 1);
+        cuda_check(cudaMemsetAsync(buffers.staging[1]->data(), 0, 256, ec.dev[1]->stream),
+                   "capture refusal memset r1");
+        began = direct.begin_sum_f32(buffers.partial_t, buffers.staging_t, &buffers.out_t,
+                                     Payload::INT8, ec);
+    });
+    int failures = 0;
+    if (began) {
+        std::cerr << "direct attachment: captured begin_sum_f32 enqueued packed work\n";
+        ++failures;
+    }
+    if (direct.columns_done(0) != 0 || direct.columns_done(1) != 0) {
+        std::cerr << "direct attachment: refused captured begin left an open call\n";
+        ++failures;
+    }
+    if (definition.node_count() != 2) {
+        std::cerr << "direct attachment: captured begin added graph nodes (got "
+                  << definition.node_count() << ", expected 2 memsets)\n";
+        ++failures;
+    }
+    synchronize_both(ec);
+    return failures;
+}
+
+// Task 2: with a DirectColumns/INT8 exchange attached through its PeerEvents, ordinary eager,
+// split-lane, captured copy, captured mailbox and interleaved exchanges keep their uncompressed
+// FP32/BF16 semantics and the capture guard still refuses packed work.
+int run_direct_attachment_guards(const ExecutionContext& ec, bool peer_active,
+                                 bool require_direct) {
+    clear_wrapper_state();
+    int failures = 0;
+    if (!peer_active) {
+        std::cout << "direct attachment eager/capture: skipped (no peer access)\n";
+        if (require_direct) {
+            std::cerr << "FAIL: direct attachment guards require effective peer access\n";
+            return 1;
+        }
+        return 0;
+    }
+    ops::HostExchange direct(ec, {}, 4096, /*read_by_kernel=*/false, Route::DirectColumns,
+                             Payload::INT8);
+    ops::PeerEvents direct_events(ec);
+    direct_events.attach_host_exchange(&direct);
+    if (direct.capacity() != 0 || !direct.direct_columns() || direct.payload() != Payload::INT8 ||
+        direct_events.host_exchange() != nullptr || direct_events.prefill_exchange() != &direct ||
+        ops::eager_exchange(ec, direct_events) != nullptr) {
+        std::cerr << "direct attachment: incorrect direct transport selection\n";
+        ++failures;
+    }
+
+    ops::PeerEvents plain_events(ec);
+    failures +=
+        run_eager_case("direct attachment eager [2560]", kHidden, 1, 601u, true, ec, direct_events);
+    failures += run_eager_case("direct attachment eager [2560,4]", kHidden, 4, 603u, true, ec,
+                               direct_events);
+    failures += run_eager_case("direct attachment eager [2560,8] fp32 only", kHidden, 8, 605u,
+                               false, ec, direct_events);
+    failures += run_eager_case("direct attachment eager [17,3] fp32 only", 17, 3, 607u, false, ec,
+                               direct_events);
+    failures += run_host_exchange_bf16_case("direct attachment bf16 [2560,33] x3", kHidden, 33, 3,
+                                            609u, ec, plain_events, direct_events);
+
+    // Captured copies stay on the staged path with the direct exchange attached.
+    failures += run_captured_case("direct attachment captured copies [2560] stays staged", kHidden,
+                                  1, 5, false, ec, direct_events, nullptr);
+    failures += run_capture_refusal_case(ec, direct);
+
+    // A FP32 [hidden, K+1] mailbox slot, as the Qwen4 Program sizes it (sizeof(float)).
+    ops::PeerMailbox mailbox(ec, static_cast<std::size_t>(kHidden) * 4 * 4);
+    ops::PeerEvents mailbox_events(ec);
+    mailbox_events.attach_host_exchange(&direct);
+    mailbox_events.attach_mailbox(&mailbox);
+    failures += run_captured_case("direct attachment captured mailbox [2560]", kHidden, 1, 5, true,
+                                  ec, mailbox_events, &mailbox);
+    failures += run_captured_case("direct attachment captured mailbox [2560,3]", kHidden, 3, 3,
+                                  true, ec, mailbox_events, &mailbox);
+    failures += run_captured_case("direct attachment captured oversized stays staged", kHidden, 5,
+                                  3, false, ec, mailbox_events, &mailbox);
+    failures += run_interleaved_case(ec, plain_events, mailbox_events, mailbox);
+
+    // Split-phase ordinary sums take PeerLanes next to the DirectColumns exchange.
+    ops::PeerLanes lanes(ec, /*direct=*/true);
+    direct_events.attach_peer_lanes(&lanes);
+    if (!ops::allreduce_sum_split_available(ec, direct_events)) {
+        std::cerr << "direct attachment: split all-reduce unavailable with PeerLanes\n";
+        ++failures;
+    }
+    failures += run_peer_lane_selection(ec, direct_events, lanes, direct);
+    failures += run_split_lane_case("direct attachment split lanes bf16 [2560,96] 32+64 x3",
+                                    kHidden, 96, 32, 3, 615u, ec, direct_events);
+    failures += run_split_f32_case("direct attachment split lanes fp32 [2560,48] 16+32 x3", kHidden,
+                                   48, 16, 3, 617u, ec, direct_events);
+
+    if (failures == 0 && peer_active) {
+        std::cout << "direct attachment eager/capture: qualified\n";
+    }
+    clear_wrapper_state();
     return failures;
 }
 
@@ -1388,8 +2451,23 @@ int run_abandoned_case(const ExecutionContext& ec, ops::HostExchange& exchange,
 }
 
 int main(int argc, char** argv) {
-    const bool bench      = argc > 1 && std::string(argv[1]) == "--bench";
-    const bool bench_only = argc > 1 && std::string(argv[1]) == "--bench-only";
+    bool bench                  = false;
+    bool bench_only             = false;
+    bool require_direct_columns = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--bench") {
+            bench = true;
+        } else if (arg == "--bench-only") {
+            bench_only = true;
+        } else if (arg == "--require-direct-columns") {
+            require_direct_columns = true;
+        } else {
+            std::cerr << "usage: " << argv[0]
+                      << " [--bench | --bench-only | --require-direct-columns]\n";
+            return 2;
+        }
+    }
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
@@ -1402,14 +2480,33 @@ int main(int argc, char** argv) {
         return 77;
     }
     ExecutionContext ec({0, 1});
-    ec.peer_access = ops::enable_peer_access(ec);
-    std::cout << "peer access: " << (ec.peer_access ? "enabled" : "unavailable") << '\n';
+    int failures = 0;
+    // DirectColumns construction requires the Engine-effective peer access fact: rejected on a
+    // context that has not published it.
+    bool direct_rejection_before_ok = true;
+    if (!bench_only) {
+        try {
+            ExecutionContext no_peer({0, 1});
+            ops::HostExchange rejected(no_peer, {}, 4096, /*read_by_kernel=*/false,
+                                       ops::HostExchange::Route::DirectColumns);
+            std::cerr << "direct columns: accepted without effective peer access\n";
+            direct_rejection_before_ok = false;
+        } catch (const std::invalid_argument&) {
+        } catch (const std::exception& error) {
+            std::cerr << "direct columns: wrong exception without peer access: " << error.what()
+                      << '\n';
+            direct_rejection_before_ok = false;
+        }
+        if (!direct_rejection_before_ok) { ++failures; }
+    }
+    ec.peer_access         = ops::enable_peer_access(ec);
+    const bool peer_active = ec.peer_access;
+    std::cout << "peer access: " << (peer_active ? "enabled" : "unavailable") << '\n';
     if (bench_only) {
         run_bench(ec);
         return 0;
     }
     const ops::PeerEvents events(ec);
-    int failures = 0;
     failures += run_eager_case("eager [2560]", kHidden, 1, 101u, true, ec, events);
     failures += run_eager_case("eager [2560,4]", kHidden, 4, 103u, true, ec, events);
     failures += run_eager_case("eager [2560,8] fp32 only", kHidden, 8, 105u, false, ec, events);
@@ -1660,10 +2757,105 @@ int main(int argc, char** argv) {
     }
 
     {
+        using Payload       = ops::HostExchange::Payload;
+        int direct_failures = 0;
+        bool direct_ran     = false;
+        if (!peer_active) {
+            if (require_direct_columns) {
+                std::cerr << "FAIL: direct columns require effective peer access\n";
+                ++direct_failures;
+                direct_ran = true;
+            } else {
+                std::cout << "direct columns: skipped (no peer access)\n";
+            }
+        } else {
+            direct_ran                  = true;
+            const auto expect_rejection = [&](const char* what, const std::function<void()>& body) {
+                try {
+                    body();
+                    std::cerr << "direct columns: " << what << " was accepted\n";
+                    ++direct_failures;
+                } catch (const std::invalid_argument&) {
+                } catch (const std::exception& error) {
+                    std::cerr << "direct columns: " << what << ": wrong exception " << error.what()
+                              << '\n';
+                    ++direct_failures;
+                }
+            };
+            expect_rejection("nonzero call capacity", [&] {
+                ops::HostExchange refused(ec, exchange_capacity(4096), 4096, false,
+                                          ops::HostExchange::Route::DirectColumns);
+            });
+            expect_rejection("nonzero lane capacity", [&] {
+                ops::HostExchange refused(ec, exchange_capacity(0, 4096), 4096, false,
+                                          ops::HostExchange::Route::DirectColumns);
+            });
+            ops::HostExchange exchange(ec, {}, 4096, /*read_by_kernel=*/false,
+                                       ops::HostExchange::Route::DirectColumns);
+            ops::PeerEvents direct_events(ec);
+            direct_events.attach_host_exchange(&exchange);
+            if (exchange.capacity() != 0 || !exchange.direct_columns() ||
+                exchange.payload() != Payload::FP16 || direct_events.host_exchange() != nullptr ||
+                direct_events.prefill_exchange() != &exchange ||
+                ops::eager_exchange(ec, direct_events) != nullptr) {
+                std::cerr << "direct columns: incorrect direct column transport\n";
+                ++direct_failures;
+            }
+            direct_failures += run_pipelined_case("direct columns fp16 [2048,64] groups 32+32",
+                                                  2048, 64, Payload::FP16, {{{32, 32}, {32, 32}}},
+                                                  1, false, 331u, ec, exchange, direct_events);
+            ops::HostExchange pinned(ec, exchange_capacity(std::size_t{2048} * 64 * 4), 4096);
+            ops::PeerEvents pinned_events(ec);
+            pinned_events.attach_host_exchange(&pinned);
+            direct_failures += run_pipelined_case(
+                "direct columns pinned fp16 [2048,64] groups 32+32", 2048, 64, Payload::FP16,
+                {{{32, 32}, {32, 32}}}, 1, false, 333u, ec, pinned, pinned_events);
+        }
+        if (direct_failures != 0) { failures += direct_failures; }
+        if (direct_ran && direct_failures == 0 && direct_rejection_before_ok) {
+            std::cout << "direct columns: qualified\n";
+        }
+    }
+
+    {
         ops::HostExchange exchange(ec, exchange_capacity(std::size_t{3} << 20), 4096);
         ops::PeerEvents host_events(ec);
         host_events.attach_host_exchange(&exchange);
         failures += run_host_copy_case(ec, exchange, host_events);
+    }
+
+    // Packed Q3/Q4 qualification: pinned exercises the reference host path (kernel receive or
+    // copy mode per NINFER_TP_XIN_KERNEL); direct requires the Engine-effective fact.
+    {
+        synchronize_both(ec);
+        int matrix_failures = 0;
+        bool pinned_ran     = false;
+        std::cerr << "packed qualification pinned peer_access="
+                  << (ec.peer_access ? "active" : "inactive") << '\n';
+        const PackedMatrixResult pinned = run_packed_qualification_matrix(ec, Route::Pinned);
+        pinned_ran                      = pinned.ran;
+        matrix_failures += pinned.failures;
+        synchronize_both(ec);
+        const bool direct_active = ec.peer_access;
+        std::cerr << "packed qualification direct activation="
+                  << (direct_active ? "active" : "inactive") << '\n';
+        bool direct_ran = false;
+        if (direct_active) {
+            const PackedMatrixResult direct_result =
+                run_packed_qualification_matrix(ec, Route::DirectColumns);
+            direct_ran = direct_result.ran;
+            matrix_failures += direct_result.failures;
+        } else if (require_direct_columns) {
+            std::cerr << "FAIL: packed Q3/Q4 requires effective direct peer access\n";
+            ++matrix_failures;
+        } else {
+            std::cout << "packed Q3/Q4 direct: skipped (no peer access)\n";
+        }
+        matrix_failures += run_direct_attachment_guards(ec, direct_active, require_direct_columns);
+        failures += matrix_failures;
+        if (pinned_ran && direct_ran && matrix_failures == 0 && direct_active) {
+            std::cout << "packed Q3/Q4: qualified\n";
+        }
     }
 
     if (bench) { run_bench(ec); }

@@ -8,7 +8,7 @@
 // catches up first; after every round the licensed tokens must be the same too.
 // Usage: --artifact PATH [--tp 1|2] [--steps N] [--auto K] [--loopcd hidden|logits|adaptive
 // [--loopcd-omega W] [--loopcd-pass B]] (the model loaded with that loop contrast, W as in
-// ninfer-serve); without an artifact it skips (77).
+// ninfer-serve) [--require-p2p | --no-tp-p2p]; without an artifact it skips (77).
 
 #include "artifact/reader.h"
 #include "core/device.h"
@@ -16,6 +16,7 @@
 #include "models/inkling2/load.h"
 #include "models/inkling2/program/execution.h"
 #include "models/inkling2/program/program_impl.h"
+#include "models/require_peer_access.h"
 #include "ninfer/ops/allreduce.h"
 
 #include <cuda_runtime.h>
@@ -41,6 +42,8 @@ namespace ink = ninfer::models::inkling2;
 constexpr std::uint32_t kContext = 256;
 constexpr std::uint32_t kPrompt  = 40;
 
+enum class PeerPolicy { Automatic, Direct, Host };
+
 // The first offset where two snapshots differ, or nothing.
 std::optional<std::size_t> first_difference(const std::vector<std::uint8_t>& a,
                                             const std::vector<std::uint8_t>& b) {
@@ -52,7 +55,7 @@ std::optional<std::size_t> first_difference(const std::vector<std::uint8_t>& a,
 }
 
 int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uint32_t paired,
-        const LoopContrastOptions& contrast) {
+        const LoopContrastOptions& contrast, PeerPolicy peer_policy) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < tp) {
         std::cout << "SKIP: needs " << tp << " CUDA devices\n";
@@ -67,7 +70,11 @@ int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uin
     std::vector<int> ids;
     for (int device = 0; device < tp; ++device) { ids.push_back(device); }
     ExecutionContext execution(ids);
-    if (tp == 2) { execution.peer_access = ops::enable_peer_access(execution); }
+    if (peer_policy == PeerPolicy::Direct) {
+        if (const int skip = ninfer::test::require_direct_peer_access(execution)) { return skip; }
+    } else if (tp == 2 && peer_policy == PeerPolicy::Automatic) {
+        execution.peer_access = ops::enable_peer_access(execution);
+    }
     auto model = ink::materialize_model(std::move(plan), execution);
     const ink::execution::Parameters parameters(*model, 0);
     std::unique_ptr<const ink::execution::Parameters> peer;
@@ -91,6 +98,20 @@ int run(const std::filesystem::path& path, int tp, std::uint32_t steps, std::uin
         ink::detail::make_program_execution(parameters, peer.get(), graph_layout, execution);
     auto eager =
         ink::detail::make_program_execution(parameters, peer.get(), eager_layout, execution);
+    if (tp == 2) {
+        const auto captured   = graph->tp_transport();
+        const auto uncaptured = eager->tp_transport();
+        const char* overlap =
+            execution.peer_access ? "direct peer lanes + halves" : "pinned host lanes + halves";
+        const char* transport =
+            execution.peer_access ? "direct peer copies" : "pinned host exchange";
+        if (captured.prefill_overlap != overlap || uncaptured.prefill_overlap != overlap ||
+            captured.transport != "mailbox" || captured.slot_bytes == 0 ||
+            uncaptured.transport != transport) {
+            std::cerr << "unexpected eager or captured transports\n";
+            return 1;
+        }
+    }
 
     // Sampled, so both paths bring the soft-capped FP32 logits to the Host.
     ResolvedSamplingParameters sampling;
@@ -215,6 +236,7 @@ int main(int argc, char** argv) {
         std::filesystem::path path;
         int tp              = 2;
         std::uint32_t steps = 24, paired = 0;
+        PeerPolicy peer = PeerPolicy::Automatic;
         LoopContrastOptions contrast;
         std::optional<float> omega;
         for (int i = 1; i < argc; ++i) {
@@ -227,6 +249,10 @@ int main(int argc, char** argv) {
                 steps = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             } else if (arg == "--auto" && i + 1 < argc) {
                 paired = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+            } else if (arg == "--require-p2p") {
+                peer = PeerPolicy::Direct;
+            } else if (arg == "--no-tp-p2p") {
+                peer = PeerPolicy::Host;
             } else if (arg == "--loopcd" && i + 1 < argc) {
                 const std::string mode(argv[++i]);
                 contrast.mode     = mode == "hidden" ? LoopContrast::Hidden : LoopContrast::Logits;
@@ -237,7 +263,8 @@ int main(int argc, char** argv) {
                 contrast.reference_pass = static_cast<std::uint32_t>(std::stoul(argv[++i]));
             } else {
                 std::cerr << "usage: --artifact PATH [--tp 1|2] [--steps N] [--auto K] [--loopcd "
-                             "MODE [--loopcd-omega W] [--loopcd-pass B]]\n";
+                             "MODE [--loopcd-omega W] [--loopcd-pass B]] "
+                             "[--require-p2p | --no-tp-p2p]\n";
                 return 2;
             }
         }
@@ -252,7 +279,10 @@ int main(int argc, char** argv) {
             std::cout << "SKIP: supply --artifact (an Inkling 2 artifact)\n";
             return 77;
         }
-        const int failures = run(path, tp, steps, paired, contrast);
+        if (tp != 2 && peer != PeerPolicy::Automatic) {
+            throw std::invalid_argument("explicit peer policy requires tp 2");
+        }
+        const int failures = run(path, tp, steps, paired, contrast, peer);
         if (failures == 77) { return 77; }
         std::cout << (failures ? "FAIL" : "OK") << " inkling2 decode graph against eager, tp " << tp
                   << '\n';
